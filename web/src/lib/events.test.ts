@@ -60,9 +60,11 @@ class MockEventSource {
 
 function makeQueryClient() {
 	const invalidateQueries = vi.fn().mockResolvedValue(undefined);
+	const resetQueries = vi.fn().mockResolvedValue(undefined);
 	return {
-		client: { invalidateQueries } as unknown as QueryClient,
-		invalidateQueries
+		client: { invalidateQueries, resetQueries } as unknown as QueryClient,
+		invalidateQueries,
+		resetQueries
 	};
 }
 
@@ -116,8 +118,8 @@ describe('events', () => {
 		expect(MockEventSource.instances[0]?.closed).toBe(true);
 	});
 
-	it('invalidates matching queries and reloads session on events', () => {
-		const { client, invalidateQueries } = makeQueryClient();
+	it('invalidates matching queries and reloads session on events', async () => {
+		const { client, invalidateQueries, resetQueries } = makeQueryClient();
 		const loadSpy = vi.spyOn(session, 'load').mockResolvedValue(null);
 
 		events.connect(client);
@@ -158,6 +160,29 @@ describe('events', () => {
 
 		source.emitEvent('permissions.changed', {});
 		expect(loadSpy).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(resetQueries).toHaveBeenCalledTimes(1));
+	});
+
+	it('reloads the session before resetting queries on permissions.changed', async () => {
+		const { client, resetQueries } = makeQueryClient();
+		let resolveLoad: ((value: null) => void) | undefined;
+		const loadSpy = vi.spyOn(session, 'load').mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveLoad = resolve;
+				})
+		);
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('permissions.changed', {});
+
+		expect(loadSpy).toHaveBeenCalledTimes(1);
+		expect(resetQueries).not.toHaveBeenCalled();
+
+		resolveLoad?.(null);
+		await vi.waitFor(() => expect(resetQueries).toHaveBeenCalledTimes(1));
 	});
 
 	it('maps a movie update to its movie query key', () => {

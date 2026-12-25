@@ -2,6 +2,7 @@
 	import KeyIcon from '@lucide/svelte/icons/key-round';
 	import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
+	import { useQueryClient } from '@tanstack/svelte-query';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { authClient } from '#lib/auth-client.js';
@@ -10,9 +11,11 @@
 	import { session } from '#lib/session.svelte.js';
 
 	const sidebar = Sidebar.useSidebar();
+	const queryClient = useQueryClient();
 
 	async function signOut() {
 		await authClient.signOut();
+		queryClient.clear();
 		session.me = null;
 		await goto(resolve('login'), { invalidateAll: true });
 	}

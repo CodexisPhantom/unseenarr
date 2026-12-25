@@ -179,8 +179,13 @@ class Events {
 		});
 
 		source.addEventListener('permissions.changed', () => {
-			void session.load();
+			void this.reloadPermissions();
 		});
+	}
+
+	private async reloadPermissions(): Promise<void> {
+		await session.load();
+		await this.queryClient?.resetQueries();
 	}
 
 	private scheduleReconnect(): void {

@@ -121,6 +121,7 @@
 			currentPassword = '';
 			newPassword = '';
 			confirmPassword = '';
+			queryClient.clear();
 			session.me = null;
 			await goto(resolve('/login?passwordChanged=1'), { invalidateAll: true });
 		},

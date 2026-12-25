@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { goto } from '$app/navigation';
 import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -30,6 +31,7 @@ vi.mock('#lib/auth-client.js', () => ({
 }));
 
 const put = vi.mocked(api.PUT);
+const clear = vi.spyOn(QueryClient.prototype, 'clear');
 
 afterEach(() => {
 	cleanup();
@@ -82,6 +84,7 @@ describe('SecuritySection password change', () => {
 		await vi.waitFor(() =>
 			expect(goto).toHaveBeenCalledWith('/login?passwordChanged=1', { invalidateAll: true })
 		);
+		expect(clear).toHaveBeenCalledTimes(1);
 		expect(session.me).toBeNull();
 	});
 
@@ -113,6 +116,7 @@ describe('SecuritySection password change', () => {
 		expect(current.getAttribute('aria-describedby')).toBeTruthy();
 		expect(session.me).not.toBeNull();
 		expect(goto).not.toHaveBeenCalled();
+		expect(clear).not.toHaveBeenCalled();
 	});
 
 	it('links the new password rule to its input', () => {
