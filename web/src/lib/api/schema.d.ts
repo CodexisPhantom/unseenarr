@@ -2519,7 +2519,8 @@ export interface paths {
         post?: never;
         /**
          * Removes a show from the library. With `deleteFiles=true` the show's
-         *     folder is deleted from disk too; by default the folder stays untouched.
+         *     folder is deleted from disk too, unless another show in the same root
+         *     folder references it; by default the folder stays untouched.
          *     With `addImportExclusion=true` the show joins the import exclusion
          *     list, so no add path re-adds it until the entry is removed.
          */

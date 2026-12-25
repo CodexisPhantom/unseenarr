@@ -5,9 +5,11 @@
 //!
 //! Writes mirror the native `shows` handlers and the Radarr compat movie
 //! writes. The resource shows the show's primary quality profile, tags
-//! and aliases. On a request, `qualityProfileId` is honoured when it
-//! names a show quality profile, `tags` replace the stored tag set, and
-//! `seriesType` and `seasonFolder` are stored on the show. The
+//! and aliases. On `POST /series` and `PUT /series/editor`,
+//! `qualityProfileId` must name an existing show quality profile. A single
+//! `PUT /series` accepts and ignores `qualityProfileId` and `tags`. `tags`
+//! replace the stored tag set on add and editor writes, and `seriesType` and
+//! `seasonFolder` are stored on the show. The
 //! episode search behind `addOptions.searchForMissingEpisodes` awaits the
 //! compat command work (#79): the add still succeeds and the search is
 //! skipped with a `warn` log line.
@@ -40,6 +42,17 @@ use crate::radarr_movies::{allowed_folders_for_read, query_param};
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
     tracing::error!(%error, "sonarr compat series");
     CompatError::internal()
+}
+
+async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
+    let found = db::profiles::find(&state.db, id).await.map_err(db_failed)?;
+    if !found.is_some_and(|profile| profile.media_kind == db::profiles::SHOW) {
+        return Err(CompatError::validation(
+            "qualityProfileId",
+            "must be the id of an existing show quality profile",
+        ));
+    }
+    Ok(())
 }
 
 /// The first 19 characters of a timestamp (`2026-11-24T10:00:00`), enough to
@@ -659,10 +672,10 @@ pub async fn lookup_series(
 ///
 /// Seerr sends the TVDB id (no TMDB id), a quality profile id, a root folder
 /// path, the season list and `addOptions`. The series type and season
-/// folder flag are stored on the new show; the profile id counts only when
-/// it names a show quality profile (see the module note). Unless
-/// `addOptions.monitor` is sent, the season list decides which seasons and
-/// episodes start out monitored.
+/// folder flag are stored on the new show. `qualityProfileId` must name an
+/// existing show quality profile; any other id returns a validation error.
+/// Unless `addOptions.monitor` is sent, the season list decides which
+/// seasons and episodes start out monitored.
 pub async fn create_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -678,6 +691,7 @@ pub async fn create_series(
         Permission::LibraryAdd,
     )
     .await?;
+    check_profile_compat(&state, add.quality_profile_id).await?;
     if db::shows::find_by_tvdb_id(&state.db, add.tvdb_id)
         .await
         .map_err(db_failed)?
@@ -785,19 +799,6 @@ pub async fn create_series(
     } else {
         Vec::new()
     };
-    // A request profile id counts only when it names one of this server's
-    // show quality profiles (the compat list serves those ids). Anything
-    // else keeps the accepted-and-ignored behaviour tools rely on.
-    let quality_profile_ids = if add.quality_profile_id > 0
-        && db::profiles::find(&state.db, add.quality_profile_id)
-            .await
-            .map_err(db_failed)?
-            .is_some_and(|profile| profile.media_kind == db::profiles::SHOW)
-    {
-        vec![add.quality_profile_id]
-    } else {
-        Vec::new()
-    };
     // The fetch by TVDB id can be answered by TMDB when no TVDB key is
     // set; record the provider the fetched episodes came from, as a
     // refresh asks the numbering provider only.
@@ -819,7 +820,7 @@ pub async fn create_series(
                 monitored: add.monitored,
                 monitor_new_items: add.monitor_new_items.wire().to_owned(),
                 monitor_option,
-                quality_profile_ids,
+                quality_profile_ids: vec![add.quality_profile_id],
                 tag_ids: add.tags.clone(),
             },
             &season_flags,
@@ -1039,15 +1040,7 @@ pub async fn bulk_update_series(
         }
     }
     if let Some(profile_id) = update.quality_profile_id {
-        let found = db::profiles::find(&state.db, profile_id)
-            .await
-            .map_err(db_failed)?;
-        if !found.is_some_and(|profile| profile.media_kind == db::profiles::SHOW) {
-            return Err(CompatError::validation(
-                "qualityProfileId",
-                "must be the id of an existing show quality profile",
-            ));
-        }
+        check_profile_compat(&state, profile_id).await?;
     }
     let mut shows: Vec<StoredShow> = Vec::with_capacity(ids.len());
     for &id in &ids {
