@@ -299,13 +299,36 @@ pub(crate) async fn send_to_client(
                 ));
             }
             let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
-            let version = unseenarr_core::release::parse(&release.title).version;
+            let parsed = unseenarr_core::release::parse(&release.title);
+            let version = parsed.version;
+            let release_score = if existing.indexer_flags_known {
+                release.custom_format_score
+            } else {
+                let language_ids = unseenarr_core::custom_format::release_language_ids(
+                    &parsed.languages,
+                    movie.model.original_language.as_deref(),
+                );
+                let size_bytes = release
+                    .size
+                    .and_then(|size| i64::try_from(size).ok())
+                    .unwrap_or(0);
+                let mut info = unseenarr_core::custom_format::release_info_from_parsed(
+                    &release.title,
+                    &parsed,
+                    &language_ids,
+                    size_bytes,
+                    &[],
+                    Some(movie.model.year),
+                );
+                info.indexer_flags = None;
+                unseenarr_core::custom_format::score_release(&input.scored_formats, &info)
+            };
             if !unseenarr_core::scoring::release_upgrades_file(
                 &input.profile,
                 input.upgrade_allowed,
                 existing,
                 quality,
-                release.custom_format_score,
+                release_score,
                 version,
             ) {
                 let message = if unseenarr_core::scoring::below_cutoff(&input.profile, existing) {
@@ -698,30 +721,38 @@ async fn ensure_tv_release_is_wanted(
     let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
     let version = parsed.version;
     // A file with unknown flags compares with indexer flag conditions
-    // ignored on both sides, so its release score is computed the same way.
-    let language_ids = unseenarr_core::custom_format::release_language_ids(&parsed.languages, None);
-    let size_bytes = release
-        .size
-        .and_then(|size| i64::try_from(size).ok())
-        .unwrap_or(0);
-    let release_info = unseenarr_core::custom_format::release_info_from_parsed_tv(
-        &release.title,
-        &parsed,
-        &language_ids,
-        size_bytes,
-        &release.indexer_flags,
-    );
+    // ignored on both sides, so both release scores are computed when any
+    // covered file has unknown flags.
     let ignore_flags = episode_ids.iter().any(|id| {
         existing
             .get(id)
             .is_some_and(|file| !file.existing.indexer_flags_known)
     });
-    let release_score = if ignore_flags {
-        let mut ignored_info = release_info;
-        ignored_info.indexer_flags = None;
-        unseenarr_core::custom_format::score_release(&input.scored_formats, &ignored_info)
+    let (ignored_score, flagged_score) = if ignore_flags {
+        let language_ids =
+            unseenarr_core::custom_format::release_language_ids(&parsed.languages, None);
+        let size_bytes = release
+            .size
+            .and_then(|size| i64::try_from(size).ok())
+            .unwrap_or(0);
+        let mut info = unseenarr_core::custom_format::release_info_from_parsed_tv(
+            &release.title,
+            &parsed,
+            &language_ids,
+            size_bytes,
+            &release.indexer_flags,
+        );
+        let flagged = unseenarr_core::custom_format::score_release(&input.scored_formats, &info);
+        info.indexer_flags = None;
+        let ignored = unseenarr_core::custom_format::score_release(&input.scored_formats, &info);
+        (Some(ignored), Some(flagged))
     } else {
-        release.custom_format_score
+        (None, None)
+    };
+    let release_score = |flags_known: bool| match (flags_known, flagged_score, ignored_score) {
+        (true, Some(flagged), _) => flagged,
+        (_, _, Some(ignored)) => ignored,
+        _ => release.custom_format_score,
     };
     let covered = episode_ids.len();
     let mut wanted = false;
@@ -741,7 +772,7 @@ async fn ensure_tv_release_is_wanted(
                         input.upgrade_allowed,
                         file.existing,
                         quality,
-                        release_score,
+                        release_score(file.existing.indexer_flags_known),
                         version,
                     )
                 {

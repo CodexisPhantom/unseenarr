@@ -248,7 +248,11 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 /// Decodes the indexer flags stored on a download or file row. `None` means
 /// the flags are unknown: a missing or unreadable column value.
 pub(crate) fn stored_indexer_flags(value: Option<&serde_json::Value>) -> Option<Vec<i32>> {
-    value.and_then(|value| serde_json::from_value::<Vec<i32>>(value.clone()).ok())
+    value?
+        .as_array()?
+        .iter()
+        .map(|flag| flag.as_i64().and_then(|value| i32::try_from(value).ok()))
+        .collect()
 }
 
 fn existing_file_name(file: &movie_files::Model) -> &str {

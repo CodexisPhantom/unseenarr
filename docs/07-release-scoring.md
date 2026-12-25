@@ -134,6 +134,10 @@ an existing file uses those stored flags, so an imported file scores the same
 as the release it came from. An empty stored list means the release had no
 flags.
 
+Re-importing an existing file fills its null flags and keeps stored flags; a
+release claim or promotion replaces the stored flags with those of the
+claiming release.
+
 A file with a null `indexer_flags` column has unknown flags: rows created
 before the migration, files adopted from disk, and files from a Radarr or
 Sonarr import whose `indexerFlags` was absent or unreadable. When the
@@ -141,10 +145,12 @@ comparison reaches a file with unknown flags, `IndexerFlagSpecification`
 conditions are ignored on both sides of that comparison: the condition
 neither matches nor blocks, a format made only of flag conditions does not
 match, and a format with other conditions is judged on those conditions
-alone. A TV release covering several episodes ignores flag conditions for the
-whole comparison when any covered existing file has unknown flags. The same
-unknown rule applies when the release is scored for the compat API and when
-a grab rechecks a cached release.
+alone. A TV release covering several episodes is compared against each
+covered file with the release score that matches whether that file's flags
+are known. The release's reported score ignores flag conditions when any
+covered existing file has unknown flags. The same unknown rule applies when
+the release is scored for the compat API and when a grab rechecks a cached
+release.
 
 ## TRaSH guides
 

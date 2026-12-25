@@ -574,9 +574,10 @@ pub async fn create_episode_file(
 }
 
 /// Stores `files` of an existing show as unmanaged files with their
-/// episode links and returns the ids it inserted. A file whose path the
-/// show already has, or that covers an unknown episode, is skipped, so a
-/// second call with the same files adds nothing (instance import merge).
+/// episode links and returns the ids it inserted. A file whose path the show
+/// already has keeps its row; null indexer flags are filled from `files` and
+/// stored flags are kept. A file that covers an unknown episode is skipped,
+/// so a second call with the same files adds nothing (instance import merge).
 pub async fn adopt_episode_files(
     db: &DatabaseConnection,
     show_id: i32,
@@ -597,16 +598,25 @@ pub async fn adopt_episode_files(
         .into_iter()
         .map(|episode| ((episode.season_number, episode.episode_number), episode.id))
         .collect();
-    let mut known: Vec<String> = episode_files::Entity::find()
+    let mut known: Vec<episode_files::Model> = episode_files::Entity::find()
         .filter(episode_files::Column::ShowId.eq(show_id))
         .all(&txn)
-        .await?
-        .into_iter()
-        .map(|file| file.relative_path)
-        .collect();
+        .await?;
     let mut inserted = Vec::new();
     for file in files {
-        if known.iter().any(|path| path == &file.relative_path) {
+        if let Some(index) = known
+            .iter()
+            .position(|row| row.relative_path == file.relative_path)
+        {
+            let existing = known[index].clone();
+            if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
+                let mut update: episode_files::ActiveModel = existing.into();
+                update.indexer_flags = Set(file
+                    .indexer_flags
+                    .as_ref()
+                    .map(|flags| serde_json::json!(flags)));
+                known[index] = update.update(&txn).await?;
+            }
             continue;
         }
         let mut links: Vec<i32> = Vec::new();
@@ -649,7 +659,7 @@ pub async fn adopt_episode_files(
             .insert(&txn)
             .await?;
         }
-        known.push(file.relative_path.clone());
+        known.push(stored.clone());
         inserted.push(stored.id);
     }
     txn.commit().await?;

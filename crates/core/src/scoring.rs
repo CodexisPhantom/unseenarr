@@ -1294,13 +1294,15 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         release.indexer_flags(),
     );
     // A file without stored flags ignores indexer flag conditions on both
-    // sides of its comparison. A release covering such a file is scored
-    // with flag conditions ignored for the whole comparison.
+    // sides of its comparison. Each covered episode compares against the
+    // release score that matches whether its file's flags are known.
     let ignore_flags = covered.iter().any(|id| {
         ctx.existing
             .get(id)
             .is_some_and(|file| !file.existing.indexer_flags_known)
     });
+    let flagged_score =
+        ignore_flags.then(|| custom_format::score_release(ctx.custom_formats, &release_info));
     if ignore_flags {
         release_info.indexer_flags = None;
     }
@@ -1311,6 +1313,13 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     let custom_format_score = matched_formats
         .iter()
         .fold(0i32, |total, (_, score)| total.saturating_add(*score));
+    let score_for = |flags_known: bool| {
+        if flags_known {
+            flagged_score.unwrap_or(custom_format_score)
+        } else {
+            custom_format_score
+        }
+    };
     let by_id: HashMap<i32, TvEpisode<'a>> = ctx
         .episodes
         .iter()
@@ -1354,13 +1363,16 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
                 // Rule 5 names this one.
                 return false;
             }
+            let score = ctx.existing.get(id).map_or(custom_format_score, |file| {
+                score_for(file.existing.indexer_flags_known)
+            });
             !upgrades_episode(
                 ctx,
                 *id,
                 covered.len(),
                 rank,
                 allowed,
-                custom_format_score,
+                score,
                 parsed.version,
             )
         });
@@ -1438,7 +1450,7 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
                     true,
                     file.existing,
                     rank,
-                    custom_format_score,
+                    score_for(file.existing.indexer_flags_known),
                     parsed.version,
                 );
             if !upgrades {

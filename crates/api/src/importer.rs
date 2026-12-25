@@ -4411,7 +4411,8 @@ fn movie_new_file(
 }
 
 /// Fills the missing scene name, release group and edition of an unmanaged
-/// file from `download` and makes it the managed file of `profile_id`.
+/// file from `download`, replaces its indexer flags with those of the
+/// claiming release, and makes it the managed file of `profile_id`.
 async fn promote_movie_file(
     context: &Context<'_>,
     profile_id: i32,
@@ -4426,10 +4427,7 @@ async fn promote_movie_file(
         existing.size,
         Vec::new(),
     );
-    db::movies::adopt_files(context.db, existing.movie_id, &[file])
-        .await
-        .map_err(movie_failed)?;
-    db::movies::set_managed_file(context.db, profile_id, Some(existing.id))
+    db::movies::claim_file(context.db, existing.id, profile_id, &file)
         .await
         .map_err(movie_failed)?;
     Ok(())
@@ -6507,7 +6505,7 @@ mod tests {
         let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
         let source = downloads.path().join(format!("{release_title}.mkv"));
         fs::write(&source, b"movie").unwrap();
-        let download = db::downloads::create(
+        let download = db::downloads::create_with_indexer_flags(
             &db,
             db::downloads::NewDownload {
                 movie_id,
@@ -6521,6 +6519,7 @@ mod tests {
                 size: 10_000_000_000,
                 state: "completed".into(),
             },
+            &[1],
         )
         .await
         .unwrap();
@@ -6553,7 +6552,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
-                indexer_flags: None,
+                indexer_flags: Some(vec![32]),
             }],
         )
         .await
@@ -6599,6 +6598,7 @@ mod tests {
         assert_eq!(promoted.scene_name.as_deref(), Some(release_title));
         assert_eq!(promoted.release_group.as_deref(), Some("SPARKS"));
         assert_eq!(promoted.edition.as_deref(), Some("Directors Cut"));
+        assert_eq!(promoted.indexer_flags, Some(serde_json::json!([1])));
         assert_eq!(
             files
                 .iter()
