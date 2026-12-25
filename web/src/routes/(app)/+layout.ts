@@ -1,6 +1,6 @@
 import { error, redirect } from '@sveltejs/kit';
 import { resolve } from '$app/paths';
-import { api } from '#lib/api/client.js';
+import { api, skipAuthRedirect } from '#lib/api/client.js';
 import { loginRedirectFor } from '#lib/auth.js';
 import { needsTwoFactorSetup } from '#lib/auth-security.js';
 import { basePath } from '#lib/base-path.js';
@@ -13,7 +13,9 @@ export const load: LayoutLoad = async ({ url }) => {
 	const { data: setup } = await api.GET('/api/v1/setup');
 	if (setup?.required) redirect(307, resolve('setup'));
 
-	const { data: me, response } = await api.GET('/api/v1/me');
+	// The layout owns this 401 redirect so client-side navigation keeps the
+	// page that was requested, not the old `window.location.href`.
+	const { data: me, response } = await api.GET('/api/v1/me', skipAuthRedirect);
 	if (response.status === 401) {
 		const target = loginRedirectFor(response.status, url.href, basePath());
 		if (target) redirect(307, target);
