@@ -3191,6 +3191,8 @@ export interface components {
             createdAt: string;
             decidedAt?: string | null;
             decidedBy?: string | null;
+            /** @description The stored arguments with omitted fields filled with their defaults. */
+            effectiveArguments?: Record<string, never> | null;
             /** @description A safe message when an approved call failed or was refused. */
             error?: string | null;
             expiresAt: string;
@@ -6280,7 +6282,16 @@ export interface operations {
                     "application/json": components["schemas"]["Approval"];
                 };
             };
-            /** @description Permission denied, or the approver lost the tool's permission */
+            /** @description The account, session or API key is no longer valid */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Permission denied, or the caller lost the tool's permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -6289,7 +6300,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description No such approval for this caller */
+            /** @description No such approval for this caller, or the target no longer exists */
             404: {
                 headers: {
                     [name: string]: unknown;

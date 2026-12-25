@@ -216,8 +216,16 @@ describe('approval helpers', () => {
 		expect(approvalArguments(cyclic)).toBe('');
 	});
 
-	it('labels a UTC expiry and tolerates an invalid timestamp', () => {
-		expect(approvalExpiry('2026-12-21T12:34:00.000Z')).toBe('Expires 2026-12-21 12:34 UTC');
+	it('labels a local expiry and tolerates an invalid timestamp', () => {
+		const iso = '2026-12-21T12:34:00.000Z';
+		const local = new Date(iso).toLocaleString(undefined, {
+			month: 'short',
+			day: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit'
+		});
+		expect(approvalExpiry(iso)).toBe(`Expires ${local}`);
+		expect(approvalExpiry(iso)).not.toContain('UTC');
 		expect(approvalExpiry('not a date')).toBe('');
 	});
 });

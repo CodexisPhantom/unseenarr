@@ -6,8 +6,12 @@ export type AiThread = components['schemas']['ThreadSummary'];
 export type AiThreadDetail = components['schemas']['ThreadDetail'];
 export type AiThreadMessage = components['schemas']['ThreadMessage'];
 export type AiMessagePart = components['schemas']['MessagePart'];
-export type AiApproval = Omit<components['schemas']['Approval'], 'arguments'> & {
+export type AiApproval = Omit<
+	components['schemas']['Approval'],
+	'arguments' | 'effectiveArguments'
+> & {
 	arguments: unknown;
+	effectiveArguments?: unknown;
 };
 export type ProviderKind = 'openai_compatible' | 'ollama';
 
@@ -211,11 +215,16 @@ export function approvalArguments(args: unknown): string {
 	}
 }
 
-/** A UTC expiry label for a pending approval. */
+/** A local expiry label for a pending approval. */
 export function approvalExpiry(iso: string): string {
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) return '';
-	return `Expires ${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+	return `Expires ${date.toLocaleString(undefined, {
+		month: 'short',
+		day: 'numeric',
+		hour: 'numeric',
+		minute: '2-digit'
+	})}`;
 }
 
 /** A short local timestamp for a thread row. */
