@@ -294,15 +294,7 @@ pub(crate) async fn add_missing(
         .map_err(failed)?
         .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?;
     crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
-    let profile = db::profiles::find(&state.db, profile_id)
-        .await
-        .map_err(failed)?;
-    if !profile.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
-        return Err(Problem::validation(
-            "qualityProfileId",
-            "must be the id of a movie quality profile",
-        ));
-    }
+    check_profile(state, profile_id, "qualityProfileId").await?;
     let mut taken: HashSet<i32> = db::movies::tmdb_ids(&state.db)
         .await
         .map_err(failed)?
@@ -349,11 +341,6 @@ pub(crate) async fn add_missing(
                         "collectionId": row.id,
                     }));
                 record(state, actor, ip, event).await;
-                let library_id = db::root_folders::find(&state.db, root_folder_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|folder| folder.library_id);
                 crate::events::emit(
                     state,
                     "movie.added",
@@ -364,7 +351,7 @@ pub(crate) async fn add_missing(
                         "year": movie.model.year,
                         "rootFolderId": root_folder_id,
                         "collectionId": row.id,
-                        "libraryId": library_id,
+                        "libraryId": root.library_id,
                     }),
                     &actor.event_actor(),
                     Some(&format!("movie:{}", movie.model.id)),
@@ -505,27 +492,32 @@ pub async fn update_collection(
     }
     let monitoring = body.monitored == Some(true);
     if monitoring {
-        let Some(effective_root) = body.root_folder_id.or(before.root_folder_id) else {
-            return Err(Problem::validation(
-                "rootFolderId",
-                "must be set to monitor a collection",
-            ));
-        };
-        ensure_root_folder_access(&state, &caller, Permission::LibraryEdit, effective_root).await?;
-        let root = db::root_folders::find(&state.db, effective_root)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| {
-                Problem::validation("rootFolderId", "must be the id of a root folder")
-            })?;
-        crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
-        let Some(profile_id) = body.quality_profile_id.or(before.quality_profile_id) else {
-            return Err(Problem::validation(
-                "qualityProfileId",
-                "must be set to monitor a collection",
-            ));
-        };
-        check_profile(&state, profile_id, "qualityProfileId").await?;
+        if body.root_folder_id.is_none() {
+            let Some(effective_root) = before.root_folder_id else {
+                return Err(Problem::validation(
+                    "rootFolderId",
+                    "must be set to monitor a collection",
+                ));
+            };
+            ensure_root_folder_access(&state, &caller, Permission::LibraryEdit, effective_root)
+                .await?;
+            let root = db::root_folders::find(&state.db, effective_root)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    Problem::validation("rootFolderId", "must be the id of a root folder")
+                })?;
+            crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
+        }
+        if body.quality_profile_id.is_none() {
+            let Some(profile_id) = before.quality_profile_id else {
+                return Err(Problem::validation(
+                    "qualityProfileId",
+                    "must be set to monitor a collection",
+                ));
+            };
+            check_profile(&state, profile_id, "qualityProfileId").await?;
+        }
     }
 
     // TMDB is asked before anything is stored, so a failure leaves the
