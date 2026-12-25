@@ -15,6 +15,7 @@ use sea_orm_migration::MigratorTrait;
 #[allow(clippy::all)]
 pub mod auth_schema;
 pub mod access;
+pub mod ai_approvals;
 pub mod ai_chat;
 pub mod ai_providers;
 pub mod api_keys;

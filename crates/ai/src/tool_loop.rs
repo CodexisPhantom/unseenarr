@@ -70,6 +70,8 @@ impl From<ChatMessage> for Message {
 pub enum ToolOutcome {
     Ok,
     Failed,
+    /// A mutating call was stored and waits for a person to approve it.
+    Pending,
     Denied,
     Unknown,
 }
@@ -81,6 +83,7 @@ impl ToolOutcome {
         match self {
             Self::Ok => "ok",
             Self::Failed => "failed",
+            Self::Pending => "pending",
             Self::Denied => "denied",
             Self::Unknown => "unknown",
         }
@@ -95,6 +98,14 @@ pub trait TurnSession: Send + Sync {
     /// Returns the fresh caller and the tools it may use, or `None` when the
     /// turn must stop because its permission is gone.
     async fn refresh(&self, caller: &Self::Caller) -> Option<(Self::Caller, Vec<ToolDef>)>;
+
+    /// Stores one mutating call for a person to approve instead of running
+    /// it. Returns the pending result sent back to the model.
+    async fn request_approval(
+        &self,
+        caller: &Self::Caller,
+        call: &ToolCall,
+    ) -> Result<Value, ToolError>;
 
     /// Records the outcome of one non-duplicate tool call.
     async fn audit(&self, caller: &Self::Caller, call: &ToolCall, outcome: ToolOutcome);
@@ -148,9 +159,11 @@ pub struct TurnOptions<'a> {
 /// caller and tools before each provider call, and receives the outcome of
 /// every non-duplicate tool call for auditing. A read tool the caller lacks
 /// permission for is still refused by the executor when the model asks for
-/// it. Text deltas from successive provider calls are separated by a blank
-/// line. After [`MAX_TOOL_ITERATIONS`] rounds the next request offers no
-/// tools.
+/// it. A mutating or destructive tool the caller may use is stored by the
+/// session for approval and never executed here; the model receives the
+/// pending result. Text deltas from successive provider calls are separated
+/// by a blank line. After [`MAX_TOOL_ITERATIONS`] rounds the next request
+/// offers no tools.
 pub async fn run_tool_loop<C, E, S>(
     provider: &dyn Provider,
     executor: &E,
@@ -212,7 +225,7 @@ where
             let key = (call.name.clone(), canonical_json(&call.arguments));
             let content = if seen_calls.insert(key) {
                 let (outcome, content) =
-                    execute_call(executor, &caller, &call, &tools, options.secrets).await;
+                    execute_call(executor, session, &caller, &call, &tools, options.secrets).await;
                 session.audit(&caller, &call, outcome).await;
                 content
             } else {
@@ -266,8 +279,9 @@ async fn stream_reply(
     result
 }
 
-async fn execute_call<C, E>(
+async fn execute_call<C, E, S>(
     executor: &E,
+    session: &S,
     caller: &C,
     call: &ToolCall,
     tools: &[ToolDef],
@@ -276,33 +290,47 @@ async fn execute_call<C, E>(
 where
     C: Send + Sync,
     E: ToolExecutor<Caller = C>,
+    S: TurnSession<Caller = C>,
 {
     let catalog = tools::catalog().get(&call.name);
-    let result = if catalog.is_some_and(|tool| tool.risk == Risk::Read) {
-        // Even a read tool hidden from the model goes through the executor:
-        // permission is enforced on execution, not only when listing tools.
-        executor
-            .execute(&call.name, call.arguments.clone(), caller)
-            .await
-    } else if catalog.is_some()
-        || tools
-            .iter()
-            .any(|tool| tool.name == call.name && tool.risk != Risk::Read)
+    let offered = tools.iter().any(|tool| tool.name == call.name);
+    let (result, success_outcome) = if let Some(tool) = catalog {
+        match tool.risk {
+            Risk::Read => {
+                // Even a read tool hidden from the model goes through the
+                // executor: permission is enforced on execution, not only
+                // when listing tools.
+                (
+                    executor
+                        .execute(&call.name, call.arguments.clone(), caller)
+                        .await,
+                    ToolOutcome::Ok,
+                )
+            }
+            Risk::Mutate | Risk::Destructive if offered => (
+                session.request_approval(caller, call).await,
+                ToolOutcome::Pending,
+            ),
+            Risk::Mutate | Risk::Destructive => (Err(ToolError::Forbidden), ToolOutcome::Denied),
+        }
+    } else if tools
+        .iter()
+        .any(|tool| tool.name == call.name && tool.risk != Risk::Read)
     {
-        Err(ToolError::Forbidden)
+        (Err(ToolError::Forbidden), ToolOutcome::Denied)
     } else {
-        Err(ToolError::UnknownTool(call.name.clone()))
+        (
+            Err(ToolError::UnknownTool(call.name.clone())),
+            ToolOutcome::Unknown,
+        )
+    };
+    let outcome = match &result {
+        Ok(_) => success_outcome,
+        Err(error) => error_outcome(error),
     };
     match result {
-        Ok(value) => (ToolOutcome::Ok, quote_result(&call.name, &value, secrets)),
+        Ok(value) => (outcome, quote_result(&call.name, &value, secrets)),
         Err(error) => {
-            let outcome = match &error {
-                ToolError::UnknownTool(_) => ToolOutcome::Unknown,
-                ToolError::Forbidden => ToolOutcome::Denied,
-                ToolError::NotFound | ToolError::InvalidArguments(_) | ToolError::Failed(_) => {
-                    ToolOutcome::Failed
-                }
-            };
             let message = safe_error(&error);
             (
                 outcome,
@@ -312,6 +340,16 @@ where
                     secrets,
                 ),
             )
+        }
+    }
+}
+
+fn error_outcome(error: &ToolError) -> ToolOutcome {
+    match error {
+        ToolError::UnknownTool(_) => ToolOutcome::Unknown,
+        ToolError::Forbidden => ToolOutcome::Denied,
+        ToolError::NotFound | ToolError::InvalidArguments(_) | ToolError::Failed(_) => {
+            ToolOutcome::Failed
         }
     }
 }
@@ -484,6 +522,7 @@ mod tests {
         tools: Mutex<VecDeque<Vec<ToolDef>>>,
         deny: bool,
         audits: Mutex<Vec<(String, ToolOutcome)>>,
+        approvals: Mutex<Vec<ToolCall>>,
         refreshes: Mutex<usize>,
     }
 
@@ -497,6 +536,7 @@ mod tests {
                 tools: Mutex::new(tools.into()),
                 deny: false,
                 audits: Mutex::new(Vec::new()),
+                approvals: Mutex::new(Vec::new()),
                 refreshes: Mutex::new(0),
             }
         }
@@ -506,6 +546,7 @@ mod tests {
                 tools: Mutex::new(VecDeque::new()),
                 deny: true,
                 audits: Mutex::new(Vec::new()),
+                approvals: Mutex::new(Vec::new()),
                 refreshes: Mutex::new(0),
             }
         }
@@ -527,6 +568,18 @@ mod tests {
                 tools.front().cloned().unwrap_or_default()
             };
             Some(((), next))
+        }
+
+        async fn request_approval(
+            &self,
+            _caller: &(),
+            call: &ToolCall,
+        ) -> Result<Value, ToolError> {
+            self.approvals.lock().unwrap().push(call.clone());
+            Ok(json!({
+                "status": "pending_approval",
+                "approvalId": 7,
+            }))
         }
 
         async fn audit(&self, _caller: &(), call: &ToolCall, outcome: ToolOutcome) {
@@ -1077,5 +1130,92 @@ mod tests {
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests[0].1, vec!["list_movies", "get_movie"]);
         assert_eq!(requests[1].1, vec!["get_health"]);
+    }
+
+    #[tokio::test]
+    async fn mutating_calls_are_stored_for_approval_and_never_executed() {
+        let provider = FakeProvider::scripted(vec![
+            call_reply("grab_release", json!({ "id": "release-1" })),
+            final_reply("Waiting for your approval."),
+        ]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("grab_release")]);
+        let mut messages = vec![Message::User("grab it".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &cancel,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(executor.calls.lock().unwrap().is_empty());
+        let approvals = session.approvals.lock().unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].name, "grab_release");
+        assert_eq!(approvals[0].arguments, json!({ "id": "release-1" }));
+        assert_eq!(
+            *session.audits.lock().unwrap(),
+            vec![("grab_release".to_owned(), ToolOutcome::Pending)]
+        );
+        let requests = provider.requests.lock().unwrap();
+        let Message::Tool { content, .. } = &requests[1].0[2] else {
+            panic!("expected the pending tool result");
+        };
+        assert!(content.contains("pending_approval"), "{content}");
+        assert!(
+            content.contains("Tool result from `grab_release`"),
+            "{content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_mutating_tool_is_refused_without_an_approval_row() {
+        let provider = FakeProvider::scripted(vec![
+            call_reply("grab_release", json!({ "id": "release-1" })),
+            final_reply("not allowed"),
+        ]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("grab it".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &cancel,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(executor.calls.lock().unwrap().is_empty());
+        assert!(session.approvals.lock().unwrap().is_empty());
+        assert_eq!(
+            *session.audits.lock().unwrap(),
+            vec![("grab_release".to_owned(), ToolOutcome::Denied)]
+        );
+        let requests = provider.requests.lock().unwrap();
+        let Message::Tool { content, .. } = &requests[1].0[2] else {
+            panic!("expected the refused tool result");
+        };
+        assert!(content.contains("permission denied"), "{content}");
     }
 }

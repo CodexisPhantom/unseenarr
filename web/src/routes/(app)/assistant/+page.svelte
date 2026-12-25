@@ -3,11 +3,22 @@
 	import { untrack } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { api } from '#lib/api/client.js';
-	import { applyPart, isGenerating, parsePart, threadStreamUrl, threadTime, type AiThread, type AiThreadMessage } from '#lib/ai.js';
+	import {
+		applyPart,
+		approvalArguments,
+		approvalExpiry,
+		isGenerating,
+		parsePart,
+		threadStreamUrl,
+		threadTime,
+		type AiThread,
+		type AiThreadMessage
+	} from '#lib/ai.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import { Textarea } from '#lib/components/ui/textarea/index.js';
@@ -38,6 +49,7 @@
 	let removing = $state<AiThread | null>(null);
 	let pendingTurn = $state(false);
 	let announcement = $state('');
+	let deciding = $state<{ id: number; action: 'approve' | 'deny' } | null>(null);
 
 	const detail = createQuery(() => ({
 		queryKey: ['ai-thread', selectedId],
@@ -52,10 +64,47 @@
 		}
 	}));
 
+	const approvals = createQuery(() => ({
+		queryKey: ['ai-approvals', selectedId],
+		enabled: allowed && selectedId !== null,
+		retry: false,
+		queryFn: async () => {
+			if (selectedId === null) throw new Error('No chat selected.');
+			const { data, error } = await api.GET('/api/v1/ai/threads/{id}/approvals', {
+				params: { path: { id: selectedId } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'Pending approvals could not be loaded.');
+			return data;
+		}
+	}));
+
 	const selectedThread = $derived(
 		(threads.data ?? []).find((thread) => thread.id === selectedId) ?? null
 	);
 	const generating = $derived(pendingTurn || isGenerating(messages));
+	const pendingApprovals = $derived(
+		(approvals.data ?? []).filter((approval) => approval.status === 'pending')
+	);
+	const decidedApprovals = $derived(
+		(approvals.data ?? []).filter((approval) => approval.status !== 'pending')
+	);
+
+	function approvalStatusLabel(status: string): string {
+		switch (status) {
+			case 'approved':
+				return 'Approved';
+			case 'denied':
+				return 'Denied';
+			case 'expired':
+				return 'Expired';
+			default:
+				return status;
+		}
+	}
+
+	function approvalStatusVariant(status: string): BadgeVariant {
+		return status === 'approved' ? 'secondary' : 'destructive';
+	}
 
 	function selectThread(id: number | null) {
 		selectedId = id;
@@ -67,6 +116,7 @@
 		streamState = 'idle';
 		draft = '';
 		failure = '';
+		deciding = null;
 	}
 
 	type ProbeOutcome = 'retry' | 'stop' | 'forbidden' | 'missing';
@@ -167,6 +217,7 @@
 					pendingTurn = false;
 					announcement = part.kind === 'done' ? 'The reply is complete.' : 'The reply failed.';
 					void queryClient.invalidateQueries({ queryKey: ['ai-threads'] });
+					void queryClient.invalidateQueries({ queryKey: ['ai-approvals', id] });
 				}
 			});
 		};
@@ -228,6 +279,41 @@
 		onError: (error) => (failure = error.message)
 	}));
 
+	const decide = createMutation(() => ({
+		mutationFn: async (input: {
+			approval: { id: number; tool: string };
+			decision: 'approve' | 'deny';
+		}) => {
+			const { data, error } =
+				input.decision === 'approve'
+					? await api.POST('/api/v1/ai/approvals/{id}/approve', {
+							params: { path: { id: input.approval.id } }
+						})
+					: await api.POST('/api/v1/ai/approvals/{id}/deny', {
+							params: { path: { id: input.approval.id } }
+						});
+			if (!data) {
+				throw new Error(error?.detail ?? error?.title ?? 'The approval could not be updated.');
+			}
+			return { ...input, data };
+		},
+		onSuccess: async ({ approval, decision }) => {
+			deciding = null;
+			failure = '';
+			announcement =
+				decision === 'approve'
+					? `${approval.tool} was approved and run.`
+					: `${approval.tool} was denied.`;
+			await queryClient.invalidateQueries({ queryKey: ['ai-approvals', selectedId] });
+		},
+		onError: async (error) => {
+			deciding = null;
+			failure = error.message;
+			announcement = error.message;
+			await queryClient.invalidateQueries({ queryKey: ['ai-approvals', selectedId] });
+		}
+	}));
+
 	const remove = createMutation(() => ({
 		mutationFn: async (thread: AiThread) => {
 			const { error } = await api.DELETE('/api/v1/ai/threads/{id}', {
@@ -247,6 +333,12 @@
 		const content = draft.trim();
 		if (!content || generating || send.isPending) return;
 		send.mutate(content);
+	}
+
+	function decideApproval(approval: { id: number; tool: string }, decision: 'approve' | 'deny') {
+		if (decide.isPending) return;
+		deciding = { id: approval.id, action: decision };
+		decide.mutate({ approval, decision });
 	}
 
 	function onMessageKeydown(event: KeyboardEvent) {
@@ -426,6 +518,104 @@
 						</article>
 					{/if}
 				</div>
+
+				{#if approvals.isError}
+					<p role="alert" class="mb-3 shrink-0 text-sm text-destructive">
+						{approvals.error.message}
+					</p>
+				{/if}
+
+				{#if pendingApprovals.length > 0}
+					<Card.Root class="mb-3 shrink-0">
+						<Card.Header>
+							<Card.Title>Approval needed</Card.Title>
+							<Card.Description>
+								These actions have not run. Each waits for your decision and expires after 24
+								hours.
+							</Card.Description>
+						</Card.Header>
+						<Card.Content class="flex flex-col gap-3">
+							{#each pendingApprovals as approval (approval.id)}
+								<div class="flex flex-col gap-2 rounded-lg border p-3">
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<p class="text-sm font-medium">{approval.tool}</p>
+										<Badge variant="secondary">Waiting</Badge>
+									</div>
+									<div class="flex flex-col gap-1">
+										<p class="text-xs font-medium text-muted-foreground">Exact arguments</p>
+										<pre
+											class="max-h-40 overflow-auto rounded-md bg-muted p-2 text-xs"
+										>{approvalArguments(approval.arguments)}</pre>
+									</div>
+									{#if approval.effectiveArguments != null}
+										<div class="flex flex-col gap-1">
+											<p class="text-xs font-medium text-muted-foreground">
+												Effective arguments
+											</p>
+											<pre
+												class="max-h-40 overflow-auto rounded-md bg-muted p-2 text-xs"
+											>{approvalArguments(approval.effectiveArguments)}</pre>
+										</div>
+									{/if}
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<p class="text-xs text-muted-foreground">
+											{approvalExpiry(approval.expiresAt)}
+										</p>
+										<div class="flex items-center gap-2">
+											<Button
+												variant="outline"
+												size="sm"
+												disabled={decide.isPending}
+												aria-label={`Deny ${approval.tool} ${approval.id}`}
+												onclick={() => decideApproval(approval, 'deny')}
+											>
+												{deciding?.id === approval.id && deciding.action === 'deny'
+													? 'Denying…'
+													: 'Deny'}
+											</Button>
+											<Button
+												size="sm"
+												disabled={decide.isPending}
+												aria-label={`Approve ${approval.tool} ${approval.id}`}
+												onclick={() => decideApproval(approval, 'approve')}
+											>
+												{deciding?.id === approval.id && deciding.action === 'approve'
+													? 'Approving…'
+													: 'Approve'}
+											</Button>
+										</div>
+									</div>
+								</div>
+							{/each}
+						</Card.Content>
+					</Card.Root>
+				{/if}
+
+				{#if decidedApprovals.length > 0}
+					<Card.Root class="mb-3 shrink-0">
+						<Card.Header>
+							<Card.Title>Decided actions</Card.Title>
+							<Card.Description>
+								Approved, denied and expired tool calls from this chat.
+							</Card.Description>
+						</Card.Header>
+						<Card.Content class="flex max-h-56 flex-col gap-2 overflow-y-auto">
+							{#each decidedApprovals as approval (approval.id)}
+								<div class="flex flex-col gap-1 rounded-lg border p-3">
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<p class="text-sm font-medium">{approval.tool}</p>
+										<Badge variant={approvalStatusVariant(approval.status)}>
+											{approvalStatusLabel(approval.status)}
+										</Badge>
+									</div>
+									{#if approval.error}
+										<p class="text-xs text-destructive">{approval.error}</p>
+									{/if}
+								</div>
+							{/each}
+						</Card.Content>
+					</Card.Root>
+				{/if}
 
 				<form
 					class="grid gap-2 border-t pt-3"

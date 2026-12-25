@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use schemars::{JsonSchema, SchemaGenerator};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unseenarr_core::permission::{EffectivePermissions, Permission};
 
@@ -17,6 +17,23 @@ pub enum Risk {
     Destructive,
 }
 
+impl Risk {
+    /// Whether a call of this risk needs a person to approve it before it
+    /// runs.
+    #[must_use]
+    pub const fn requires_approval(self) -> bool {
+        matches!(self, Self::Mutate | Self::Destructive)
+    }
+
+    /// Whether a rule may run a tool of this risk without a person approving
+    /// it. Only `mutate` tools may be auto-approved; `destructive` tools
+    /// never are.
+    #[must_use]
+    pub const fn may_auto_approve(self) -> bool {
+        matches!(self, Self::Mutate)
+    }
+}
+
 /// One tool the server can run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -26,6 +43,15 @@ pub struct ToolDef {
     pub permission: Option<Permission>,
     pub risk: Risk,
     pub input_schema: Value,
+}
+
+impl ToolDef {
+    /// Whether a rule may auto-approve this tool. Destructive tools always
+    /// wait for a person.
+    #[must_use]
+    pub const fn may_auto_approve(&self) -> bool {
+        self.risk.may_auto_approve()
+    }
 }
 
 /// Input of `list_movies`.
@@ -146,6 +172,115 @@ pub struct ListQualityDefinitionsInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetHealthInput {}
+
+fn default_true() -> bool {
+    true
+}
+
+/// When a movie counts as available for searching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MinimumAvailability {
+    Announced,
+    InCinemas,
+    #[default]
+    Released,
+}
+
+impl MinimumAvailability {
+    /// The wire value stored by the route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Announced => "announced",
+            Self::InCinemas => "inCinemas",
+            Self::Released => "released",
+        }
+    }
+}
+
+fn default_availability() -> MinimumAvailability {
+    MinimumAvailability::Released
+}
+
+/// Input of `add_movie`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddMovieInput {
+    pub tmdb_id: i32,
+    pub root_folder_id: i32,
+    /// One or more quality profiles. The first is the primary profile.
+    pub quality_profile_ids: Vec<i32>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default = "default_availability")]
+    pub minimum_availability: MinimumAvailability,
+    #[serde(default)]
+    pub tags: Vec<i32>,
+    /// Search for the movie at once after adding it.
+    #[serde(default)]
+    pub search_on_add: bool,
+}
+
+/// Which record `set_monitored` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitoredTarget {
+    Movie,
+    Show,
+}
+
+/// Input of `set_monitored`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetMonitoredInput {
+    /// The kind of record to change.
+    pub target: MonitoredTarget,
+    /// The movie or show id, depending on `target`.
+    pub id: i32,
+    pub monitored: bool,
+}
+
+/// Input of `grab_release`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrabReleaseInput {
+    /// Release id from a manual search.
+    pub id: String,
+}
+
+/// Input of `remove_queue_item`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoveQueueItemInput {
+    /// Download id.
+    pub id: i32,
+    /// Also delete the item and its files from the download client. Defaults
+    /// to `true`.
+    #[serde(default = "default_true")]
+    pub remove_from_client: bool,
+    /// Add the release to the blocklist so it is not grabbed again.
+    #[serde(default)]
+    pub blocklist: bool,
+}
+
+/// Input of `retry_queue_item`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetryQueueItemInput {
+    /// Download id.
+    pub id: i32,
+}
+
+/// Input of `match_queue_item`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchQueueItemInput {
+    /// Download id.
+    pub id: i32,
+    /// Movie the download's files belong to.
+    pub movie_id: i32,
+}
 
 /// Why a tool call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +462,48 @@ impl Catalog {
                     risk: Risk::Read,
                     input_schema: schema_of::<GetHealthInput>(),
                 },
+                ToolDef {
+                    name: "add_movie",
+                    description: "Add a movie to the library by its TMDB id. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryAdd),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<AddMovieInput>(),
+                },
+                ToolDef {
+                    name: "set_monitored",
+                    description: "Change whether a movie or show is monitored. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<SetMonitoredInput>(),
+                },
+                ToolDef {
+                    name: "grab_release",
+                    description: "Send a searched release to its download client. Needs approval before it runs.",
+                    permission: Some(Permission::ReleaseGrab),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<GrabReleaseInput>(),
+                },
+                ToolDef {
+                    name: "remove_queue_item",
+                    description: "Remove an active download from the queue. removeFromClient defaults to true and deletes the item and its files from the download client. blocklist defaults to false. Needs approval before it runs and never auto-approves.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<RemoveQueueItemInput>(),
+                },
+                ToolDef {
+                    name: "retry_queue_item",
+                    description: "Retry the import of a download whose import failed. Needs approval before it runs.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<RetryQueueItemInput>(),
+                },
+                ToolDef {
+                    name: "match_queue_item",
+                    description: "Point a failed import at another movie and retry it. Needs approval before it runs.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<MatchQueueItemInput>(),
+                },
             ],
         }
     }
@@ -368,6 +545,34 @@ fn schema_of<T: JsonSchema>() -> Value {
 pub fn catalog() -> &'static Catalog {
     static CATALOG: LazyLock<Catalog> = LazyLock::new(Catalog::new);
     &CATALOG
+}
+
+/// The arguments of a mutating or destructive tool with omitted fields
+/// replaced by their defaults. Returns `None` for an unknown tool or invalid
+/// arguments. Stored arguments always keep the exact JSON the model sent.
+#[must_use]
+pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
+    match name {
+        "add_movie" => serde_json::from_value::<AddMovieInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "set_monitored" => serde_json::from_value::<SetMonitoredInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "grab_release" => serde_json::from_value::<GrabReleaseInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "remove_queue_item" => serde_json::from_value::<RemoveQueueItemInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "retry_queue_item" => serde_json::from_value::<RetryQueueItemInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "match_queue_item" => serde_json::from_value::<MatchQueueItemInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -466,5 +671,103 @@ mod tests {
         ] {
             assert!(properties.contains_key(name), "missing {name}: {schema}");
         }
+    }
+
+    #[test]
+    fn mutating_tools_require_their_permission_and_approval() {
+        let expected = [
+            ("add_movie", Permission::LibraryAdd),
+            ("set_monitored", Permission::LibraryEdit),
+            ("grab_release", Permission::ReleaseGrab),
+            ("retry_queue_item", Permission::QueueManage),
+            ("match_queue_item", Permission::QueueManage),
+        ];
+        for (name, permission) in expected {
+            let tool = catalog()
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert_eq!(tool.permission, Some(permission), "{name}");
+            assert_eq!(tool.risk, Risk::Mutate, "{name}");
+            assert!(tool.risk.requires_approval(), "{name}");
+            assert!(tool.may_auto_approve(), "{name}");
+        }
+    }
+
+    #[test]
+    fn destructive_tools_never_auto_approve() {
+        assert!(!Risk::Destructive.may_auto_approve());
+        assert!(Risk::Destructive.requires_approval());
+        assert!(!Risk::Read.requires_approval());
+        assert!(!Risk::Read.may_auto_approve());
+        let remove = catalog().get("remove_queue_item").unwrap();
+        assert_eq!(remove.permission, Some(Permission::QueueManage));
+        assert_eq!(remove.risk, Risk::Destructive);
+        assert!(!remove.may_auto_approve());
+        assert!(
+            remove
+                .description
+                .contains("removeFromClient defaults to true")
+        );
+        let mut tool = catalog().get("set_monitored").unwrap().clone();
+        tool.risk = Risk::Destructive;
+        assert!(!tool.may_auto_approve());
+    }
+
+    #[test]
+    fn effective_arguments_fill_defaults_without_changing_raw_input() {
+        let raw = serde_json::json!({ "id": 7 });
+        assert_eq!(
+            effective_arguments("remove_queue_item", &raw),
+            Some(serde_json::json!({
+                "id": 7,
+                "removeFromClient": true,
+                "blocklist": false,
+            }))
+        );
+        assert_eq!(raw, serde_json::json!({ "id": 7 }));
+        assert_eq!(
+            effective_arguments(
+                "add_movie",
+                &serde_json::json!({
+                    "tmdbId": 603,
+                    "rootFolderId": 1,
+                    "qualityProfileIds": [2],
+                })
+            ),
+            Some(serde_json::json!({
+                "tmdbId": 603,
+                "rootFolderId": 1,
+                "qualityProfileIds": [2],
+                "monitored": true,
+                "minimumAvailability": "released",
+                "tags": [],
+                "searchOnAdd": false,
+            }))
+        );
+        assert_eq!(
+            effective_arguments("unknown_tool", &raw),
+            None,
+            "unknown tools have no effective arguments"
+        );
+    }
+
+    #[test]
+    fn add_movie_schema_uses_the_route_availability_enum() {
+        let schema = &catalog().get("add_movie").unwrap().input_schema;
+        let field = &schema["properties"]["minimumAvailability"];
+        let alternatives = match field["$ref"].as_str() {
+            Some(reference) => {
+                let name = reference.rsplit('/').next().expect("definition name");
+                schema["$defs"][name]["enum"]
+                    .as_array()
+                    .expect("availability enum")
+            }
+            None => field["enum"].as_array().expect("availability enum"),
+        };
+        let values: Vec<&str> = alternatives
+            .iter()
+            .map(|value| value.as_str().expect("string enum value"))
+            .collect();
+        assert_eq!(values, vec!["announced", "inCinemas", "released"]);
     }
 }

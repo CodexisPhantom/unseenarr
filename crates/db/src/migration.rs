@@ -65,6 +65,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0051IndexerFlags),
             Box::new(M0052RootFolderKind),
             Box::new(M0053EpisodeFileShowProfiles),
+            Box::new(M0054AiApprovals),
         ]
     }
 }
@@ -3829,5 +3830,53 @@ impl MigrationTrait for M0053EpisodeFileShowProfiles {
 
     async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
         Ok(())
+    }
+}
+
+struct M0054AiApprovals;
+
+impl MigrationName for M0054AiApprovals {
+    fn name(&self) -> &str {
+        "m0054_ai_approvals"
+    }
+}
+
+/// Pending and decided approval requests for mutating AI tool calls (issue
+/// #524, ADR 0015, docs/04-database.md, "AI approvals"). Arguments are the
+/// exact JSON the model sent. A pending row expires after 24 hours.
+#[async_trait::async_trait]
+impl MigrationTrait for M0054AiApprovals {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS ai_approvals (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    thread_id integer NOT NULL REFERENCES ai_threads (id) ON DELETE CASCADE,
+    tool text NOT NULL,
+    arguments json NOT NULL,
+    status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+    created_at text NOT NULL,
+    expires_at text NOT NULL,
+    decided_at text,
+    decided_by text REFERENCES "user" (id) ON DELETE SET NULL,
+    error text
+);
+CREATE INDEX IF NOT EXISTS ai_approvals_thread_status_idx
+    ON ai_approvals (thread_id, status, id);
+CREATE INDEX IF NOT EXISTS ai_approvals_status_expires_idx
+    ON ai_approvals (status, expires_at);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS ai_approvals").await
     }
 }

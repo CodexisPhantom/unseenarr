@@ -2,8 +2,8 @@
 
 Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
 (listed under Consequences). Built so far: #519 (tool catalog), #520 (MCP
-endpoint), #521 (providers), #522 (chat), #523 (tool loop), #525 (events) and
-#527 (MCP read tools, resources and prompts).
+endpoint), #521 (providers), #522 (chat), #523 (tool loop), #524 (approval flow),
+#525 (events) and #527 (MCP read tools, resources and prompts).
 
 ## Context
 
@@ -59,7 +59,9 @@ names and provider text are written by strangers.
   with its exact arguments and waits for a person to approve it. A pending call
   expires after 24 hours. Approval checks the approver's live permissions
   again. A rule may auto-approve named `mutate` tools; `destructive` tools
-  never auto-approve.
+  never auto-approve. `remove_queue_item` is destructive because
+  `removeFromClient` defaults to true and deletes files from the download
+  client.
 - **Rules.** A rule is a trigger (event kind plus declarative field filters, no
   expressions), a prompt template, a provider and the tools it may use. Rules
   run as the user who created them and stop when that user is disabled or

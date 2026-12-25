@@ -487,24 +487,66 @@ turn left open without a terminal part is closed with an `error` part on
 startup, before the next user message, or when the thread is read with no
 turn running.
 
-During a chat turn the model receives only the catalog's read tools the caller
-may use, with their input schemas. The worker reloads the caller's permissions,
-library scope, session or API key, and two-factor requirement before each
-provider request and again when a tool executes. A turn whose access is gone
-stops with an `error` part and makes no further provider request. Tools run in
-process through the API router with the caller attached. Results return to the
-model as quoted data with a source label, truncated to 8,000 characters
-including the truncation marker, with the provider API key removed from object
-keys and string values. Text from successive tool iterations is separated by a
-blank line. A turn runs at most 8 tool iterations; the request after the eighth
-offers no tools, and an identical repeated call is refused in the turn.
+During a chat turn the model receives the catalog tools the caller may use,
+with their input schemas. The catalog includes mutating tools (`add_movie`,
+`set_monitored`, `grab_release`, `retry_queue_item` and `match_queue_item`)
+and the destructive `remove_queue_item`, which deletes the item and its files
+from the download client because `removeFromClient` defaults to true. Each
+tool carries its risk class and the permission of its backing route. The
+worker reloads the caller's permissions, library scope, session or API key,
+and two-factor requirement before each provider request and again when a tool
+executes. A turn whose access is gone stops with an `error` part and makes no
+further provider request. Read tools run in process
+through the API router with the caller attached. A mutating or destructive
+tool call does not run: it is stored in `ai_approvals` with the exact
+arguments and returned to the model as a pending result. Validation, library
+scoping and audit stay on the backing route when the call is approved. Results
+return to the model as quoted data with a source label, truncated to 8,000
+characters including the truncation marker, with the provider API key removed
+from object keys and string values. Text from successive tool iterations is
+separated by a blank line. A turn runs at most 8 tool iterations; the request
+after the eighth offers no tools, and an identical repeated call is refused in
+the turn. Destructive tools never auto-approve.
 
 Every non-duplicate tool call writes an audit row with the thread id as target
-and `tool` and `outcome` in `data`. A call that executes writes
-`ai.tool_called` with outcome `ok` or `failed`. A refused call writes
-`ai.tool_denied` with outcome `denied` for a missing permission, a hidden
-non-read tool, or revoked access, or `unknown` for a name outside the catalog.
-A repeated identical call is refused without a new audit row.
+and `tool` and `outcome` in `data`. A read call that executes writes
+`ai.tool_called` with outcome `ok` or `failed`; a mutating call that waits
+writes `ai.tool_called` with outcome `pending`, and a mutating call rejected
+before storage, such as invalid arguments, writes `ai.tool_called` with
+outcome `failed`. A refused call writes `ai.tool_denied` with outcome `denied`
+for a missing permission, a hidden non-read tool, or revoked access, or
+`unknown` for a name outside the catalog. A repeated identical call is refused
+without a new audit row. An approved call writes `ai.tool_approved` with
+outcome `ok` or `failed`. A denied, expired or refused approval writes
+`ai.tool_denied` with `approvalId` in `data`; a list handler that expires
+overdue rows writes one audit row for each row it changes.
+
+`GET /api/v1/ai/threads/{id}/approvals` lists one owned thread's approvals,
+newest first, with `id`, `threadId`, `userId`, `tool`, `arguments` (the exact
+stored model arguments), `effectiveArguments` (the same arguments with tool
+defaults filled in), `status` (`pending`, `approved`, `denied` or `expired`),
+`createdAt`, `expiresAt`, `decidedAt`, `decidedBy` and optional `error`.
+Pending rows past `expiresAt` are marked `expired`, and each row changed that
+way writes an `ai.tool_denied` audit row with outcome `expired`. `GET
+/api/v1/ai/approvals` needs `ai:manage` and lists every pending approval across
+users. `POST /api/v1/ai/approvals/{id}/approve` and `POST
+/api/v1/ai/approvals/{id}/deny` answer the updated approval. Both are
+owner-scoped like the thread (404 for another user). Approving reloads the
+approver's live permissions and library scope. If the user's live grants lack
+the tool permission, the row is marked `denied` and the answer is 403 with
+`requiredPermission`; nothing runs. If only the presented API key lacks the
+permission, the answer is 403 and the row stays `pending`. A disabled account,
+a revoked or expired session or API key, a missing `ai:chat` grant or a
+two-factor requirement answers 401 or 403 with the matching problem code and
+leaves the row `pending`, with no decision audit row; a tool removed from the
+catalog is marked `denied`. The approved call runs the backing route as the
+caller with the `assistant` agent attached. Library-scope loss or a missing
+target answers 404, marks the row `denied` and audits `ai.tool_denied` with
+outcome `denied`. Other backing-route failures keep the row `approved` with a
+safe `error`, answer 409 `ai_tool_failed` (422 for invalid stored arguments),
+and audit `ai.tool_approved` with outcome `failed`. An expired or already decided
+approval answers 409 `approval_expired` or `approval_not_pending` and never
+runs. Denying answers 200 and nothing runs.
 
 `GET /api/v1/ai/threads/{id}/stream?after=seq` is `text/event-stream`. It
 replays stored parts with `seq` greater than `after` (default 0), then
