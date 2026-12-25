@@ -168,6 +168,8 @@ pub enum MovieError {
     PrimaryProfile,
     /// A movie keeps at least one profile.
     LastProfile,
+    /// A download outside the final states references the movie profile.
+    ActiveDownloads(Vec<crate::entities::downloads::Model>),
     Db(DbErr),
 }
 
@@ -1042,6 +1044,8 @@ pub async fn add_profile(
 
 /// Detaches a profile. Its file, if any, stays as an unmanaged file. The
 /// primary profile cannot go while another exists, and the last one never.
+/// Refused while a download outside the final states references the profile;
+/// finished download rows keep their history with `movie_profile_id` null.
 pub async fn remove_profile(
     db: &DatabaseConnection,
     movie_id: i32,
@@ -1061,6 +1065,10 @@ pub async fn remove_profile(
     }
     if target.is_primary {
         return Err(MovieError::PrimaryProfile);
+    }
+    let active = crate::downloads::list_active_for_movie_profile(&txn, movie_profile_id).await?;
+    if !active.is_empty() {
+        return Err(MovieError::ActiveDownloads(active));
     }
     movie_profiles::Entity::delete_by_id(movie_profile_id)
         .exec(&txn)
@@ -2078,6 +2086,160 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn remove_profile_refuses_active_downloads_and_allows_finished_ones() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, imported, failed, removed, active) = (
+            profile(&db, "HD").await,
+            profile(&db, "Imported").await,
+            profile(&db, "Failed").await,
+            profile(&db, "Removed").await,
+            profile(&db, "Active").await,
+        );
+        let movie = create(
+            &db,
+            new_movie(1, "M", root),
+            &[hd, imported, failed, removed, active],
+            &[],
+        )
+        .await
+        .unwrap();
+        let id = movie.model.id;
+        let link = |quality_profile_id: i32| {
+            movie
+                .profiles
+                .iter()
+                .find(|profile| profile.quality_profile_id == quality_profile_id)
+                .expect("attached profile")
+                .id
+        };
+        let (imported_link, failed_link, removed_link, active_link) =
+            (link(imported), link(failed), link(removed), link(active));
+        let mut rows = Vec::new();
+        for (key, movie_profile_id, state) in [
+            ("done-imported", imported_link, "imported"),
+            ("done-failed", failed_link, "failed"),
+            ("done-removed", removed_link, "removed"),
+        ] {
+            let row = crate::downloads::create(
+                &db,
+                crate::downloads::NewDownload {
+                    movie_id: id,
+                    movie_profile_id: Some(movie_profile_id),
+                    indexer_id: None,
+                    download_client_id: None,
+                    client_download_id: key.into(),
+                    release_title: format!("The.Matrix.{state}"),
+                    quality_id: 7,
+                    custom_format_score: 0,
+                    size: 5,
+                    state: state.into(),
+                },
+            )
+            .await
+            .unwrap();
+            rows.push(row);
+        }
+        let active_row = crate::downloads::create(
+            &db,
+            crate::downloads::NewDownload {
+                movie_id: id,
+                movie_profile_id: Some(active_link),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "active-hash".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = remove_profile(&db, id, active_link).await.unwrap_err();
+        match error {
+            MovieError::ActiveDownloads(downloads) => {
+                assert_eq!(downloads.len(), 1);
+                assert_eq!(downloads[0].id, active_row.id);
+                assert_eq!(downloads[0].release_title, "The.Matrix.1999.1080p.BluRay");
+                assert_eq!(downloads[0].state, "downloading");
+            }
+            other => panic!("expected active downloads, got {other:?}"),
+        }
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert_eq!(stored.profiles.len(), 5);
+        assert_eq!(
+            crate::downloads::find(&db, active_row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .movie_profile_id,
+            Some(active_link)
+        );
+
+        // Finished rows neither block a detach nor lose their history.
+        for (index, (profile_id, row)) in [
+            (imported_link, rows[0].id),
+            (failed_link, rows[1].id),
+            (removed_link, rows[2].id),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let after = remove_profile(&db, id, profile_id).await.unwrap();
+            assert_eq!(after.profiles.len(), 4 - index);
+            let stored_row = crate::downloads::find(&db, row).await.unwrap().unwrap();
+            assert_eq!(stored_row.movie_profile_id, None);
+        }
+        assert_eq!(
+            crate::downloads::find(&db, active_row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .movie_profile_id,
+            Some(active_link)
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_profile_refuses_an_active_download_after_it_was_attached() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, uhd) = (profile(&db, "HD").await, profile(&db, "UHD").await);
+        let movie = create(&db, new_movie(1, "M", root), &[hd], &[])
+            .await
+            .unwrap();
+        let id = movie.model.id;
+        let with_two = add_profile(&db, id, uhd).await.unwrap();
+        let extra = with_two.profiles[1].id;
+        crate::downloads::create(
+            &db,
+            crate::downloads::NewDownload {
+                movie_id: id,
+                movie_profile_id: Some(extra),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "active-hash".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "importFailed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            remove_profile(&db, id, extra).await,
+            Err(MovieError::ActiveDownloads(_))
+        ));
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert_eq!(stored.profiles.len(), 2);
+    }
+
+    #[tokio::test]
     async fn delete_removes_the_movie_and_reports_a_missing_one() {
         let (db, _dir) = temp_db().await;
         let root = root(&db).await;
@@ -2327,6 +2489,48 @@ mod lifecycle_tests {
             refresh(&db, &provider, movie.model.id).await,
             Err(RefreshError::NotFound)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_remove_profile_sees_an_active_download_committed_first() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, uhd) = (profile(&db, "HD").await, profile(&db, "UHD").await);
+        let movie = create(&db, new_movie(1, "M", root), &[hd, uhd], &[])
+            .await
+            .unwrap();
+        let id = movie.model.id;
+        let extra = movie.profiles[1].id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        crate::entities::downloads::ActiveModel {
+            movie_id: Set(Some(id)),
+            movie_profile_id: Set(Some(extra)),
+            client_download_id: Set("active-hash".into()),
+            release_title: Set("The.Matrix.1999.1080p.BluRay".into()),
+            quality_id: Set(7),
+            size: Set(5),
+            state: Set("downloading".into()),
+            grabbed_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task_ready = ready.clone();
+        let task_db = db.clone();
+        let removed = tokio::spawn(async move {
+            task_ready.notify_one();
+            remove_profile(&task_db, id, extra).await
+        });
+        ready.notified().await;
+        hold.commit().await.unwrap();
+        assert!(matches!(
+            removed.await.unwrap(),
+            Err(MovieError::ActiveDownloads(_))
+        ));
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert_eq!(stored.profiles.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

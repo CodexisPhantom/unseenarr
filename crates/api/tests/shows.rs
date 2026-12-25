@@ -1504,6 +1504,173 @@ async fn show_profiles_attach_move_primary_and_detach_by_the_movie_rules() {
 }
 
 #[tokio::test]
+async fn detaching_a_show_profile_with_an_active_download_is_a_409_and_keeps_it() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let mine = db::profiles::create(
+        &lib.app.state.db,
+        db::profiles::Values {
+            name: "Mine".into(),
+            media_kind: "show".into(),
+            upgrade_allowed: true,
+            cutoff_quality_id: 7,
+            items: json!([{ "type": "quality", "qualityId": 7, "allowed": true }]),
+            language: "any".into(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let show = add(&lib, "all").await;
+    let id = show["id"].as_i64().unwrap() as i32;
+    let path = format!("{SHOWS}/{id}");
+    let episode_id = show["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|season| season["seasonNumber"] == 1)
+        .unwrap()["episodes"][0]["id"]
+        .as_i64()
+        .unwrap() as i32;
+    let (status, with_profile) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{path}/profiles"),
+            Some(json!({ "qualityProfileId": mine.id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{with_profile}");
+    let secondary = with_profile["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["qualityProfileId"] == mine.id)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap() as i32;
+    let mut finished = Vec::new();
+    for state in ["imported", "failed"] {
+        let row = db::downloads::create_for_show(
+            &lib.app.state.db,
+            db::downloads::NewShowDownload {
+                show_id: id,
+                show_profile_id: Some(secondary),
+                episode_ids: vec![episode_id],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: format!("done-{state}"),
+                release_title: format!("Test.Show.S01E01.1080p.WEB-DL-{state}"),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: state.into(),
+            },
+        )
+        .await
+        .unwrap();
+        finished.push((row.id, state));
+    }
+    let download = db::downloads::create_for_show(
+        &lib.app.state.db,
+        db::downloads::NewShowDownload {
+            show_id: id,
+            show_profile_id: Some(secondary),
+            episode_ids: vec![episode_id],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-hash".into(),
+            release_title: "Test.Show.S01E01.1080p.WEB-DL-GRP".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{path}/profiles/{secondary}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "active_downloads");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("Test.Show.S01E01.1080p.WEB-DL-GRP"),
+        "{detail}"
+    );
+    assert!(detail.contains("downloading"), "{detail}");
+
+    // Nothing changed: the profile stays attached, every download stays
+    // linked and no audit event is recorded.
+    let (status, stored) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["profiles"].as_array().unwrap().len(), 2);
+    assert!(
+        stored["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|profile| profile["id"] == secondary)
+    );
+    for (row_id, _) in finished
+        .iter()
+        .copied()
+        .chain([(download.id, "downloading")])
+    {
+        let row = db::downloads::find(&lib.app.state.db, row_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.show_profile_id, Some(secondary));
+    }
+    let (_, log) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=show.profile_removed",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 0, "{log}");
+
+    // Finished downloads do not block the detach and stay as history.
+    db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{path}/profiles/{secondary}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (_, stored) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(stored["profiles"].as_array().unwrap().len(), 1);
+    for (row_id, state) in finished.into_iter().chain([(download.id, "removed")]) {
+        let row = db::downloads::find(&lib.app.state.db, row_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.show_profile_id, None);
+        assert_eq!(row.state, state);
+    }
+}
+
+#[tokio::test]
 async fn root_folders_carry_a_media_kind() {
     let server = MockServer::start().await;
     let lib = library(&server).await;
