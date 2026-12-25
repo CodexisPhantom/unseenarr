@@ -318,9 +318,23 @@ Created by migration `m0054_ai_approvals` (#524, ADR 0015).
 | `ai_approvals` | `id` int PK, `thread_id` int FK `ai_threads` cascade, `tool` text, `arguments` json, `status` text (`pending`, `approved`, `denied`, `expired`), `created_at`, `expires_at`, `decided_at` text null, `decided_by` text null FK `user` set null, `error` text null | index(`thread_id`, `status`, `id`); index(`status`, `expires_at`) |
 
 `arguments` stores the exact JSON the model sent for a mutating tool call.
-A pending call expires after 24 hours and is never run after that. Approving
-or denying claims the row in one write, so one decision wins and a denied or
-expired call cannot run later. Deleting the thread deletes its approvals.
+The API derives `effectiveArguments` with omitted fields filled from tool
+defaults without rewriting the stored JSON. A pending call expires after 24
+hours and is never run after that. Approving or denying claims the row in one
+write, so one decision wins and a denied or expired call cannot run later. A
+permission refusal writes the decision and safe error in that claim
+transaction. A lost live grant marks the row `denied`. A request refused only
+because the presented API key lacks the permission, or because the account,
+session, key or two-factor check is temporarily blocked, leaves the row
+`pending` and writes no decision audit row.
+
+An `approved` row with `error` set is a call that ran and failed. An
+`approved` row with `error` null is a successful call, or a call that was
+claimed and was still running when the process stopped. That last case is not
+distinct in the table; the crashed call cannot run again because its row is
+no longer `pending`, and a retry answers `approval_not_pending`. Expired rows
+are marked `expired` in the transaction that reads them, and each changed row
+is audited once. Deleting the thread deletes its approvals.
 
 ## Events
 

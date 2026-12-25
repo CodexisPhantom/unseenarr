@@ -1016,13 +1016,39 @@ impl TurnSession for ChatToolExecutor {
     }
 }
 
+/// Why a caller could not be refreshed from live grants and credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RefreshFailure {
+    /// The database check failed.
+    Internal,
+    /// The account, session or API key is disabled, expired or revoked.
+    Unauthorized,
+    /// The caller no longer holds `ai:chat` with the presented credential.
+    Forbidden(Permission),
+    /// An unenrolled user is covered by the two-factor requirement.
+    TwoFactorRequired,
+}
+
+/// A refreshed caller plus the user's full live grants before API key
+/// narrowing.
+pub(crate) struct RefreshedCaller {
+    pub(crate) caller: Caller,
+    pub(crate) user_permissions: EffectivePermissions,
+}
+
 /// Reloads live grants, session and API key subset before a tool executes.
-pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
+pub(crate) async fn refresh_caller(
+    state: &AppState,
+    caller: &Caller,
+) -> Result<RefreshedCaller, RefreshFailure> {
     let grants = db::access::grants_of_user(&state.db, caller.user_id())
         .await
-        .ok()?;
+        .map_err(|error| {
+            tracing::error!(%error, user = %caller.user_id(), "failed to load live permissions");
+            RefreshFailure::Internal
+        })?;
     if grants.disabled || state.policy.is_disabled(caller.user_id()) {
-        return None;
+        return Err(RefreshFailure::Unauthorized);
     }
     if let Some(id) = caller.session_id() {
         use better_auth::seaorm::sea_orm::EntityTrait;
@@ -1034,29 +1060,37 @@ pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Optio
             Ok(Some(session))
                 if session.user_id == caller.user_id()
                     && session.expires_at > chrono::Utc::now() => {}
-            _ => return None,
+            Ok(_) => return Err(RefreshFailure::Unauthorized),
+            Err(error) => {
+                tracing::error!(%error, session = id, "failed to load live session");
+                return Err(RefreshFailure::Internal);
+            }
         }
     }
+    let user_permissions =
+        EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions);
     let permissions = match caller.api_key() {
         Some(key_id) => {
-            let key = db::api_keys::find(&state.db, key_id).await.ok()??;
-            if key.user_id != caller.user_id() {
-                return None;
-            }
-            let available =
-                EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions);
+            let key = match db::api_keys::find(&state.db, key_id).await {
+                Ok(Some(key)) if key.user_id == caller.user_id() => key,
+                Ok(_) => return Err(RefreshFailure::Unauthorized),
+                Err(error) => {
+                    tracing::error!(%error, key = key_id, "failed to load live API key");
+                    return Err(RefreshFailure::Internal);
+                }
+            };
             let narrowed = key
                 .permissions
                 .iter()
                 .filter_map(|name| name.parse::<Permission>().ok())
                 .filter_map(|permission| {
-                    available
+                    user_permissions
                         .scope(permission)
                         .map(|scope| (permission.as_str(), scope.clone()))
                 });
             EffectivePermissions::from_scoped(false, narrowed)
         }
-        None => EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions),
+        None => user_permissions.clone(),
     };
     let fresh = Caller::new(
         caller.user_id(),
@@ -1065,13 +1099,28 @@ pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Optio
         caller.session_id().map(str::to_owned),
     );
     if !fresh.has(Permission::AiChat) {
-        return None;
+        return Err(RefreshFailure::Forbidden(Permission::AiChat));
     }
     match crate::auth_settings::required(state, &fresh).await {
         Ok(false) => {}
-        Ok(true) | Err(_) => return None,
+        Ok(true) => return Err(RefreshFailure::TwoFactorRequired),
+        Err(error) => {
+            tracing::error!(code = %error.code, "failed to check the two-factor requirement");
+            return Err(RefreshFailure::Internal);
+        }
     }
-    Some(fresh)
+    Ok(RefreshedCaller {
+        caller: fresh,
+        user_permissions,
+    })
+}
+
+/// Reloads live access and discards why a refresh failed.
+pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
+    refresh_caller(state, caller)
+        .await
+        .ok()
+        .map(|fresh| fresh.caller)
 }
 
 async fn run_turn(

@@ -3,6 +3,8 @@
 //! not run until a person approves it. Approval reloads the approver's live
 //! permissions and runs the backing API route with the caller attached.
 
+use std::collections::HashMap;
+
 use ai::ToolCall;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -10,12 +12,13 @@ use db::ai_approvals as store;
 use db::entities::ai_approvals;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tools::{Risk, ToolDef, ToolError, ToolExecutor, catalog};
+use tools::{ToolDef, ToolError, ToolExecutor, catalog};
 use unseenarr_core::permission::Permission;
 use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::access::{AiChat, AiManage, Caller, Require};
+use crate::ai_chat::RefreshFailure;
 use crate::audit::{Actor, ClientIp, Event as AuditEvent, record};
 use crate::error::Problem;
 
@@ -31,6 +34,9 @@ pub struct Approval {
     /// The exact arguments the model sent.
     #[schema(value_type = Object)]
     arguments: Value,
+    /// The stored arguments with omitted fields filled with their defaults.
+    #[schema(value_type = Option<Object>)]
+    effective_arguments: Option<Value>,
     /// `pending`, `approved`, `denied` or `expired`.
     status: String,
     created_at: String,
@@ -43,12 +49,14 @@ pub struct Approval {
 
 impl Approval {
     fn new(row: ai_approvals::Model, user_id: String) -> Self {
+        let effective_arguments = tools::effective_arguments(&row.tool, &row.arguments);
         Self {
             id: row.id,
             thread_id: row.thread_id,
             user_id,
             tool: row.tool,
             arguments: row.arguments,
+            effective_arguments,
             status: row.status,
             created_at: row.created_at,
             expires_at: row.expires_at,
@@ -78,6 +86,23 @@ fn approval_not_pending(row: &ai_approvals::Model) -> Problem {
         return approval_expired();
     }
     Problem::conflict("approval_not_pending", "The approval was already decided")
+}
+
+fn refresh_problem(failure: RefreshFailure) -> Problem {
+    match failure {
+        RefreshFailure::Internal => Problem::internal(),
+        RefreshFailure::Unauthorized => Problem::unauthorized(),
+        RefreshFailure::Forbidden(permission) => Problem::forbidden(permission),
+        RefreshFailure::TwoFactorRequired => {
+            let mut problem = Problem::refused(
+                "two_factor_required",
+                "Two-factor authentication is required",
+            );
+            problem.detail =
+                Some("set up an authenticator app or a passkey, then try again".to_owned());
+            problem
+        }
+    }
 }
 
 /// Stores a mutating tool call as pending and returns the result the model
@@ -131,6 +156,7 @@ pub(crate) async fn request_approval(
 pub async fn list_thread_approvals(
     caller: Require<AiChat>,
     State(state): State<AppState>,
+    ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<Json<Vec<Approval>>, Problem> {
     let caller = caller.into_caller();
@@ -138,9 +164,12 @@ pub async fn list_thread_approvals(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    store::expire_overdue(&state.db, &db::now())
+    let expired = store::expire_overdue(&state.db, &db::now())
         .await
         .map_err(failed)?;
+    for row in &expired {
+        audit_decision(&state, &caller, &ip, "ai.tool_denied", row, "expired", None).await;
+    }
     let rows = store::list_for_thread(&state.db, thread.id)
         .await
         .map_err(failed)?;
@@ -162,20 +191,34 @@ pub async fn list_thread_approvals(
     )
 )]
 pub async fn list_pending_approvals(
-    _caller: Require<AiManage>,
+    caller: Require<AiManage>,
     State(state): State<AppState>,
+    ip: ClientIp,
 ) -> Result<Json<Vec<Approval>>, Problem> {
-    store::expire_overdue(&state.db, &db::now())
+    let caller = caller.into_caller();
+    let expired = store::expire_overdue(&state.db, &db::now())
         .await
         .map_err(failed)?;
+    for row in &expired {
+        audit_decision(&state, &caller, &ip, "ai.tool_denied", row, "expired", None).await;
+    }
     let rows = store::list_pending(&state.db).await.map_err(failed)?;
+    let mut thread_ids: Vec<i32> = rows.iter().map(|row| row.thread_id).collect();
+    thread_ids.sort_unstable();
+    thread_ids.dedup();
+    let threads = db::ai_chat::find_threads(&state.db, &thread_ids)
+        .await
+        .map_err(failed)?;
+    let users: HashMap<i32, String> = threads
+        .into_iter()
+        .map(|thread| (thread.id, thread.user_id))
+        .collect();
     let mut approvals = Vec::with_capacity(rows.len());
     for row in rows {
-        let thread = db::ai_chat::find_thread(&state.db, row.thread_id)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| failed("approval without a thread"))?;
-        approvals.push(Approval::new(row, thread.user_id));
+        let Some(user_id) = users.get(&row.thread_id).cloned() else {
+            return Err(failed("approval without a thread"));
+        };
+        approvals.push(Approval::new(row, user_id));
     }
     Ok(Json(approvals))
 }
@@ -232,11 +275,10 @@ fn tool_error_label(error: &ToolError) -> &'static str {
 
 fn tool_failure(error: &ToolError, tool: &ToolDef) -> Problem {
     match error {
-        ToolError::UnknownTool(_) => Problem::not_found(),
+        ToolError::UnknownTool(_) | ToolError::NotFound => Problem::not_found(),
         ToolError::Forbidden => {
             Problem::forbidden(tool.permission.unwrap_or(Permission::LibraryEdit))
         }
-        ToolError::NotFound => Problem::not_found(),
         ToolError::InvalidArguments(_) => {
             Problem::validation("arguments", "the stored tool arguments are invalid")
         }
@@ -244,6 +286,47 @@ fn tool_failure(error: &ToolError, tool: &ToolDef) -> Problem {
             tracing::warn!(%message, tool = tool.name, "approved tool call failed");
             Problem::conflict("ai_tool_failed", "The approved tool call failed")
         }
+    }
+}
+
+/// Denies a pending row with one transaction and audits the decision.
+async fn deny_pending_with_reason(
+    state: &AppState,
+    caller: &Caller,
+    ip: &ClientIp,
+    id: i32,
+    reason: &str,
+) -> Result<ai_approvals::Model, Problem> {
+    let claim = store::claim_with_error(
+        &state.db,
+        id,
+        store::STATUS_DENIED,
+        caller.user_id(),
+        &db::now(),
+        Some(reason),
+    )
+    .await
+    .map_err(failed)?;
+    match claim {
+        store::Claim::Claimed(row) => {
+            audit_decision(
+                state,
+                caller,
+                ip,
+                "ai.tool_denied",
+                &row,
+                "denied",
+                Some(reason),
+            )
+            .await;
+            Ok(row)
+        }
+        store::Claim::Expired(row) => {
+            audit_decision(state, caller, ip, "ai.tool_denied", &row, "expired", None).await;
+            Err(approval_expired())
+        }
+        store::Claim::NotPending(row) => Err(approval_not_pending(&row)),
+        store::Claim::NotFound => Err(Problem::not_found()),
     }
 }
 
@@ -257,8 +340,9 @@ fn tool_failure(error: &ToolError, tool: &ToolDef) -> Problem {
     params(("id" = i32, Path, description = "Approval id")),
     responses(
         (status = 200, description = "The approved call", body = Approval),
-        (status = 403, description = "Permission denied, or the approver lost the tool's permission", body = Problem),
-        (status = 404, description = "No such approval for this caller", body = Problem),
+        (status = 401, description = "The account, session or API key is no longer valid", body = Problem),
+        (status = 403, description = "Permission denied, or the caller lost the tool's permission", body = Problem),
+        (status = 404, description = "No such approval for this caller, or the target no longer exists", body = Problem),
         (status = 409, description = "The approval was already decided, expired, or the tool failed", body = Problem),
         (status = 422, description = "The stored arguments are invalid", body = Problem),
     )
@@ -274,106 +358,59 @@ pub async fn approve_approval(
     if row.status != store::STATUS_PENDING {
         return Err(approval_not_pending(&row));
     }
-    let now = db::now();
-    if row.expires_at.as_str() <= now.as_str() {
-        let claim = store::claim(
-            &state.db,
-            id,
-            store::STATUS_APPROVED,
-            caller.user_id(),
-            &now,
-        )
-        .await
-        .map_err(failed)?;
-        return match claim {
-            store::Claim::Expired(row) => {
-                audit_decision(
-                    &state,
-                    &caller,
-                    &ip,
-                    "ai.tool_denied",
-                    &row,
-                    "expired",
-                    None,
-                )
-                .await;
-                Err(approval_expired())
-            }
-            store::Claim::NotPending(row) => Err(approval_not_pending(&row)),
-            store::Claim::NotFound => Err(Problem::not_found()),
-            store::Claim::Claimed(_) => Err(Problem::internal()),
-        };
-    }
-
-    let Some(fresh) = crate::ai_chat::refreshed_caller(&state, &caller).await else {
-        audit_decision(
-            &state,
-            &caller,
-            &ip,
-            "ai.tool_denied",
-            &row,
-            "denied",
-            Some("permission denied"),
-        )
-        .await;
-        return Err(Problem::forbidden(Permission::AiChat));
+    let refreshed = match crate::ai_chat::refresh_caller(&state, &caller).await {
+        Ok(refreshed) => refreshed,
+        Err(failure) => return Err(refresh_problem(failure)),
     };
     let Some(tool) = catalog().get(&row.tool) else {
-        audit_decision(
-            &state,
-            &caller,
-            &ip,
-            "ai.tool_denied",
-            &row,
-            "denied",
-            Some("unknown tool"),
-        )
-        .await;
+        let _ = deny_pending_with_reason(&state, &caller, &ip, id, "unknown tool").await?;
         return Err(Problem::not_found());
     };
-    if !matches!(tool.risk, Risk::Mutate | Risk::Destructive) {
+    if !tool.risk.requires_approval() {
         return Err(Problem::conflict(
             "approval_not_required",
             "The tool does not need approval",
         ));
     }
-    if let Some(permission) = tool.permission
-        && !fresh.has(permission)
-    {
-        return refuse_permission(&state, &caller, &ip, id, permission).await;
+    if let Some(permission) = tool.permission {
+        if !refreshed.user_permissions.has(permission) {
+            return refuse_permission(&state, &caller, &ip, id, permission).await;
+        }
+        if !refreshed.caller.has(permission) {
+            return Err(Problem::forbidden(permission));
+        }
     }
 
-    let claim = store::claim(
+    let claim = store::claim_with_error(
         &state.db,
         id,
         store::STATUS_APPROVED,
         caller.user_id(),
         &db::now(),
+        None,
     )
     .await
     .map_err(failed)?;
     let row = match claim {
         store::Claim::Claimed(row) => row,
-        store::Claim::Expired(row) | store::Claim::NotPending(row) => {
-            if row.status == store::STATUS_EXPIRED {
-                audit_decision(
-                    &state,
-                    &caller,
-                    &ip,
-                    "ai.tool_denied",
-                    &row,
-                    "expired",
-                    None,
-                )
-                .await;
-                return Err(approval_expired());
-            }
-            return Err(approval_not_pending(&row));
+        store::Claim::Expired(row) => {
+            audit_decision(
+                &state,
+                &caller,
+                &ip,
+                "ai.tool_denied",
+                &row,
+                "expired",
+                None,
+            )
+            .await;
+            return Err(approval_expired());
         }
+        store::Claim::NotPending(row) => return Err(approval_not_pending(&row)),
         store::Claim::NotFound => return Err(Problem::not_found()),
     };
 
-    let agent = fresh.with_agent("assistant");
+    let agent = refreshed.caller.with_agent("assistant");
     let executor = crate::tools::ApiToolExecutor::new(state.clone());
     match executor
         .execute(&row.tool, row.arguments.clone(), &agent)
@@ -406,9 +443,8 @@ pub async fn approve_approval(
             .await;
             Err(Problem::forbidden(permission))
         }
-        Err(error) => {
-            let label = tool_error_label(&error);
-            let row = store::finish(&state.db, id, store::STATUS_APPROVED, Some(label))
+        Err(ToolError::NotFound) => {
+            let row = store::finish(&state.db, id, store::STATUS_DENIED, Some("not found"))
                 .await
                 .map_err(failed)?
                 .unwrap_or(row);
@@ -416,12 +452,49 @@ pub async fn approve_approval(
                 &state,
                 &caller,
                 &ip,
-                "ai.tool_approved",
+                "ai.tool_denied",
                 &row,
-                "failed",
-                Some(label),
+                "denied",
+                Some("not found"),
             )
             .await;
+            Err(Problem::not_found())
+        }
+        Err(error) => {
+            let label = tool_error_label(&error);
+            let denied = matches!(error, ToolError::UnknownTool(_));
+            let status = if denied {
+                store::STATUS_DENIED
+            } else {
+                store::STATUS_APPROVED
+            };
+            let row = store::finish(&state.db, id, status, Some(label))
+                .await
+                .map_err(failed)?
+                .unwrap_or(row);
+            if denied {
+                audit_decision(
+                    &state,
+                    &caller,
+                    &ip,
+                    "ai.tool_denied",
+                    &row,
+                    "denied",
+                    Some(label),
+                )
+                .await;
+            } else {
+                audit_decision(
+                    &state,
+                    &caller,
+                    &ip,
+                    "ai.tool_approved",
+                    &row,
+                    "failed",
+                    Some(label),
+                )
+                .await;
+            }
             Err(tool_failure(&error, tool))
         }
     }
@@ -435,40 +508,8 @@ async fn refuse_permission(
     permission: Permission,
 ) -> Result<Json<Approval>, Problem> {
     let reason = format!("missing permission `{permission}`");
-    let claim = store::claim(
-        &state.db,
-        id,
-        store::STATUS_DENIED,
-        caller.user_id(),
-        &db::now(),
-    )
-    .await
-    .map_err(failed)?;
-    match claim {
-        store::Claim::Claimed(row) => {
-            let row = store::finish(&state.db, id, store::STATUS_DENIED, Some(&reason))
-                .await
-                .map_err(failed)?
-                .unwrap_or(row);
-            audit_decision(
-                state,
-                caller,
-                ip,
-                "ai.tool_denied",
-                &row,
-                "denied",
-                Some(&reason),
-            )
-            .await;
-            Err(Problem::forbidden(permission))
-        }
-        store::Claim::Expired(row) => {
-            audit_decision(state, caller, ip, "ai.tool_denied", &row, "expired", None).await;
-            Err(approval_expired())
-        }
-        store::Claim::NotPending(row) => Err(approval_not_pending(&row)),
-        store::Claim::NotFound => Err(Problem::not_found()),
-    }
+    let _ = deny_pending_with_reason(state, caller, ip, id, &reason).await?;
+    Err(Problem::forbidden(permission))
 }
 
 /// Denies a pending call. A denied call never runs.
@@ -495,33 +536,32 @@ pub async fn deny_approval(
     if row.status != store::STATUS_PENDING {
         return Err(approval_not_pending(&row));
     }
-    let claim = store::claim(
+    let claim = store::claim_with_error(
         &state.db,
         id,
         store::STATUS_DENIED,
         caller.user_id(),
         &db::now(),
+        None,
     )
     .await
     .map_err(failed)?;
     let row = match claim {
         store::Claim::Claimed(row) => row,
-        store::Claim::Expired(row) | store::Claim::NotPending(row) => {
-            if row.status == store::STATUS_EXPIRED {
-                audit_decision(
-                    &state,
-                    &caller,
-                    &ip,
-                    "ai.tool_denied",
-                    &row,
-                    "expired",
-                    None,
-                )
-                .await;
-                return Err(approval_expired());
-            }
-            return Err(approval_not_pending(&row));
+        store::Claim::Expired(row) => {
+            audit_decision(
+                &state,
+                &caller,
+                &ip,
+                "ai.tool_denied",
+                &row,
+                "expired",
+                None,
+            )
+            .await;
+            return Err(approval_expired());
         }
+        store::Claim::NotPending(row) => return Err(approval_not_pending(&row)),
         store::Claim::NotFound => return Err(Problem::not_found()),
     };
     audit_decision(&state, &caller, &ip, "ai.tool_denied", &row, "denied", None).await;

@@ -294,50 +294,46 @@ where
 {
     let catalog = tools::catalog().get(&call.name);
     let offered = tools.iter().any(|tool| tool.name == call.name);
-    let (outcome, result) = if let Some(tool) = catalog {
+    let (result, success_outcome) = if let Some(tool) = catalog {
         match tool.risk {
             Risk::Read => {
                 // Even a read tool hidden from the model goes through the
                 // executor: permission is enforced on execution, not only
                 // when listing tools.
-                let result = executor
-                    .execute(&call.name, call.arguments.clone(), caller)
-                    .await;
                 (
-                    result
-                        .as_ref()
-                        .map_or_else(error_outcome, |_| ToolOutcome::Ok),
-                    result,
+                    executor
+                        .execute(&call.name, call.arguments.clone(), caller)
+                        .await,
+                    ToolOutcome::Ok,
                 )
             }
-            Risk::Mutate | Risk::Destructive if offered => {
-                let result = session.request_approval(caller, call).await;
-                (
-                    result
-                        .as_ref()
-                        .map_or_else(error_outcome, |_| ToolOutcome::Pending),
-                    result,
-                )
-            }
-            Risk::Mutate | Risk::Destructive => (ToolOutcome::Denied, Err(ToolError::Forbidden)),
+            Risk::Mutate | Risk::Destructive if offered => (
+                session.request_approval(caller, call).await,
+                ToolOutcome::Pending,
+            ),
+            Risk::Mutate | Risk::Destructive => (Err(ToolError::Forbidden), ToolOutcome::Denied),
         }
     } else if tools
         .iter()
         .any(|tool| tool.name == call.name && tool.risk != Risk::Read)
     {
-        (ToolOutcome::Denied, Err(ToolError::Forbidden))
+        (Err(ToolError::Forbidden), ToolOutcome::Denied)
     } else {
         (
-            ToolOutcome::Unknown,
             Err(ToolError::UnknownTool(call.name.clone())),
+            ToolOutcome::Unknown,
         )
+    };
+    let outcome = match &result {
+        Ok(_) => success_outcome,
+        Err(error) => error_outcome(error),
     };
     match result {
         Ok(value) => (outcome, quote_result(&call.name, &value, secrets)),
         Err(error) => {
             let message = safe_error(&error);
             (
-                error_outcome(&error),
+                outcome,
                 quote_result(
                     &call.name,
                     &serde_json::json!({ "error": message }),

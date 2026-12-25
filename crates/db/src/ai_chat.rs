@@ -46,6 +46,20 @@ pub async fn find_thread(
     ai_threads::Entity::find_by_id(id).one(db).await
 }
 
+/// The threads whose ids are in `ids`, in one query.
+pub async fn find_threads(
+    db: &DatabaseConnection,
+    ids: &[i32],
+) -> Result<Vec<ai_threads::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    ai_threads::Entity::find()
+        .filter(ai_threads::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+}
+
 /// The thread when `user_id` owns it; another user's thread is invisible.
 pub async fn find_thread_for_user(
     db: &impl ConnectionTrait,

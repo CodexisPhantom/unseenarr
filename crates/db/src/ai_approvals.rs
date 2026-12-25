@@ -2,7 +2,6 @@
 //! "AI approvals"). A pending call stores the exact model arguments and
 //! expires after 24 hours. Only one decision can claim a pending row.
 
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, Set,
@@ -81,15 +80,24 @@ pub async fn list_pending(db: &DatabaseConnection) -> Result<Vec<ai_approvals::M
 }
 
 /// Moves every pending approval whose expiry is at or before `now` to
-/// `expired`. Returns how many rows changed.
-pub async fn expire_overdue(db: &DatabaseConnection, now: &str) -> Result<u64, DbErr> {
-    let changed = ai_approvals::Entity::update_many()
-        .col_expr(ai_approvals::Column::Status, Expr::value(STATUS_EXPIRED))
+/// `expired` in one transaction. Returns only the rows this call changed.
+pub async fn expire_overdue(
+    db: &DatabaseConnection,
+    now: &str,
+) -> Result<Vec<ai_approvals::Model>, DbErr> {
+    let txn = crate::begin_immediate(db).await?;
+    let rows = ai_approvals::Entity::find()
         .filter(ai_approvals::Column::Status.eq(STATUS_PENDING))
         .filter(ai_approvals::Column::ExpiresAt.lte(now))
-        .exec(db)
+        .order_by_asc(ai_approvals::Column::Id)
+        .all(&txn)
         .await?;
-    Ok(changed.rows_affected)
+    let mut changed = Vec::with_capacity(rows.len());
+    for row in rows {
+        changed.push(update_row(&txn, row, STATUS_EXPIRED, None, None).await?);
+    }
+    txn.commit().await?;
+    Ok(changed)
 }
 
 /// Claims a pending approval for `decision` (`approved` or `denied`) in one
@@ -101,6 +109,19 @@ pub async fn claim(
     decision: &str,
     decided_by: &str,
     now: &str,
+) -> Result<Claim, DbErr> {
+    claim_with_error(db, id, decision, decided_by, now, None).await
+}
+
+/// Claims a pending approval and writes its status, decision and optional
+/// safe error in one immediate transaction.
+pub async fn claim_with_error(
+    db: &DatabaseConnection,
+    id: i32,
+    decision: &str,
+    decided_by: &str,
+    now: &str,
+    error: Option<&str>,
 ) -> Result<Claim, DbErr> {
     let txn = crate::begin_immediate(db).await?;
     let Some(row) = ai_approvals::Entity::find_by_id(id).one(&txn).await? else {
@@ -114,7 +135,7 @@ pub async fn claim(
         txn.commit().await?;
         return Ok(Claim::Expired(updated));
     }
-    let updated = update_row(&txn, row, decision, Some(decided_by), None).await?;
+    let updated = update_row(&txn, row, decision, Some(decided_by), error).await?;
     txn.commit().await?;
     Ok(Claim::Claimed(updated))
 }
@@ -265,7 +286,13 @@ mod tests {
         active.status = Set(STATUS_DENIED.into());
         active.update(&db).await.unwrap();
 
-        assert_eq!(expire_overdue(&db, NOW).await.unwrap(), 1);
+        let changed = expire_overdue(&db, NOW).await.unwrap();
+        assert_eq!(
+            changed.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![due.id]
+        );
+        assert_eq!(changed[0].status, STATUS_EXPIRED);
+        assert!(expire_overdue(&db, NOW).await.unwrap().is_empty());
         assert_eq!(
             find(&db, due.id).await.unwrap().unwrap().status,
             STATUS_EXPIRED
@@ -286,6 +313,38 @@ mod tests {
                 .map(|row| row.id)
                 .collect::<Vec<_>>(),
             vec![future.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_error_writes_status_and_error_together() {
+        let (db, _dir) = temp_db().await;
+        let thread_id = thread(&db, "u1").await;
+        let pending = create_pending(&db, thread_id, "set_monitored", json!({}))
+            .await
+            .unwrap();
+        let Claim::Claimed(row) = claim_with_error(
+            &db,
+            pending.id,
+            STATUS_DENIED,
+            "u1",
+            NOW,
+            Some("missing permission `library:edit`"),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a claim");
+        };
+        assert_eq!(row.status, STATUS_DENIED);
+        assert_eq!(
+            row.error.as_deref(),
+            Some("missing permission `library:edit`")
+        );
+        let stored = find(&db, pending.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, STATUS_DENIED);
+        assert_eq!(
+            stored.error.as_deref(),
+            Some("missing permission `library:edit`")
         );
     }
 }

@@ -2270,6 +2270,13 @@ async fn expire_approval_row(app: &App, approval_id: i32, expires_at: &str) {
     active.update(&app.state.db).await.unwrap();
 }
 
+async fn create_pending_approval(app: &App, thread_id: i64, tool: &str, arguments: Value) -> i32 {
+    db::ai_approvals::create_pending(&app.state.db, thread_id as i32, tool, arguments)
+        .await
+        .unwrap()
+        .id
+}
+
 async fn remove_member_permission(app: &App, user_id: &str, permission: &str) {
     let assignment = user_roles::Entity::find()
         .filter(user_roles::Column::UserId.eq(user_id))
@@ -2591,6 +2598,10 @@ async fn approval_after_permission_loss_is_refused() {
         .unwrap()
         .expect("approval row");
     assert_eq!(row.status, "denied");
+    assert_eq!(
+        row.error.as_deref(),
+        Some("missing permission `library:edit`")
+    );
     let rows = tool_audit_rows(&app).await;
     assert_eq!(rows[0].action, "ai.tool_denied");
     assert_eq!(rows[0].data.as_ref().unwrap()["outcome"], "denied");
@@ -2654,4 +2665,529 @@ async fn ai_manage_lists_pending_approvals_of_other_users() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
     assert_eq!(reply["requiredPermission"], "ai:chat");
+}
+
+#[tokio::test]
+async fn approvals_return_exact_and_effective_arguments_without_rewriting_storage() {
+    let app = App::new().await;
+    let thread = app.add_thread(json!({})).await;
+    let raw = json!({ "id": 7 });
+    let approval_id = create_pending_approval(&app, thread, "remove_queue_item", raw.clone()).await;
+
+    let (status, list) = app
+        .owner(Method::GET, &format!("{THREADS}/{thread}/approvals"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list[0]["id"], approval_id);
+    assert_eq!(list[0]["arguments"], raw);
+    assert_eq!(
+        list[0]["effectiveArguments"],
+        json!({ "id": 7, "removeFromClient": true, "blocklist": false })
+    );
+    let stored = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.arguments, raw);
+}
+
+#[tokio::test]
+async fn approving_after_library_scope_loss_marks_the_row_denied_and_returns_404() {
+    let app = App::new().await;
+    let first_library = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let second_library = db::libraries::create(&app.state.db, "Second".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let movie_id = seed_movie_in_library(&app, first_library, 603, "Dune").await;
+    let (user_id, cookie) = app
+        .member("scope-loss@example.com", &["ai:chat", "library:edit"])
+        .await;
+    scope_member_to_library(&app, &user_id, first_library).await;
+    let thread = app.add_thread_as(&cookie, json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+
+    let assignment = user_roles::Entity::find()
+        .filter(user_roles::Column::UserId.eq(&user_id))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .expect("member role assignment");
+    user_role_libraries::Entity::delete_many()
+        .filter(user_role_libraries::Column::UserId.eq(&user_id))
+        .exec(&app.state.db)
+        .await
+        .unwrap();
+    user_role_libraries::ActiveModel {
+        user_id: Set(user_id.clone()),
+        role_id: Set(assignment.role_id),
+        library_id: Set(second_library),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    app.state.publish_permissions_changed(&user_id);
+
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    let movie = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .expect("movie");
+    assert!(
+        movie.model.monitored,
+        "scope-refused call changed the movie"
+    );
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "denied");
+    assert_eq!(row.error.as_deref(), Some("not found"));
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "ai.tool_denied");
+    assert_eq!(rows[0].data.as_ref().unwrap()["outcome"], "denied");
+    assert_eq!(rows[0].data.as_ref().unwrap()["approvalId"], approval_id);
+}
+
+#[tokio::test]
+async fn a_narrower_api_key_cannot_deny_the_owners_pending_approval() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "Dune").await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+    let (key, _, _) = app.add_api_key(&["ai:chat"]).await;
+
+    let (status, reply) = app
+        .send_with_key(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            &key,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["requiredPermission"], "library:edit");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "pending");
+    assert!(row.error.is_none());
+    assert!(tool_audit_rows(&app).await.is_empty());
+
+    let (status, approved) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "approved");
+    let movie = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!movie.model.monitored);
+}
+
+#[tokio::test]
+async fn a_disabled_user_cannot_decide_and_the_row_stays_pending() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "Dune").await;
+    let (user_id, cookie) = app
+        .member(
+            "disabled-approver@example.com",
+            &["ai:chat", "library:edit"],
+        )
+        .await;
+    let thread = app.add_thread_as(&cookie, json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+    db::users::set_disabled(&app.state.db, &user_id, true)
+        .await
+        .unwrap();
+    app.state.policy.disable(&user_id);
+
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert_eq!(reply["code"], "unauthorized");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "pending");
+    assert!(tool_audit_rows(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_revoked_api_key_cannot_decide_and_the_row_stays_pending() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "Dune").await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+    let (key, key_id, _) = app.add_api_key(&["ai:chat", "library:edit"]).await;
+    db::api_keys::revoke(&app.state.db, key_id).await.unwrap();
+
+    let (status, reply) = app
+        .send_with_key(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            &key,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert_eq!(reply["code"], "unauthorized");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "pending");
+    assert!(tool_audit_rows(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_approved_call_records_its_error_and_audits_failure() {
+    let app = App::new().await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "add_movie",
+        json!({
+            "tmdbId": 603,
+            "rootFolderId": 999_999,
+            "qualityProfileIds": [1],
+        }),
+    )
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "ai_tool_failed");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "approved");
+    assert_eq!(row.error.as_deref(), Some("the tool failed"));
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "ai.tool_approved");
+    let data = rows[0].data.as_ref().unwrap();
+    assert_eq!(data["outcome"], "failed");
+    assert_eq!(data["error"], "the tool failed");
+    assert_eq!(data["approvalId"], approval_id);
+}
+
+#[tokio::test]
+async fn a_removed_tool_denies_the_pending_row_and_audits_denied() {
+    let app = App::new().await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(&app, thread, "retired_tool", json!({})).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{approval_id}/approve"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "denied");
+    assert_eq!(row.error.as_deref(), Some("unknown tool"));
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "ai.tool_denied");
+    assert_eq!(rows[0].data.as_ref().unwrap()["outcome"], "denied");
+    assert_eq!(rows[0].data.as_ref().unwrap()["error"], "unknown tool");
+}
+
+#[tokio::test]
+async fn concurrent_approve_requests_claim_one_decision() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "Dune").await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+    let path = format!("/api/v1/ai/approvals/{approval_id}/approve");
+
+    let (first, second) = tokio::join!(
+        app.owner(Method::POST, &path, None),
+        app.owner(Method::POST, &path, None)
+    );
+    let results = [first, second];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(status, _)| *status == StatusCode::OK)
+            .count(),
+        1,
+        "{results:?}"
+    );
+    let conflict = results
+        .iter()
+        .find(|(status, _)| *status == StatusCode::CONFLICT)
+        .expect("one conflict");
+    assert_eq!(conflict.1["code"], "approval_not_pending");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "approved");
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "ai.tool_approved");
+    assert_eq!(rows[0].data.as_ref().unwrap()["outcome"], "ok");
+}
+
+#[tokio::test]
+async fn concurrent_approve_and_deny_claim_one_decision() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "Dune").await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+    let approve_path = format!("/api/v1/ai/approvals/{approval_id}/approve");
+    let deny_path = format!("/api/v1/ai/approvals/{approval_id}/deny");
+
+    let (approved, denied) = tokio::join!(
+        app.owner(Method::POST, &approve_path, None),
+        app.owner(Method::POST, &deny_path, None)
+    );
+    let results = [approved, denied];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(status, _)| *status == StatusCode::OK)
+            .count(),
+        1,
+        "{results:?}"
+    );
+    let conflict = results
+        .iter()
+        .find(|(status, _)| *status == StatusCode::CONFLICT)
+        .expect("one conflict");
+    assert_eq!(conflict.1["code"], "approval_not_pending");
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(row.status.as_str(), "approved" | "denied"));
+    let movie = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(movie.model.monitored, row.status == "denied");
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let expected_action = if row.status == "approved" {
+        "ai.tool_approved"
+    } else {
+        "ai.tool_denied"
+    };
+    assert_eq!(rows[0].action, expected_action);
+}
+
+#[tokio::test]
+async fn another_user_gets_404_for_thread_approvals_and_decisions() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "Dune").await;
+    let thread = app.add_thread(json!({})).await;
+    let approval_id = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": movie_id, "monitored": false }),
+    )
+    .await;
+    let (_, other) = app
+        .member("other-approver@example.com", &["ai:chat", "library:edit"])
+        .await;
+
+    let (status, _, reply) = app
+        .send(
+            Method::GET,
+            &format!("{THREADS}/{thread}/approvals"),
+            Some(&other),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    for action in ["approve", "deny"] {
+        let (status, _, reply) = app
+            .send(
+                Method::POST,
+                &format!("/api/v1/ai/approvals/{approval_id}/{action}"),
+                Some(&other),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    }
+    let row = db::ai_approvals::find(&app.state.db, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "pending");
+    let movie = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(movie.model.monitored);
+    assert!(tool_audit_rows(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn listing_approvals_expires_overdue_rows_and_audits_each_once() {
+    let app = App::new().await;
+    let thread = app.add_thread(json!({})).await;
+    let first = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": 1, "monitored": false }),
+    )
+    .await;
+    let second =
+        create_pending_approval(&app, thread, "grab_release", json!({ "id": "release-1" })).await;
+    let third = create_pending_approval(
+        &app,
+        thread,
+        "set_monitored",
+        json!({ "target": "movie", "id": 2, "monitored": false }),
+    )
+    .await;
+    for id in [first, second] {
+        expire_approval_row(&app, id, "2000-01-01T00:00:00.000Z").await;
+    }
+
+    let (status, list) = app
+        .owner(Method::GET, &format!("{THREADS}/{thread}/approvals"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let status_of = |id: i32| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(status_of(first), "expired");
+    assert_eq!(status_of(second), "expired");
+    assert_eq!(status_of(third), "pending");
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let audited: Vec<i64> = rows
+        .iter()
+        .map(|row| row.data.as_ref().unwrap()["approvalId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        audited
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [first, second]
+            .into_iter()
+            .map(i64::from)
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    for row in &rows {
+        assert_eq!(row.action, "ai.tool_denied");
+        assert_eq!(row.data.as_ref().unwrap()["outcome"], "expired");
+    }
+
+    expire_approval_row(&app, third, "2000-01-01T00:00:00.000Z").await;
+    let (_, manager) = app
+        .member("expiry-manager@example.com", &["ai:manage"])
+        .await;
+    let (status, _, listed) = app
+        .send(Method::GET, "/api/v1/ai/approvals", Some(&manager), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed, json!([]));
+    let rows = tool_audit_rows(&app).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().any(|row| {
+        row.data.as_ref().unwrap()["approvalId"] == third
+            && row.data.as_ref().unwrap()["outcome"] == "expired"
+    }));
+
+    // A second read does not audit expired rows again.
+    let _ = app
+        .owner(Method::GET, &format!("{THREADS}/{thread}/approvals"), None)
+        .await;
+    let (_, _, _) = app
+        .send(Method::GET, "/api/v1/ai/approvals", Some(&manager), None)
+        .await;
+    assert_eq!(tool_audit_rows(&app).await.len(), 3);
 }

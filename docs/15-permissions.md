@@ -90,9 +90,12 @@ Rules that come with them:
 - A rule runs as the user who created it. It stops when that user is disabled
   or loses a permission the rule's tools need.
 - Approving a pending call re-checks the approver's permissions at that moment.
+  A live grant that lacks the tool permission refuses the approval and marks
+  it denied. A narrower API key answers 403 and leaves the row pending.
 - A pending approval stores the exact model arguments and expires after 24
   hours. Denied and expired calls never run. Destructive tools never
-  auto-approve.
+  auto-approve, including `remove_queue_item` because `removeFromClient`
+  defaults to true.
 - MCP has no permission of its own: the API key's permission subset decides
   what the key may do over MCP. An allowed call or resource read is recorded as
   `mcp.tool_called` and a refused one as `mcp.tool_denied`, both with the key

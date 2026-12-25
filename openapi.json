@@ -74,8 +74,18 @@
               }
             }
           },
+          "401": {
+            "description": "The account, session or API key is no longer valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "403": {
-            "description": "Permission denied, or the approver lost the tool's permission",
+            "description": "Permission denied, or the caller lost the tool's permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -85,7 +95,7 @@
             }
           },
           "404": {
-            "description": "No such approval for this caller",
+            "description": "No such approval for this caller, or the target no longer exists",
             "content": {
               "application/json": {
                 "schema": {
@@ -13078,6 +13088,13 @@
               "string",
               "null"
             ]
+          },
+          "effectiveArguments": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The stored arguments with omitted fields filled with their defaults."
           },
           "error": {
             "type": [
