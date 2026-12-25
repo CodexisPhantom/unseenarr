@@ -10488,7 +10488,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too; by default the folder stays untouched.\nWith `addImportExclusion=true` the show joins the import exclusion\nlist, so no add path re-adds it until the entry is removed.",
+        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too, unless another show in the same root\nfolder references it; by default the folder stays untouched.\nWith `addImportExclusion=true` the show joins the import exclusion\nlist, so no add path re-adds it until the entry is removed.",
         "operationId": "delete_show",
         "parameters": [
           {

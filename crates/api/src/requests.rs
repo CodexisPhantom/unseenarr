@@ -1214,27 +1214,36 @@ async fn add_show(
             "tvdb"
         })
         .to_owned();
-    match db::shows::create(
-        &state.db,
-        db::shows::NewShow {
-            metadata,
-            metadata_provider,
-            root_folder_id,
-            folder_name,
-            // The `POST /shows` default: episode files sit in season folders.
-            season_folder: true,
-            // The `POST /shows` default series type; a request carries
-            // no series type choice.
-            series_type: "standard".to_owned(),
-            monitored: true,
-            monitor_new_items: "all".to_owned(),
-            monitor_option: "all".to_owned(),
-            quality_profile_ids: vec![profile_id],
-            tag_ids: Vec::new(),
-        },
-    )
-    .await
-    {
+    let created = {
+        let _folder_guard = state
+            .grabs
+            .acquire(&crate::grab::show_folder_lock_key(
+                root_folder_id,
+                &folder_name,
+            ))
+            .await;
+        db::shows::create(
+            &state.db,
+            db::shows::NewShow {
+                metadata,
+                metadata_provider,
+                root_folder_id,
+                folder_name,
+                // The `POST /shows` default: episode files sit in season folders.
+                season_folder: true,
+                // The `POST /shows` default series type; a request carries
+                // no series type choice.
+                series_type: "standard".to_owned(),
+                monitored: true,
+                monitor_new_items: "all".to_owned(),
+                monitor_option: "all".to_owned(),
+                quality_profile_ids: vec![profile_id],
+                tag_ids: Vec::new(),
+            },
+        )
+        .await
+    };
+    match created {
         Ok(created) => {
             let event = Event::new("show.created")
                 .target("show", created.id)

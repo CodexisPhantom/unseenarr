@@ -1189,7 +1189,7 @@ pub async fn adopt_shows(
             .await
             .map_err(failed)?
             .into_iter()
-            .map(|name| name.to_lowercase())
+            .map(|name| root_folder::folder_key(&name))
             .collect();
 
     // Read the disk again: the client's view may be old, and its folder
@@ -1245,7 +1245,7 @@ pub async fn adopt_shows(
                 "no_video_file",
                 "The folder holds no show video file",
             )),
-            Some(_) if taken_folders.contains(&item.folder_name.to_lowercase()) => {
+            Some(_) if taken_folders.contains(&root_folder::folder_key(&item.folder_name)) => {
                 failed_items.push(failure(
                     &item.folder_name,
                     "folder_taken",
@@ -1343,26 +1343,35 @@ pub async fn adopt_shows(
             .iter()
             .any(|file| in_season_folder(&file.relative_path));
         let file_count = stored.len();
-        let show = db::shows::create_with_episode_files(
-            &state.db,
-            db::shows::NewShow {
-                metadata,
-                metadata_provider,
-                root_folder_id: body.root_folder_id,
-                folder_name: item.folder_name.clone(),
-                // Adoption keeps the file layout it found on disk; the
-                // series type is `standard` until the user changes it.
-                series_type: "standard".to_owned(),
-                season_folder,
-                monitored: body.monitored,
-                monitor_new_items: body.monitor_new_items.clone(),
-                monitor_option: body.monitor_option.clone(),
-                quality_profile_ids: quality_profile_ids.clone(),
-                tag_ids: Vec::new(),
-            },
-            &stored,
-        )
-        .await;
+        let show = {
+            let _folder_guard = state
+                .grabs
+                .acquire(&crate::grab::show_folder_lock_key(
+                    body.root_folder_id,
+                    &item.folder_name,
+                ))
+                .await;
+            db::shows::create_with_episode_files(
+                &state.db,
+                db::shows::NewShow {
+                    metadata,
+                    metadata_provider,
+                    root_folder_id: body.root_folder_id,
+                    folder_name: item.folder_name.clone(),
+                    // Adoption keeps the file layout it found on disk; the
+                    // series type is `standard` until the user changes it.
+                    series_type: "standard".to_owned(),
+                    season_folder,
+                    monitored: body.monitored,
+                    monitor_new_items: body.monitor_new_items.clone(),
+                    monitor_option: body.monitor_option.clone(),
+                    quality_profile_ids: quality_profile_ids.clone(),
+                    tag_ids: Vec::new(),
+                },
+                &stored,
+            )
+            .await
+        };
         let show = match show {
             Ok(show) => show,
             Err(db::shows::ShowError::Db(error))
@@ -1396,7 +1405,7 @@ pub async fn adopt_shows(
         // for an adopted movie.
         let _ = crate::subtitles::scan_show(&state, &show).await;
         state.publish_show_changed_in_library(show.id, library_id);
-        taken_folders.insert(item.folder_name.to_lowercase());
+        taken_folders.insert(root_folder::folder_key(&item.folder_name));
         adopted.push(AdoptedShow {
             folder_name: item.folder_name,
             show_id: show.id,

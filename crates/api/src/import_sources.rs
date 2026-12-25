@@ -1708,6 +1708,24 @@ impl SonarrRun<'_> {
             self.report.root_folders.created += 1;
             self.remember(store::ROOT_FOLDER, folder.id, id).await?;
         }
+        // Seed the folder names in the library once, so each series checks
+        // an in-memory set; the create transaction still checks the database
+        // for concurrent adds.
+        let root_ids: Vec<i32> = self
+            .roots
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| *id > 0)
+            .collect();
+        for root_id in root_ids {
+            for name in root_folders::show_folder_names(&self.state.db, root_id)
+                .await
+                .map_err(failed)?
+            {
+                self.taken_show_folders
+                    .insert((root_id, root_folder::folder_key(&name)));
+            }
+        }
         Ok(())
     }
 
@@ -2221,12 +2239,8 @@ impl SonarrRun<'_> {
             self.skip_series(series, "it has no year");
             return Ok(());
         };
-        let folder_key = (root_id, folder_name.to_lowercase());
-        let folder_clash = shows::folder_taken(&self.state.db, root_id, &folder_name, None)
-            .await
-            .map_err(failed)?
-            || self.taken_show_folders.contains(&folder_key);
-        if folder_clash {
+        let folder_key = (root_id, root_folder::folder_key(&folder_name));
+        if self.taken_show_folders.contains(&folder_key) {
             self.skip_series(series, "its folder name is already used in the root folder");
             return Ok(());
         }
@@ -2295,14 +2309,21 @@ impl SonarrRun<'_> {
             quality_profile_ids: vec![profile_id],
             tag_ids: tag_ids.to_vec(),
         };
-        match shows::create_with_episode_files_and_flags(
-            &self.state.db,
-            new_show,
-            &flags,
-            &stored_files,
-        )
-        .await
-        {
+        let created = {
+            let _folder_guard = self
+                .state
+                .grabs
+                .acquire(&crate::grab::show_folder_lock_key(root_id, &folder_name))
+                .await;
+            shows::create_with_episode_files_and_flags(
+                &self.state.db,
+                new_show,
+                &flags,
+                &stored_files,
+            )
+            .await
+        };
+        match created {
             Ok(show) => {
                 self.taken_show_folders.insert(folder_key);
                 self.report.series.created += 1;

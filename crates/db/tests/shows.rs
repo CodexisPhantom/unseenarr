@@ -932,6 +932,33 @@ async fn create_refuses_a_folder_name_taken_in_the_same_root_ignoring_case() {
 }
 
 #[tokio::test]
+async fn create_refuses_a_folder_name_that_differs_only_by_separator() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut first = new_show(metadata(2151, "First Show"), root);
+    first.folder_name = r"Show\Sub".into();
+    let first = db::shows::create(&db, first).await.unwrap();
+
+    assert!(
+        db::shows::folder_taken(&db, root, "show/sub", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "show/sub", Some(first.id))
+            .await
+            .unwrap()
+    );
+
+    let mut clash = new_show(metadata(2152, "Second Show"), root);
+    clash.folder_name = "Show/Sub".into();
+    assert!(matches!(
+        db::shows::create(&db, clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+}
+
+#[tokio::test]
 async fn patch_and_bulk_patch_change_the_series_type_and_season_folder() {
     let (db, _dir) = temp_db().await;
     let root = root_folder(&db).await;

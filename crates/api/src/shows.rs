@@ -594,24 +594,30 @@ pub async fn create_show(
         year: metadata.year,
     };
     let folder_name = crate::naming_settings::show_folder(&state, &series_facts).await?;
-    let created = db::shows::create(
-        &state.db,
-        StoredNew {
-            metadata,
-            metadata_provider,
-            root_folder_id: root.id,
-            folder_name,
-            season_folder: body.season_folder,
-            series_type: body.series_type,
-            monitored: body.monitored,
-            monitor_new_items: body.monitor_new_items,
-            monitor_option: body.monitor_option,
-            quality_profile_ids: body.quality_profile_ids,
-            tag_ids: body.tags,
-        },
-    )
-    .await
-    .map_err(show_error)?;
+    let created = {
+        let _folder_guard = state
+            .grabs
+            .acquire(&crate::grab::show_folder_lock_key(root.id, &folder_name))
+            .await;
+        db::shows::create(
+            &state.db,
+            StoredNew {
+                metadata,
+                metadata_provider,
+                root_folder_id: root.id,
+                folder_name,
+                season_folder: body.season_folder,
+                series_type: body.series_type,
+                monitored: body.monitored,
+                monitor_new_items: body.monitor_new_items,
+                monitor_option: body.monitor_option,
+                quality_profile_ids: body.quality_profile_ids,
+                tag_ids: body.tags,
+            },
+        )
+        .await
+        .map_err(show_error)?
+    };
     let event = Event::new("show.created").target("show", created.id).data(
         json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
     );
@@ -957,7 +963,8 @@ async fn root_path(state: &AppState, show: &shows::Model) -> Result<String, Prob
 }
 
 /// Removes a show from the library. With `deleteFiles=true` the show's
-/// folder is deleted from disk too; by default the folder stays untouched.
+/// folder is deleted from disk too, unless another show in the same root
+/// folder references it; by default the folder stays untouched.
 /// With `addImportExclusion=true` the show joins the import exclusion
 /// list, so no add path re-adds it until the entry is removed.
 #[utoipa::path(

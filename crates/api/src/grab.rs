@@ -86,13 +86,22 @@ pub(crate) fn show_title_lock_key(id: i32) -> String {
     format!("title:show:{id}")
 }
 
-/// One lock per title, movie profile, show or download client, so that the
-/// one-active-download guard, the add and a rollback cannot interleave with
-/// another grab of the same title, profile, show or client, and a grab cannot
-/// interleave with a delete of the same title.
+/// Lock key for one show folder in a root folder, shared by show adds and
+/// the compat delete that discards the folder.
+pub(crate) fn show_folder_lock_key(root_folder_id: i32, folder_name: &str) -> String {
+    format!(
+        "folder:show:{root_folder_id}:{}",
+        unseenarr_core::root_folder::folder_key(folder_name)
+    )
+}
+
+/// One lock per title, movie profile, show, show folder or download client,
+/// so that the one-active-download guard, the add and a rollback cannot
+/// interleave with another grab of the same title, profile, show or client,
+/// and a grab cannot interleave with a delete of the same title.
 ///
-/// Callers take the locks in one order: title, then profile or show, then
-/// client.
+/// Callers take the locks in one order: title, then folder or profile or
+/// show, then client.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
@@ -922,9 +931,23 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{AddedByGrab, choose_client, find_added_torrent, settle_insert_failure};
+    use super::{
+        AddedByGrab, choose_client, find_added_torrent, settle_insert_failure, show_folder_lock_key,
+    };
     use crate::download_clients::ConnectedClient;
     use sea_orm::ConnectionTrait as _;
+
+    #[test]
+    fn folder_lock_keys_ignore_case_and_separators() {
+        assert_eq!(
+            show_folder_lock_key(1, r"Show\Sub"),
+            show_folder_lock_key(1, "show/sub")
+        );
+        assert_ne!(
+            show_folder_lock_key(1, "Show"),
+            show_folder_lock_key(2, "Show")
+        );
+    }
 
     fn stored_client(
         id: i32,
