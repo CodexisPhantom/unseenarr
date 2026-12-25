@@ -584,11 +584,31 @@ async fn remaining_read_tools_return_data_and_respect_permissions() {
         ("list_queue", json!({})),
         ("list_history", json!({})),
         ("list_indexers", json!({})),
+        ("get_indexer", json!({ "id": indexer.model.id })),
         ("list_requests", json!({})),
+        ("list_my_requests", json!({})),
         ("list_quality_profiles", json!({})),
+        ("get_quality_profile", json!({ "id": profile.id })),
+        ("list_custom_formats", json!({})),
+        ("get_custom_format", json!({ "id": format.id })),
+        ("list_quality_definitions", json!({})),
     ] {
         assert_eq!(
             executor.execute(name, args, &library_only).await,
+            Err(ToolError::Forbidden),
+            "{name}"
+        );
+    }
+    let without_library = caller(&["queue:read"]);
+    for (name, args) in [
+        ("list_shows", json!({})),
+        ("get_show", json!({ "id": show.id })),
+        ("list_language_profiles", json!({})),
+        ("list_movie_subtitles", json!({ "id": movie_id })),
+        ("list_show_subtitles", json!({ "id": show.id })),
+    ] {
+        assert_eq!(
+            executor.execute(name, args, &without_library).await,
             Err(ToolError::Forbidden),
             "{name}"
         );
