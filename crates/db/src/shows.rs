@@ -1,6 +1,7 @@
 //! Basic show, season, episode and episode file queries (docs/04-database.md, "TV tables (M7)").
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
@@ -769,21 +770,21 @@ pub async fn adopt_episode_files(
     Ok(inserted)
 }
 
-/// Makes the largest of the candidate files and the profile's current files
-/// the managed file of `show_profile_id`, leaving other candidates unmanaged.
-/// A file counts for every episode it covers; sizes compare first, then the
-/// lower file id wins a tie, so an existing file beats an equal new one.
+/// Makes the selection of the candidate files and the profile's current
+/// files the managed files of `show_profile_id`, leaving other candidates
+/// unmanaged.
 async fn assign_profile_files(
     db: &impl ConnectionTrait,
     show_id: i32,
     show_profile_id: i32,
     candidate_ids: &[i32],
 ) -> Result<(), DbErr> {
-    let mut rows = episode_files::Entity::find()
+    let candidate_ids: HashSet<i32> = candidate_ids.iter().copied().collect();
+    let rows = episode_files::Entity::find()
         .filter(episode_files::Column::ShowId.eq(show_id))
         .all(db)
         .await?;
-    let candidates: Vec<i32> = rows
+    let candidates: HashSet<i32> = rows
         .iter()
         .filter(|row| {
             row.show_profile_id == Some(show_profile_id) || candidate_ids.contains(&row.id)
@@ -804,21 +805,32 @@ async fn assign_profile_files(
             .or_default()
             .push(link.episode_id);
     }
-    rows.retain(|row| candidates.contains(&row.id));
-    rows.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.id.cmp(&b.id)));
-    let mut covered = HashSet::new();
-    let mut selected = HashSet::new();
-    for row in &rows {
-        let Some(episode_ids) = episodes_by_file.get(&row.id) else {
-            continue;
-        };
-        if episode_ids.is_empty() || episode_ids.iter().any(|id| covered.contains(id)) {
-            continue;
-        }
-        selected.insert(row.id);
-        covered.extend(episode_ids.iter().copied());
-    }
-    for row in rows {
+    let episode_order: HashMap<i32, usize> = episodes::Entity::find()
+        .filter(episodes::Column::ShowId.eq(show_id))
+        .order_by_asc(episodes::Column::SeasonNumber)
+        .order_by_asc(episodes::Column::EpisodeNumber)
+        .order_by_asc(episodes::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(index, episode)| (episode.id, index))
+        .collect();
+    let files: Vec<(i32, i64, Vec<i32>)> = rows
+        .iter()
+        .filter(|row| candidates.contains(&row.id))
+        .map(|row| {
+            (
+                row.id,
+                row.size,
+                episodes_by_file.remove(&row.id).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let selected: HashSet<i32> = select_profile_files(&episode_order, &files)
+        .into_iter()
+        .collect();
+    for row in rows.into_iter().filter(|row| candidates.contains(&row.id)) {
         let target = selected.contains(&row.id).then_some(show_profile_id);
         if row.show_profile_id == target {
             continue;
@@ -828,6 +840,118 @@ async fn assign_profile_files(
         update.update(db).await?;
     }
     Ok(())
+}
+
+struct FileChoice {
+    covered: usize,
+    file: Option<(i64, i32)>,
+    prev: Option<Rc<FileChoice>>,
+}
+
+impl FileChoice {
+    fn files(&self) -> Vec<(i64, i32)> {
+        let mut files = Vec::new();
+        let mut node = Some(self);
+        while let Some(choice) = node {
+            if let Some(file) = choice.file {
+                files.push(file);
+            }
+            node = choice.prev.as_deref();
+        }
+        files
+    }
+}
+
+fn file_order(a: &(i64, i32), b: &(i64, i32)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+}
+
+fn prefer_choice(a: &Rc<FileChoice>, b: &Rc<FileChoice>) -> bool {
+    if a.covered != b.covered {
+        return a.covered > b.covered;
+    }
+    let mut a_files = a.files();
+    let mut b_files = b.files();
+    a_files.sort_by(file_order);
+    b_files.sort_by(file_order);
+    for (left, right) in a_files.iter().zip(&b_files) {
+        if left.0 != right.0 {
+            return left.0 > right.0;
+        }
+        if left.1 != right.1 {
+            return left.1 < right.1;
+        }
+    }
+    a_files.len() > b_files.len()
+}
+
+/// Picks the managed files of one show profile among `files`, each holding
+/// `(file id, size, episode ids)`. The selection never gives one episode two
+/// files. It covers every episode a non-overlapping selection can cover, then
+/// prefers the larger file at the first size where two selections differ and
+/// the lower file id for an equal size. A file covers consecutive episodes
+/// of a season (docs/03-domain-model.md), so each file is an interval.
+pub(crate) fn select_profile_files(
+    episode_order: &HashMap<i32, usize>,
+    files: &[(i32, i64, Vec<i32>)],
+) -> Vec<i32> {
+    let episode_count = episode_order
+        .values()
+        .copied()
+        .max()
+        .map_or(0, |last| last + 1);
+    if episode_count == 0 {
+        return Vec::new();
+    }
+    let mut intervals = Vec::new();
+    for (id, size, episode_ids) in files {
+        let mut indices: Vec<usize> = episode_ids
+            .iter()
+            .filter_map(|episode_id| episode_order.get(episode_id).copied())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let (Some(&start), Some(&end)) = (indices.first(), indices.last()) else {
+            continue;
+        };
+        intervals.push((*id, *size, start, end, indices.len()));
+    }
+    let mut ending: Vec<Vec<usize>> = vec![Vec::new(); episode_count];
+    for (index, (_, _, _, end, _)) in intervals.iter().enumerate() {
+        ending[*end].push(index);
+    }
+    let mut dp: Vec<Rc<FileChoice>> = Vec::with_capacity(episode_count + 1);
+    dp.push(Rc::new(FileChoice {
+        covered: 0,
+        file: None,
+        prev: None,
+    }));
+    for end in 0..episode_count {
+        let mut best = dp[end].clone();
+        for &index in &ending[end] {
+            let (id, size, start, _, covered) = intervals[index];
+            let prev = dp[start].clone();
+            let candidate = Rc::new(FileChoice {
+                covered: prev.covered + covered,
+                file: Some((size, id)),
+                prev: Some(prev),
+            });
+            if prefer_choice(&candidate, &best) {
+                best = candidate;
+            }
+        }
+        dp.push(best);
+    }
+    let mut selected = Vec::new();
+    let mut current = Some(dp[episode_count].clone());
+    while let Some(choice) = current {
+        if let Some((_, id)) = choice.file {
+            selected.push(id);
+        }
+        current = choice.prev.clone();
+    }
+    selected.sort_unstable();
+    selected
 }
 
 /// Makes `file_id` the managed file of the show profile `profile_id` and
@@ -1860,6 +1984,30 @@ async fn default_show_profile_id(db: &impl ConnectionTrait) -> Result<i32, ShowE
         })
 }
 
+async fn add_profile_in(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    quality_profile_id: i32,
+) -> Result<show_profiles::Model, ShowError> {
+    if shows::Entity::find_by_id(show_id).one(db).await?.is_none() {
+        return Err(ShowError::NotFound);
+    }
+    insert_profile(db, show_id, quality_profile_id, false).await
+}
+
+/// Attaches a quality profile to a show as a non-primary profile and returns
+/// its `show_profiles` row.
+pub async fn add_profile_link(
+    db: &DatabaseConnection,
+    show_id: i32,
+    quality_profile_id: i32,
+) -> Result<show_profiles::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    let link = add_profile_in(&txn, show_id, quality_profile_id).await?;
+    txn.commit().await?;
+    Ok(link)
+}
+
 /// Attaches a quality profile to a show as a non-primary profile.
 pub async fn add_profile(
     db: &DatabaseConnection,
@@ -1867,14 +2015,7 @@ pub async fn add_profile(
     quality_profile_id: i32,
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    if shows::Entity::find_by_id(show_id)
-        .one(&txn)
-        .await?
-        .is_none()
-    {
-        return Err(ShowError::NotFound);
-    }
-    insert_profile(&txn, show_id, quality_profile_id, false).await?;
+    add_profile_in(&txn, show_id, quality_profile_id).await?;
     let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
     txn.commit().await?;
     Ok(show)

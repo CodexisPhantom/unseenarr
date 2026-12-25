@@ -558,6 +558,66 @@ async fn create_with_episode_files_gives_the_primary_profile_the_largest_file_pe
 }
 
 #[tokio::test]
+async fn create_with_episode_files_covers_every_episode_over_the_largest_single() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut metadata = metadata(2403, "Coverage Show");
+    metadata.seasons[0]
+        .episodes
+        .push(db::shows::EpisodeMetadata {
+            tmdb_id: 240302,
+            tvdb_id: None,
+            episode_number: 2,
+            absolute_number: None,
+            title: "Second".into(),
+            overview: None,
+            air_date: Some("2020-01-08".into()),
+            air_date_utc: None,
+            runtime: Some(45),
+        });
+    let file =
+        |relative: &str, size: i64, episodes: Vec<(i32, i32)>| db::shows::AdoptedEpisodeFile {
+            relative_path: relative.to_owned(),
+            size,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: None,
+        };
+    let show = db::shows::create_with_episode_files(
+        &db,
+        new_show(metadata, root),
+        &[
+            file("single.mkv", 1000, vec![(1, 1)]),
+            file("multi.mkv", 500, vec![(1, 1), (1, 2)]),
+        ],
+    )
+    .await
+    .unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    assert_eq!(
+        file_profile(&db, show.id, "multi.mkv").await,
+        Some(primary.id)
+    );
+    assert_eq!(file_profile(&db, show.id, "single.mkv").await, None);
+    for episode in db::shows::episodes_of(&db, show.id).await.unwrap() {
+        let files = db::shows::files_of_episode(&db, episode.id).await.unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|row| row.show_profile_id == Some(primary.id)),
+            "episode {} has a managed file",
+            episode.id
+        );
+    }
+}
+
+#[tokio::test]
 async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
     let server = MockServer::start().await;
     mount_show(&server).await;
@@ -1373,4 +1433,71 @@ async fn adopt_episode_files_assigns_largest_files_to_the_given_profile_only() {
         file_profile(&db, show.id, "Season 1/old.mkv").await,
         Some(primary.id)
     );
+}
+
+#[tokio::test]
+async fn adopting_again_keeps_a_managed_multi_episode_file_over_a_larger_single() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut metadata = metadata(2404, "Re-adopt Show");
+    metadata.seasons[0]
+        .episodes
+        .push(db::shows::EpisodeMetadata {
+            tmdb_id: 240402,
+            tvdb_id: None,
+            episode_number: 2,
+            absolute_number: None,
+            title: "Second".into(),
+            overview: None,
+            air_date: Some("2020-01-08".into()),
+            air_date_utc: None,
+            runtime: Some(45),
+        });
+    let show = db::shows::create(&db, new_show(metadata, root))
+        .await
+        .unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let file =
+        |relative: &str, size: i64, episodes: Vec<(i32, i32)>| db::shows::AdoptedEpisodeFile {
+            relative_path: relative.into(),
+            size,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: None,
+        };
+    db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        primary.id,
+        &[file("multi.mkv", 500, vec![(1, 1), (1, 2)])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        file_profile(&db, show.id, "multi.mkv").await,
+        Some(primary.id)
+    );
+
+    db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        primary.id,
+        &[
+            file("multi.mkv", 500, vec![(1, 1), (1, 2)]),
+            file("single.mkv", 1000, vec![(1, 1)]),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        file_profile(&db, show.id, "multi.mkv").await,
+        Some(primary.id)
+    );
+    assert_eq!(file_profile(&db, show.id, "single.mkv").await, None);
 }

@@ -2076,6 +2076,35 @@ async fn a_sonarr_reimport_backfills_null_episode_flags() {
 }
 
 #[tokio::test]
+async fn a_sonarr_reimport_repairs_an_unmanaged_file_of_a_mapped_show() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    import(&app, id, "run").await;
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    let mut row: db::entities::episode_files::ActiveModel = files[0].clone().into();
+    row.show_profile_id = Set(None);
+    row.update(&app.state.db).await.unwrap();
+
+    let again = import(&app, id, "run").await;
+    assert_eq!(again["series"]["matched"], 1, "{again}");
+    let repaired = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(repaired[0].show_profile_id, Some(link.id));
+}
+
+#[tokio::test]
 async fn a_sonarr_preview_writes_nothing() {
     let (app, _tmdb) = app().await;
     let sonarr = MockServer::start().await;
@@ -2272,6 +2301,40 @@ async fn sonarr_sources_with_the_same_show_profile_keep_the_larger_file() {
         .expect("the larger file");
     assert_eq!(larger.show_profile_id, Some(links[0].id));
     assert_eq!(earlier.show_profile_id, None);
+}
+
+#[tokio::test]
+async fn two_sonarr_sources_with_one_relative_path_report_the_second_profile_limit() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    FakeSonarr::new()
+        .with("qualityprofile", sonarr_profile())
+        .mount(&b, 1)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    import(&app, source_a, "run").await;
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    assert!(
+        report["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("already belongs to another show profile")),
+        "the report names the shared path limit: {report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 2);
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "one row for the shared relative path");
+    assert_eq!(files[0].show_profile_id, Some(links[0].id));
 }
 
 #[tokio::test]
