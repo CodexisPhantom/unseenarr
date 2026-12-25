@@ -194,7 +194,7 @@
 </div>
 {#if rootFolders.isError}
 	<p role="alert" class="mt-2 text-sm text-destructive">{rootFolders.error.message}</p>
-{:else if showRootFolders.length === 0}
+{:else if rootFolders.isSuccess && showRootFolders.length === 0}
 	<p class="mt-2 text-sm text-muted-foreground">Add a show root folder in the settings first.</p>
 {/if}
 

@@ -405,7 +405,7 @@
 							</p>
 						{:else if rootFolders.isSuccess && profiles.isSuccess && !setupReady}
 							<p class="mt-3 text-xs text-muted-foreground">
-								Add a root folder and a quality profile in
+								Add a movie root folder and a movie quality profile in
 								<a class="underline" href={resolve('settings')}>Settings</a>
 								before monitoring this collection.
 							</p>

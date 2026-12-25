@@ -258,7 +258,7 @@
 	</div>
 	{#if rootFolders.isError}
 		<p role="alert" class="mt-2 text-sm text-destructive">{rootFolders.error.message}</p>
-	{:else if movieRootFolders.length === 0}
+	{:else if rootFolders.isSuccess && movieRootFolders.length === 0}
 		<p class="mt-2 text-sm text-muted-foreground">Add a movie root folder in the settings first.</p>
 	{/if}
 

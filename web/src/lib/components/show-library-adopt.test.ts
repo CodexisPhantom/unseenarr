@@ -114,6 +114,19 @@ afterEach(() => {
 });
 
 describe('ShowLibraryAdopt', () => {
+	it('does not ask for a root folder while root folders load', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/root-folders') return await new Promise(() => {});
+			if (path === '/api/v1/quality-profiles')
+				return { data: [anyProfile], error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(ShowLibraryAdopt, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByRole('combobox', { name: 'Root folder' })).toBeTruthy();
+		expect(screen.queryByText('Add a show root folder in the settings first.')).toBeNull();
+	});
+
 	it('disables the profile select with a reason while profiles load', async () => {
 		mockGet(() => new Promise(() => {}));
 		await renderAndScan();

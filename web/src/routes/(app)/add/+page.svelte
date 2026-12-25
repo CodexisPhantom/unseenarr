@@ -234,10 +234,8 @@
 		</div>
 	{:else if checkedReady}
 		<p class="mt-4 text-sm text-muted-foreground">
-			Add a root folder{kind === 'movie' ? ' and a quality profile' : ''} in Settings before adding {kind ===
-			'show'
-				? 'shows'
-				: 'movies'}.
+			Add {kind === 'show' ? 'a show root folder' : 'a movie root folder and a movie quality profile'} in
+			Settings before adding {kind === 'show' ? 'shows' : 'movies'}.
 		</p>
 	{/if}
 

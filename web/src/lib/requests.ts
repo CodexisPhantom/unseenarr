@@ -10,8 +10,6 @@ import {
 export type MediaRequest = components['schemas']['MediaRequest'];
 export type RequestLookupItem = components['schemas']['RequestLookupItem'];
 export type RequestOptions = components['schemas']['RequestOptions'];
-export type RequestRootFolder = components['schemas']['RequestRootFolder'];
-export type RequestQualityProfile = components['schemas']['RequestQualityProfile'];
 export type NewMediaRequest = components['schemas']['NewMediaRequest'];
 
 export type RequestBadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline';
@@ -143,14 +141,6 @@ export function requestCreateFailure(
 		return { ...applied, formError: requestConflictMessage(problem, existing, target) };
 	}
 	return applied;
-}
-
-export function rootFoldersForKind(options: RequestOptions, kind: string): RequestRootFolder[] {
-	return options.rootFolders.filter((folder) => folder.mediaKind === kind);
-}
-
-export function profilesForKind(options: RequestOptions, kind: string): RequestQualityProfile[] {
-	return options.qualityProfiles.filter((profile) => profile.mediaKind === kind);
 }
 
 /** The body of `POST /requests`, omitting absent optional choices. */
