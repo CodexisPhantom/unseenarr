@@ -512,6 +512,22 @@ async fn qualityprofile_lists_unseenarr_profiles_matches_schema_and_enforces_per
     let list = reply.body.as_array().expect("JSON array");
     assert!(!list.is_empty());
 
+    // Show profiles are not listed on the Radarr mount.
+    let show_ids: Vec<i64> = db::profiles::list_for_kind(&app.state.db, db::profiles::SHOW)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|profile| i64::from(profile.id))
+        .collect();
+    assert!(!show_ids.is_empty(), "seeded show profiles");
+    for show_id in show_ids {
+        assert!(
+            list.iter().all(|item| item["id"].as_i64() != Some(show_id)),
+            "show profile {show_id} listed: {}",
+            reply.body
+        );
+    }
+
     let custom = list
         .iter()
         .find(|item| item["id"].as_i64() == Some(created_id))

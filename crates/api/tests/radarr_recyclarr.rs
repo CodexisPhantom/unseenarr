@@ -1061,6 +1061,103 @@ async fn qualityprofile_get_by_id_returns_profile_or_404() {
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn qualityprofile_by_id_hides_show_profiles_from_get_and_put() {
+    let app = App::new().await;
+    let cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let key = app
+        .create_key(&cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let show_format = db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            media_kind: "show".to_owned(),
+            name: "show format".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+    let show_profile = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            name: "Show profile".to_owned(),
+            media_kind: "show".to_owned(),
+            upgrade_allowed: true,
+            cutoff_quality_id: 7,
+            items: json!([
+                { "type": "quality", "qualityId": 7, "allowed": true }
+            ]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            format_scores: vec![db::profiles::FormatScore {
+                custom_format_id: show_format.id,
+                score: 50,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let movie_format = db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            media_kind: "movie".to_owned(),
+            name: "movie format".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let got = app
+        .call(
+            Method::GET,
+            &format!("{PROFILES}/{}", show_profile.id),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(got.status, StatusCode::NOT_FOUND, "{}", got.body);
+
+    let mut hijack = recyclarr_profile("Renamed", 0, i64::from(movie_format.id));
+    hijack["id"] = json!(show_profile.id);
+    let put = app
+        .call(
+            Method::PUT,
+            &format!("{PROFILES}/{}", show_profile.id),
+            Some(&key),
+            Some(hijack),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::NOT_FOUND, "{}", put.body);
+
+    let stored = db::profiles::find(&app.state.db, show_profile.id)
+        .await
+        .unwrap()
+        .expect("show profile kept");
+    assert_eq!(stored.media_kind, db::profiles::SHOW);
+    assert_eq!(stored.name, "Show profile");
+    let scores = db::profiles::format_scores(&app.state.db, show_profile.id)
+        .await
+        .unwrap();
+    let score = scores
+        .iter()
+        .find(|entry| entry.custom_format_id == show_format.id)
+        .expect("show format score kept");
+    assert_eq!(score.score, 50);
+}
+
 // The replay below emulates the decisions Recyclarr makes in one sync of
 // custom formats, quality profiles and quality definitions. It is not a real
 // Recyclarr run; it checks that a second pass finds nothing left to write.

@@ -3693,6 +3693,137 @@ async fn series_profile_and_tags_round_trip_through_get_series() {
     assert_eq!(show.language_profile_id, 0);
 }
 
+#[tokio::test]
+async fn sonarr_lists_and_accepts_only_show_profiles() {
+    let (lib, _server) = series_write_lib(&[
+        "library:add",
+        "library:edit",
+        "library:read",
+        "profiles:read",
+    ])
+    .await;
+    let movie_profile = db::profiles::list_for_kind(&lib.app.state.db, db::profiles::MOVIE)
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded movie profile")
+        .id;
+
+    // The Sonarr list holds only show profiles.
+    let listed = lib
+        .app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/qualityprofile")
+                .header("X-Api-Key", &lib.key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let profiles = listed.body.as_array().unwrap();
+    assert!(
+        profiles.iter().any(|profile| profile["id"] == lib.profile),
+        "{}",
+        listed.body
+    );
+    assert!(
+        profiles
+            .iter()
+            .all(|profile| profile["id"] != movie_profile),
+        "{}",
+        listed.body
+    );
+
+    // A movie or unknown profile on add is a Sonarr validation error and
+    // stores nothing.
+    for profile_id in [movie_profile, 999_999] {
+        let mut add = seerr_series_add_body(&lib);
+        add["qualityProfileId"] = json!(profile_id);
+        let rejected = lib
+            .app
+            .send(json_req(
+                Method::POST,
+                "/sonarr/api/v3/series",
+                &lib.key,
+                add,
+            ))
+            .await;
+        assert_eq!(
+            rejected.status,
+            StatusCode::BAD_REQUEST,
+            "{profile_id}: {}",
+            rejected.body
+        );
+        let errors = rejected.body.as_array().expect("validation array");
+        assert_eq!(errors.len(), 1, "{}", rejected.body);
+        assert_eq!(errors[0]["propertyName"], "qualityProfileId");
+        assert_eq!(
+            errors[0]["errorMessage"],
+            "must be the id of an existing show quality profile"
+        );
+    }
+    assert!(
+        db::shows::list(&lib.app.state.db).await.unwrap().is_empty(),
+        "a rejected add must store nothing"
+    );
+
+    // A show profile on add becomes the show's primary profile.
+    let created = lib
+        .app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &lib.key,
+            seerr_series_add_body(&lib),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["qualityProfileId"], lib.profile);
+    let id = created.body["id"].as_i64().unwrap();
+    let links = db::shows::profiles_of(&lib.app.state.db, i32::try_from(id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].quality_profile_id, lib.profile);
+
+    // A single update keeps ignoring qualityProfileId, as documented.
+    let updated = lib
+        .app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &lib.key,
+            json!({ "id": id, "qualityProfileId": movie_profile, "monitored": false }),
+        ))
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["qualityProfileId"], lib.profile);
+    let links = db::shows::profiles_of(&lib.app.state.db, i32::try_from(id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].quality_profile_id, lib.profile);
+
+    // The bulk editor refuses a movie profile with a Sonarr validation error
+    // and changes nothing.
+    let bulk = lib
+        .app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series/editor",
+            &lib.key,
+            json!({ "seriesIds": [id], "qualityProfileId": movie_profile }),
+        ))
+        .await;
+    assert_eq!(bulk.status, StatusCode::BAD_REQUEST, "{}", bulk.body);
+    assert_eq!(bulk.body[0]["propertyName"], "qualityProfileId");
+    let links = db::shows::profiles_of(&lib.app.state.db, i32::try_from(id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].quality_profile_id, lib.profile);
+}
+
 async fn media_request_count(app: &App) -> u64 {
     media_requests::Entity::find()
         .count(&app.state.db)
