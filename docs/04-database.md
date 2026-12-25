@@ -194,9 +194,12 @@ source that reported no usable flags. An empty array is known to have no
 flags.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
-stored without a show profile before imports and adoption assigned one. For
-each show, the largest unmanaged file of an episode that has no primary
-profile file becomes that profile's file, and the rest stay unmanaged.
+stored without a show profile before imports and adoption assigned one. An
+unmanaged file mapped by a Sonarr import source gets that source's show
+profile from `import_map`. An adopted or unmapped file gets the primary
+profile. Each show profile then keeps its non-overlapping selection that
+covers the most episodes and prefers larger files; the other files stay
+unmanaged.
 
 `download_clients.unreachable_polls` counts consecutive polls that could not
 reach the client; at three or more the client is unhealthy, and a reachable

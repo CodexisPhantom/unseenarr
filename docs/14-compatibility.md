@@ -88,10 +88,14 @@ of `sonarr` for these sources. A show present in two instances is merged
 like a movie in two instances: one show profile per instance with that
 instance's files adopted, the first source provides the monitored state,
 root folder and folder name, and tags are the union. If both instances map
-to the same quality profile, the show gets one show profile and the largest
-file of each episode stays managed; equal sizes keep the earlier source's
-file. The other files stay unmanaged. A show on the import exclusion list
-that is not already in the library is skipped instead of
+to the same quality profile, the show gets one show profile and keeps the
+managed selection from [09-filesystem.md](09-filesystem.md#adopting-a-sonarr-library);
+equal sizes keep the earlier source's file. The other files stay unmanaged.
+Two instances can report the same `relative_path` under different quality
+profiles. One episode file row has one path per show, so the earlier source
+keeps the file and the show profile imported later gets no file for that
+path. The report adds a note naming the show and the path. A show on the
+import exclusion list that is not already in the library is skipped instead of
 imported, in a preview and a run alike, and the report names it. Merging a
 show that is already in the library is not an add and is unaffected.
 Custom formats and quality definitions are not imported from Sonarr.
