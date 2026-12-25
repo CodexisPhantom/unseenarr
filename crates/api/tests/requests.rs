@@ -1137,6 +1137,55 @@ async fn creation_refuses_a_root_folder_of_the_other_kind() {
 }
 
 #[tokio::test]
+async fn approval_fails_when_the_requested_root_folder_changed_kind() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+    let created = create_movie_request(&lib, &requester).await;
+    let id = created["id"].as_i64().unwrap();
+    let root = db::root_folders::find(&lib.app.state.db, lib.root as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: db::entities::root_folders::ActiveModel = root.into();
+    row.media_kind = Set("show".into());
+    row.update(&lib.app.state.db).await.unwrap();
+
+    let (status, failed) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{id}/approve"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["state"], "failed");
+    let reason = failed["failureReason"].as_str().unwrap();
+    assert!(
+        reason.contains("rootFolderId must be the id of a movie root folder"),
+        "{failed}"
+    );
+    assert!(
+        db::movies::list(&lib.app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(lib.app.audit("request.failed").await.len(), 1);
+    assert_eq!(lib.app.audit("request.fulfilled").await.len(), 0);
+}
+
+#[tokio::test]
 async fn a_scoped_requester_cannot_create_see_or_act_in_another_library() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
