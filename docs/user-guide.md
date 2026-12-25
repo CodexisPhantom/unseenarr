@@ -505,8 +505,9 @@ answer 404, so a scoped account cannot probe other libraries. See
 
 Every user manages their own API keys from the user menu. No permission
 is needed for your own keys. Create a key with a name and a subset of
-your own permissions. The key shows once. Store it in the tool that uses
-it. Revoke it when the tool no longer needs it.
+your own permissions. The dialog offers Read-only and Seerr presets that
+tick the matching permissions you hold. The key shows once. Store it in
+the tool that uses it. Revoke it when the tool no longer needs it.
 
 A key's effective permissions are the chosen subset intersected with
 your current permissions. Removing a role from you narrows your keys at

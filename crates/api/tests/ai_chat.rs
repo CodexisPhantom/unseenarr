@@ -1209,7 +1209,30 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, vec!["get_health", "get_movie", "list_movies"]);
+    assert_eq!(
+        names,
+        vec![
+            "get_custom_format",
+            "get_health",
+            "get_indexer",
+            "get_movie",
+            "get_quality_profile",
+            "get_show",
+            "list_custom_formats",
+            "list_history",
+            "list_indexers",
+            "list_language_profiles",
+            "list_movie_subtitles",
+            "list_movies",
+            "list_my_requests",
+            "list_quality_definitions",
+            "list_quality_profiles",
+            "list_queue",
+            "list_requests",
+            "list_show_subtitles",
+            "list_shows",
+        ]
+    );
     for body in &requests {
         assert!(
             !serde_json::to_string(body).unwrap().contains("fake-key"),
@@ -2048,7 +2071,19 @@ async fn an_api_key_caller_runs_tools_with_the_keys_permissions() {
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, vec!["get_health", "get_movie", "list_movies"]);
+    assert_eq!(
+        names,
+        vec![
+            "get_health",
+            "get_movie",
+            "get_show",
+            "list_language_profiles",
+            "list_movie_subtitles",
+            "list_movies",
+            "list_show_subtitles",
+            "list_shows",
+        ]
+    );
     let rows = tool_audit_rows(&app).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].action, "ai.tool_called");
