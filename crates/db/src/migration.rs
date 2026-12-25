@@ -62,7 +62,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0050ShowProfileSearchOrder),
             Box::new(M0051IndexerFlags),
             Box::new(M0052RootFolderKind),
-            Box::new(M0053AiApprovals),
+            Box::new(M0054AiApprovals),
         ]
     }
 }
@@ -3548,11 +3548,11 @@ impl MigrationTrait for M0052RootFolderKind {
     }
 }
 
-struct M0053AiApprovals;
+struct M0054AiApprovals;
 
-impl MigrationName for M0053AiApprovals {
+impl MigrationName for M0054AiApprovals {
     fn name(&self) -> &str {
-        "m0053_ai_approvals"
+        "m0054_ai_approvals"
     }
 }
 
@@ -3560,7 +3560,7 @@ impl MigrationName for M0053AiApprovals {
 /// #524, ADR 0015, docs/04-database.md, "AI approvals"). Arguments are the
 /// exact JSON the model sent. A pending row expires after 24 hours.
 #[async_trait::async_trait]
-impl MigrationTrait for M0053AiApprovals {
+impl MigrationTrait for M0054AiApprovals {
     fn use_transaction(&self) -> Option<bool> {
         Some(true)
     }

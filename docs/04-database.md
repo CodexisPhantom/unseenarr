@@ -311,7 +311,7 @@ user cascades to its parts.
 
 ## AI approvals
 
-Created by migration `m0053_ai_approvals` (#524, ADR 0015).
+Created by migration `m0054_ai_approvals` (#524, ADR 0015).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
