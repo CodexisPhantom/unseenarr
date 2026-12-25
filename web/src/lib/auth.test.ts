@@ -40,10 +40,34 @@ describe('safeRedirect', () => {
 		}
 	});
 
-	it('does not loop through the sign-in or setup pages', () => {
+	it('rejects control characters that turn a path into an external URL', () => {
+		expect(safeRedirect('/\t/evil.example')).toBe('/');
+		expect(safeRedirect('/\n/evil.example')).toBe('/');
+		expect(safeRedirect('/\r/evil.example')).toBe('/');
+	});
+
+	it('does not loop through the sign-in or setup pages, with or without a trailing slash', () => {
 		expect(safeRedirect('/login?redirectTo=%2F')).toBe('/');
+		expect(safeRedirect('/login/')).toBe('/');
+		expect(safeRedirect('/login/?redirectTo=%2F')).toBe('/');
 		expect(safeRedirect('/setup')).toBe('/');
+		expect(safeRedirect('/setup/')).toBe('/');
 		expect(safeRedirect('/login', '/home')).toBe('/home');
+		expect(safeRedirect('/setup/', '/home')).toBe('/home');
+	});
+
+	it('strips a base that an old bookmark still carries', () => {
+		expect(safeRedirect('/unseenarr/library?sort=title', '/', '/unseenarr')).toBe(
+			'/library?sort=title'
+		);
+		expect(safeRedirect('/unseenarr/login', '/', '/unseenarr')).toBe('/');
+		expect(safeRedirect('/unseenarr/login/', '/', '/unseenarr')).toBe('/');
+		expect(safeRedirect('/unseenarr/setup', '/', '/unseenarr')).toBe('/');
+	});
+
+	it('keeps a target equal to an app route name when the base has the same name', () => {
+		expect(safeRedirect('/library', '/', '/library')).toBe('/library');
+		expect(safeRedirect('/library/', '/', '/library')).toBe('/library/');
 	});
 });
 
@@ -76,6 +100,13 @@ describe('loginRedirectFor', () => {
 		expect(loginRedirectFor(401, '/unseenarr', '/unseenarr')).toBe(
 			'/unseenarr/login?redirectTo=%2F'
 		);
+	});
+
+	it('normalizes a trailing slash on the base', () => {
+		expect(loginRedirectFor(401, '/unseenarr/add?type=show', '/unseenarr/')).toBe(
+			'/unseenarr/login?redirectTo=%2Fadd%3Ftype%3Dshow'
+		);
+		expect(loginRedirectFor(401, '/unseenarr/login', '/unseenarr/')).toBeNull();
 	});
 
 	it('returns null for a malformed URL instead of throwing', () => {

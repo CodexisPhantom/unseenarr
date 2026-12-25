@@ -103,6 +103,43 @@ describe('LoginPage redirect after sign-in', () => {
 			expect(goto).toHaveBeenCalledWith('/unseenarr/', { invalidateAll: true })
 		);
 	});
+
+	it('strips a base that an old bookmark already carries', async () => {
+		setBase('/unseenarr');
+		page.url = new URL(
+			'http://localhost/unseenarr/login?redirectTo=%2Funseenarr%2Flibrary%3Fsort%3Dtitle'
+		);
+		await signIn();
+		await vi.waitFor(() =>
+			expect(goto).toHaveBeenCalledWith('/unseenarr/library?sort=title', { invalidateAll: true })
+		);
+	});
+
+	it('rejects login and setup targets that carry the base', async () => {
+		setBase('/unseenarr');
+		for (const target of [
+			'%2Funseenarr%2Flogin',
+			'%2Funseenarr%2Flogin%2F',
+			'%2Funseenarr%2Fsetup'
+		]) {
+			vi.mocked(goto).mockClear();
+			page.url = new URL(`http://localhost/unseenarr/login?redirectTo=${target}`);
+			await signIn();
+			await vi.waitFor(() =>
+				expect(goto).toHaveBeenCalledWith('/unseenarr/', { invalidateAll: true })
+			);
+			cleanup();
+		}
+	});
+
+	it('keeps an app route whose name equals the base', async () => {
+		setBase('/library');
+		page.url = new URL('http://localhost/library/login?redirectTo=%2Flibrary');
+		await signIn();
+		await vi.waitFor(() =>
+			expect(goto).toHaveBeenCalledWith('/library/library', { invalidateAll: true })
+		);
+	});
 });
 
 describe('LoginPage password changed notice', () => {

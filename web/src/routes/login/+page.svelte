@@ -7,7 +7,7 @@
 	import { authClient } from '#lib/auth-client.js';
 	import { needsTwoFactorChallenge } from '#lib/auth-security.js';
 	import { safeRedirect, signInMessage } from '#lib/auth.js';
-	import { withBase } from '#lib/base-path.js';
+	import { basePath, withBase } from '#lib/base-path.js';
 	import Logo from '#lib/components/logo.svelte';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import * as Form from '#lib/components/ui/form/index.js';
@@ -29,7 +29,10 @@
 
 	async function continueSignedIn() {
 		// `redirectTo` is checked: only a path of this app leads on.
-		const target = withBase(safeRedirect(page.url.searchParams.get('redirectTo')));
+		// It is base-less, but old bookmarks may still carry the base once.
+		const target = withBase(
+			safeRedirect(page.url.searchParams.get('redirectTo'), '/', basePath())
+		);
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
 		await goto(target, { invalidateAll: true });
 	}
