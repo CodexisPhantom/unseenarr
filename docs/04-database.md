@@ -165,7 +165,9 @@ the delete while any row is active (see [05-api.md](05-api.md#deleting-movies-an
 Rows in the final states `imported`, `failed` and `removed` go with the
 title. Deleting a download client keeps
 its download rows as history, with `download_client_id` null; the API refuses
-the delete while one of its downloads is still active.
+the delete while one of its downloads is still active. Detaching a movie
+profile also keeps its download rows, with `movie_profile_id` null, and the
+API refuses the detach while one of its downloads is still active.
 
 `history.media_kind`, added by `m0044_history_media_kind` (issue #582), is
 written with the row and stays unchanged when deleting the movie or show

@@ -121,7 +121,10 @@ not a profile of the movie answers 422. The same change is available in a
 the movie itself. Removing the primary profile answers 409
 (`primary_profile`) while another profile exists, and the last profile
 cannot be removed (`last_profile`), so a movie always has exactly one
-primary profile.
+primary profile. Detaching a profile with a download outside the final
+states (`imported`, `failed`, `removed`) answers 409 (`active_downloads`),
+and the profile stays attached. Finished downloads do not block the detach
+and keep their rows as history.
 
 ## Deleting movies and shows
 

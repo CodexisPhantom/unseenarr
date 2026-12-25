@@ -495,7 +495,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Deletes a download client. */
+        /** Deletes a download client. Refused while one of its downloads is active. */
         delete: operations["delete_client"];
         options?: never;
         head?: never;
@@ -7866,6 +7866,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The download client has active downloads (`active_downloads`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     update_client: {
@@ -10707,7 +10716,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The profile is primary (`primary_profile`) or the last one (`last_profile`) */
+            /** @description The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`) */
             409: {
                 headers: {
                     [name: string]: unknown;

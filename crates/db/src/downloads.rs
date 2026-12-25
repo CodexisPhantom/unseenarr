@@ -424,7 +424,7 @@ pub async fn list_for_client_item(
 /// Every non-final download row of one client, newest first. Used to
 /// re-check ownership of the client's items under the per-client lock.
 pub async fn list_active_for_client(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     download_client_id: i32,
 ) -> Result<Vec<downloads::Model>, DbErr> {
     downloads::Entity::find()
@@ -471,6 +471,14 @@ pub async fn list_active_for_movie(
     movie_id: i32,
 ) -> Result<Vec<downloads::Model>, DbErr> {
     list_active_for(db, downloads::Column::MovieId, movie_id).await
+}
+
+/// Non-final downloads of a movie profile, oldest first.
+pub async fn list_active_for_movie_profile(
+    db: &impl ConnectionTrait,
+    movie_profile_id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    list_active_for(db, downloads::Column::MovieProfileId, movie_profile_id).await
 }
 
 /// Non-final downloads of a show, oldest first.

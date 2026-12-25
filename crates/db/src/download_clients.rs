@@ -10,7 +10,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait, sea_query::Expr,
 };
 
-use crate::entities::{download_client_tags, download_clients};
+use crate::entities::{download_client_tags, download_clients, downloads};
 
 /// An client with the ids of its tags, sorted.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +76,8 @@ pub enum ClientError {
     NameTaken,
     /// A tag id does not exist.
     UnknownTag,
+    /// A download outside the final states references the client.
+    ActiveDownloads(Vec<downloads::Model>),
     Db(DbErr),
 }
 
@@ -255,21 +257,27 @@ pub async fn set_unreachable_polls(
 }
 
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), ClientError> {
+    let txn = crate::begin_immediate(db).await?;
+    let active = crate::downloads::list_active_for_client(&txn, id).await?;
+    if !active.is_empty() {
+        return Err(ClientError::ActiveDownloads(active));
+    }
     if download_clients::Entity::delete_by_id(id)
-        .exec(db)
+        .exec(&txn)
         .await?
         .rows_affected
         == 0
     {
         return Err(ClientError::NotFound);
     }
+    txn.commit().await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::tags;
+    use crate::entities::{movies, root_folders, tags};
     use crate::testing::temp_db;
 
     fn values(name: &str) -> Values {
@@ -299,6 +307,127 @@ mod tests {
         .await
         .unwrap()
         .id
+    }
+
+    async fn seed_movie(db: &DatabaseConnection) -> i32 {
+        let root = root_folders::ActiveModel {
+            path: Set("/movies".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        movies::ActiveModel {
+            tmdb_id: Set(603),
+            title: Set("The Matrix".into()),
+            sort_title: Set("matrix".into()),
+            year: Set(1999),
+            status: Set("released".into()),
+            root_folder_id: Set(root.id),
+            folder_name: Set("The Matrix (1999)".into()),
+            monitored: Set(true),
+            minimum_availability: Set("released".into()),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_active_downloads_and_keeps_finished_history() {
+        let (db, _dir) = temp_db().await;
+        let tag_id = tag(&db, "movies").await;
+        let mut client_values = values("Local");
+        client_values.tags = vec![tag_id];
+        let client = create(&db, client_values).await.unwrap();
+        let movie_id = seed_movie(&db).await;
+        let mut finished = Vec::new();
+        for (key, state) in [
+            ("done-imported", "imported"),
+            ("done-failed", "failed"),
+            ("done-removed", "removed"),
+        ] {
+            let row = crate::downloads::create(
+                &db,
+                crate::downloads::NewDownload {
+                    movie_id,
+                    movie_profile_id: None,
+                    indexer_id: None,
+                    download_client_id: Some(client.model.id),
+                    client_download_id: key.into(),
+                    release_title: format!("The.Matrix.{state}"),
+                    quality_id: 7,
+                    custom_format_score: 0,
+                    size: 5,
+                    state: state.into(),
+                },
+            )
+            .await
+            .unwrap();
+            finished.push(row.id);
+        }
+        let active = crate::downloads::create(
+            &db,
+            crate::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: Some(client.model.id),
+                client_download_id: "active-hash".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = delete(&db, client.model.id).await.unwrap_err();
+        match error {
+            ClientError::ActiveDownloads(downloads) => {
+                assert_eq!(downloads.len(), 1);
+                assert_eq!(downloads[0].id, active.id);
+                assert_eq!(downloads[0].release_title, "The.Matrix.1999.1080p.BluRay");
+                assert_eq!(downloads[0].state, "downloading");
+            }
+            other => panic!("expected active downloads, got {other:?}"),
+        }
+        let stored = find(&db, client.model.id).await.unwrap().unwrap();
+        assert_eq!(stored.tags, [tag_id]);
+        assert_eq!(
+            crate::downloads::find(&db, active.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .download_client_id,
+            Some(client.model.id)
+        );
+
+        // Only finished rows remain: the delete succeeds and keeps them as history.
+        crate::downloads::mark_removed(&db, active.id, false, "Removed from queue")
+            .await
+            .unwrap()
+            .unwrap();
+        delete(&db, client.model.id).await.unwrap();
+        assert!(find(&db, client.model.id).await.unwrap().is_none());
+        assert!(
+            download_client_tags::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for row in finished.into_iter().chain(std::iter::once(active.id)) {
+            let stored = crate::downloads::find(&db, row).await.unwrap().unwrap();
+            assert_eq!(stored.download_client_id, None);
+        }
     }
 
     #[tokio::test]
@@ -439,6 +568,46 @@ mod tests {
                 .as_deref(),
             Some("v1:pw-needle-5678:y"),
             "a refused update keeps the stored password"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_delete_sees_an_active_download_committed_first() {
+        let (db, _dir) = temp_db().await;
+        let client = create(&db, values("Local")).await.unwrap();
+        let movie_id = seed_movie(&db).await;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        downloads::ActiveModel {
+            movie_id: Set(Some(movie_id)),
+            movie_profile_id: Set(None),
+            download_client_id: Set(Some(client.model.id)),
+            client_download_id: Set("active-hash".into()),
+            release_title: Set("The.Matrix.1999.1080p.BluRay".into()),
+            quality_id: Set(7),
+            size: Set(5),
+            state: Set("downloading".into()),
+            grabbed_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        let task_db = db.clone();
+        let id = client.model.id;
+        let removed = tokio::spawn(async move { delete(&task_db, id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.commit().await.unwrap();
+        assert!(matches!(
+            removed.await.unwrap(),
+            Err(ClientError::ActiveDownloads(_))
+        ));
+        assert!(find(&db, id).await.unwrap().is_some());
+        assert_eq!(
+            crate::downloads::list_active_for_client(&db, id)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 

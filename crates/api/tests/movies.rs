@@ -767,6 +767,100 @@ async fn a_second_profile_can_be_added_and_the_primary_moves_before_it_is_remove
 }
 
 #[tokio::test]
+async fn detaching_a_movie_profile_with_an_active_download_is_a_409_and_keeps_it() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let id = movie["id"].as_i64().unwrap() as i32;
+    let path = format!("{MOVIES}/{id}");
+    let (status, with_profile) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{path}/profiles"),
+            Some(json!({ "qualityProfileId": lib.uhd })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{with_profile}");
+    let secondary = with_profile["profiles"][1]["id"].as_i64().unwrap() as i32;
+    let download = db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: id,
+            movie_profile_id: Some(secondary),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-hash".into(),
+            release_title: "The.Matrix.1999.UHD.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{path}/profiles/{secondary}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "active_downloads");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("The.Matrix.1999.UHD.BluRay"), "{detail}");
+    assert!(detail.contains("downloading"), "{detail}");
+
+    // Nothing changed: the profile stays attached, the download stays linked
+    // and no audit event is recorded.
+    let (status, stored) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(stored["profiles"][1]["id"], secondary);
+    let row = db::downloads::find(&lib.app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.movie_profile_id, Some(secondary));
+    let (_, log) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=movie.profile_removed",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 0, "{log}");
+
+    // A finished download does not block the detach and stays as history.
+    db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{path}/profiles/{secondary}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (_, stored) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(stored["profiles"].as_array().unwrap().len(), 1);
+    let row = db::downloads::find(&lib.app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.movie_profile_id, None);
+    assert_eq!(row.state, "removed");
+}
+
+#[tokio::test]
 async fn the_primary_profile_route_moves_primary_and_is_idempotent() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;

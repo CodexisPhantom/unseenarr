@@ -4,7 +4,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{movies, role_permissions, roles, root_folders, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -216,6 +216,130 @@ async fn create_list_update_and_delete() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = app.owner(Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_a_client_with_active_downloads_is_a_409_and_finished_rows_keep_history() {
+    let app = App::new().await;
+    let id = create(&app, "Active").await as i32;
+    let root = root_folders::ActiveModel {
+        path: Set("/movies".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let movie = movies::ActiveModel {
+        tmdb_id: Set(603),
+        title: Set("The Matrix".into()),
+        sort_title: Set("matrix".into()),
+        year: Set(1999),
+        status: Set("released".into()),
+        root_folder_id: Set(root.id),
+        folder_name: Set("The Matrix (1999)".into()),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let mut finished = Vec::new();
+    for (key, state) in [
+        ("done-imported", "imported"),
+        ("done-failed", "failed"),
+        ("done-removed", "removed"),
+    ] {
+        let row = db::downloads::create(
+            &app.state.db,
+            db::downloads::NewDownload {
+                movie_id: movie.id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: Some(id),
+                client_download_id: key.into(),
+                release_title: format!("The.Matrix.{state}"),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: state.into(),
+            },
+        )
+        .await
+        .unwrap();
+        finished.push(row.id);
+    }
+    let active = db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id: movie.id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(id),
+            client_download_id: "active-hash".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let path = format!("{PATH}/{id}");
+    let (status, reply) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "active_downloads");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("The.Matrix.1999.1080p.BluRay"), "{detail}");
+    assert!(detail.contains("downloading"), "{detail}");
+
+    // Nothing changed: the client, every download link and the audit log survive.
+    assert!(
+        db::download_clients::find(&app.state.db, id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for row in finished.iter().copied().chain(std::iter::once(active.id)) {
+        let stored = db::downloads::find(&app.state.db, row)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.download_client_id, Some(id));
+    }
+    let (_, log) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=download_client.deleted",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 0, "{log}");
+
+    // Once only finished rows remain, the delete succeeds and keeps them as history.
+    db::downloads::mark_removed(&app.state.db, active.id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let (status, reply) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(
+        db::download_clients::find(&app.state.db, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for row in finished.into_iter().chain(std::iter::once(active.id)) {
+        let stored = db::downloads::find(&app.state.db, row)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.download_client_id, None);
+    }
 }
 
 #[tokio::test]
