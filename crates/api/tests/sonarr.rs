@@ -3734,17 +3734,47 @@ async fn sonarr_lists_and_accepts_only_show_profiles() {
         listed.body
     );
 
-    // A movie profile on add is ignored: the show keeps the default show
-    // profile instead.
-    let mut add = seerr_series_add_body(&lib);
-    add["qualityProfileId"] = json!(movie_profile);
+    // A movie or unknown profile on add is a Sonarr validation error and
+    // stores nothing.
+    for profile_id in [movie_profile, 999_999] {
+        let mut add = seerr_series_add_body(&lib);
+        add["qualityProfileId"] = json!(profile_id);
+        let rejected = lib
+            .app
+            .send(json_req(
+                Method::POST,
+                "/sonarr/api/v3/series",
+                &lib.key,
+                add,
+            ))
+            .await;
+        assert_eq!(
+            rejected.status,
+            StatusCode::BAD_REQUEST,
+            "{profile_id}: {}",
+            rejected.body
+        );
+        let errors = rejected.body.as_array().expect("validation array");
+        assert_eq!(errors.len(), 1, "{}", rejected.body);
+        assert_eq!(errors[0]["propertyName"], "qualityProfileId");
+        assert_eq!(
+            errors[0]["errorMessage"],
+            "must be the id of an existing show quality profile"
+        );
+    }
+    assert!(
+        db::shows::list(&lib.app.state.db).await.unwrap().is_empty(),
+        "a rejected add must store nothing"
+    );
+
+    // A show profile on add becomes the show's primary profile.
     let created = lib
         .app
         .send(json_req(
             Method::POST,
             "/sonarr/api/v3/series",
             &lib.key,
-            add,
+            seerr_series_add_body(&lib),
         ))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -3755,7 +3785,6 @@ async fn sonarr_lists_and_accepts_only_show_profiles() {
         .unwrap();
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].quality_profile_id, lib.profile);
-    assert_ne!(links[0].quality_profile_id, movie_profile);
 
     // A single update keeps ignoring qualityProfileId, as documented.
     let updated = lib

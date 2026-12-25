@@ -1067,15 +1067,7 @@ pub async fn bulk_update_movies(
     tag_ids.extend(update.remove_tags.iter().copied());
     check_tags_compat(&state, &tag_ids).await?;
     if let Some(profile_id) = update.quality_profile_id {
-        let found = db::profiles::find(&state.db, profile_id)
-            .await
-            .map_err(db_failed)?;
-        if !found.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
-            return Err(CompatError::validation(
-                "qualityProfileId",
-                "must be the id of an existing movie quality profile",
-            ));
-        }
+        check_profile_compat(&state, profile_id).await?;
     }
     let stored = db::movies::find_by_ids(&state.db, &ids)
         .await

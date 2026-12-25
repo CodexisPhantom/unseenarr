@@ -421,9 +421,10 @@ Notes:
   `{ id: 0, name: "Unknown" }` because show metadata stores no original
   language, and `alternateTitles` stays empty until an alias is stored.
   `GET /qualityprofile` lists only show quality profiles. `POST /series`
-  stores `qualityProfileId` when it names a show quality profile (the store
-  still attaches a show's profiles and tags; see
-  [05-api.md](05-api.md)).
+  requires `qualityProfileId` to name an existing show quality profile; an
+  unknown or movie profile id returns a `400` validation error on
+  `qualityProfileId` and stores nothing. The store still attaches a show's
+  profiles and tags (see [05-api.md](05-api.md)).
 - `GET /episode` needs a positive `seriesId` (`400` otherwise).
   `seasonNumber`, a comma-separated `episodeIds` list and `episodeFileId`
   narrow the list; `includeEpisodeFile` and `includeSeries` default to
@@ -697,9 +698,10 @@ Rules the contract test (`crates/arr-compat/tests/schema.rs`) checks:
 
 `qualityProfileId`, `hasFile` and `movieFile` describe the primary movie
 profile. Other profiles and unmanaged files are not visible through the
-compat API in V1. The Radarr quality profile list, movie add and movie edits
-use only movie profiles; a show profile id on an add or edit returns a `400`
-validation error on `qualityProfileId`.
+compat API in V1. The Radarr quality profile endpoints, movie add and movie
+edits use only movie profiles. A show profile id on an add or edit returns a
+`400` validation error on `qualityProfileId`; `GET /qualityprofile/{id}` and
+`PUT /qualityprofile/{id}` return `404` for a show profile.
 
 ### Root folder resources
 
