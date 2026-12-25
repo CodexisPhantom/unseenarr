@@ -294,7 +294,8 @@ request is recorded like any approval.
 Each row has the time, the actor (user and, if used, API key), the action,
 the target, changed field names with old and new values, and the IP address.
 Secret values are never written, only the fact that a secret changed. An MCP
-tool row targets the tool by name and carries the key id in `apiKeyId`.
+tool row targets the tool by name, or the resource URI for an unknown resource
+read, and carries the key id in `apiKeyId`.
 
 Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `auth.sign_out`, `setup.completed`, `user.created`, `user.updated`,

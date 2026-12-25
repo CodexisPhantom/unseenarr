@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, TransactionTrait,
 };
 use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
 use unseenarr_core::naming;
+use unseenarr_core::root_folder;
 
 use crate::downloads::FINAL_STATES;
 use crate::entities::{
@@ -1083,6 +1084,8 @@ pub enum ShowError {
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
     Excluded,
+    /// Another show of the root folder has this folder name, ignoring case.
+    FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
     UnknownReference,
     /// The quality profile is attached to the show already.
@@ -1383,7 +1386,7 @@ pub async fn create_with_season_flags(
     season_flags: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    check_can_create(&txn, &new.metadata).await?;
+    check_can_create(&txn, &new).await?;
     let (show, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
@@ -1417,7 +1420,7 @@ pub async fn create_with_episode_files_and_flags(
 ) -> Result<shows::Model, ShowError> {
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = crate::begin_immediate(db).await?;
-    check_can_create(&txn, &new.metadata).await?;
+    check_can_create(&txn, &new).await?;
     let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
@@ -1469,9 +1472,32 @@ pub async fn create_with_episode_files_and_flags(
     Ok(show)
 }
 
-/// The taken and excluded checks every add path goes through (see
+/// Whether a show other than `except_show_id` uses `folder_name` in
+/// `root_folder_id`, ignoring case and path separator.
+pub async fn folder_taken(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_show_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let wanted = root_folder::folder_key(folder_name);
+    let rows = shows::Entity::find()
+        .select_only()
+        .column(shows::Column::Id)
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .any(|(id, name)| Some(id) != except_show_id && root_folder::folder_key(&name) == wanted))
+}
+
+/// The taken, excluded and folder checks every add path goes through (see
 /// `movies::create_with_files`). A metadata TMDB id of 0 means absent.
-async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Result<(), ShowError> {
+async fn check_can_create(db: &impl ConnectionTrait, new: &NewShow) -> Result<(), ShowError> {
+    let metadata = &new.metadata;
     if metadata.tmdb_id != 0 && find_by_tmdb_id(db, metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
     }
@@ -1488,6 +1514,9 @@ async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Res
     .await?
     {
         return Err(ShowError::Excluded);
+    }
+    if folder_taken(db, new.root_folder_id, &new.folder_name, None).await? {
+        return Err(ShowError::FolderTaken);
     }
     Ok(())
 }
@@ -3542,6 +3571,38 @@ mod tests {
             match result {
                 Ok(_) => created += 1,
                 Err(ShowError::TvdbTaken) => taken += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!((created, taken), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_adds_with_the_same_folder_report_folder_taken() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let first_db = db.clone();
+        let second_db = db.clone();
+        let mut first_show = new_show(111, Some(511), root);
+        first_show.folder_name = "Shared Show".into();
+        let mut second_show = new_show(112, Some(512), root);
+        second_show.folder_name = "SHARED SHOW".into();
+        let first =
+            tokio::spawn(async move { create_with_season_flags(&first_db, first_show, &[]).await });
+        let second =
+            tokio::spawn(
+                async move { create_with_season_flags(&second_db, second_show, &[]).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.rollback().await.unwrap();
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let mut created = 0;
+        let mut taken = 0;
+        for result in [first, second] {
+            match result {
+                Ok(_) => created += 1,
+                Err(ShowError::FolderTaken) => taken += 1,
                 Err(other) => panic!("unexpected error: {other:?}"),
             }
         }
