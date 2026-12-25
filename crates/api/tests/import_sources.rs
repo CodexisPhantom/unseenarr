@@ -2126,6 +2126,87 @@ async fn a_mixed_refresh_without_a_tvdb_key_keeps_sonarr_numbering_and_refreshes
 }
 
 #[tokio::test]
+async fn a_sonarr_import_assigns_the_episode_file_to_its_show_profile() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    let profile = db::profiles::find(&app.state.db, link.quality_profile_id)
+        .await
+        .unwrap()
+        .expect("imported show quality profile");
+    let mut update: db::entities::quality_profiles::ActiveModel = profile.into();
+    update.cutoff_format_score = Set(0);
+    update.update(&app.state.db).await.unwrap();
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(
+        summary.searched, 0,
+        "a file meeting the cutoff is not a wanted episode"
+    );
+}
+
+#[tokio::test]
+async fn a_sonarr_imported_file_below_cutoff_is_wanted_only_when_upgrades_are_allowed() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["quality"]["quality"]["id"] = json!(3);
+    episodes[0]["episodeFile"]["quality"]["quality"]["name"] = json!("WEBDL-1080p");
+    episodes[0]["episodeFile"]["relativePath"] =
+        json!("Season 1/The Expanse - S01E01 - Dulcinea WEBDL-1080p.mkv");
+    episodes[0]["episodeFile"]["path"] =
+        json!("/tv/The Expanse/Season 1/The Expanse - S01E01 - Dulcinea WEBDL-1080p.mkv");
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    assert_eq!(files[0].quality_id, 3);
+
+    let wanted = api::missing_search::run(&app.state).await.unwrap();
+    assert!(
+        wanted.searched > 0,
+        "a file below the cutoff with upgrades allowed is wanted"
+    );
+    let profile = db::profiles::find(&app.state.db, link.quality_profile_id)
+        .await
+        .unwrap()
+        .expect("imported show quality profile");
+    let mut update: db::entities::quality_profiles::ActiveModel = profile.into();
+    update.upgrade_allowed = Set(false);
+    update.update(&app.state.db).await.unwrap();
+    let refused = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(
+        refused.searched, 0,
+        "a file below the cutoff without upgrades allowed is not wanted"
+    );
+}
+
+#[tokio::test]
 async fn a_sonarr_run_repairs_a_movie_kind_root_folder_holding_shows() {
     let (app, _tmdb) = app().await;
     let existing = db::root_folders::create(&app.state.db, "/tv".into())
@@ -2314,6 +2395,35 @@ async fn a_sonarr_reimport_backfills_null_episode_flags() {
 }
 
 #[tokio::test]
+async fn a_sonarr_reimport_repairs_an_unmanaged_file_of_a_mapped_show() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    import(&app, id, "run").await;
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    let mut row: db::entities::episode_files::ActiveModel = files[0].clone().into();
+    row.show_profile_id = Set(None);
+    row.update(&app.state.db).await.unwrap();
+
+    let again = import(&app, id, "run").await;
+    assert_eq!(again["series"]["matched"], 1, "{again}");
+    let repaired = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(repaired[0].show_profile_id, Some(link.id));
+}
+
+#[tokio::test]
 async fn a_sonarr_preview_writes_nothing() {
     let (app, _tmdb) = app().await;
     let sonarr = MockServer::start().await;
@@ -2448,6 +2558,16 @@ async fn two_sonarr_sources_merge_into_one_show_with_two_profiles_and_files() {
         .await
         .unwrap();
     assert_eq!(files.len(), 2);
+    let first_file = files
+        .iter()
+        .find(|file| file.relative_path.contains("Dulcinea"))
+        .expect("the first source's file");
+    let second_file = files
+        .iter()
+        .find(|file| file.relative_path == "Season 1/uhd.mkv")
+        .expect("the second source's file");
+    assert_eq!(first_file.show_profile_id, Some(links[0].id));
+    assert_eq!(second_file.show_profile_id, Some(links[1].id));
 
     let again = import(&app, source_b, "run").await;
     for (kind, count) in all_created(&again) {
@@ -2460,6 +2580,80 @@ async fn two_sonarr_sources_merge_into_one_show_with_two_profiles_and_files() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn sonarr_sources_with_the_same_show_profile_keep_the_larger_file() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    let mut episodes_b: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes_b[0]["episodeFile"]["relativePath"] = json!("Season 1/larger.mkv");
+    episodes_b[0]["episodeFile"]["path"] = json!("/tv/The Expanse/Season 1/larger.mkv");
+    episodes_b[0]["episodeFile"]["size"] = json!(9_000_000_000i64);
+    FakeSonarr::new()
+        .with_episodes(json!(episodes_b))
+        .mount(&b, 1)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    import(&app, source_a, "run").await;
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1, "one profile for the shared quality profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let earlier = files
+        .iter()
+        .find(|file| file.relative_path.contains("Dulcinea"))
+        .expect("the earlier source's file");
+    let larger = files
+        .iter()
+        .find(|file| file.relative_path == "Season 1/larger.mkv")
+        .expect("the larger file");
+    assert_eq!(larger.show_profile_id, Some(links[0].id));
+    assert_eq!(earlier.show_profile_id, None);
+}
+
+#[tokio::test]
+async fn two_sonarr_sources_with_one_relative_path_report_the_second_profile_limit() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    FakeSonarr::new()
+        .with("qualityprofile", sonarr_profile())
+        .mount(&b, 1)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    import(&app, source_a, "run").await;
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    assert!(
+        report["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("already belongs to another show profile")),
+        "the report names the shared path limit: {report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 2);
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "one row for the shared relative path");
+    assert_eq!(files[0].show_profile_id, Some(links[0].id));
 }
 
 #[tokio::test]

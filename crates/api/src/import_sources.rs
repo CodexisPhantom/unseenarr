@@ -2215,16 +2215,23 @@ impl SonarrRun<'_> {
         match existing {
             Some(model) => {
                 self.report.series.matched += 1;
-                if self.mapped(store::SHOW, series.id).await?.is_some() {
-                    return Ok(());
-                }
-                if !series.title.trim().is_empty() {
+                let mapped = self.mapped(store::SHOW, series.id).await?.is_some();
+                if !mapped && !series.title.trim().is_empty() {
                     self.report.merged_shows.push(series.title.clone());
                 }
                 if self.apply {
-                    self.merge_show(series, episodes, &model, profile_id, &incoming_tags)
-                        .await?;
-                    self.remember(store::SHOW, series.id, model.id).await?;
+                    self.merge_show(
+                        series,
+                        episodes,
+                        &model,
+                        profile_id,
+                        &incoming_tags,
+                        !mapped,
+                    )
+                    .await?;
+                    if !mapped {
+                        self.remember(store::SHOW, series.id, model.id).await?;
+                    }
                 }
             }
             None => {
@@ -2452,7 +2459,9 @@ impl SonarrRun<'_> {
     }
 
     /// Merges a show the library has into the source's view of it. The first
-    /// source keeps monitoring, root folder and folder name.
+    /// source keeps monitoring, root folder and folder name. A re-run of an
+    /// already mapped show still adopts its files, so files stored before
+    /// the fix gain their profile.
     async fn merge_show(
         &mut self,
         series: &SeriesResource,
@@ -2460,18 +2469,23 @@ impl SonarrRun<'_> {
         model: &db::entities::shows::Model,
         profile_id: i32,
         incoming_tags: &[i32],
+        first_merge: bool,
     ) -> Result<(), Problem> {
         let db = &self.state.db;
         let id = model.id;
         let links = shows::profiles_of(db, id).await.map_err(failed)?;
-        if !links
+        let show_profile_id = match links
             .iter()
-            .any(|link| link.quality_profile_id == profile_id)
+            .find(|link| link.quality_profile_id == profile_id)
         {
-            shows::add_profile(db, id, profile_id)
-                .await
-                .map_err(failed)?;
-        }
+            Some(link) => link.id,
+            None => {
+                shows::add_profile_link(db, id, profile_id)
+                    .await
+                    .map_err(failed)?
+                    .id
+            }
+        };
         let root = self
             .roots
             .iter()
@@ -2483,7 +2497,25 @@ impl SonarrRun<'_> {
         let stored_files: Vec<shows::AdoptedEpisodeFile> =
             files.iter().map(|(_, file)| file.clone()).collect();
         if !stored_files.is_empty() {
-            shows::adopt_episode_files(db, id, &stored_files)
+            if first_merge {
+                let stored = shows::files_of(db, id).await.map_err(failed)?;
+                let mut noted = HashSet::new();
+                for file in &stored_files {
+                    let taken = stored.iter().any(|row| {
+                        row.relative_path == file.relative_path
+                            && row
+                                .show_profile_id
+                                .is_some_and(|owner| owner != show_profile_id)
+                    });
+                    if taken && noted.insert(file.relative_path.clone()) {
+                        self.report.notes.push(format!(
+                            "Show \"{}\": the file {} already belongs to another show profile, so this profile gets no file for it.",
+                            series.title, file.relative_path
+                        ));
+                    }
+                }
+            }
+            shows::adopt_episode_files(db, id, show_profile_id, &stored_files)
                 .await
                 .map_err(failed)?;
             self.remember_episode_files(id, &files).await?;

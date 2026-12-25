@@ -522,9 +522,11 @@ renames or deletes library files; it removes stale temporary files.
    primary profile. The picker lists show profiles only and sends the
    chosen profile. When the request omits `qualityProfileIds`, the default
    show profile (`Any`) is attached.
-5. For an episode with several files, the largest becomes the file of the
-   primary show profile and the others are unmanaged. A multi-episode file
-   counts for every episode it covers.
+5. The primary show profile keeps a non-overlapping set of files that covers
+   every episode a non-overlapping selection can cover. A multi-episode file
+   counts for every episode it covers, so a larger single-episode file does
+   not block it. When two sets cover as many episodes, the larger files win,
+   and an equal size keeps the lower file id. The other files are unmanaged.
 6. Store the show with its folder name and `season_folder` (on when any file
    sits in a `Season N` or `Specials` folder), and each file with its path
    relative to the show folder.
@@ -532,7 +534,14 @@ renames or deletes library files; it removes stale temporary files.
    skips the episodes that have a file.
 
 A library that follows Sonarr's default naming is matched completely and its
-library files stay byte-identical, which is the test of #92.
+library files stay byte-identical, which is the test of #92. Migration
+`m0053_episode_file_show_profiles` repairs libraries imported or adopted
+before these rules. An unmanaged file mapped by a Sonarr import gets that
+source's show profile from `import_map`. An adopted or unmapped file gets the
+primary profile. A mapped file whose source profile does not match a show
+profile stays unmanaged, and re-importing the source assigns it. Each show
+profile then keeps the selection above among its files, and the others stay
+unmanaged.
 
 ### TV decisions (2026-11-25)
 

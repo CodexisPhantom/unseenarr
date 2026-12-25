@@ -190,8 +190,15 @@ the second Sonarr instance for 4K.
   most one managed file.
 - The first show profile is the primary profile. The Sonarr-compatible API
   shows the primary profile and its files.
-- Files on disk that belong to no profile are unmanaged: listed, never
-  upgraded or deleted automatically.
+- A file stored with no profile is unmanaged: listed, never upgraded or
+  deleted automatically. Adoption and instance import give each episode a
+  managed file of the profile it belongs to, and the others stay unmanaged
+  ([09-filesystem.md](09-filesystem.md#adopting-a-sonarr-library),
+  [14-compatibility.md](14-compatibility.md)).
+- The managed files of one show profile are a non-overlapping selection that
+  covers every episode a non-overlapping selection can cover. When two
+  selections cover as many episodes, the one with the larger files wins. A
+  multi-episode file counts for every episode it covers.
 - A download targets one show profile. A season pack feeds the wanted items of
   that profile only.
 
