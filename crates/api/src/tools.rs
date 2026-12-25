@@ -244,7 +244,7 @@ impl ToolExecutor for ApiToolExecutor {
                     "rootFolderId": input.root_folder_id,
                     "qualityProfileIds": input.quality_profile_ids,
                     "monitored": input.monitored,
-                    "minimumAvailability": input.minimum_availability,
+                    "minimumAvailability": input.minimum_availability.as_str(),
                     "tags": input.tags,
                     "searchOnAdd": input.search_on_add,
                 });
@@ -304,23 +304,31 @@ pub fn catalog_for(caller: &Caller) -> Vec<ToolDef> {
     catalog().visible_to(caller.permissions())
 }
 
-/// Checks the typed arguments of a mutating tool before an approval is
-/// stored, so a malformed call fails at once instead of waiting for a person.
+/// Checks the typed arguments of a mutating or destructive tool before an
+/// approval is stored, so a malformed call fails at once instead of waiting
+/// for a person.
 pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
     match name {
-        "add_movie" => parse_stored::<AddMovieInput>(args),
-        "set_monitored" => parse_stored::<SetMonitoredInput>(args),
-        "grab_release" => parse_stored::<GrabReleaseInput>(args),
-        "remove_queue_item" => parse_stored::<RemoveQueueItemInput>(args),
-        "retry_queue_item" => parse_stored::<RetryQueueItemInput>(args),
-        "match_queue_item" => parse_stored::<MatchQueueItemInput>(args),
-        _ => Ok(()),
+        "add_movie" => {
+            let input = parse_stored::<AddMovieInput>(args)?;
+            if input.quality_profile_ids.is_empty() {
+                return Err(ToolError::InvalidArguments(
+                    "qualityProfileIds must hold at least one quality profile".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        "set_monitored" => parse_stored::<SetMonitoredInput>(args).map(|_| ()),
+        "grab_release" => parse_stored::<GrabReleaseInput>(args).map(|_| ()),
+        "remove_queue_item" => parse_stored::<RemoveQueueItemInput>(args).map(|_| ()),
+        "retry_queue_item" => parse_stored::<RetryQueueItemInput>(args).map(|_| ()),
+        "match_queue_item" => parse_stored::<MatchQueueItemInput>(args).map(|_| ()),
+        _ => Err(ToolError::UnknownTool(name.to_owned())),
     }
 }
 
-fn parse_stored<T: DeserializeOwned>(args: &Value) -> Result<(), ToolError> {
+fn parse_stored<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
     serde_json::from_value::<T>(args.clone())
-        .map(|_| ())
         .map_err(|error| ToolError::InvalidArguments(error.to_string()))
 }
 
@@ -467,6 +475,47 @@ mod tests {
             interpret_response(StatusCode::NO_CONTENT, b"", false),
             Ok(Value::Null)
         );
+    }
+
+    #[test]
+    fn validate_arguments_rejects_bad_add_movie_input_and_unknown_tools() {
+        let empty_profiles = serde_json::json!({
+            "tmdbId": 603,
+            "rootFolderId": 1,
+            "qualityProfileIds": [],
+        });
+        assert!(matches!(
+            validate_arguments("add_movie", &empty_profiles),
+            Err(ToolError::InvalidArguments(message))
+                if message.contains("qualityProfileIds")
+        ));
+        let bad_availability = serde_json::json!({
+            "tmdbId": 603,
+            "rootFolderId": 1,
+            "qualityProfileIds": [2],
+            "minimumAvailability": "never",
+        });
+        assert!(matches!(
+            validate_arguments("add_movie", &bad_availability),
+            Err(ToolError::InvalidArguments(_))
+        ));
+        assert!(
+            validate_arguments(
+                "add_movie",
+                &serde_json::json!({
+                    "tmdbId": 603,
+                    "rootFolderId": 1,
+                    "qualityProfileIds": [2],
+                    "minimumAvailability": "inCinemas",
+                })
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_arguments("no_such_tool", &serde_json::json!({})),
+            Err(ToolError::UnknownTool("no_such_tool".to_owned()))
+        );
+        assert!(validate_arguments("remove_queue_item", &serde_json::json!({ "id": 1 })).is_ok());
     }
 
     #[test]

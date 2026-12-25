@@ -9,11 +9,14 @@ use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{
     media_requests, movies, role_permissions, roles, root_folders, shows, user_roles,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tools::{ToolError, ToolExecutor};
 use unseenarr_core::permission::{EffectivePermissions, LibraryScope, Permission};
+use unseenarr_core::search::{CachedRelease, CachedTarget};
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn state() -> (AppState, TempDir) {
     let (db, dir) = db::testing::temp_db().await;
@@ -83,6 +86,107 @@ async fn seed_movie(state: &AppState) -> i32 {
         "/movies-tools-test",
     )
     .await
+}
+
+async fn seed_movie_with_profile(
+    state: &AppState,
+    tmdb_id: i32,
+    title: &str,
+    root_folder_id: i32,
+) -> (i32, i32) {
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("default movie profile");
+    let created = db::movies::create(
+        &state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id,
+                imdb_id: None,
+                title: title.into(),
+                original_title: None,
+                original_language: None,
+                sort_title: title.to_lowercase(),
+                year: 1999,
+                overview: None,
+                runtime: None,
+                status: "released".into(),
+                in_cinemas: None,
+                digital_release: None,
+                physical_release: None,
+                poster_path: None,
+                genres: Vec::new(),
+            },
+            collection_id: None,
+            root_folder_id,
+            folder_name: format!("{title} (1999)"),
+            monitored: true,
+            minimum_availability: "released".into(),
+        },
+        &[profile.id],
+        &[],
+    )
+    .await
+    .unwrap();
+    (
+        created.model.id,
+        created
+            .profiles
+            .first()
+            .map(|profile| profile.id)
+            .expect("primary profile"),
+    )
+}
+
+async fn seed_movie_root(state: &AppState, path: &str) -> i32 {
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    root_folders::ActiveModel {
+        path: Set(path.into()),
+        media_kind: Set("movie".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap()
+    .id
+}
+
+async fn mount_qbittorrent(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "unseenarr": { "name": "unseenarr", "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains("unseenarr"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(server)
+        .await;
 }
 
 #[tokio::test]
@@ -620,6 +724,7 @@ async fn remaining_read_tools_return_data_and_respect_permissions() {
         );
     }
 }
+
 #[tokio::test]
 async fn mutating_tools_run_through_their_backing_routes() {
     let (state, _dir) = state().await;
@@ -675,4 +780,219 @@ async fn mutating_tools_run_through_their_backing_routes() {
         executor.execute("add_movie", json!({}), &adder).await,
         Err(ToolError::InvalidArguments(_))
     ));
+}
+
+const TMDB_MOVIE: &str = include_str!("../../../fixtures/tmdb/movie_603.json");
+const GRAB_HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+
+#[tokio::test]
+async fn add_movie_runs_through_its_backing_route() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(TMDB_MOVIE.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let (mut state, dir) = state().await;
+    state.tmdb_base_url = server.uri();
+    db::settings::set_secret(
+        &state.db,
+        &state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    let root_path = dir.path().join("movies");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let root_id = seed_movie_root(&state, &root_path.to_string_lossy()).await;
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("default movie profile");
+    let executor = ApiToolExecutor::new(state);
+    let adder = caller(&["library:add"]);
+
+    let added = executor
+        .execute(
+            "add_movie",
+            json!({
+                "tmdbId": 603,
+                "rootFolderId": root_id,
+                "qualityProfileIds": [profile.id],
+            }),
+            &adder,
+        )
+        .await
+        .unwrap();
+    assert_eq!(added["tmdbId"], 603);
+    assert_eq!(added["title"], "The Matrix");
+    assert_eq!(added["monitored"], true);
+    assert_eq!(added["minimumAvailability"], "released");
+}
+
+#[tokio::test]
+async fn grab_release_runs_through_its_backing_route() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server).await;
+    let (state, _dir) = state().await;
+    let root_id = seed_movie_root(&state, "/movies-grab-tools").await;
+    let (movie_id, movie_profile_id) =
+        seed_movie_with_profile(&state, 603, "The Matrix", root_id).await;
+    db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: server.uri(),
+            username: Some("admin".into()),
+            password: Some(db::secret::encrypt(
+                &state.secrets,
+                &db::secret::Secret::new("pw"),
+            )),
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    state.search_cache.insert(
+        "rel1".into(),
+        CachedRelease {
+            target: CachedTarget::Movie {
+                movie_id,
+                movie_profile_id,
+            },
+            indexer_id: 1,
+            indexer_name: "Test Indexer".into(),
+            guid: "guid:matrix".into(),
+            title: "The.Matrix.1999.1080p.BluRay".into(),
+            indexer_flags: Vec::new(),
+            download_url: None,
+            magnet_url: Some(format!("magnet:?xt=urn:btih:{GRAB_HASH}&dn=matrix")),
+            info_hash: Some(GRAB_HASH.into()),
+            size: Some(4_000_000_000),
+            quality_id: 7,
+            custom_format_score: 0,
+            protocol: "torrent".into(),
+            accepted: true,
+        },
+    );
+    let executor = ApiToolExecutor::new(state);
+    let grabber = caller(&["release:grab"]);
+
+    let grabbed = executor
+        .execute("grab_release", json!({ "id": "rel1" }), &grabber)
+        .await
+        .unwrap();
+    assert_eq!(grabbed["clientDownloadId"], GRAB_HASH);
+    assert!(grabbed["downloadId"].as_i64().is_some());
+}
+
+#[tokio::test]
+async fn queue_tools_run_through_their_backing_routes() {
+    let (state, _dir) = state().await;
+    let movie_id = seed_movie(&state).await;
+    let root_id = seed_movie_root(&state, "/movies-match-tools").await;
+    let (wrong_movie, wrong_profile) =
+        seed_movie_with_profile(&state, 1603, "Wrong Movie", root_id).await;
+    let (right_movie, _) = seed_movie_with_profile(&state, 1604, "Right Movie", root_id).await;
+
+    let remove = db::downloads::create(
+        &state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "remove-tools".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let retry = db::downloads::create(
+        &state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "retry-tools".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let matched = db::downloads::create(
+        &state.db,
+        db::downloads::NewDownload {
+            movie_id: wrong_movie,
+            movie_profile_id: Some(wrong_profile),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "match-tools".into(),
+            release_title: "Wrong.Movie.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let db = state.db.clone();
+    let executor = ApiToolExecutor::new(state);
+    let manager = caller(&["queue:manage"]);
+
+    let removed = executor
+        .execute(
+            "remove_queue_item",
+            json!({ "id": remove.id, "removeFromClient": false }),
+            &manager,
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed, Value::Null);
+    let after_remove = db::downloads::find(&db, remove.id).await.unwrap().unwrap();
+    assert_eq!(after_remove.state, "removed");
+
+    let retried = executor
+        .execute("retry_queue_item", json!({ "id": retry.id }), &manager)
+        .await
+        .unwrap();
+    assert_eq!(retried["id"], retry.id);
+    assert_eq!(retried["state"], "importFailed");
+
+    let matched_reply = executor
+        .execute(
+            "match_queue_item",
+            json!({ "id": matched.id, "movieId": right_movie }),
+            &manager,
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched_reply["id"], matched.id);
+    let after_match = db::downloads::find(&db, matched.id).await.unwrap().unwrap();
+    assert_eq!(after_match.movie_id, Some(right_movie));
 }

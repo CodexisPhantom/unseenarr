@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use schemars::{JsonSchema, SchemaGenerator};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unseenarr_core::permission::{EffectivePermissions, Permission};
 
@@ -177,12 +177,34 @@ fn default_true() -> bool {
     true
 }
 
-fn default_availability() -> String {
-    "released".to_owned()
+/// When a movie counts as available for searching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MinimumAvailability {
+    Announced,
+    InCinemas,
+    #[default]
+    Released,
+}
+
+impl MinimumAvailability {
+    /// The wire value stored by the route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Announced => "announced",
+            Self::InCinemas => "inCinemas",
+            Self::Released => "released",
+        }
+    }
+}
+
+fn default_availability() -> MinimumAvailability {
+    MinimumAvailability::Released
 }
 
 /// Input of `add_movie`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddMovieInput {
     pub tmdb_id: i32,
@@ -192,7 +214,7 @@ pub struct AddMovieInput {
     #[serde(default = "default_true")]
     pub monitored: bool,
     #[serde(default = "default_availability")]
-    pub minimum_availability: String,
+    pub minimum_availability: MinimumAvailability,
     #[serde(default)]
     pub tags: Vec<i32>,
     /// Search for the movie at once after adding it.
@@ -201,7 +223,7 @@ pub struct AddMovieInput {
 }
 
 /// Which record `set_monitored` changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitoredTarget {
     Movie,
@@ -209,7 +231,7 @@ pub enum MonitoredTarget {
 }
 
 /// Input of `set_monitored`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetMonitoredInput {
     /// The kind of record to change.
@@ -220,7 +242,7 @@ pub struct SetMonitoredInput {
 }
 
 /// Input of `grab_release`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GrabReleaseInput {
     /// Release id from a manual search.
@@ -228,12 +250,13 @@ pub struct GrabReleaseInput {
 }
 
 /// Input of `remove_queue_item`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoveQueueItemInput {
     /// Download id.
     pub id: i32,
-    /// Also delete the item and its files from the download client.
+    /// Also delete the item and its files from the download client. Defaults
+    /// to `true`.
     #[serde(default = "default_true")]
     pub remove_from_client: bool,
     /// Add the release to the blocklist so it is not grabbed again.
@@ -242,7 +265,7 @@ pub struct RemoveQueueItemInput {
 }
 
 /// Input of `retry_queue_item`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryQueueItemInput {
     /// Download id.
@@ -250,7 +273,7 @@ pub struct RetryQueueItemInput {
 }
 
 /// Input of `match_queue_item`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MatchQueueItemInput {
     /// Download id.
@@ -462,9 +485,9 @@ impl Catalog {
                 },
                 ToolDef {
                     name: "remove_queue_item",
-                    description: "Remove an active download from the queue and optionally its client item or blocklist its release. Needs approval before it runs.",
+                    description: "Remove an active download from the queue. removeFromClient defaults to true and deletes the item and its files from the download client. blocklist defaults to false. Needs approval before it runs and never auto-approves.",
                     permission: Some(Permission::QueueManage),
-                    risk: Risk::Mutate,
+                    risk: Risk::Destructive,
                     input_schema: schema_of::<RemoveQueueItemInput>(),
                 },
                 ToolDef {
@@ -522,6 +545,34 @@ fn schema_of<T: JsonSchema>() -> Value {
 pub fn catalog() -> &'static Catalog {
     static CATALOG: LazyLock<Catalog> = LazyLock::new(Catalog::new);
     &CATALOG
+}
+
+/// The arguments of a mutating or destructive tool with omitted fields
+/// replaced by their defaults. Returns `None` for an unknown tool or invalid
+/// arguments. Stored arguments always keep the exact JSON the model sent.
+#[must_use]
+pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
+    match name {
+        "add_movie" => serde_json::from_value::<AddMovieInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "set_monitored" => serde_json::from_value::<SetMonitoredInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "grab_release" => serde_json::from_value::<GrabReleaseInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "remove_queue_item" => serde_json::from_value::<RemoveQueueItemInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "retry_queue_item" => serde_json::from_value::<RetryQueueItemInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "match_queue_item" => serde_json::from_value::<MatchQueueItemInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -628,7 +679,6 @@ mod tests {
             ("add_movie", Permission::LibraryAdd),
             ("set_monitored", Permission::LibraryEdit),
             ("grab_release", Permission::ReleaseGrab),
-            ("remove_queue_item", Permission::QueueManage),
             ("retry_queue_item", Permission::QueueManage),
             ("match_queue_item", Permission::QueueManage),
         ];
@@ -649,8 +699,75 @@ mod tests {
         assert!(Risk::Destructive.requires_approval());
         assert!(!Risk::Read.requires_approval());
         assert!(!Risk::Read.may_auto_approve());
+        let remove = catalog().get("remove_queue_item").unwrap();
+        assert_eq!(remove.permission, Some(Permission::QueueManage));
+        assert_eq!(remove.risk, Risk::Destructive);
+        assert!(!remove.may_auto_approve());
+        assert!(
+            remove
+                .description
+                .contains("removeFromClient defaults to true")
+        );
         let mut tool = catalog().get("set_monitored").unwrap().clone();
         tool.risk = Risk::Destructive;
         assert!(!tool.may_auto_approve());
+    }
+
+    #[test]
+    fn effective_arguments_fill_defaults_without_changing_raw_input() {
+        let raw = serde_json::json!({ "id": 7 });
+        assert_eq!(
+            effective_arguments("remove_queue_item", &raw),
+            Some(serde_json::json!({
+                "id": 7,
+                "removeFromClient": true,
+                "blocklist": false,
+            }))
+        );
+        assert_eq!(raw, serde_json::json!({ "id": 7 }));
+        assert_eq!(
+            effective_arguments(
+                "add_movie",
+                &serde_json::json!({
+                    "tmdbId": 603,
+                    "rootFolderId": 1,
+                    "qualityProfileIds": [2],
+                })
+            ),
+            Some(serde_json::json!({
+                "tmdbId": 603,
+                "rootFolderId": 1,
+                "qualityProfileIds": [2],
+                "monitored": true,
+                "minimumAvailability": "released",
+                "tags": [],
+                "searchOnAdd": false,
+            }))
+        );
+        assert_eq!(
+            effective_arguments("unknown_tool", &raw),
+            None,
+            "unknown tools have no effective arguments"
+        );
+    }
+
+    #[test]
+    fn add_movie_schema_uses_the_route_availability_enum() {
+        let schema = &catalog().get("add_movie").unwrap().input_schema;
+        let field = &schema["properties"]["minimumAvailability"];
+        let alternatives = match field["$ref"].as_str() {
+            Some(reference) => {
+                let name = reference.rsplit('/').next().expect("definition name");
+                schema["$defs"][name]["enum"]
+                    .as_array()
+                    .expect("availability enum")
+            }
+            None => field["enum"].as_array().expect("availability enum"),
+        };
+        let values: Vec<&str> = alternatives
+            .iter()
+            .map(|value| value.as_str().expect("string enum value"))
+            .collect();
+        assert_eq!(values, vec!["announced", "inCinemas", "released"]);
     }
 }
