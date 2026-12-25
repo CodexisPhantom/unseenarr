@@ -33,8 +33,9 @@ pub(crate) const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
 /// Largest accepted compat refresh interval, in seconds.
 pub(crate) const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
 
-/// The 409 detail for deleting a movie or show with downloads outside the
-/// final states. It names each release and its state.
+/// The 409 detail for an operation refused while a movie, show, profile or
+/// download client has downloads outside the final states. It names each
+/// release and its state.
 pub(crate) fn active_downloads_detail(
     media: &str,
     downloads: &[db::entities::downloads::Model],
@@ -47,8 +48,9 @@ pub(crate) fn active_downloads_detail(
     format!("The {media} has active downloads. Remove or finish them in the queue first: {listed}.")
 }
 
-/// The 409 problem for deleting a movie or show with downloads outside the
-/// final states. The detail names each release and its state.
+/// The 409 problem for an operation refused while a movie, show, profile or
+/// download client has downloads outside the final states. The detail names
+/// each release and its state.
 pub(crate) fn active_downloads_problem(
     media: &str,
     downloads: &[db::entities::downloads::Model],

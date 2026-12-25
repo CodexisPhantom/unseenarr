@@ -1390,7 +1390,9 @@ export interface paths {
         post?: never;
         /**
          * Detaches a quality profile. Its file stays as an unmanaged file. The
-         *     primary profile cannot be removed while another exists.
+         *     primary profile cannot be removed while another exists. Refused with 409
+         *     `active_downloads` while a download outside the final states references
+         *     the profile; finished download rows keep their history.
          */
         delete: operations["remove_profile"];
         options?: never;
@@ -2635,7 +2637,9 @@ export interface paths {
         /**
          * Detaches a show quality profile. Its episode files stay as unmanaged
          *     files. The primary profile cannot be removed while another exists,
-         *     and the last profile never can.
+         *     and the last profile never can. Refused with 409 `active_downloads`
+         *     while a download outside the final states references the profile;
+         *     finished download rows keep their history.
          */
         delete: operations["remove_show_profile"];
         options?: never;
@@ -14988,7 +14992,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The profile is primary (`primary_profile`) or the last one (`last_profile`) */
+            /** @description The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`) */
             409: {
                 headers: {
                     [name: string]: unknown;

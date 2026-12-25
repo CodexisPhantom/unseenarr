@@ -1044,6 +1044,8 @@ pub async fn add_profile(
 
 /// Detaches a profile. Its file, if any, stays as an unmanaged file. The
 /// primary profile cannot go while another exists, and the last one never.
+/// Refused while a download outside the final states references the profile;
+/// finished download rows keep their history with `movie_profile_id` null.
 pub async fn remove_profile(
     db: &DatabaseConnection,
     movie_id: i32,
@@ -2514,9 +2516,14 @@ mod lifecycle_tests {
         .insert(&hold)
         .await
         .unwrap();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task_ready = ready.clone();
         let task_db = db.clone();
-        let removed = tokio::spawn(async move { remove_profile(&task_db, id, extra).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let removed = tokio::spawn(async move {
+            task_ready.notify_one();
+            remove_profile(&task_db, id, extra).await
+        });
+        ready.notified().await;
         hold.commit().await.unwrap();
         assert!(matches!(
             removed.await.unwrap(),

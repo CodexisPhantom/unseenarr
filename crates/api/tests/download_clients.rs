@@ -289,14 +289,39 @@ async fn deleting_a_client_with_active_downloads_is_a_409_and_finished_rows_keep
     )
     .await
     .unwrap();
+    let queued = db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id: movie.id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(id),
+            client_download_id: "queued-hash".into(),
+            release_title: "The.Matrix.1999.2160p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
 
     let path = format!("{PATH}/{id}");
     let (status, reply) = app.owner(Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "active_downloads");
     let detail = reply["detail"].as_str().unwrap_or_default();
-    assert!(detail.contains("The.Matrix.1999.1080p.BluRay"), "{detail}");
-    assert!(detail.contains("downloading"), "{detail}");
+    let first = detail
+        .find("The.Matrix.1999.1080p.BluRay (downloading)")
+        .unwrap_or_else(|| panic!("first active download missing from {detail}"));
+    let second = detail
+        .find("The.Matrix.1999.2160p.BluRay (queued)")
+        .unwrap_or_else(|| panic!("second active download missing from {detail}"));
+    assert!(
+        first < second,
+        "oldest download must be listed first: {detail}"
+    );
 
     // Nothing changed: the client, every download link and the audit log survive.
     assert!(
@@ -305,7 +330,7 @@ async fn deleting_a_client_with_active_downloads_is_a_409_and_finished_rows_keep
             .unwrap()
             .is_some()
     );
-    for row in finished.iter().copied().chain(std::iter::once(active.id)) {
+    for row in finished.iter().copied().chain([active.id, queued.id]) {
         let stored = db::downloads::find(&app.state.db, row)
             .await
             .unwrap()
@@ -322,9 +347,11 @@ async fn deleting_a_client_with_active_downloads_is_a_409_and_finished_rows_keep
     assert_eq!(log["total"], 0, "{log}");
 
     // Once only finished rows remain, the delete succeeds and keeps them as history.
-    db::downloads::mark_removed(&app.state.db, active.id, false, "Removed from queue")
-        .await
-        .unwrap();
+    for row in [active.id, queued.id] {
+        db::downloads::mark_removed(&app.state.db, row, false, "Removed from queue")
+            .await
+            .unwrap();
+    }
     let (status, reply) = app.owner(Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
     assert!(
@@ -333,7 +360,7 @@ async fn deleting_a_client_with_active_downloads_is_a_409_and_finished_rows_keep
             .unwrap()
             .is_none()
     );
-    for row in finished.into_iter().chain(std::iter::once(active.id)) {
+    for row in finished.into_iter().chain([active.id, queued.id]) {
         let stored = db::downloads::find(&app.state.db, row)
             .await
             .unwrap()

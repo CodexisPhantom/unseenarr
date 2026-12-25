@@ -126,6 +126,14 @@ states (`imported`, `failed`, `removed`) answers 409 (`active_downloads`),
 and the profile stays attached. Finished downloads do not block the detach
 and keep their rows as history.
 
+`DELETE /shows/{id}/profiles/{pid}` (`library:delete`) applies the same
+profile rules: the primary profile answers 409 (`primary_profile`) while
+another profile exists, the last profile answers 409 (`last_profile`), and a
+download outside the final states (`imported`, `failed`, `removed`)
+referencing the profile answers 409 (`active_downloads`). Finished downloads
+do not block the detach and keep their rows with `showProfileId` null.
+Detaching leaves the episode files as unmanaged files.
+
 ## Deleting movies and shows
 
 `DELETE /api/v1/movies/{id}` and `DELETE /api/v1/shows/{id}`
@@ -150,6 +158,15 @@ empty while the item to delete is missing. Deleting a show with
 references it in the same root folder. A new show whose folder name another
 show in the same root folder uses, ignoring case, is refused with 409
 `folder_taken`.
+
+## Deleting download clients
+
+`DELETE /api/v1/download-clients/{id}` (`clients:manage`) refuses with 409
+`active_downloads` while the client has a download outside the final states
+(`imported`, `failed`, `removed`). The problem detail lists each active
+release title and its state. The request changes nothing. Finished downloads
+do not block the delete and keep their rows as history, with
+`downloadClientId` null.
 
 ## History
 

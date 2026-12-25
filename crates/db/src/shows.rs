@@ -1162,6 +1162,8 @@ pub enum ShowError {
     PrimaryProfile,
     /// A show keeps at least one profile.
     LastProfile,
+    /// A download outside the final states references the show profile.
+    ActiveDownloads(Vec<crate::entities::downloads::Model>),
     Provider(MetadataError),
     Db(DbErr),
 }
@@ -1789,9 +1791,10 @@ pub async fn add_profile(
 }
 
 /// Detaches a profile. Its episode files stay as unmanaged files and its
-/// downloads keep their rows with `show_profile_id` null (the schema's
-/// `ON DELETE SET NULL`). The primary profile cannot go while another
-/// exists, and the last one never.
+/// finished downloads keep their rows with `show_profile_id` null (the
+/// schema's `ON DELETE SET NULL`). The primary profile cannot go while
+/// another exists, and the last one never. Refused while a download outside
+/// the final states references the profile.
 pub async fn remove_profile(
     db: &DatabaseConnection,
     show_id: i32,
@@ -1811,6 +1814,10 @@ pub async fn remove_profile(
     }
     if target.is_primary {
         return Err(ShowError::PrimaryProfile);
+    }
+    let active = crate::downloads::list_active_for_show_profile(&txn, show_profile_id).await?;
+    if !active.is_empty() {
+        return Err(ShowError::ActiveDownloads(active));
     }
     show_profiles::Entity::delete_by_id(show_profile_id)
         .exec(&txn)
@@ -3738,6 +3745,164 @@ mod tests {
             refresh(&db, &provider, id).await,
             Err(ShowError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn remove_profile_refuses_active_downloads_and_allows_finished_ones() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let (any, imported, failed, removed, active) = (
+            profile(&db, "AnyProfile").await,
+            profile(&db, "Imported").await,
+            profile(&db, "Failed").await,
+            profile(&db, "Removed").await,
+            profile(&db, "Active").await,
+        );
+        attach_profile(&db, id, any, true).await;
+        for quality_profile_id in [imported, failed, removed, active] {
+            attach_profile(&db, id, quality_profile_id, false).await;
+        }
+        let links = profiles_of(&db, id).await.unwrap();
+        let link = |quality_profile_id: i32| {
+            links
+                .iter()
+                .find(|profile| profile.quality_profile_id == quality_profile_id)
+                .expect("attached profile")
+                .id
+        };
+        let (imported_link, failed_link, removed_link, active_link) =
+            (link(imported), link(failed), link(removed), link(active));
+        season(&db, id, 1, true).await;
+        let episode_id = episode(&db, id, 1, 1, true).await;
+        let mut finished = Vec::new();
+        for (key, show_profile_id, state) in [
+            ("done-imported", imported_link, "imported"),
+            ("done-failed", failed_link, "failed"),
+            ("done-removed", removed_link, "removed"),
+        ] {
+            let row = crate::downloads::create_for_show(
+                &db,
+                crate::downloads::NewShowDownload {
+                    show_id: id,
+                    show_profile_id: Some(show_profile_id),
+                    episode_ids: vec![episode_id],
+                    indexer_id: None,
+                    download_client_id: None,
+                    client_download_id: key.into(),
+                    release_title: format!("Example.Show.S01E01.{state}"),
+                    quality_id: 7,
+                    custom_format_score: 0,
+                    size: 5,
+                    state: state.into(),
+                },
+            )
+            .await
+            .unwrap();
+            finished.push((show_profile_id, row.id));
+        }
+        let active_row = crate::downloads::create_for_show(
+            &db,
+            crate::downloads::NewShowDownload {
+                show_id: id,
+                show_profile_id: Some(active_link),
+                episode_ids: vec![episode_id],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "active-hash".into(),
+                release_title: "Example.Show.S01E01.1080p.WEB-DL".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = remove_profile(&db, id, active_link).await.unwrap_err();
+        match error {
+            ShowError::ActiveDownloads(downloads) => {
+                assert_eq!(downloads.len(), 1);
+                assert_eq!(downloads[0].id, active_row.id);
+                assert_eq!(
+                    downloads[0].release_title,
+                    "Example.Show.S01E01.1080p.WEB-DL"
+                );
+                assert_eq!(downloads[0].state, "downloading");
+            }
+            other => panic!("expected active downloads, got {other:?}"),
+        }
+        assert_eq!(profiles_of(&db, id).await.unwrap().len(), 5);
+        assert_eq!(
+            crate::downloads::find(&db, active_row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .show_profile_id,
+            Some(active_link)
+        );
+
+        for (index, (show_profile_id, row_id)) in finished.into_iter().enumerate() {
+            remove_profile(&db, id, show_profile_id).await.unwrap();
+            assert_eq!(profiles_of(&db, id).await.unwrap().len(), 4 - index);
+            let stored_row = crate::downloads::find(&db, row_id).await.unwrap().unwrap();
+            assert_eq!(stored_row.show_profile_id, None);
+        }
+        assert_eq!(
+            crate::downloads::find(&db, active_row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .show_profile_id,
+            Some(active_link)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_remove_profile_sees_an_active_download_committed_first() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let (any, hd) = (profile(&db, "AnyProfile").await, profile(&db, "HD").await);
+        attach_profile(&db, id, any, true).await;
+        attach_profile(&db, id, hd, false).await;
+        let extra = profiles_of(&db, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.quality_profile_id == hd)
+            .unwrap()
+            .id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        downloads::ActiveModel {
+            show_id: Set(Some(id)),
+            show_profile_id: Set(Some(extra)),
+            client_download_id: Set("active-hash".into()),
+            release_title: Set("Example.Show.S01E01.1080p.WEB-DL".into()),
+            quality_id: Set(7),
+            size: Set(5),
+            state: Set("downloading".into()),
+            grabbed_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task_ready = ready.clone();
+        let task_db = db.clone();
+        let removed = tokio::spawn(async move {
+            task_ready.notify_one();
+            remove_profile(&task_db, id, extra).await
+        });
+        ready.notified().await;
+        hold.commit().await.unwrap();
+        assert!(matches!(
+            removed.await.unwrap(),
+            Err(ShowError::ActiveDownloads(_))
+        ));
+        assert_eq!(profiles_of(&db, id).await.unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

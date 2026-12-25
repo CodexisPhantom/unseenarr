@@ -388,33 +388,57 @@ mod tests {
         )
         .await
         .unwrap();
+        let queued = crate::downloads::create(
+            &db,
+            crate::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: Some(client.model.id),
+                client_download_id: "queued-hash".into(),
+                release_title: "The.Matrix.1999.2160p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
 
         let error = delete(&db, client.model.id).await.unwrap_err();
         match error {
             ClientError::ActiveDownloads(downloads) => {
-                assert_eq!(downloads.len(), 1);
+                assert_eq!(downloads.len(), 2);
                 assert_eq!(downloads[0].id, active.id);
                 assert_eq!(downloads[0].release_title, "The.Matrix.1999.1080p.BluRay");
                 assert_eq!(downloads[0].state, "downloading");
+                assert_eq!(downloads[1].id, queued.id);
+                assert_eq!(downloads[1].release_title, "The.Matrix.1999.2160p.BluRay");
+                assert_eq!(downloads[1].state, "queued");
             }
             other => panic!("expected active downloads, got {other:?}"),
         }
         let stored = find(&db, client.model.id).await.unwrap().unwrap();
         assert_eq!(stored.tags, [tag_id]);
-        assert_eq!(
-            crate::downloads::find(&db, active.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .download_client_id,
-            Some(client.model.id)
-        );
+        for row in [active.id, queued.id] {
+            assert_eq!(
+                crate::downloads::find(&db, row)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .download_client_id,
+                Some(client.model.id)
+            );
+        }
 
         // Only finished rows remain: the delete succeeds and keeps them as history.
-        crate::downloads::mark_removed(&db, active.id, false, "Removed from queue")
-            .await
-            .unwrap()
-            .unwrap();
+        for row in [active.id, queued.id] {
+            crate::downloads::mark_removed(&db, row, false, "Removed from queue")
+                .await
+                .unwrap()
+                .unwrap();
+        }
         delete(&db, client.model.id).await.unwrap();
         assert!(find(&db, client.model.id).await.unwrap().is_none());
         assert!(
@@ -424,7 +448,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for row in finished.into_iter().chain(std::iter::once(active.id)) {
+        for row in finished.into_iter().chain([active.id, queued.id]) {
             let stored = crate::downloads::find(&db, row).await.unwrap().unwrap();
             assert_eq!(stored.download_client_id, None);
         }
@@ -592,10 +616,15 @@ mod tests {
         .insert(&hold)
         .await
         .unwrap();
-        let task_db = db.clone();
         let id = client.model.id;
-        let removed = tokio::spawn(async move { delete(&task_db, id).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task_ready = ready.clone();
+        let task_db = db.clone();
+        let removed = tokio::spawn(async move {
+            task_ready.notify_one();
+            delete(&task_db, id).await
+        });
+        ready.notified().await;
         hold.commit().await.unwrap();
         assert!(matches!(
             removed.await.unwrap(),

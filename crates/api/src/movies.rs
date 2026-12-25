@@ -984,7 +984,9 @@ pub async fn make_primary_profile(
 }
 
 /// Detaches a quality profile. Its file stays as an unmanaged file. The
-/// primary profile cannot be removed while another exists.
+/// primary profile cannot be removed while another exists. Refused with 409
+/// `active_downloads` while a download outside the final states references
+/// the profile; finished download rows keep their history.
 #[utoipa::path(
     delete,
     path = "/api/v1/movies/{id}/profiles/{pid}",
