@@ -299,23 +299,23 @@ mod tests {
         assert!(open(&key, &tampered, 3, "delete_movie", &args, 1_001).is_err());
     }
 
-    fn nonce(label: &str) -> String {
-        format!("{label}-{}", std::process::id())
+    fn nonce() -> String {
+        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())
     }
 
     #[test]
     fn outstanding_nonces_are_single_use_and_expire() {
         let store = Outstanding::default();
-        let first = nonce("first");
+        let first = nonce();
         store.issue(first.clone(), 2_000, 1_000);
         assert!(store.consume(&first, 1_001));
         assert!(!store.consume(&first, 1_002));
 
-        let second = nonce("second");
+        let second = nonce();
         store.issue(second.clone(), 2_000, 1_000);
         assert!(!store.consume(&second, 2_000));
 
-        let cancelled = nonce("cancelled");
+        let cancelled = nonce();
         store.issue(cancelled.clone(), 2_000, 1_000);
         store.cancel(&cancelled);
         assert!(!store.consume(&cancelled, 1_001));
@@ -324,13 +324,13 @@ mod tests {
     #[test]
     fn outstanding_nonces_are_bounded_and_expired_entries_are_pruned() {
         let store = Outstanding::default();
-        for index in 0..MAX_OUTSTANDING_NONCES {
-            store.issue(format!("nonce-{index}"), 2_000, 1_000);
+        for _ in 0..MAX_OUTSTANDING_NONCES {
+            store.issue(nonce(), 2_000, 1_000);
         }
-        store.issue(nonce("extra"), 2_000, 1_000);
+        store.issue(nonce(), 2_000, 1_000);
         assert_eq!(store.nonces.lock().unwrap().len(), MAX_OUTSTANDING_NONCES);
 
-        let fresh = nonce("fresh");
+        let fresh = nonce();
         store.issue(fresh.clone(), 5_000, 3_000);
         let nonces = store.nonces.lock().unwrap();
         assert_eq!(nonces.len(), 1);
