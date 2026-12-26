@@ -116,6 +116,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every AI rule, ordered by name. */
+        get: operations["list_rules"];
+        put?: never;
+        /** Creates an AI rule owned by the caller. */
+        post: operations["create_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One AI rule. */
+        get: operations["get_rule"];
+        put?: never;
+        post?: never;
+        /** Deletes an AI rule and its runs. */
+        delete: operations["delete_rule"];
+        options?: never;
+        head?: never;
+        /** Changes an AI rule. Absent fields keep their stored value. */
+        patch: operations["update_rule"];
+        trace?: never;
+    };
+    "/api/v1/ai/rules/{id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The runs of one AI rule, newest first. */
+        get: operations["list_rule_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/threads": {
         parameters: {
             query?: never;
@@ -3124,6 +3178,66 @@ export interface components {
             /** @description The provider answered, accepted the stored key and lists the model. */
             ok: boolean;
         };
+        /** @description One rule as the API returns it. */
+        AiRule: {
+            autoApprove: string[];
+            /** Format: int32 */
+            cooldownSeconds: number;
+            createdAt: string;
+            createdBy: string;
+            /** Format: int32 */
+            debounceSeconds: number;
+            enabled: boolean;
+            eventKind: string;
+            filters: Record<string, never>;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            maxRunsPerHour: number;
+            name: string;
+            promptTemplate: string;
+            /** Format: int32 */
+            providerId?: number | null;
+            tools: string[];
+            updatedAt: string;
+        };
+        AiRulePatch: {
+            autoApprove?: string[] | null;
+            /** Format: int64 */
+            cooldownSeconds?: number | null;
+            /** Format: int64 */
+            debounceSeconds?: number | null;
+            enabled?: boolean | null;
+            eventKind?: string | null;
+            filters?: Record<string, never> | null;
+            /** Format: int64 */
+            maxRunsPerHour?: number | null;
+            name?: string | null;
+            promptTemplate?: string | null;
+            /** Format: int32 */
+            providerId?: number | null;
+            tools?: string[] | null;
+        };
+        /** @description One persisted rule run. */
+        AiRuleRun: {
+            createdAt: string;
+            dedupeKey: string;
+            dueAt: string;
+            error?: string | null;
+            /** Format: int32 */
+            eventId?: number | null;
+            finishedAt?: string | null;
+            /** Format: int32 */
+            id: number;
+            output?: string | null;
+            /** @description Why a skipped run did not execute. */
+            reason?: string | null;
+            /** Format: int32 */
+            ruleId: number;
+            startedAt?: string | null;
+            /** @description `pending`, `running`, `ok`, `failed` or `skipped`. */
+            status: string;
+        };
         ApiKey: {
             createdAt: string;
             /** Format: int32 */
@@ -4429,6 +4543,23 @@ export interface components {
             name: string;
             /** @description The API root URL that passes the outbound URL check. */
             url: string;
+        };
+        NewAiRule: {
+            autoApprove?: string[] | null;
+            /** Format: int64 */
+            cooldownSeconds?: number | null;
+            /** Format: int64 */
+            debounceSeconds?: number | null;
+            enabled?: boolean;
+            eventKind: string;
+            filters?: Record<string, never> | null;
+            /** Format: int64 */
+            maxRunsPerHour?: number | null;
+            name: string;
+            promptTemplate: string;
+            /** Format: int32 */
+            providerId?: number | null;
+            tools?: string[] | null;
         };
         NewApiKey: {
             name: string;
@@ -6656,6 +6787,270 @@ export interface operations {
             };
             /** @description The provider refused the key, lacks the model or did not answer */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The AI rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRule"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewAiRule"];
+            };
+        };
+        responses: {
+            /** @description The new AI rule */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRule"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI rule id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The AI rule */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRule"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI rule */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI rule id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The AI rule was deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI rule */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI rule id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiRulePatch"];
+            };
+        };
+        responses: {
+            /** @description The changed AI rule */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRule"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI rule */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_rule_runs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI rule id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rule's persisted runs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRuleRun"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI rule */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

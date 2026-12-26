@@ -66,6 +66,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0052RootFolderKind),
             Box::new(M0053EpisodeFileShowProfiles),
             Box::new(M0054AiApprovals),
+            Box::new(M0055AiRules),
         ]
     }
 }
@@ -3878,5 +3879,79 @@ CREATE INDEX IF NOT EXISTS ai_approvals_status_expires_idx
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(manager, "DROP TABLE IF EXISTS ai_approvals").await
+    }
+}
+
+struct M0055AiRules;
+
+impl MigrationName for M0055AiRules {
+    fn name(&self) -> &str {
+        "m0055_ai_rules"
+    }
+}
+
+/// Event-triggered AI rules and their persisted runs (issue #526, ADR 0015,
+/// docs/04-database.md, "AI rules"). A run is deduplicated per rule and
+/// event key; deleting a rule or its creator removes its runs.
+#[async_trait::async_trait]
+impl MigrationTrait for M0055AiRules {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS ai_rules (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL UNIQUE,
+    enabled boolean NOT NULL DEFAULT TRUE,
+    event_kind text NOT NULL,
+    filters json NOT NULL DEFAULT '{}',
+    prompt_template text NOT NULL,
+    provider_id integer REFERENCES ai_providers (id) ON DELETE SET NULL,
+    tools json NOT NULL DEFAULT '[]',
+    auto_approve json NOT NULL DEFAULT '[]',
+    debounce_seconds integer NOT NULL DEFAULT 0 CHECK (debounce_seconds >= 0),
+    cooldown_seconds integer NOT NULL DEFAULT 0 CHECK (cooldown_seconds >= 0),
+    max_runs_per_hour integer NOT NULL DEFAULT 60 CHECK (max_runs_per_hour >= 1),
+    created_by text NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    created_at text NOT NULL,
+    updated_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_rules_event_kind_idx ON ai_rules (event_kind, enabled);
+
+CREATE TABLE IF NOT EXISTS ai_rule_runs (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    rule_id integer NOT NULL REFERENCES ai_rules (id) ON DELETE CASCADE,
+    event_id integer REFERENCES events (id) ON DELETE SET NULL,
+    dedupe_key text NOT NULL,
+    status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'running', 'ok', 'failed', 'skipped')),
+    due_at text NOT NULL,
+    started_at text,
+    finished_at text,
+    output text,
+    error text,
+    reason text,
+    created_at text NOT NULL,
+    UNIQUE (rule_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS ai_rule_runs_pending_idx
+    ON ai_rule_runs (status, due_at, id);
+CREATE INDEX IF NOT EXISTS ai_rule_runs_rule_started_idx
+    ON ai_rule_runs (rule_id, started_at);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS ai_rule_runs; DROP TABLE IF EXISTS ai_rules",
+        )
+        .await
     }
 }

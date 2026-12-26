@@ -18,6 +18,7 @@ pub mod access;
 pub mod ai_approvals;
 pub mod ai_chat;
 pub mod ai_providers;
+pub mod ai_rules;
 pub mod api_keys;
 pub mod audit;
 pub mod backfill;

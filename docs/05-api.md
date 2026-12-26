@@ -561,6 +561,63 @@ also ends when the caller is disabled, the session or API key is revoked,
 A dropped connection resumes without loss by passing the last seen `seq` as
 `after`.
 
+## AI rules (#526)
+
+Routes need `ai:manage`. `GET /api/v1/ai/rules` lists rules by name.
+`POST /api/v1/ai/rules` accepts `name`, `eventKind` (one of the persisted
+event kinds), optional `filters` (default `{}`), `promptTemplate`,
+`providerId`, `tools`, `autoApprove`, `debounceSeconds` (0 to 86400),
+`cooldownSeconds` (0 to 604800), `maxRunsPerHour` (1 to 10000, default 60) and
+`enabled` (default true). `GET /api/v1/ai/rules/{id}` returns one rule,
+`PATCH` changes present fields (`providerId: null` clears it), and `DELETE`
+removes the rule and its runs. Only the creator may change the behavior
+fields (`eventKind`, `filters`, `promptTemplate`, `providerId`, `tools`,
+`autoApprove` and limits) or re-enable a rule. Another `ai:manage` user may
+only send `enabled: false` to disable it or delete it; any other change
+answers 403 `rule_creator_only`. Creating a rule and any `PATCH` other than
+`enabled: false` need a session, not an API key, because a rule runs with its
+creator's full live grants rather than the key's permission subset; an API
+key caller answers 403 `session_required`. An API key with `ai:manage` may
+still disable or delete a rule. `GET /api/v1/ai/rules/{id}/runs` lists the
+latest 200 runs newest first with `id`, `ruleId`, `eventId`, `dedupeKey`,
+`status` (`pending`, `running`, `ok`, `failed`, `skipped`), `dueAt`,
+`startedAt`, `finishedAt`, optional `output`, `error`, `reason` and
+`createdAt`. `dedupeKey` is the event dedupe key prefixed `key:`, or
+`event:<id>` when the event has none. A duplicate name answers 409
+`name_taken`. An unknown event kind or tool, a destructive or unlisted
+`autoApprove` tool, invalid filter syntax, or an unknown `providerId` answers
+422.
+
+`filters` maps event field paths to a literal equality value or an object of
+operators `eq`, `ne`, `in`, `notIn`, `contains`, `startsWith`, `endsWith`,
+`exists`, `gt`, `gte`, `lt` and `lte`. Paths resolve against `kind`, `actor`,
+`id`, `payload`, `dedupeKey`, `createdAt`, then against `payload` directly.
+`promptTemplate` substitutes `{{path}}` with the same lookup; a non-string
+value renders as JSON and a missing value as empty.
+
+A matching event stores a pending run with the event dedupe key prefixed
+`key:` or `event:<id>`, unique per rule and key, so a redelivered event runs
+once. Events with an `agent:` actor never trigger rules. The scheduler task
+`ai.rules` runs every 5 seconds and runs up to 4 distinct rules concurrently,
+keeping one rule's runs in order. One run times out after 120 seconds and
+stores at most 16,000 characters of output with a truncation marker. A rule
+or creator permission change takes effect before the next provider request or
+tool call. `debounceSeconds` coalesces a burst into its newest run, with a
+maximum wait of the larger of `debounceSeconds` and 300 seconds after the
+earliest pending event. `cooldownSeconds` skips runs while the previous run
+is too recent, and `maxRunsPerHour` skips runs after the hourly cap; skipped
+runs record `debounced`, `cooldown` or `hourly_cap` in `reason`. A rule runs
+as its creator and stops with `creator_disabled`, `permission_lost` or
+`two_factor_required` when that user is disabled, loses `ai:manage` or a
+configured tool's permission, or must enrol a second factor. Only `mutate`
+tools listed in `autoApprove` run without approval; destructive tools never
+auto-approve. Rule tool calls carry an `agent:` actor, so their events do not
+trigger rules.
+
+Background work emits events with actor `system`. A rule with auto-approved
+queue actions on `import.failed` can therefore re-trigger itself through the
+next background event, bounded by `cooldownSeconds` and `maxRunsPerHour`.
+
 ## MCP
 
 `/mcp` is Streamable HTTP with bearer API keys. Tools come from the shared
