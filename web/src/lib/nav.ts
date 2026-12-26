@@ -50,3 +50,42 @@ export function entryFor(relativePath: string): NavEntry | undefined {
 	const segment = relativePath.replace(/^\/+/, '').split('/')[0];
 	return navEntries.find((entry) => entry.path === segment);
 }
+
+/** Sidebar sections, in display order. Each entry belongs to exactly one. */
+export const navGroups: readonly { title: string; paths: readonly string[] }[] = [
+	{ title: 'Media', paths: ['library', 'shows', 'collections', 'add', 'import'] },
+	{ title: 'Requests and activity', paths: ['assistant', 'my-requests', 'requests', 'activity'] },
+	{
+		title: 'Configuration',
+		paths: [
+			'settings',
+			'settings/profiles',
+			'settings/quality-sizes',
+			'settings/custom-formats',
+			'settings/trash-guides',
+			'settings/indexers',
+			'settings/notifications',
+			'settings/language-profiles',
+			'settings/subtitles',
+			'settings/tags'
+		]
+	},
+	{ title: 'Administration', paths: ['users', 'roles', 'system', 'system/tasks'] }
+];
+
+/**
+ * The most specific of `entries` that contains `relativePath`, so that
+ * `settings/profiles` marks Profiles and not also Settings.
+ */
+export function activeEntry(
+	relativePath: string,
+	entries: readonly NavEntry[]
+): NavEntry | undefined {
+	const current = relativePath.replace(/^\/+/, '');
+	let best: NavEntry | undefined;
+	for (const entry of entries) {
+		const contains = current === entry.path || current.startsWith(`${entry.path}/`);
+		if (contains && entry.path.length > (best?.path.length ?? 0)) best = entry;
+	}
+	return best;
+}

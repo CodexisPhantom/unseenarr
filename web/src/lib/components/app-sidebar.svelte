@@ -28,7 +28,7 @@
 	import Logo from '#lib/components/logo.svelte';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 	import UserMenu from '#lib/components/user-menu.svelte';
-	import { navEntries } from '#lib/nav.js';
+	import { activeEntry, navEntries, navGroups } from '#lib/nav.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const icons = {
@@ -58,15 +58,16 @@
 	} as const;
 
 	// Presentation only: hidden entries still answer 403 from the API.
-	const entries = $derived(
-		navEntries
-			.filter((entry) => session.canAny(entry.anyOf))
-			.map((entry) => ({
-				title: entry.title,
-				href: resolve(entry.path as keyof typeof icons),
-				icon: icons[entry.path as keyof typeof icons]
+	const visible = $derived(navEntries.filter((entry) => session.canAny(entry.anyOf)));
+	const groups = $derived(
+		navGroups
+			.map((group) => ({
+				title: group.title,
+				entries: visible.filter((entry) => group.paths.includes(entry.path))
 			}))
+			.filter((group) => group.entries.length > 0)
 	);
+	const active = $derived(activeEntry(page.url.pathname.slice(resolve('').length), visible));
 
 	const sidebar = Sidebar.useSidebar();
 	// On a phone the sidebar is a sheet; close it after a navigation.
@@ -74,44 +75,64 @@
 </script>
 
 <Sidebar.Root collapsible="icon">
-	<Sidebar.Header>
+	<!-- Same height as the page header, so the two rules form one line. -->
+	<Sidebar.Header class="h-12 justify-center border-b">
 		<Sidebar.Menu>
 			<Sidebar.MenuItem>
-				<Sidebar.MenuButton size="lg">
+				<Sidebar.MenuButton
+					size="lg"
+					class="h-8 group-data-[collapsible=icon]:justify-center"
+				>
 					{#snippet child({ props })}
 						<a href={resolve('')} {...props}>
-							<Logo class="size-8" />
-							<span class="font-semibold">Unseenarr</span>
+							<Logo class="size-7 shrink-0" />
+							<span
+								class="font-heading text-base font-semibold tracking-tight group-data-[collapsible=icon]:hidden"
+							>
+								Unseenarr
+							</span>
 						</a>
 					{/snippet}
 				</Sidebar.MenuButton>
 			</Sidebar.MenuItem>
 		</Sidebar.Menu>
 	</Sidebar.Header>
-	<Sidebar.Content>
-		<Sidebar.Group>
-			<Sidebar.GroupContent>
-				<Sidebar.Menu>
-					{#each entries as entry (entry.href)}
-						<Sidebar.MenuItem>
-							<Sidebar.MenuButton
-								isActive={page.url.pathname.startsWith(entry.href)}
-								tooltipContent={entry.title}
-							>
-								{#snippet child({ props })}
-									<a href={entry.href} {...props}>
-										<entry.icon />
-										<span>{entry.title}</span>
-									</a>
-								{/snippet}
-							</Sidebar.MenuButton>
-						</Sidebar.MenuItem>
-					{/each}
-				</Sidebar.Menu>
-			</Sidebar.GroupContent>
-		</Sidebar.Group>
+	<!-- The vendored content clips on the icon rail, which hides the last entries on a short window. -->
+	<Sidebar.Content class="py-1 group-data-[collapsible=icon]:overflow-auto">
+		{#each groups as group (group.title)}
+			<!-- On the icon rail the labels are hidden, so a rule separates the groups. -->
+			<Sidebar.Group class="py-1.5 group-data-[collapsible=icon]:not-first:border-t">
+				<Sidebar.GroupLabel>{group.title}</Sidebar.GroupLabel>
+				<Sidebar.GroupContent>
+					<Sidebar.Menu class="gap-0.5">
+						{#each group.entries as entry (entry.path)}
+							{@const Icon = icons[entry.path as keyof typeof icons]}
+							{@const current = entry.path === active?.path}
+							<Sidebar.MenuItem>
+								<Sidebar.MenuButton
+									isActive={current}
+									tooltipContent={entry.title}
+									class="relative text-sidebar-foreground/70 before:absolute before:inset-y-0 before:left-0 before:w-0.5 data-active:bg-sidebar-primary/10 data-active:text-sidebar-foreground data-active:before:bg-sidebar-primary data-active:hover:bg-sidebar-primary/15 data-active:[&_svg]:text-sidebar-primary"
+								>
+									{#snippet child({ props })}
+										<a
+											href={resolve(entry.path as keyof typeof icons)}
+											aria-current={current ? 'page' : undefined}
+											{...props}
+										>
+											<Icon />
+											<span>{entry.title}</span>
+										</a>
+									{/snippet}
+								</Sidebar.MenuButton>
+							</Sidebar.MenuItem>
+						{/each}
+					</Sidebar.Menu>
+				</Sidebar.GroupContent>
+			</Sidebar.Group>
+		{/each}
 	</Sidebar.Content>
-	<Sidebar.Footer>
+	<Sidebar.Footer class="border-t">
 		<UserMenu />
 	</Sidebar.Footer>
 	<Sidebar.Rail />
