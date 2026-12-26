@@ -256,6 +256,18 @@ export interface CustomFormatDraft {
 
 let nextKey = 1;
 
+function cloneJson<T>(value: T): T {
+	if (Array.isArray(value)) return value.map((item) => cloneJson(item)) as T;
+	if (value !== null && typeof value === 'object') {
+		const copy: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value)) {
+			copy[key] = cloneJson(item);
+		}
+		return copy as T;
+	}
+	return value;
+}
+
 export function createDraftSpec(
 	implementation = 'ReleaseTitleSpecification'
 ): DraftSpecification {
@@ -282,14 +294,17 @@ export function draftOf(format: CustomFormat | null): CustomFormatDraft {
 		name: format.name,
 		mediaKind: format.mediaKind === 'show' ? 'show' : 'movie',
 		includeCustomFormatWhenRenaming: format.includeCustomFormatWhenRenaming,
-		specifications: format.specifications.map((spec) => ({
-			...structuredClone(spec),
-			name: spec.name ?? '',
-			negate: spec.negate ?? false,
-			required: spec.required ?? false,
-			fields: structuredClone(spec.fields ?? []),
-			key: nextKey++
-		}))
+		specifications: format.specifications.map((spec) => {
+			const copy = cloneJson(spec);
+			return {
+				...copy,
+				name: copy.name ?? '',
+				negate: copy.negate ?? false,
+				required: copy.required ?? false,
+				fields: copy.fields ?? [],
+				key: nextKey++
+			};
+		})
 	};
 }
 

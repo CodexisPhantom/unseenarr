@@ -44,13 +44,27 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	cleanup();
 	await tick();
 	const logged = warnings.flat().map(String).join('\n');
-	cleanup();
 	vi.restoreAllMocks();
 	vi.clearAllMocks();
 	expect(logged).not.toContain('binding_property_non_reactive');
 });
+
+function validationProblem(errors: Array<{ field: string; message: string }>) {
+	return {
+		data: undefined,
+		error: {
+			type: 'https://unseenarr.invalid/problems/validation',
+			title: 'Validation failed',
+			status: 422,
+			code: 'validation',
+			detail: 'Validation failed',
+			errors
+		}
+	} as never;
+}
 
 async function renderDialog(format: CustomFormat | null) {
 	const view = render(
@@ -176,5 +190,76 @@ describe('custom-format-form-dialog', () => {
 		await view.rerender({ open: true, format: existing });
 		await screen.findByLabelText('Name');
 		expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('x265');
+	});
+
+	it('resets switches and condition values after a save and on reopen', async () => {
+		patch.mockResolvedValue({
+			data: { ...existing, includeCustomFormatWhenRenaming: false }
+		} as never);
+		const { view, form } = await renderDialog(existing);
+		const rename = () =>
+			screen.getByRole('switch', { name: 'Include custom format when renaming' });
+		const negate = () => screen.getByRole('switch', { name: 'Negate' });
+		const required = () => screen.getByRole('switch', { name: 'Required' });
+
+		expect(rename().getAttribute('aria-checked')).toBe('true');
+		expect(negate().getAttribute('aria-checked')).toBe('false');
+		expect(required().getAttribute('aria-checked')).toBe('true');
+
+		await fireEvent.click(rename());
+		await fireEvent.click(negate());
+		await fireEvent.click(required());
+		await fireEvent.input(screen.getByLabelText('Regular expression'), {
+			target: { value: 'x265' }
+		});
+
+		expect(rename().getAttribute('aria-checked')).toBe('false');
+		expect(negate().getAttribute('aria-checked')).toBe('true');
+		expect(required().getAttribute('aria-checked')).toBe('false');
+
+		await fireEvent.submit(form);
+		await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+		await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull());
+
+		await view.rerender({ open: false, format: existing });
+		await view.rerender({ open: true, format: existing });
+		await screen.findByLabelText('Name');
+
+		expect(rename().getAttribute('aria-checked')).toBe('true');
+		expect(negate().getAttribute('aria-checked')).toBe('false');
+		expect(required().getAttribute('aria-checked')).toBe('true');
+		expect((screen.getByLabelText('Regular expression') as HTMLInputElement).value).toBe('hevc');
+	});
+
+	it('clears save errors after a successful save and on reopen', async () => {
+		patch
+			.mockResolvedValueOnce(
+				validationProblem([
+					{ field: 'name', message: 'must be unique' },
+					{ field: 'specifications[0].fields.value', message: 'must be a valid regex' },
+					{ field: 'bogus', message: 'nope' }
+				])
+			)
+			.mockResolvedValueOnce({ data: existing } as never);
+		const { view, form } = await renderDialog(existing);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Taken' } });
+		await fireEvent.submit(form);
+
+		expect(await screen.findByText('must be unique')).toBeTruthy();
+		expect(await screen.findByText('must be a valid regex')).toBeTruthy();
+		expect(await screen.findByText('bogus: nope')).toBeTruthy();
+
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'x265' } });
+		await fireEvent.submit(form);
+		await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull());
+
+		await view.rerender({ open: false, format: existing });
+		await view.rerender({ open: true, format: existing });
+		await screen.findByLabelText('Name');
+
+		expect(screen.queryByText('must be unique')).toBeNull();
+		expect(screen.queryByText('must be a valid regex')).toBeNull();
+		expect(screen.queryByText('bogus: nope')).toBeNull();
 	});
 });
