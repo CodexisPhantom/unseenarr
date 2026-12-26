@@ -45,7 +45,7 @@
 					{#snippet child({ props })}
 						<Sidebar.MenuButton size="lg" {...props}>
 							<span
-								class="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-accent font-semibold uppercase"
+								class="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-primary font-heading font-semibold text-sidebar-primary-foreground uppercase"
 							>
 								{session.me?.user.name.charAt(0)}
 							</span>

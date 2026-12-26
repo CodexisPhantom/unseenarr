@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { entryFor, navEntries } from './nav.js';
+import { activeEntry, entryFor, navEntries, navGroups } from './nav.js';
 
 describe('entryFor', () => {
 	it('matches the first segment only', () => {
@@ -80,5 +80,35 @@ describe('entryFor', () => {
 	it('needs no permission for the home page and unknown pages', () => {
 		expect(entryFor('')).toBeUndefined();
 		expect(entryFor('nope')).toBeUndefined();
+	});
+});
+
+describe('navGroups', () => {
+	it('places every entry in exactly one group', () => {
+		const grouped = navGroups.flatMap((group) => group.paths);
+		expect(grouped.toSorted()).toEqual(navEntries.map((entry) => entry.path).toSorted());
+	});
+});
+
+describe('activeEntry', () => {
+	const active = (path: string, entries = navEntries) => activeEntry(path, entries)?.path;
+
+	it('picks the most specific entry', () => {
+		expect(active('settings')).toBe('settings');
+		expect(active('settings/profiles')).toBe('settings/profiles');
+		expect(active('/settings/profiles/3')).toBe('settings/profiles');
+		expect(active('system/tasks')).toBe('system/tasks');
+		expect(active('system/logs')).toBe('system');
+	});
+
+	it('matches whole segments only', () => {
+		expect(active('my-requests')).toBe('my-requests');
+		expect(active('libraryx')).toBeUndefined();
+		expect(active('')).toBeUndefined();
+	});
+
+	it('falls back to the parent when the child is not shown', () => {
+		const shown = navEntries.filter((entry) => entry.path !== 'settings/profiles');
+		expect(active('settings/profiles', shown)).toBe('settings');
 	});
 });
