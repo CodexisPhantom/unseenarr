@@ -675,6 +675,166 @@ async fn losing_a_tool_permission_stops_pending_rules() {
 }
 
 #[tokio::test]
+async fn losing_ai_manage_stops_pending_rules_even_without_tools() {
+    let app = App::new().await;
+    let provider = provider_server(vec![]).await;
+    app.add_provider(&provider.url).await;
+    let (_, cookie, role_id) = app
+        .member("manage-lost@example.com", &["ai:manage", "library:read"])
+        .await;
+    let rule = app
+        .add_rule(
+            Some(&cookie),
+            json!({
+                "name": "No tools rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": [],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 3, "title": "Arrival" }),
+        "system",
+        Some("movie:3"),
+    )
+    .await;
+    assert_eq!(app.runs(rule_id).await[0]["status"], "pending");
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/roles/{role_id}"),
+            Some(json!({ "permissions": ["library:read"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0);
+    assert_eq!(summary.skipped, 1);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped");
+    assert_eq!(runs[0]["reason"], "permission_lost");
+}
+
+#[tokio::test]
+async fn another_manager_can_only_disable_or_delete_a_rule() {
+    let app = App::new().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Owner rule",
+                "eventKind": "import.failed",
+                "filters": { "movieId": 7 },
+                "promptTemplate": "Failed {{title}}",
+                "tools": ["list_movies"],
+                "debounceSeconds": 5,
+                "cooldownSeconds": 60,
+                "maxRunsPerHour": 10,
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let path = format!("{RULES}/{rule_id}");
+    let (_, manager_cookie, _) = app
+        .member("other-manager@example.com", &["ai:manage"])
+        .await;
+
+    for patch in [
+        json!({}),
+        json!({ "name": "Takeover" }),
+        json!({ "eventKind": "movie.added" }),
+        json!({ "filters": {} }),
+        json!({ "promptTemplate": "Run something else" }),
+        json!({ "providerId": null }),
+        json!({ "tools": [] }),
+        json!({ "autoApprove": [] }),
+        json!({ "debounceSeconds": 1 }),
+        json!({ "cooldownSeconds": 1 }),
+        json!({ "maxRunsPerHour": 2 }),
+        json!({ "enabled": true }),
+        json!({ "enabled": false, "promptTemplate": "Sneaky" }),
+    ] {
+        let (status, _, reply) = app
+            .send(
+                Method::PATCH,
+                &path,
+                Some(&manager_cookie),
+                Some(patch.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{patch}: {reply}");
+        assert_eq!(reply["code"], "rule_creator_only", "{patch}: {reply}");
+    }
+
+    // Another manager may disable the rule, but not re-enable or rename it.
+    let (status, _, disabled) = app
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&manager_cookie),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["enabled"], false);
+    for patch in [json!({ "enabled": true }), json!({ "name": "Renamed" })] {
+        let (status, _, reply) = app
+            .send(Method::PATCH, &path, Some(&manager_cookie), Some(patch))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(reply["code"], "rule_creator_only");
+    }
+
+    // The creator can re-enable and change their rule.
+    let (status, patched) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "enabled": true, "promptTemplate": "Still mine {{title}}" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["enabled"], true);
+    assert_eq!(patched["promptTemplate"], "Still mine {{title}}");
+
+    // Another manager may delete a rule they do not own.
+    let second = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Delete me",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added",
+            }),
+        )
+        .await;
+    let second_id = second["id"].as_i64().unwrap();
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &format!("{RULES}/{second_id}"),
+            Some(&manager_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, _) = app
+        .owner(Method::GET, &format!("{RULES}/{second_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_rule_offers_and_runs_its_configured_tools() {
     let app = App::new().await;
     let movie_id = app.seed_movie().await;

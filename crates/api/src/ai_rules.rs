@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tools::{ToolDef, ToolError, ToolExecutor, catalog};
-use unseenarr_core::permission::EffectivePermissions;
+use unseenarr_core::permission::{EffectivePermissions, Permission};
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -143,6 +143,23 @@ pub struct AiRulePatch {
     max_runs_per_hour: Option<i64>,
 }
 
+impl AiRulePatch {
+    /// Another manager may disable a rule without being its creator.
+    fn disables_only(&self) -> bool {
+        self.enabled == Some(false)
+            && self.name.is_none()
+            && self.event_kind.is_none()
+            && self.filters.is_none()
+            && self.prompt_template.is_none()
+            && self.provider_id.is_none()
+            && self.tools.is_none()
+            && self.auto_approve.is_none()
+            && self.debounce_seconds.is_none()
+            && self.cooldown_seconds.is_none()
+            && self.max_runs_per_hour.is_none()
+    }
+}
+
 /// One persisted rule run.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +210,13 @@ fn rule_error(error: RuleError) -> Problem {
         RuleError::NameTaken => Problem::conflict("name_taken", "An AI rule has this name"),
         RuleError::Db(error) => failed(error),
     }
+}
+
+fn rule_creator_only() -> Problem {
+    Problem::refused(
+        "rule_creator_only",
+        "Only the rule's creator can change what it does or re-enable it",
+    )
 }
 
 struct RuleInput {
@@ -486,6 +510,9 @@ pub async fn update_rule(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
+    if caller.user_id() != existing.created_by && !body.disables_only() {
+        return Err(rule_creator_only());
+    }
     let input = validate_patch(&existing, body);
     let values = checked_values(&state, input).await?;
     let updated = db::ai_rules::update(&state.db, id, values)
@@ -657,6 +684,9 @@ async fn rule_caller(
         return Err(AccessFailure::Disabled);
     }
     let permissions = EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions);
+    if !permissions.has(Permission::AiManage) {
+        return Err(AccessFailure::PermissionLost);
+    }
     for name in db::ai_rules::tools_of(rule) {
         let Some(tool) = catalog().get(&name) else {
             return Err(AccessFailure::Invalid(format!("unknown tool `{name}`")));

@@ -568,7 +568,11 @@ event kinds), optional `filters` (default `{}`), `promptTemplate`,
 `cooldownSeconds` (0 to 604800), `maxRunsPerHour` (1 to 10000, default 60) and
 `enabled` (default true). `GET /api/v1/ai/rules/{id}` returns one rule,
 `PATCH` changes present fields (`providerId: null` clears it), and `DELETE`
-removes the rule and its runs. `GET /api/v1/ai/rules/{id}/runs` lists the
+removes the rule and its runs. Only the creator may change the behavior
+fields (`eventKind`, `filters`, `promptTemplate`, `providerId`, `tools`,
+`autoApprove` and limits) or re-enable a rule. Another `ai:manage` user may
+only send `enabled: false` to disable it or delete it; any other change
+answers 403 `rule_creator_only`. `GET /api/v1/ai/rules/{id}/runs` lists the
 latest 200 runs newest first with `id`, `ruleId`, `eventId`, `dedupeKey`,
 `status` (`pending`, `running`, `ok`, `failed`, `skipped`), `dueAt`,
 `startedAt`, `finishedAt`, optional `output`, `error`, `reason` and
@@ -591,7 +595,7 @@ newest run, `cooldownSeconds` skips runs while the previous run is too recent,
 and `maxRunsPerHour` skips runs after the hourly cap; skipped runs record
 `debounced`, `cooldown` or `hourly_cap` in `reason`. A rule runs as its
 creator and stops with `creator_disabled` or `permission_lost` when that user
-is disabled or lacks a configured tool's permission. Only `mutate` tools
+is disabled or lacks `ai:manage` or a configured tool's permission. Only `mutate` tools
 listed in `autoApprove` run without approval; destructive tools never
 auto-approve. Rule tool calls carry an `agent:` actor, so their events do not
 trigger rules.

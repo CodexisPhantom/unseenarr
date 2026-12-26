@@ -376,8 +376,8 @@ older pending runs of the same rule are marked `skipped` with reason
 `debounced` and only the newest runs. A run skipped for `cooldown` or
 `hourly_cap` has the same terminal `skipped` status with that reason; started
 runs in the last 3600 seconds count against `max_runs_per_hour`. A run runs as
-the rule's creator with live grants: a disabled creator or a lost permission
-of any configured tool marks it `skipped` with `creator_disabled` or
+the rule's creator with live grants: a disabled creator or a lost `ai:manage`
+or configured tool permission marks it `skipped` with `creator_disabled` or
 `permission_lost` and makes no provider call. The worker reloads the creator's
 grants again before each provider request and tool call. A run left `running`
 by a killed process is marked `failed` on startup. Deleting a rule or its
