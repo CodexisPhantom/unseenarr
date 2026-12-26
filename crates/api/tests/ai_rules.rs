@@ -345,6 +345,24 @@ fn tool_reply_with_usage(
     chunks
 }
 
+fn text_reply_with_usage(text: &str, prompt_tokens: u64, completion_tokens: u64) -> Vec<String> {
+    let mut chunks = text_reply(text);
+    chunks.insert(
+        chunks.len() - 1,
+        format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }
+            })
+        ),
+    );
+    chunks
+}
+
 fn hostile_fixture() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/ai/hostile_media.json")).unwrap()
 }
@@ -2398,4 +2416,73 @@ async fn hostile_fixtures_cannot_widen_rule_tools_or_skip_approval() {
                 && row.data.as_ref().unwrap()["outcome"] == "denied")
     );
     assert!(audit_rows(&app, "ai.tool_approved").await.is_empty());
+}
+
+#[tokio::test]
+async fn rule_final_answer_at_the_daily_token_cap_succeeds_and_stops_the_next_run() {
+    let app = App::new().await;
+    let provider =
+        provider_server(vec![text_reply_with_usage("Done within the cap.", 120, 30)]).await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Final answer cap rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": [],
+                "maxTokensPerDay": 100,
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("budget:final:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1);
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    assert_eq!(summary.skipped, 0);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "ok", "{runs:?}");
+    assert_eq!(runs[0]["output"], "Done within the cap.");
+    let now = db::now();
+    let day = db::ai_usage::day_of(&now);
+    assert_eq!(
+        db::ai_usage::total_for_rule_day(&app.state.db, rule_id as i32, day)
+            .await
+            .unwrap(),
+        150
+    );
+
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Arrival" }),
+        "system",
+        Some("budget:final:2"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(2))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0);
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "the following run must stop before any provider call"
+    );
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
+    assert_eq!(runs[0]["reason"], "daily_token_cap");
 }

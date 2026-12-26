@@ -361,6 +361,12 @@ where
                 .record_usage(&caller, usage)
                 .await
                 .map_err(|_| LoopError::BudgetUnavailable)?;
+        }
+        wrote_text = wrote_text || !reply.content.is_empty();
+        if reply.tool_calls.is_empty() {
+            return Ok(());
+        }
+        if usage.total() > 0 {
             let scope_used = budget.scope_used.saturating_add(usage.total());
             let global_used = budget.global_used.saturating_add(usage.total());
             if budget.scope_cap > 0 && scope_used >= budget.scope_cap {
@@ -374,10 +380,6 @@ where
             return Err(LoopError::TurnTokenLimit {
                 limit: limits.max_tokens,
             });
-        }
-        wrote_text = wrote_text || !reply.content.is_empty();
-        if reply.tool_calls.is_empty() {
-            return Ok(());
         }
         if iterations >= limits.max_tool_iterations {
             return Err(LoopError::TooManyToolIterations {
@@ -1635,5 +1637,42 @@ mod tests {
         assert_eq!(error, LoopError::Provider(ProviderError::Timeout));
         assert_eq!(*provider.calls.lock().unwrap(), 1);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn final_answer_may_cross_the_per_turn_token_limit() {
+        let provider = FakeProvider::scripted(vec![Ok(ToolReply {
+            content: "Done.".to_owned(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                input: 6,
+                output: 4,
+            },
+        })]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &cancel,
+                limits: TurnLimits {
+                    max_tokens: 10,
+                    ..TurnLimits::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert!(executor.calls.lock().unwrap().is_empty());
     }
 }

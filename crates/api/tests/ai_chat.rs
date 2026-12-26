@@ -1033,6 +1033,27 @@ fn sse_tool_call(id: &str, name: &str, arguments: &str) -> String {
     )
 }
 
+fn sse_text_reply_with_usage(
+    text: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> Vec<String> {
+    vec![
+        sse_chunk(text),
+        format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }
+            })
+        ),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
 fn sse_tool_call_with_usage(
     id: &str,
     name: &str,
@@ -3415,4 +3436,65 @@ async fn global_daily_token_cap_stops_chat_before_the_next_provider_call() {
             .unwrap(),
         150
     );
+}
+
+#[tokio::test]
+async fn chat_final_answer_at_the_global_cap_succeeds_and_stops_the_next_turn() {
+    let app = App::new().await;
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({ "dailyTokenCap": 100 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let provider = scripted_provider(vec![
+        sse_text_reply_with_usage("Done within the cap.", 120, 30),
+        vec![sse_chunk("never reached"), "data: [DONE]\n\n".into()],
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let id = app.add_thread(json!({})).await;
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "hello" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let detail = wait_for_turn_as(&app, &app.owner_cookie, id).await;
+    assert_eq!(detail["messages"][1]["state"], "complete", "{detail}");
+    assert_eq!(detail["messages"][1]["content"], "Done within the cap.");
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let now = db::now();
+    let day = db::ai_usage::day_of(&now);
+    assert_eq!(
+        db::ai_usage::total_for_day(&app.state.db, day)
+            .await
+            .unwrap(),
+        150
+    );
+
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "second question" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let last = wait_for_terminal_part(&app, id as i32).await;
+    assert_eq!(last.kind, db::ai_chat::KIND_ERROR);
+    assert_eq!(
+        last.content,
+        "The assistant reached the global daily token cap."
+    );
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "the following turn must stop before any provider call"
+    );
+    provider.handle.abort();
 }
