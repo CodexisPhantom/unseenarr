@@ -10,6 +10,8 @@ import {
 	numberFieldErrors,
 	requestChanges,
 	requestDraftOf,
+	retentionChanges,
+	retentionDraftOf,
 	searchChanges,
 	searchDraftOf,
 	syncDraft,
@@ -18,6 +20,7 @@ import {
 	type DownloadSettings,
 	type ImportSettings,
 	type RequestSettings,
+	type RetentionSettings,
 	type SearchSettings,
 	type TaskSettings
 } from './settings-forms.js';
@@ -59,6 +62,13 @@ const importSettings: ImportSettings = {
 	extraFileExtensions: 'srt,ass',
 	requestTimeoutSeconds: 300,
 	filesystemWarning: null,
+	overridden: []
+};
+
+const retention: RetentionSettings = {
+	auditLogRetentionDays: 0,
+	historyRetentionDays: 0,
+	chatRetentionDays: 90,
 	overridden: []
 };
 
@@ -150,6 +160,22 @@ describe('importChanges', () => {
 			skipFreeSpaceCheck: true,
 			extraFileExtensions: 'srt'
 		});
+	});
+});
+
+describe('retentionChanges', () => {
+	it('sends nothing for an untouched form', () => {
+		expect(retentionChanges(retentionDraftOf(retention), retention)).toEqual({});
+	});
+
+	it('sends only changed non-overridden fields', () => {
+		const settings = { ...retention, overridden: ['historyRetentionDays'] };
+		expect(
+			retentionChanges(
+				{ auditLogRetentionDays: 30, historyRetentionDays: 7, chatRetentionDays: 14 },
+				settings
+			)
+		).toEqual({ auditLogRetentionDays: 30, chatRetentionDays: 14 });
 	});
 });
 

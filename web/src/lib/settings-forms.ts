@@ -5,6 +5,7 @@ export type DownloadSettings = components['schemas']['DownloadSettings'];
 export type TaskSettings = components['schemas']['TaskSettings'];
 export type RequestSettings = components['schemas']['RequestSettings'];
 export type ImportSettings = components['schemas']['ImportSettings'];
+export type RetentionSettings = components['schemas']['RetentionSettings'];
 
 export type NumberInput = number | null;
 
@@ -258,6 +259,42 @@ export function importChanges(draft: ImportDraft, settings: ImportSettings) {
 		!settings.overridden.includes('requestTimeoutSeconds')
 	) {
 		body.requestTimeoutSeconds = draft.requestTimeoutSeconds;
+	}
+	return body;
+}
+
+export interface RetentionDraft {
+	auditLogRetentionDays: NumberInput;
+	historyRetentionDays: NumberInput;
+	chatRetentionDays: NumberInput;
+}
+
+export const RETENTION_NUMBER_FIELDS = [
+	'auditLogRetentionDays',
+	'historyRetentionDays',
+	'chatRetentionDays'
+] as const;
+
+export function retentionDraftOf(settings: RetentionSettings): RetentionDraft {
+	return {
+		auditLogRetentionDays: settings.auditLogRetentionDays,
+		historyRetentionDays: settings.historyRetentionDays,
+		chatRetentionDays: settings.chatRetentionDays
+	};
+}
+
+/** Only the changed fields, leaving out fields that the environment sets. */
+export function retentionChanges(draft: RetentionDraft, settings: RetentionSettings) {
+	const body: {
+		auditLogRetentionDays?: number;
+		historyRetentionDays?: number;
+		chatRetentionDays?: number;
+	} = {};
+	for (const field of RETENTION_NUMBER_FIELDS) {
+		const value = draft[field];
+		if (changedNumber(value, settings[field]) && !settings.overridden.includes(field)) {
+			body[field] = value;
+		}
 	}
 	return body;
 }
