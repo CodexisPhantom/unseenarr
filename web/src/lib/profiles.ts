@@ -1,4 +1,5 @@
 import type { components } from './api/schema.js';
+import type { CustomFormat } from './custom-formats.js';
 
 export type ProfileItem = components['schemas']['ProfileItem'];
 export type QualityProfile = components['schemas']['QualityProfile'];
@@ -311,9 +312,19 @@ export function draftProblem(draft: Draft): string {
 	return '';
 }
 
+/** Score rows for the custom formats of `mediaKind`, each starting at 0. */
+export function formatScoresForKind(
+	formats: readonly CustomFormat[],
+	mediaKind: string
+): ProfileFormatScore[] {
+	return formats
+		.filter((format) => format.mediaKind === mediaKind)
+		.map((format) => ({ customFormatId: format.id, name: format.name, score: 0 }));
+}
+
 export function draftOf(
 	profile: QualityProfile | null,
-	availableFormats: readonly ProfileFormatScore[] = []
+	formats: readonly CustomFormat[] = []
 ): Draft {
 	if (!profile) {
 		const items = defaultItems();
@@ -328,11 +339,7 @@ export function draftOf(
 			minUpgradeFormatScore: 1,
 			language: 'any',
 			protocolPreference: null,
-			formatScores: availableFormats.map((entry) => ({
-				customFormatId: entry.customFormatId,
-				name: entry.name,
-				score: 0
-			}))
+			formatScores: formatScoresForKind(formats, 'movie')
 		};
 	}
 	return {

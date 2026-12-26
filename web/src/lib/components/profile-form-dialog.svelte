@@ -9,6 +9,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
+	import type { CustomFormat } from '#lib/custom-formats.js';
 	import {
 		cutoffChoices,
 		defaultItems,
@@ -16,13 +17,13 @@
 		draftOf,
 		draftProblem,
 		formatScorePayload,
+		formatScoresForKind,
 		itemId,
 		itemName,
 		protocolPreferences,
 		resolveCutoff,
 		setFormatScore,
 		type Draft,
-		type ProfileFormatScore,
 		type ProfileItem,
 		type QualityProfile
 	} from '#lib/profiles.js';
@@ -31,11 +32,11 @@
 	let {
 		open = $bindable(false),
 		profile,
-		availableFormats = []
+		formats = []
 	}: {
 		open: boolean;
 		profile: QualityProfile | null;
-		availableFormats?: readonly ProfileFormatScore[];
+		formats?: readonly CustomFormat[];
 	} = $props();
 
 	let draft = $state<Draft>(draftOf(null));
@@ -48,7 +49,7 @@
 	// Start from the profile being edited, or from a new one.
 	$effect(() => {
 		if (!open) return;
-		draft = draftOf(profile, availableFormats);
+		draft = draftOf(profile, formats);
 		formatFilter = '';
 		failure = '';
 		fieldErrors = {};
@@ -86,8 +87,7 @@
 		draft.mediaKind = kind;
 		draft.items = kind === 'show' ? defaultTvItems() : defaultItems();
 		draft.cutoff = kind === 'show' ? 7 : resolveCutoff(draft.items, draft.cutoff);
-		// Scores name custom formats of the other kind, which the server refuses.
-		draft.formatScores = [];
+		draft.formatScores = formatScoresForKind(formats, kind);
 	}
 
 	function setItems(items: ProfileItem[]) {

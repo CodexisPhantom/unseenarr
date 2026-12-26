@@ -28,8 +28,18 @@
 		}
 	}));
 
+	const customFormats = createQuery(() => ({
+		queryKey: ['custom-formats'],
+		enabled: read && manage,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/custom-formats');
+			if (!data) throw new Error(error?.detail ?? 'The custom formats could not be loaded.');
+			return data;
+		}
+	}));
+
 	let formOpen = $state(false);
-	let editing = $state<QualityProfile | null>(null);
+	let editing = $state.raw<QualityProfile | null>(null);
 	let deleting = $state<QualityProfile | null>(null);
 	let failure = $state('');
 
@@ -134,7 +144,7 @@
 		<ProfileFormDialog
 			bind:open={formOpen}
 			profile={editing}
-			availableFormats={profiles.data?.[0]?.formatScores ?? []}
+			formats={customFormats.data ?? []}
 		/>
 
 		<AlertDialog.Root open={deleting !== null} onOpenChange={(open) => !open && (deleting = null)}>
