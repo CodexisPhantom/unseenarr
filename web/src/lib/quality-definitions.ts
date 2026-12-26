@@ -2,29 +2,26 @@ import type { components } from './api/schema.js';
 
 export type QualityDefinition = components['schemas']['QualityDefinition'];
 
-/** What the inputs hold: text, so that an empty field can mean "none". */
+/** What the inputs hold: numbers, with null for an empty field. */
 export interface Draft {
   title: string;
-  minSize: string;
-  preferredSize: string;
-  maxSize: string;
+  minSize: number | null;
+  preferredSize: number | null;
+  maxSize: number | null;
 }
-
-const text = (value: number | null | undefined) => (value === null || value === undefined ? '' : String(value));
 
 export function draftOf(definition: QualityDefinition): Draft {
   return {
     title: definition.title,
-    minSize: text(definition.minSize),
-    preferredSize: text(definition.preferredSize),
-    maxSize: text(definition.maxSize)
+    minSize: definition.minSize,
+    preferredSize: definition.preferredSize ?? null,
+    maxSize: definition.maxSize ?? null
   };
 }
 
-/** A number, null for an empty field, NaN for text that is not a number. */
-function parse(value: string): number | null {
-  const trimmed = value.trim();
-  return trimmed === '' ? null : Number(trimmed);
+/** A number, null for an empty field. */
+function parse(value: number | null): number | null {
+  return value === null ? null : value;
 }
 
 /** Why the limits cannot be saved, or an empty string. Same rules as the API. */

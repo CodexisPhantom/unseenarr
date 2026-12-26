@@ -32,15 +32,16 @@
 		format
 	}: { open: boolean; format: CustomFormat | null } = $props();
 
-	let draft = $derived<CustomFormatDraft>(open ? draftOf(format) : draftOf(null));
+	let draft = $state<CustomFormatDraft>(draftOf(null));
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
+	// Start from the format being edited, and again each time the dialog opens.
 	$effect(() => {
-		if (open) {
-			failure = '';
-			fieldErrors = {};
-		}
+		if (!open) return;
+		draft = draftOf(format);
+		failure = '';
+		fieldErrors = {};
 	});
 
 	const queryClient = useQueryClient();
