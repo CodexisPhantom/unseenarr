@@ -82,8 +82,15 @@ describe('history helpers', () => {
 		expect(historyRelease(item({ data: 'raw' }))).toBeNull();
 	});
 
-	it('formats the date with the time', () => {
-		expect(historyDate('2026-12-05T14:30:00.000Z')).toBe('2026-12-05 14:30');
+	it('formats the timestamp in local time', () => {
+		for (const iso of [
+			'2026-12-05T00:30:00.000Z',
+			'2026-12-05T23:30:00.000Z',
+			'2026-12-05T00:30:00.000+05:00',
+			'2026-12-05T23:30:00.000-05:00'
+		]) {
+			expect(historyDate(iso)).toBe(new Date(iso).toLocaleString());
+		}
 		expect(historyDate('2026-12-05')).toBe('2026-12-05');
 		expect(historyDate('')).toBe('-');
 	});

@@ -37,6 +37,9 @@
 			results[client.id] = data
 				? { ok: true, text: `Connected, ${kindName(client.kind)} ${data.version}` }
 				: { ok: false, text: error?.detail ?? error?.title ?? 'The test failed.' };
+		},
+		onError: (error, client) => {
+			results[client.id] = { ok: false, text: error.message || 'The test failed.' };
 		}
 	}));
 	const remove = createMutation(() => ({

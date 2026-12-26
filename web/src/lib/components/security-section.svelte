@@ -6,6 +6,7 @@
 	import FieldError from '#lib/components/field-error.svelte';
 	import { authClient } from '#lib/auth-client.js';
 	import { formatBackupCodes, totpSecretFromUri } from '#lib/auth-security.js';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -27,6 +28,12 @@
 	let verificationCode = $state('');
 	let verificationPending = $state(false);
 	let copied = $state(false);
+	let removingPasskey = $state<{ id: string; name: string } | null>(null);
+	const requireTwoFactorLabels: Record<string, string> = {
+		off: 'Off',
+		owners: 'Owners',
+		all: 'Everyone'
+	};
 	const queryClient = useQueryClient();
 
 	const passkeys = createQuery(() => ({
@@ -445,7 +452,7 @@
 		>
 			<div class="grid gap-2">
 				<Label for="passkey-name">Passkey name</Label>
-			<Input id="passkey-name" maxlength={64} required bind:value={passkeyName} />
+				<Input id="passkey-name" maxlength={64} required bind:value={passkeyName} />
 			</div>
 			<Button type="submit" disabled={addPasskey.isPending}>
 				{addPasskey.isPending ? 'Waiting for device…' : 'Add passkey'}
@@ -468,7 +475,8 @@
 							variant="outline"
 							size="sm"
 							disabled={removePasskey.isPending}
-							onclick={() => removePasskey.mutate(passkey.id)}
+							onclick={() =>
+								(removingPasskey = { id: passkey.id, name: passkey.name || 'Passkey' })}
 						>
 							Remove
 						</Button>
@@ -477,6 +485,33 @@
 			</ul>
 		{/if}
 	</div>
+
+	<AlertDialog.Root
+		open={removingPasskey !== null}
+		onOpenChange={(open) => !open && (removingPasskey = null)}
+	>
+		<AlertDialog.Content>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Remove this passkey?</AlertDialog.Title>
+				<AlertDialog.Description>
+					{removingPasskey?.name} can no longer be used to sign in. Other ways to sign in stay. If
+					two-factor authentication is required for your account, this is your last passkey, and you
+					have no authenticator app, you must set up a second factor again to use the app.
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action
+					onclick={() => {
+						if (removingPasskey) removePasskey.mutate(removingPasskey.id);
+						removingPasskey = null;
+					}}
+				>
+					Remove
+				</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
 
 	{#if authSettings.data}
 		{@const current = authSettings.data}
@@ -506,7 +541,7 @@
 						disabled={!canManageSettings || authSettingsOverridden}
 					>
 						<Select.Trigger id="require-two-factor" class="w-56">
-							<Select.Value />
+							{requireTwoFactorLabels[requireTwoFactor] ?? requireTwoFactor}
 						</Select.Trigger>
 						<Select.Content>
 							<Select.Item value="off" label="Off" />

@@ -413,7 +413,7 @@
 						value={target === null ? '' : String(target)}
 						onValueChange={(value) => (target = Number(value))}
 					>
-						<Select.Trigger class="w-full">
+						<Select.Trigger class="w-full" aria-label="Quality profile">
 							{movieProfiles.find((profile) => profile.id === target)?.name ??
 								(profiles.isPending ? 'Loading…' : 'Choose a profile')}
 						</Select.Trigger>
