@@ -7,7 +7,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import { formatDate } from '#lib/library.js';
+	import { formatTimestamp } from '#lib/logs.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
 		kindLabel,
@@ -223,7 +223,7 @@
 						<Table.Cell class="break-all">{subtitle.relativePath}</Table.Cell>
 						<Table.Cell class="text-muted-foreground">{sourceLabel(subtitle)}</Table.Cell>
 						<Table.Cell class="text-end tabular-nums">{subtitle.score ?? '—'}</Table.Cell>
-						<Table.Cell class="text-muted-foreground">{formatDate(subtitle.addedAt)}</Table.Cell>
+						<Table.Cell class="text-muted-foreground">{formatTimestamp(subtitle.addedAt)}</Table.Cell>
 						{#if manage}
 							<Table.Cell class="text-end">
 								<Button
