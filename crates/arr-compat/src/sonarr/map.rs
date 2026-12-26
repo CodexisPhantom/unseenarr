@@ -341,6 +341,9 @@ fn clean_title(title: &str) -> String {
 }
 
 pub fn join(root: &str, name: &str) -> String {
+    if crate::is_absolute_path(name) {
+        return name.to_owned();
+    }
     let separator = if root.contains('\\') && !root.contains('/') {
         '\\'
     } else {
@@ -2456,5 +2459,26 @@ mod tests {
         assert_eq!(time_span(59), "00:00:59");
         assert_eq!(time_span(3_661), "01:01:01");
         assert_eq!(time_span(93_784), "1.02:03:04");
+    }
+    #[test]
+    fn absolute_file_paths_are_not_joined_to_the_show_folder() {
+        assert_eq!(
+            join(
+                "/media/tv/The Expanse",
+                "/tv-4k/The Expanse/Season 1/uhd.mkv"
+            ),
+            "/tv-4k/The Expanse/Season 1/uhd.mkv"
+        );
+        assert_eq!(
+            join(
+                r"C:\media\tv\The Expanse",
+                r"D:\tv\The Expanse\Season 1\uhd.mkv"
+            ),
+            r"D:\tv\The Expanse\Season 1\uhd.mkv"
+        );
+        assert_eq!(
+            join("/media/tv/The Expanse", "Season 1/a.mkv"),
+            "/media/tv/The Expanse/Season 1/a.mkv"
+        );
     }
 }

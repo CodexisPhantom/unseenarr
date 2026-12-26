@@ -755,12 +755,26 @@ async fn drop_delivery(state: &AppState, id: i32) {
 }
 
 fn join_path(root: &str, name: &str) -> String {
+    if is_absolute_path(name) {
+        return name.to_owned();
+    }
     let separator = if root.contains('\\') && !root.contains('/') {
         '\\'
     } else {
         '/'
     };
     format!("{}{separator}{name}", root.trim_end_matches(['/', '\\']))
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 
 fn movie_file_view(file: &db::entities::movie_files::Model) -> FileView {
@@ -1587,5 +1601,24 @@ mod tests {
         assert_eq!(bounded_or(Some(0), 3, 100), 1);
         assert_eq!(bounded_or(Some(-2), 3, 100), 1);
         assert_eq!(bounded_or(Some(101), 3, 100), 100);
+    }
+    #[test]
+    fn join_path_keeps_absolute_file_paths() {
+        assert_eq!(
+            join_path("/media/tv", "/tv-4k/The Expanse/Season 1/uhd.mkv"),
+            "/tv-4k/The Expanse/Season 1/uhd.mkv"
+        );
+        assert_eq!(
+            join_path("/media/tv", r"D:\tv\The Expanse\Season 1\uhd.mkv"),
+            r"D:\tv\The Expanse\Season 1\uhd.mkv"
+        );
+        assert_eq!(
+            join_path("/media/tv", r"\\server\share\Show\a.mkv"),
+            r"\\server\share\Show\a.mkv"
+        );
+        assert_eq!(
+            join_path("/media/tv", "The Expanse/Season 1/uhd.mkv"),
+            "/media/tv/The Expanse/Season 1/uhd.mkv"
+        );
     }
 }

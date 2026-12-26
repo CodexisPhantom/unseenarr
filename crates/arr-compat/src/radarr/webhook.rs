@@ -24,6 +24,9 @@ use super::map::{FileView, MovieView, language, quality};
 const TMDB_IMAGES: &str = "https://image.tmdb.org/t/p/original";
 
 fn join(root: &str, name: &str) -> String {
+    if crate::is_absolute_path(name) {
+        return name.to_owned();
+    }
     let separator = if root.contains('\\') && !root.contains('/') {
         '\\'
     } else {

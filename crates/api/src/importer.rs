@@ -3065,15 +3065,23 @@ pub(crate) async fn import_tv_with(
             continue;
         }
         let relative = entry.relative_path.clone();
-        let planned_target = show_dir.join(&relative);
+        let Some(planned_target) = crate::movies::movie_file_path(&show_dir, &relative) else {
+            if first_error.is_none() {
+                first_error = Some(ImportError::Invalid(format!(
+                    "unsafe file path {relative:?}"
+                )));
+            }
+            continue;
+        };
         let known = db::shows::files_of(context.db, show_id)
             .await
             .map_err(failed)?;
-        let existing = known
-            .iter()
-            .find(|file| same_name(&file.relative_path, &relative));
+        let existing = known.iter().find(|file| {
+            same_name(&file.relative_path, &relative)
+                && crate::movies::movie_file_path(&show_dir, &file.relative_path).is_some()
+        });
         let target = existing
-            .map(|file| show_dir.join(&file.relative_path))
+            .and_then(|file| crate::movies::movie_file_path(&show_dir, &file.relative_path))
             .unwrap_or(planned_target);
         if !target.exists() {
             if first_error.is_none() {
@@ -3674,12 +3682,16 @@ async fn already_imported_tv(
         let covering = db::shows::files_of_episode(context.db, *episode_id)
             .await
             .map_err(failed)?;
-        let found = covering.iter().find(|file| {
-            file.show_profile_id == download.show_profile_id
-                && file.scene_name.as_deref() == Some(download.release_title.as_str())
-                && show_dir.join(&file.relative_path).exists()
+        let found = covering.iter().find_map(|file| {
+            if file.show_profile_id != download.show_profile_id
+                || file.scene_name.as_deref() != Some(download.release_title.as_str())
+            {
+                return None;
+            }
+            let target = crate::movies::movie_file_path(show_dir, &file.relative_path)?;
+            target.exists().then_some((file, target))
         });
-        let Some(file) = found else {
+        let Some((file, target)) = found else {
             return Ok(None);
         };
         if seen.insert(file.id) {
@@ -3689,7 +3701,7 @@ async fn already_imported_tv(
                 is_upgrade: false,
                 warnings: Vec::new(),
             });
-            targets.push(show_dir.join(&file.relative_path));
+            targets.push(target);
         }
     }
     if files.is_empty() {
@@ -10313,5 +10325,92 @@ mod tests {
             carrying, 1,
             "a branch without a per-file row must still record the warning once"
         );
+    }
+    #[tokio::test]
+    async fn already_imported_tv_ignores_a_file_outside_the_show_folder() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let (show_id, episode_ids, profile_id) = seed_show(&db, library.path()).await;
+        let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+        fs::write(library.path().join("outside.mkv"), b"outside").unwrap();
+        db::shows::create_episode_file(
+            &db,
+            &db::shows::NewEpisodeFile {
+                show_id,
+                show_profile_id: Some(profile_id),
+                relative_path: "../outside.mkv".into(),
+                size: 7,
+                quality_id: 3,
+                release_group: None,
+                scene_name: Some(title.into()),
+                episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
+            },
+        )
+        .await
+        .unwrap();
+        let folder = downloads.path().join("pack");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Unrelated.S02E09.mkv"), b"other").unwrap();
+        let download = show_download(
+            &db,
+            show_id,
+            profile_id,
+            vec![episode_ids[0]],
+            title,
+            None,
+            &folder,
+        )
+        .await;
+        let context = context(&db).await;
+
+        let error = import_tv_with(&context, download).await.unwrap_err();
+
+        assert!(error.to_string().contains("no match"), "{error}");
+        let files = db::shows::files_of(&db, show_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].show_profile_id, Some(profile_id));
+    }
+
+    #[tokio::test]
+    async fn a_recovered_plan_file_outside_the_show_folder_is_refused() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let (show_id, episode_ids, profile_id) = seed_show(&db, library.path()).await;
+        let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+        fs::write(library.path().join("outside.mkv"), b"outside").unwrap();
+        let folder = downloads.path().join("pack");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Unrelated.S02E09.mkv"), b"other").unwrap();
+        let download = show_download(
+            &db,
+            show_id,
+            profile_id,
+            vec![episode_ids[0]],
+            title,
+            None,
+            &folder,
+        )
+        .await;
+        let missing_source = downloads.path().join("gone").join(format!("{title}.mkv"));
+        let plan = serde_json::json!({"files": [{
+            "source": missing_source.to_string_lossy(),
+            "relative_path": "../outside.mkv",
+            "episode_ids": [episode_ids[0]],
+            "release_group": null,
+            "scene_name": title,
+        }]});
+        db::downloads::set_import_plan(&db, download, Some(plan))
+            .await
+            .unwrap();
+        let context = context(&db).await;
+
+        let error = import_tv_with(&context, download).await.unwrap_err();
+
+        assert!(matches!(error, ImportError::Invalid(_)), "{error:?}");
+        assert!(error.to_string().contains("unsafe file path"), "{error}");
+        assert!(db::shows::files_of(&db, show_id).await.unwrap().is_empty());
     }
 }

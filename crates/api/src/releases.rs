@@ -258,7 +258,7 @@ pub(crate) fn stored_indexer_flags(value: Option<&serde_json::Value>) -> Option<
 fn existing_file_name(file: &movie_files::Model) -> &str {
     file.scene_name.as_deref().unwrap_or_else(|| {
         file.relative_path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&file.relative_path)
     })
