@@ -231,6 +231,70 @@ describe('custom-format-form-dialog', () => {
 		expect((screen.getByLabelText('Regular expression') as HTMLInputElement).value).toBe('hevc');
 	});
 
+	it('keeps an emptied range limit empty and blocks Save with a message', async () => {
+		const sizeFormat: CustomFormat = {
+			...existing,
+			name: 'Size',
+			specifications: [
+				{
+					name: '',
+					implementation: 'SizeSpecification',
+					negate: false,
+					required: false,
+					fields: [
+						{ name: 'min', value: 0 as never },
+						{ name: 'max', value: 50 as never }
+					]
+				}
+			]
+		};
+		patch.mockResolvedValue({ data: sizeFormat } as never);
+		const { form } = await renderDialog(sizeFormat);
+		const minimum = screen.getByLabelText('Minimum (GiB)') as HTMLInputElement;
+		const maximum = screen.getByLabelText('Maximum (GiB)') as HTMLInputElement;
+		const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+		expect(minimum.value).toBe('0');
+		expect(maximum.value).toBe('50');
+		expect(save.disabled).toBe(false);
+
+		await fireEvent.input(minimum, { target: { value: '10' } });
+		await fireEvent.input(maximum, { target: { value: '60' } });
+		expect(minimum.value).toBe('10');
+		expect(maximum.value).toBe('60');
+
+		await fireEvent.input(minimum, { target: { value: '' } });
+		expect(minimum.value).toBe('');
+		expect(save.disabled).toBe(true);
+		expect((await screen.findByRole('alert')).textContent).toContain('Size');
+		await fireEvent.submit(form);
+		expect(patch).not.toHaveBeenCalled();
+
+		await fireEvent.input(minimum, { target: { value: '10' } });
+		await fireEvent.input(maximum, { target: { value: '' } });
+		expect(maximum.value).toBe('');
+		expect(save.disabled).toBe(true);
+		expect((await screen.findByRole('alert')).textContent).toContain('Size');
+
+		await fireEvent.input(maximum, { target: { value: '60' } });
+		expect(save.disabled).toBe(false);
+		await fireEvent.submit(form);
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith('/api/v1/custom-formats/{id}', {
+				params: { path: { id: 3 } },
+				body: expect.objectContaining({
+					specifications: [
+						expect.objectContaining({
+							fields: [
+								{ name: 'min', value: 10 },
+								{ name: 'max', value: 60 }
+							]
+						})
+					]
+				})
+			})
+		);
+	});
+
 	it('clears save errors after a successful save and on reopen', async () => {
 		patch
 			.mockResolvedValueOnce(

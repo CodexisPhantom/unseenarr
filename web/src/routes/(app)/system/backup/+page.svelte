@@ -104,7 +104,10 @@
 		}
 	}));
 
-	let draft = $state({ intervalHours: 24, retention: 7 });
+	let draft = $state<{ intervalHours: number | null; retention: number | null }>({
+		intervalHours: 24,
+		retention: 7
+	});
 	let settingsFailure = $state('');
 	let settingsFieldErrors = $state<Record<string, string>>({});
 
@@ -150,10 +153,10 @@
 		const current = settings.data;
 		if (!current) return;
 		const patch: { intervalHours?: number; retention?: number } = {};
-		if (changed(draft.intervalHours, current.intervalHours)) {
-			patch.intervalHours = draft.intervalHours;
-		}
-		if (changed(draft.retention, current.retention)) patch.retention = draft.retention;
+		const intervalHours = draft.intervalHours;
+		const retention = draft.retention;
+		if (changed(intervalHours, current.intervalHours)) patch.intervalHours = intervalHours;
+		if (changed(retention, current.retention)) patch.retention = retention;
 		if (Object.keys(patch).length > 0) save.mutate(patch);
 	}
 </script>

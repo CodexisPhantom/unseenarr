@@ -21,7 +21,9 @@
 		}
 	}));
 
-	let draft = $state({ path: '', retentionDays: 7, cleanupIntervalHours: 24 });
+	type Draft = { path: string; retentionDays: number | null; cleanupIntervalHours: number | null };
+
+	let draft = $state<Draft>({ path: '', retentionDays: 7, cleanupIntervalHours: 24 });
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
@@ -43,7 +45,7 @@
 
 	/** Only changed fields, never one an environment variable sets. */
 	function changes(
-		draft: { path: string; retentionDays: number; cleanupIntervalHours: number },
+		draft: Draft,
 		current: {
 			path: string;
 			retentionDays: number;

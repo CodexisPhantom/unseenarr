@@ -26,7 +26,7 @@ const sabnzbd: DownloadClient = { ...client, id: 2, name: 'SAB', kind: 'sabnzbd'
 
 describe('draftOf', () => {
   it('starts a new client with the Radarr category and enabled', () => {
-    expect(draftOf(null)).toMatchObject({ kind: 'qbittorrent', category: 'radarr', enabled: true, password: '', removeCompleted: false, priority: '25' });
+    expect(draftOf(null)).toMatchObject({ kind: 'qbittorrent', category: 'radarr', enabled: true, password: '', removeCompleted: false, priority: 25 });
   });
 
   it('copies an existing client and never the password', () => {
@@ -42,7 +42,7 @@ describe('draftOf', () => {
       localPath: '',
       enabled: false,
       removeCompleted: false,
-      priority: '10'
+      priority: 10
     });
   });
 
@@ -51,8 +51,8 @@ describe('draftOf', () => {
   });
 
   it('round-trips priority', () => {
-    expect(draftOf(client).priority).toBe('10');
-    expect(requestBody({ ...draftOf(client), priority: '5' }, true).priority).toBe(5);
+    expect(draftOf(client).priority).toBe(10);
+    expect(requestBody({ ...draftOf(client), priority: 5 }, true).priority).toBe(5);
   });
 
   it('copies a sabnzbd kind', () => {
@@ -97,15 +97,20 @@ describe('requestBody', () => {
     const body = requestBody({ ...draftOf(sabnzbd), removeCompleted: true }, true);
     expect(body.removeCompleted).toBe(false);
   });
+
+  it('refuses to build a body with an invalid priority', () => {
+    expect(() => requestBody({ ...draftOf(null), priority: null }, true)).toThrow('Priority');
+    expect(() => requestBody({ ...draftOf(null), priority: 0 }, true)).toThrow('Priority');
+  });
 });
 
 describe('draftProblem', () => {
   it('refuses a priority outside 1 to 50', () => {
-    for (const priority of ['0', '51', '2.5', '']) {
+    for (const priority of [0, 51, 2.5, null]) {
       expect(draftProblem({ ...draftOf(null), priority }, false)).not.toBe('');
     }
-    expect(draftProblem({ ...draftOf(null), priority: '1' }, false)).toBe('');
-    expect(draftProblem({ ...draftOf(null), priority: '50' }, false)).toBe('');
+    expect(draftProblem({ ...draftOf(null), priority: 1 }, false)).toBe('');
+    expect(draftProblem({ ...draftOf(null), priority: 50 }, false)).toBe('');
   });
 
   it('wants both mapping paths or neither', () => {

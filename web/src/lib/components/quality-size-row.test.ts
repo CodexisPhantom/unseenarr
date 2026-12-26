@@ -144,9 +144,7 @@ describe('quality-size-row', () => {
 		);
 		const view = await renderRow();
 		const maximum = screen.getByLabelText('Maximum of WEBDL-720p') as HTMLInputElement;
-		const preferred = screen.getByLabelText(
-			'Preferred size of WEBDL-720p'
-		) as HTMLInputElement;
+		const preferred = screen.getByLabelText('Preferred size of WEBDL-720p') as HTMLInputElement;
 		await fireEvent.input(maximum, { target: { value: '120' } });
 		const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
 		await fireEvent.click(save);
@@ -176,6 +174,39 @@ describe('quality-size-row', () => {
 			expect(patch).toHaveBeenCalledWith('/api/v1/quality-definitions/{qualityId}', {
 				params: { path: { qualityId: 5 } },
 				body: { preferredSize: null }
+			})
+		);
+	});
+
+	it('shows the problem when only the minimum is cleared', async () => {
+		await renderRow();
+
+		const minimum = screen.getByLabelText('Minimum of WEBDL-720p') as HTMLInputElement;
+		await fireEvent.input(minimum, { target: { value: '' } });
+
+		expect(minimum.value).toBe('');
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect((await screen.findByRole('alert')).textContent).toContain('minimum');
+	});
+
+	it('changes the minimum and empties the maximum', async () => {
+		patch.mockResolvedValue({ data: { ...definition, minSize: 10, maxSize: null } } as never);
+		await renderRow();
+
+		const minimum = screen.getByLabelText('Minimum of WEBDL-720p') as HTMLInputElement;
+		const maximum = screen.getByLabelText('Maximum of WEBDL-720p') as HTMLInputElement;
+		await fireEvent.input(minimum, { target: { value: '10' } });
+		await fireEvent.input(maximum, { target: { value: '' } });
+		expect(minimum.value).toBe('10');
+		expect(maximum.value).toBe('');
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith('/api/v1/quality-definitions/{qualityId}', {
+				params: { path: { qualityId: 5 } },
+				body: { minSize: 10, maxSize: null }
 			})
 		);
 	});

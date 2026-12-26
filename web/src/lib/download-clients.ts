@@ -16,7 +16,7 @@ export interface Draft {
   localPath: string;
   enabled: boolean;
   removeCompleted: boolean;
-  priority: string;
+  priority: number | null;
 }
 
 /** The form values for a new client, or for the client being edited. */
@@ -33,7 +33,7 @@ export function draftOf(client: DownloadClient | null): Draft {
     localPath: client?.localPath ?? '',
     enabled: client?.enabled ?? true,
     removeCompleted: client?.removeCompleted ?? false,
-    priority: String(client?.priority ?? 25)
+    priority: client?.priority ?? 25
   };
 }
 
@@ -41,10 +41,13 @@ export function kindName(kind: string): string {
   return kind === 'sabnzbd' ? 'SABnzbd' : 'qBittorrent';
 }
 
+function validPriority(priority: number | null): priority is number {
+  return priority !== null && Number.isInteger(priority) && priority >= 1 && priority <= 50;
+}
+
 /** Why the mapping cannot be saved, or an empty string. */
 export function draftProblem(draft: Draft, editing: boolean): string {
-  const priority = Number(draft.priority);
-  if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
+  if (!validPriority(draft.priority)) {
     return 'Priority is a whole number from 1 to 50.';
   }
   if (draft.category.trim() === '') return 'Category must not be empty.';
@@ -61,9 +64,14 @@ export function draftProblem(draft: Draft, editing: boolean): string {
  * The request body. A new client leaves empty optional fields out. An edit
  * sends them as empty strings, which clear the stored value, and leaves the
  * password and the API key out when they are empty, which keeps the stored
- * ones. The kind is sent only on create: it is immutable on edit.
+ * ones. The kind is sent only on create: it is immutable on edit. Requires
+ * `draftProblem` to report no problem and throws when the priority is invalid.
  */
 export function requestBody(draft: Draft, editing: boolean) {
+  const priority = draft.priority;
+  if (!validPriority(priority)) {
+    throw new Error('Priority is a whole number from 1 to 50.');
+  }
   const text = (value: string) => {
     const trimmed = value.trim();
     return editing || trimmed ? trimmed : undefined;
@@ -80,7 +88,7 @@ export function requestBody(draft: Draft, editing: boolean) {
     remotePath: text(draft.remotePath),
     localPath: text(draft.localPath),
     enabled: draft.enabled,
-    priority: Number(draft.priority),
+    priority,
     removeCompleted: draft.kind === 'sabnzbd' ? false : draft.removeCompleted
   };
 }

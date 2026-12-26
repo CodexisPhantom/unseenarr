@@ -35,9 +35,9 @@ export interface Draft {
   tvCategories: string;
   /** Tag ids. Empty: the indexer serves every movie and show. */
   tags: number[];
-  priority: string;
+  priority: number | null;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
-  minimumDelaySeconds: string;
+  minimumDelaySeconds: number | null;
   enabled: boolean;
 }
 
@@ -51,8 +51,8 @@ export function draftOf(indexer: Indexer | null): Draft {
     categories: indexer?.categories.join(', ') ?? '2000',
     tvCategories: indexer?.tvCategories.join(', ') ?? '',
     tags: [...(indexer?.tags ?? [])],
-    priority: String(indexer?.priority ?? 25),
-    minimumDelaySeconds: String(indexer?.minimumDelaySeconds ?? 0),
+    priority: indexer?.priority ?? 25,
+    minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
     enabled: indexer?.enabled ?? true
   };
 }
@@ -62,6 +62,14 @@ export function parseCategories(text: string): number[] | undefined {
   const entries = text.split(/[\s,]+/).filter(Boolean);
   if (!entries.every((entry) => /^\d+$/.test(entry))) return undefined;
   return entries.map(Number);
+}
+
+function validPriority(priority: number | null): priority is number {
+  return priority !== null && Number.isInteger(priority) && priority >= 1 && priority <= 50;
+}
+
+function validMinimumDelaySeconds(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 0 && value <= 86400;
 }
 
 /** Why the form cannot be saved, or an empty string. */
@@ -75,18 +83,10 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (parseCategories(draft.tvCategories) === undefined) {
     return 'TV categories are whole numbers separated by commas, for example 5000.';
   }
-  const priority = Number(draft.priority);
-  if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
+  if (!validPriority(draft.priority)) {
     return 'Priority is a whole number from 1 to 50.';
   }
-  const minimumDelayText = String(draft.minimumDelaySeconds ?? '').trim();
-  const minimumDelay = Number(minimumDelayText);
-  if (
-    minimumDelayText === '' ||
-    !Number.isInteger(minimumDelay) ||
-    minimumDelay < 0 ||
-    minimumDelay > 86400
-  ) {
+  if (!validMinimumDelaySeconds(draft.minimumDelaySeconds)) {
     return 'Minimum delay is a whole number of seconds from 0 to 86400.';
   }
   if (!editing && draft.apiKey.trim() === '') return 'Enter the API key.';
@@ -95,9 +95,18 @@ export function draftProblem(draft: Draft, editing: boolean): string {
 
 /**
  * The request body for an update. The API key is left out when it is empty,
- * which keeps the stored key on an edit. Call `draftProblem` first.
+ * which keeps the stored key on an edit. Requires `draftProblem` to report no
+ * problem and throws when the priority or minimum delay is invalid.
  */
 export function requestBody(draft: Draft) {
+  const priority = draft.priority;
+  const minimumDelaySeconds = draft.minimumDelaySeconds;
+  if (!validPriority(priority)) {
+    throw new Error('Priority is a whole number from 1 to 50.');
+  }
+  if (!validMinimumDelaySeconds(minimumDelaySeconds)) {
+    throw new Error('Minimum delay is a whole number of seconds from 0 to 86400.');
+  }
   const apiKey = draft.apiKey.trim();
   return {
     name: draft.name.trim(),
@@ -106,8 +115,8 @@ export function requestBody(draft: Draft) {
     categories: parseCategories(draft.categories) ?? [],
     tvCategories: parseCategories(draft.tvCategories) ?? [],
     tags: draft.tags,
-    priority: Number(draft.priority),
-    minimumDelaySeconds: Number(draft.minimumDelaySeconds),
+    priority,
+    minimumDelaySeconds,
     enabled: draft.enabled
   };
 }

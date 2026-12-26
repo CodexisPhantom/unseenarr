@@ -23,7 +23,7 @@
 	}));
 
 	let draftPreference = $state('none');
-	let draftRetention = $state(0);
+	let draftRetention = $state<number | null>(0);
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
@@ -76,9 +76,8 @@
 		if (draftPreference !== current.protocolPreference) {
 			patch.protocolPreference = draftPreference;
 		}
-		if (changedNumber(draftRetention, current.retentionDays)) {
-			patch.retentionDays = draftRetention;
-		}
+		const retention = draftRetention;
+		if (changedNumber(retention, current.retentionDays)) patch.retentionDays = retention;
 		if (Object.keys(patch).length > 0) save.mutate(patch);
 	}
 </script>

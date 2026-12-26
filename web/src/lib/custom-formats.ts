@@ -224,6 +224,15 @@ export function fieldValue(
 	return fields?.find((field) => field.name === name)?.value;
 }
 
+/** A finite number from a range condition, or null for an empty field. */
+export function rangeFieldValue(
+	fields: readonly SpecificationField[] | undefined,
+	name: string
+): number | null {
+	const value = fieldValue(fields, name);
+	return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 export function setFieldValue(
 	fields: readonly SpecificationField[] | undefined,
 	name: string,
@@ -326,6 +335,24 @@ export function draftToPayload(draft: CustomFormatDraft): {
 	};
 }
 
+function rangeProblem(spec: DraftSpecification, info: SpecificationTypeInfo): string {
+	const min = rangeFieldValue(spec.fields, 'min');
+	const max = rangeFieldValue(spec.fields, 'max');
+	if (min === null || max === null) return `${info.label} needs a minimum and maximum.`;
+	if (info.kind === 'range-float') {
+		if (min < 0) return `${info.label} minimum must be 0 or more.`;
+		if (max < 0) return `${info.label} maximum must be 0 or more.`;
+		if (max <= min) return `${info.label} maximum must be greater than the minimum.`;
+		return '';
+	}
+	if (!Number.isInteger(min) || !Number.isInteger(max)) {
+		return `${info.label} limits must be whole numbers.`;
+	}
+	if (max < min) return `${info.label} maximum must be at least the minimum.`;
+	if (max === 0) return `${info.label} maximum must be more than 0.`;
+	return '';
+}
+
 export function draftProblem(draft: CustomFormatDraft): string {
 	if (!draft.name.trim()) return 'The name must not be empty.';
 	const supported = specificationTypesForKind(draft.mediaKind);
@@ -337,6 +364,13 @@ export function draftProblem(draft: CustomFormatDraft): string {
 		return draft.mediaKind === 'show'
 			? 'A condition type does not apply to a TV show format.'
 			: 'A condition type does not apply to a movie format.';
+	}
+	for (const spec of draft.specifications) {
+		const info = specTypeInfo(spec.implementation);
+		if (info.kind === 'range-float' || info.kind === 'range-int') {
+			const problem = rangeProblem(spec, info);
+			if (problem) return problem;
+		}
 	}
 	return '';
 }

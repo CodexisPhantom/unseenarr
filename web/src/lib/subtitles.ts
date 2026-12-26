@@ -1,4 +1,5 @@
 import { moveItem } from './profiles.js';
+import { changedNumber } from './settings-forms.js';
 import type { components } from './api/schema.js';
 
 export type LanguageProfile = components['schemas']['LanguageProfile'];
@@ -172,7 +173,7 @@ export function removeDraftItem(draft: Draft, index: number): Draft {
 
 export interface SettingsDraft {
 	defaultProfileId: number | null;
-	minimumScore: number;
+	minimumScore: number | null;
 	excludeMachineTranslated: boolean;
 	/** Empty keeps the stored secret. */
 	apiKey: string;
@@ -193,7 +194,12 @@ export function settingsDraftOf(settings: SubtitleSettings): SettingsDraft {
 
 /** The first rule the settings draft breaks, or an empty string. */
 export function settingsProblem(draft: SettingsDraft): string {
-	if (!Number.isInteger(draft.minimumScore) || draft.minimumScore < 0 || draft.minimumScore > 100)
+	if (
+		draft.minimumScore === null ||
+		!Number.isInteger(draft.minimumScore) ||
+		draft.minimumScore < 0 ||
+		draft.minimumScore > 100
+	)
 		return 'Minimum score must be a whole number between 0 and 100.';
 	return '';
 }
@@ -211,7 +217,10 @@ export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings
 	) {
 		body.defaultProfileId = draft.defaultProfileId;
 	}
-	if (draft.minimumScore !== settings.minimumScore && !settings.overridden.includes('minimumScore')) {
+	if (
+		changedNumber(draft.minimumScore, settings.minimumScore) &&
+		!settings.overridden.includes('minimumScore')
+	) {
 		body.minimumScore = draft.minimumScore;
 	}
 	if (

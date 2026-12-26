@@ -55,8 +55,8 @@
 
 	// Tester state
 	let releaseName = $state('');
-	let sizeGib = $state('');
-	let movieYear = $state('');
+	let sizeGib = $state<number | null>(null);
+	let movieYear = $state<number | null>(null);
 	let testResult = $state.raw<CustomFormatTestResult | null>(null);
 	let testError = $state('');
 	let testFieldErrors = $state<Record<string, string>>({});
@@ -121,10 +121,21 @@
 		}
 	}));
 
+	const sizeProblem = $derived(
+		sizeGib !== null &&
+		(!Number.isFinite(sizeGib) || !Number.isFinite(Math.round(sizeGib * 1024 ** 3)))
+			? 'Size must be a finite number.'
+			: ''
+	);
+	const yearProblem = $derived(
+		movieYear !== null && !Number.isFinite(movieYear) ? 'Year must be a finite number.' : ''
+	);
+	const testProblem = $derived(sizeProblem || yearProblem);
+
 	const runTest = createMutation(() => ({
 		mutationFn: async () => {
-			const parsedSize = sizeGib.trim() ? Math.round(Number(sizeGib) * 1024 ** 3) : undefined;
-			const parsedYear = movieYear.trim() ? Number(movieYear) : undefined;
+			const parsedSize = sizeGib === null ? undefined : Math.round(sizeGib * 1024 ** 3);
+			const parsedYear = movieYear ?? undefined;
 			const { data, error } = await api.POST('/api/v1/custom-formats/test', {
 				body: {
 					releaseName: releaseName.trim(),
@@ -294,7 +305,7 @@
 				class="grid gap-4"
 				onsubmit={(event) => {
 					event.preventDefault();
-					if (releaseName.trim()) runTest.mutate();
+					if (releaseName.trim() && !testProblem) runTest.mutate();
 				}}
 			>
 				<div class="grid gap-3 sm:grid-cols-12">
@@ -318,7 +329,7 @@
 							placeholder="e.g. 15"
 							bind:value={sizeGib}
 						/>
-						<FieldError message={testFieldErrors.sizeGib} />
+						<FieldError message={testFieldErrors.sizeGib ?? sizeProblem} />
 					</div>
 					<div class="grid gap-1.5 sm:col-span-2">
 						<Label for="test-year">Movie year (optional)</Label>
@@ -330,12 +341,15 @@
 							placeholder="e.g. 1999"
 							bind:value={movieYear}
 						/>
-						<FieldError message={testFieldErrors.movieYear} />
+						<FieldError message={testFieldErrors.movieYear ?? yearProblem} />
 					</div>
 				</div>
 
 				<div class="flex items-center gap-3">
-					<Button type="submit" disabled={runTest.isPending || !releaseName.trim()}>
+					<Button
+						type="submit"
+						disabled={runTest.isPending || !releaseName.trim() || testProblem !== ''}
+					>
 						{runTest.isPending ? 'Testing…' : 'Test release'}
 					</Button>
 					{#if testError}

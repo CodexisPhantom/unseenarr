@@ -65,8 +65,8 @@ describe('draftOf', () => {
     expect(draftOf(null)).toMatchObject({
       kind: 'torznab',
       categories: '2000',
-      priority: '25',
-      minimumDelaySeconds: '0',
+      priority: 25,
+      minimumDelaySeconds: 0,
       enabled: true,
       apiKey: ''
     });
@@ -81,8 +81,8 @@ describe('draftOf', () => {
       categories: '2000, 2040',
       tvCategories: '5000',
       tags: [],
-      priority: '10',
-      minimumDelaySeconds: '0',
+      priority: 10,
+      minimumDelaySeconds: 0,
       enabled: false
     });
     expect(draftOf(usenetIndexer)).toEqual({
@@ -93,8 +93,8 @@ describe('draftOf', () => {
       categories: '2000, 2040',
       tvCategories: '5000',
       tags: [],
-      priority: '15',
-      minimumDelaySeconds: '0',
+      priority: 15,
+      minimumDelaySeconds: 0,
       enabled: true
     });
     expect(draftOf({ ...indexer, kind: 'unknown' }).kind).toBe('torznab');
@@ -121,19 +121,16 @@ describe('draftProblem', () => {
   it('refuses an unknown kind, a priority outside 1 to 50 and bad categories', () => {
     const draft = draftOf(indexer);
     expect(draftProblem({ ...draft, kind: 'rss' as IndexerKind }, false)).not.toBe('');
-    expect(draftProblem({ ...draft, priority: '0' }, true)).not.toBe('');
-    expect(draftProblem({ ...draft, priority: '51' }, true)).not.toBe('');
-    expect(draftProblem({ ...draft, priority: '2.5' }, true)).not.toBe('');
+    expect(draftProblem({ ...draft, priority: 0 }, true)).not.toBe('');
+    expect(draftProblem({ ...draft, priority: 51 }, true)).not.toBe('');
+    expect(draftProblem({ ...draft, priority: 2.5 }, true)).not.toBe('');
+    expect(draftProblem({ ...draft, priority: null }, true)).not.toBe('');
     expect(draftProblem({ ...draft, categories: 'x' }, true)).not.toBe('');
-    for (const minimumDelaySeconds of ['-1', '86401', '2.5', '']) {
+    for (const minimumDelaySeconds of [-1, 86401, 2.5, null]) {
       expect(draftProblem({ ...draft, minimumDelaySeconds }, true)).not.toBe('');
     }
-    expect(draftProblem({ ...draft, minimumDelaySeconds: '86400' }, true)).toBe('');
-    // A number input binding hands the draft a number (or null when empty).
-    expect(draftProblem({ ...draft, minimumDelaySeconds: 0 as unknown as string }, true)).toBe('');
-    expect(
-      draftProblem({ ...draft, minimumDelaySeconds: null as unknown as string }, true)
-    ).not.toBe('');
+    expect(draftProblem({ ...draft, minimumDelaySeconds: 86400 }, true)).toBe('');
+    expect(draftProblem({ ...draft, minimumDelaySeconds: 0 }, true)).toBe('');
   });
 });
 
@@ -144,13 +141,24 @@ describe('requestBody and createRequestBody', () => {
     expect(requestBody({ ...draft, apiKey: ' token ' }).apiKey).toBe('token');
   });
 
+  it('refuses to build a body with an invalid number', () => {
+    expect(() => requestBody({ ...draftOf(indexer), priority: null })).toThrow('Priority');
+    expect(() => requestBody({ ...draftOf(indexer), priority: 0 })).toThrow('Priority');
+    expect(() =>
+      requestBody({ ...draftOf(indexer), minimumDelaySeconds: null })
+    ).toThrow('Minimum delay');
+    expect(() =>
+      requestBody({ ...draftOf(indexer), minimumDelaySeconds: -1 })
+    ).toThrow('Minimum delay');
+  });
+
   it('sends numbers and trims text, and includes kind on create', () => {
     expect(
       requestBody({
         ...draftOf(indexer),
         name: ' A ',
-        priority: '5',
-        minimumDelaySeconds: '300'
+        priority: 5,
+        minimumDelaySeconds: 300
       })
     ).toMatchObject({
       name: 'A',
