@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import type { CustomFormat } from '#lib/custom-formats.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ProfileFormDialog from '#lib/components/profile-form-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
@@ -31,12 +32,16 @@
 	const customFormats = createQuery(() => ({
 		queryKey: ['custom-formats'],
 		enabled: read && manage,
+		retry: false,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/custom-formats');
 			if (!data) throw new Error(error?.detail ?? 'The custom formats could not be loaded.');
 			return data;
 		}
 	}));
+
+	const noFormats: readonly CustomFormat[] = [];
+	const formats = $derived(customFormats.data ?? noFormats);
 
 	let formOpen = $state(false);
 	let editing = $state.raw<QualityProfile | null>(null);
@@ -144,7 +149,9 @@
 		<ProfileFormDialog
 			bind:open={formOpen}
 			profile={editing}
-			formats={customFormats.data ?? []}
+			{formats}
+			formatsPending={customFormats.isPending}
+			formatsError={customFormats.isError ? customFormats.error.message : ''}
 		/>
 
 		<AlertDialog.Root open={deleting !== null} onOpenChange={(open) => !open && (deleting = null)}>

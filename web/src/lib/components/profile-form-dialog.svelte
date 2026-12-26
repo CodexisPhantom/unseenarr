@@ -9,6 +9,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
+	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import type { CustomFormat } from '#lib/custom-formats.js';
 	import {
@@ -33,11 +34,15 @@
 	let {
 		open = $bindable(false),
 		profile,
-		formats = []
+		formats = [],
+		formatsPending = false,
+		formatsError = ''
 	}: {
 		open: boolean;
 		profile: QualityProfile | null;
 		formats?: readonly CustomFormat[];
+		formatsPending?: boolean;
+		formatsError?: string;
 	} = $props();
 
 	let draft = $state<Draft>(draftOf(null));
@@ -49,7 +54,9 @@
 
 	const queryClient = useQueryClient();
 
-	// Start from the profile being edited, or from a new one, only when the dialog opens or the profile changes.
+	// Start from the profile being edited, or a new one, when the dialog opens or the profile
+	// changes. While a new profile is open, keep its rows in step with the formats of its kind
+	// and keep scores already typed.
 	$effect(() => {
 		if (!open) {
 			wasOpen = false;
@@ -57,30 +64,24 @@
 		}
 		const profileId = profile?.id ?? null;
 		if (!wasOpen || loadedProfileId !== profileId) {
-			draft = draftOf(profile, untrack(() => formats));
+			draft = draftOf(profile, profile === null ? formats : []);
 			formatFilter = '';
 			failure = '';
 			fieldErrors = {};
 			loadedProfileId = profileId;
+			wasOpen = true;
+			return;
 		}
-		wasOpen = true;
-	});
-
-	// Update the rows for a new profile when custom formats arrive or change, keeping scores already typed.
-	$effect(() => {
+		if (profile !== null) return;
 		const list = formats;
-		if (!open || profile !== null) return;
-		const rows = untrack(() => {
+		untrack(() => {
 			const typed = new Map(
 				draft.formatScores.map((entry) => [entry.customFormatId, entry.score])
 			);
-			return formatScoresForKind(list, draft.mediaKind).map((entry) => ({
+			draft.formatScores = formatScoresForKind(list, draft.mediaKind).map((entry) => ({
 				...entry,
 				score: typed.get(entry.customFormatId) ?? entry.score
 			}));
-		});
-		untrack(() => {
-			draft.formatScores = rows;
 		});
 	});
 
@@ -117,6 +118,7 @@
 		draft.items = kind === 'show' ? defaultTvItems() : defaultItems();
 		draft.cutoff = kind === 'show' ? 7 : resolveCutoff(draft.items, draft.cutoff);
 		draft.formatScores = formatScoresForKind(formats, kind);
+		formatFilter = '';
 	}
 
 	function setItems(items: ProfileItem[]) {
@@ -374,7 +376,16 @@
 						<p class="text-xs text-muted-foreground">Smallest gain to upgrade.</p>
 					</div>
 				</div>
-				{#if draft.formatScores.length === 0}
+				{#if draft.formatScores.length === 0 && formatsPending}
+					<div class="grid gap-2" role="status">
+						<span class="sr-only">Loading custom formats…</span>
+						<Skeleton class="h-9 w-full" />
+						<Skeleton class="h-9 w-full" />
+						<Skeleton class="h-9 w-full" />
+					</div>
+				{:else if draft.formatScores.length === 0 && formatsError}
+					<p role="alert" class="text-xs text-destructive">{formatsError}</p>
+				{:else if draft.formatScores.length === 0}
 					<p class="text-xs text-muted-foreground">
 						No custom formats yet. Add custom formats to assign scores to this profile.
 					</p>

@@ -102,6 +102,8 @@ describe('profiles page', () => {
 		render(ProfilesPage, {}, { wrapper: QueryWrapper });
 		await fireEvent.click(await screen.findByRole('button', { name: 'New profile' }));
 		const name = (await screen.findByLabelText('Name')) as HTMLInputElement;
+		expect(screen.getByText('Loading custom formats…')).toBeTruthy();
+		expect(screen.queryByText(/No custom formats yet/)).toBeNull();
 		await fireEvent.input(name, { target: { value: 'My Profile' } });
 
 		formats.resolve({ data: [movieFormat, showFormat], error: undefined });
@@ -110,15 +112,54 @@ describe('profiles page', () => {
 		expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('My Profile');
 	});
 
-	it('changes the format rows when a new profile switches kind', async () => {
+	it('starts new TV rows at zero and switches back to movies', async () => {
 		mockGet([profile], [movieFormat, showFormat]);
 		await openNewProfile();
 		await screen.findByLabelText('HDR');
 
 		await chooseKind('TV shows');
 
-		expect(await screen.findByLabelText('x265')).toBeTruthy();
+		const tv = (await screen.findByLabelText('x265')) as HTMLInputElement;
+		expect(tv.value).toBe('0');
 		await vi.waitFor(() => expect(screen.queryByLabelText('HDR')).toBeNull());
+
+		await chooseKind('Movies');
+
+		const movie = (await screen.findByLabelText('HDR')) as HTMLInputElement;
+		expect(movie.value).toBe('0');
+		await vi.waitFor(() => expect(screen.queryByLabelText('x265')).toBeNull());
+	});
+
+	it('keeps the chosen kind when custom formats resolve', async () => {
+		const formats = deferred<{ data: unknown[]; error: undefined }>();
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
+			if (path === '/api/v1/custom-formats') return await formats.promise;
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(ProfilesPage, {}, { wrapper: QueryWrapper });
+		await fireEvent.click(await screen.findByRole('button', { name: 'New profile' }));
+		await screen.findByLabelText('Name');
+
+		await chooseKind('TV shows');
+		formats.resolve({ data: [movieFormat, showFormat], error: undefined });
+
+		const tv = (await screen.findByLabelText('x265')) as HTMLInputElement;
+		expect(tv.value).toBe('0');
+		expect(screen.queryByLabelText('HDR')).toBeNull();
+	});
+
+	it('shows the custom formats error instead of the empty message', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
+			if (path === '/api/v1/custom-formats')
+				return { data: undefined, error: { detail: 'Custom formats are unavailable.' } };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		await openNewProfile();
+
+		expect(await screen.findByText('Custom formats are unavailable.')).toBeTruthy();
+		expect(screen.queryByText(/No custom formats yet/)).toBeNull();
 	});
 
 	it('keeps an existing profile format scores when editing', async () => {
