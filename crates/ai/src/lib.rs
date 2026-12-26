@@ -7,12 +7,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use tools::ToolDef;
 use unseenarr_core::http::{MAX_RESPONSE_BYTES, OutboundClient, UrlError};
 
 mod ollama;
 mod openai;
+pub mod rules;
 mod tool_loop;
 
 pub use ollama::OllamaClient;
@@ -118,7 +119,7 @@ impl From<UrlError> for ProviderError {
 }
 
 /// Where a provider sends the assistant's reply deltas while streaming.
-pub type DeltaSender = UnboundedSender<String>;
+pub type DeltaSender = Sender<String>;
 
 /// A chat provider behind one trait.
 #[async_trait]
@@ -136,7 +137,7 @@ pub trait Provider: Send + Sync {
     ) -> Result<(), ProviderError> {
         let reply = self.chat(messages).await?;
         if !reply.is_empty() {
-            let _ = deltas.send(reply);
+            let _ = deltas.send(reply).await;
         }
         Ok(())
     }

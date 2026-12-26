@@ -7,6 +7,7 @@
 
 mod ai_chat;
 mod ai_providers;
+mod ai_rules;
 mod api_keys;
 mod audit;
 mod auth;

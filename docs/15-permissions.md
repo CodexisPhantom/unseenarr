@@ -87,8 +87,13 @@ Rules that come with them:
 - A tool call, from chat, from a rule or from MCP, needs the permission of the
   underlying action in the caller's libraries. `ai:chat` never widens it. A
   caller does not see tools it cannot use.
-- A rule runs as the user who created it. It stops when that user is disabled
-  or loses a permission the rule's tools need.
+- A rule runs as the user who created it. It stops when that user is disabled,
+  loses `ai:manage` or a permission the rule's tools need, or must enrol a
+  second factor under `auth.require_two_factor`. Only the creator
+  may change what the rule does or re-enable it. Another `ai:manage` user may
+  only disable or delete it. Creating a rule and changing its behavior need a
+  session, not an API key, because a key holds only a subset of its owner's
+  permissions; an `ai:manage` key may still disable or delete a rule.
 - Approving a pending call re-checks the approver's permissions at that moment.
   A live grant that lacks the tool permission refuses the approval and marks
   it denied. A narrower API key answers 403 and leaves the row pending.
@@ -291,6 +296,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /ai/providers`, `GET /ai/providers/{id}`, `POST /ai/providers`, `PATCH /ai/providers/{id}`, `DELETE /ai/providers/{id}`, `POST /ai/providers/{id}/test` | `ai:manage` |
 | `GET /ai/threads`, `GET /ai/threads/{id}`, `POST /ai/threads`, `PATCH /ai/threads/{id}`, `DELETE /ai/threads/{id}`, `POST /ai/threads/{id}/messages`, `GET /ai/threads/{id}/stream`, `GET /ai/threads/{id}/approvals`, `POST /ai/approvals/{id}/approve`, `POST /ai/approvals/{id}/deny` | `ai:chat`; only the user who owns the thread sees or changes it (404 for another user); approving also needs the underlying tool permission in the caller's libraries at that moment |
 | `GET /ai/approvals` | `ai:manage`; every pending approval across users |
+| `GET /ai/rules`, `GET /ai/rules/{id}`, `POST /ai/rules`, `PATCH /ai/rules/{id}`, `DELETE /ai/rules/{id}`, `GET /ai/rules/{id}/runs` | `ai:manage`; only the creator may edit behavior or re-enable, another manager may only disable or delete; creating or changing behavior needs a session, not an API key; rules run as their creator and stop when that user is disabled or loses `ai:manage` or a tool permission |
 | `GET /logs`, `GET /logs/files/{name}` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |

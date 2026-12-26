@@ -117,7 +117,7 @@ impl OllamaClient {
             }
             buffer.extend_from_slice(&chunk);
             for line in take_lines(&mut buffer) {
-                if ollama_line(&line, &deltas, &mut state)? {
+                if ollama_line(&line, &deltas, &mut state).await? {
                     break;
                 }
             }
@@ -129,7 +129,7 @@ impl OllamaClient {
             let tail = String::from_utf8_lossy(&buffer).into_owned();
             let tail = tail.trim();
             if !tail.is_empty() {
-                let _ = ollama_line(tail, &deltas, &mut state)?;
+                let _ = ollama_line(tail, &deltas, &mut state).await?;
             }
         }
         if !state.saw_done {
@@ -182,7 +182,7 @@ fn ollama_tool_call(position: usize, value: &Value) -> Option<ToolCall> {
     })
 }
 
-fn ollama_line(
+async fn ollama_line(
     line: &str,
     deltas: &DeltaSender,
     state: &mut StreamState,
@@ -199,7 +199,7 @@ fn ollama_line(
         state.saw_content = true;
         if !content.is_empty() {
             state.content.push_str(content);
-            let _ = deltas.send(content.to_owned());
+            let _ = deltas.send(content.to_owned()).await;
         }
     }
     if let Some(calls) = value
@@ -469,7 +469,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client(&server, None, "llama3.2")
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -509,7 +509,7 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client(&server, None, "llama3.2")
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -527,7 +527,7 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         assert_eq!(
             client(&server, None, "llama3.2")
                 .chat_stream(&[ChatMessage::user("hello")], sender)
@@ -548,7 +548,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         assert_eq!(
             client(&server, None, "llama3.2")
                 .chat_stream(&[ChatMessage::user("hello")], sender)
@@ -577,7 +577,7 @@ mod tests {
             None,
             "llama3.2",
         );
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -641,7 +641,7 @@ mod tests {
 
         let tool = tools::catalog().get("get_movie").unwrap().clone();
         let messages = vec![Message::User("movies?".to_owned())];
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "llama3.2")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -697,7 +697,7 @@ mod tests {
                 content: "quoted result".into(),
             },
         ];
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "llama3.2")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -747,7 +747,7 @@ mod tests {
                 }],
             },
         ];
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         client(&server, None, "llama3.2")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
