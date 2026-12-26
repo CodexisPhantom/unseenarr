@@ -58,7 +58,7 @@ pub struct TurnLimits {
     pub max_tool_iterations: usize,
     /// Most tool calls a turn may execute.
     pub max_tool_calls: usize,
-    /// Most tokens a turn may spend. Zero disables the per-turn cap.
+    /// Most tokens a turn may spend. The stored setting is at least 1.
     pub max_tokens: u64,
     /// Longest one provider call may run.
     pub provider_timeout: Duration,
@@ -83,6 +83,80 @@ pub struct DailyBudget {
     pub scope_cap: u64,
     pub global_used: u64,
     pub global_cap: u64,
+}
+
+/// Budget headroom held for one provider call until its usage is settled.
+pub struct BudgetReservation {
+    /// UTC day (`YYYY-MM-DD`) the usage belongs to.
+    pub day: String,
+    /// Estimated prompt tokens held against the daily caps.
+    pub tokens: u64,
+    /// Daily budget totals read when the reservation was made.
+    pub budget: DailyBudget,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl BudgetReservation {
+    /// A reservation with no cleanup action.
+    #[must_use]
+    pub fn new(day: impl Into<String>, tokens: u64, budget: DailyBudget) -> Self {
+        Self {
+            day: day.into(),
+            tokens,
+            budget,
+            release: None,
+        }
+    }
+
+    /// Attaches the cleanup action run when the reservation is dropped or
+    /// released.
+    #[must_use]
+    pub fn releasing(mut self, release: impl FnOnce() + Send + Sync + 'static) -> Self {
+        self.release = Some(Box::new(release));
+        self
+    }
+
+    /// Runs the cleanup action now.
+    pub fn release(mut self) {
+        self.run_release();
+    }
+
+    fn run_release(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl fmt::Debug for BudgetReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BudgetReservation")
+            .field("day", &self.day)
+            .field("tokens", &self.tokens)
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for BudgetReservation {
+    fn eq(&self, other: &Self) -> bool {
+        self.day == other.day && self.tokens == other.tokens && self.budget == other.budget
+    }
+}
+
+impl Eq for BudgetReservation {}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        self.run_release();
+    }
+}
+
+/// Result of reserving budget headroom for one provider call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    Reserved(BudgetReservation),
+    Exceeded(BudgetLimit),
 }
 
 /// Which daily token cap stopped a turn.
@@ -201,16 +275,27 @@ pub trait TurnSession: Send + Sync {
     /// Records the outcome of one non-duplicate tool call.
     async fn audit(&self, caller: &Self::Caller, call: &ToolCall, outcome: ToolOutcome);
 
-    /// Tokens spent today in this session's rule scope (or zero for chat)
-    /// and globally, with the configured daily caps. Zero caps are unlimited.
-    async fn daily_budget(&self, _caller: &Self::Caller) -> Result<DailyBudget, ToolError> {
-        Ok(DailyBudget::default())
+    /// Reserves `estimated_tokens` of daily budget for one provider call, or
+    /// reports the cap that is reached. Concurrent turns reserve atomically.
+    async fn reserve_budget(
+        &self,
+        _caller: &Self::Caller,
+        _estimated_tokens: u64,
+    ) -> Result<ReserveOutcome, ToolError> {
+        Ok(ReserveOutcome::Reserved(BudgetReservation::new(
+            "",
+            0,
+            DailyBudget::default(),
+        )))
     }
 
-    /// Records the token usage of one completed provider call.
+    /// Records the token usage of one provider call and releases its
+    /// reservation. Called after every provider request, including failed,
+    /// truncated and timed-out calls.
     async fn record_usage(
         &self,
         _caller: &Self::Caller,
+        _reservation: BudgetReservation,
         _usage: TokenUsage,
     ) -> Result<(), ToolError> {
         Ok(())
@@ -329,22 +414,22 @@ where
             .await
             .ok_or(LoopError::AccessDenied)?;
         caller = fresh_caller;
-        let budget = session
-            .daily_budget(&caller)
-            .await
-            .map_err(|_| LoopError::BudgetUnavailable)?;
-        if budget.scope_cap > 0 && budget.scope_used >= budget.scope_cap {
-            return Err(LoopError::BudgetExceeded(BudgetLimit::Rule));
-        }
-        if budget.global_cap > 0 && budget.global_used >= budget.global_cap {
-            return Err(LoopError::BudgetExceeded(BudgetLimit::Global));
-        }
         let offered: &[ToolDef] = if iterations >= limits.max_tool_iterations {
             &[]
         } else {
             &tools
         };
-        let reply = stream_reply(
+        let prompt_tokens = input_tokens(messages, offered);
+        let reservation = match session
+            .reserve_budget(&caller, prompt_tokens)
+            .await
+            .map_err(|_| LoopError::BudgetUnavailable)?
+        {
+            ReserveOutcome::Reserved(reservation) => reservation,
+            ReserveOutcome::Exceeded(limit) => return Err(LoopError::BudgetExceeded(limit)),
+        };
+        let budget = reservation.budget;
+        let call = stream_reply(
             provider,
             messages,
             offered,
@@ -353,15 +438,28 @@ where
             options.cancel,
             limits.provider_timeout,
         )
-        .await?;
-        let usage = effective_usage(&reply, messages);
-        turn_tokens = turn_tokens.saturating_add(usage.total());
-        if usage.total() > 0 {
-            session
-                .record_usage(&caller, usage)
-                .await
-                .map_err(|_| LoopError::BudgetUnavailable)?;
+        .await;
+        if matches!(call.result, Err(LoopError::Cancelled)) {
+            drop(reservation);
+            return Err(LoopError::Cancelled);
         }
+        if matches!(
+            &call.result,
+            Err(LoopError::Provider(ProviderError::Url(_)))
+        ) {
+            drop(reservation);
+            return call.result.map(|_| ());
+        }
+        let usage = match &call.result {
+            Ok(reply) => effective_usage(reply, messages, offered),
+            Err(_) => failed_usage(call.reported_usage, &call.partial_text, messages, offered),
+        };
+        session
+            .record_usage(&caller, reservation, usage)
+            .await
+            .map_err(|_| LoopError::BudgetUnavailable)?;
+        let reply = call.result?;
+        turn_tokens = turn_tokens.saturating_add(usage.total());
         wrote_text = wrote_text || !reply.content.is_empty();
         if reply.tool_calls.is_empty() {
             return Ok(());
@@ -423,14 +521,11 @@ where
     }
 }
 
-fn effective_usage(reply: &ToolReply, messages: &[Message]) -> TokenUsage {
+fn effective_usage(reply: &ToolReply, messages: &[Message], tools: &[ToolDef]) -> TokenUsage {
     if !reply.usage.is_zero() {
         return reply.usage;
     }
-    let input = messages
-        .iter()
-        .map(message_tokens)
-        .fold(0u64, u64::saturating_add);
+    let input = input_tokens(messages, tools);
     let output = estimate_tokens(&reply.content).saturating_add(
         reply
             .tool_calls
@@ -442,6 +537,43 @@ fn effective_usage(reply: &ToolReply, messages: &[Message]) -> TokenUsage {
             .fold(0u64, u64::saturating_add),
     );
     TokenUsage { input, output }
+}
+
+fn failed_usage(
+    reported: TokenUsage,
+    partial_text: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+) -> TokenUsage {
+    let input = if reported.input > 0 {
+        reported.input
+    } else {
+        input_tokens(messages, tools)
+    };
+    let output = if reported.output > 0 {
+        reported.output
+    } else {
+        estimate_tokens(partial_text)
+    };
+    TokenUsage { input, output }
+}
+
+fn input_tokens(messages: &[Message], tools: &[ToolDef]) -> u64 {
+    let messages = messages
+        .iter()
+        .map(message_tokens)
+        .fold(0u64, u64::saturating_add);
+    let tools = tools
+        .iter()
+        .map(tool_tokens)
+        .fold(0u64, u64::saturating_add);
+    messages.saturating_add(tools)
+}
+
+fn tool_tokens(tool: &ToolDef) -> u64 {
+    estimate_tokens(tool.name)
+        .saturating_add(estimate_tokens(tool.description))
+        .saturating_add(estimate_tokens(&tool.input_schema.to_string()))
 }
 
 fn message_tokens(message: &Message) -> u64 {
@@ -476,8 +608,16 @@ pub fn estimate_tokens(text: &str) -> u64 {
     (chars as u64).saturating_add(divisor - 1) / divisor
 }
 
+struct CallOutcome {
+    result: Result<ToolReply, LoopError>,
+    reported_usage: TokenUsage,
+    partial_text: String,
+}
+
 /// Streams one provider reply, inserting a blank line before the first text
-/// delta of a later iteration.
+/// delta of a later iteration. Keeps the streamed text and any usage the
+/// provider reported so a failed, truncated or timed-out call can still be
+/// accounted for.
 async fn stream_reply(
     provider: &dyn Provider,
     messages: &[Message],
@@ -486,22 +626,28 @@ async fn stream_reply(
     separate: bool,
     cancel: &CancellationToken,
     provider_timeout: Duration,
-) -> Result<ToolReply, LoopError> {
+) -> CallOutcome {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(64);
     let output = deltas;
     let forward = tokio::spawn(async move {
         let mut needs_separator = separate;
+        let mut text = String::new();
         while let Some(delta) = receiver.recv().await {
             if delta.is_empty() {
                 continue;
             }
             if needs_separator {
-                let _ = output.send(ITERATION_SEPARATOR.to_owned()).await;
+                let separator = ITERATION_SEPARATOR.to_owned();
+                text.push_str(&separator);
+                let _ = output.send(separator).await;
                 needs_separator = false;
             }
+            text.push_str(&delta);
             let _ = output.send(delta).await;
         }
+        text
     });
+    let mut reported_usage = TokenUsage::default();
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(LoopError::Cancelled),
@@ -510,12 +656,19 @@ async fn stream_reply(
             provider.chat_stream_with_tools(messages, tools, sender),
         ) => match result {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(error)) => Err(LoopError::from(error)),
+            Ok(Err(failure)) => {
+                reported_usage = failure.usage;
+                Err(LoopError::Provider(failure.error))
+            }
             Err(_) => Err(LoopError::Provider(ProviderError::Timeout)),
         }
     };
-    let _ = forward.await;
-    result
+    let partial_text = forward.await.unwrap_or_default();
+    CallOutcome {
+        result,
+        reported_usage,
+        partial_text,
+    }
 }
 
 async fn execute_call<C, E, S>(
@@ -698,15 +851,22 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::{ChatMessage, DeltaSender, Provider, ProviderError, ProviderTest, ToolReply};
+    use crate::{
+        ChatMessage, DeltaSender, Provider, ProviderError, ProviderReplyError, ProviderTest,
+        ToolReply,
+    };
 
     struct FakeProvider {
-        replies: Mutex<VecDeque<Result<ToolReply, ProviderError>>>,
+        replies: Mutex<VecDeque<Result<ToolReply, ProviderReplyError>>>,
         requests: Mutex<Vec<(Vec<Message>, Vec<String>)>>,
     }
 
     impl FakeProvider {
         fn scripted(replies: Vec<Result<ToolReply, ProviderError>>) -> Self {
+            let replies: Vec<Result<ToolReply, ProviderReplyError>> = replies
+                .into_iter()
+                .map(|reply| reply.map_err(ProviderReplyError::from))
+                .collect();
             Self {
                 replies: Mutex::new(replies.into()),
                 requests: Mutex::new(Vec::new()),
@@ -725,7 +885,7 @@ mod tests {
             messages: &[Message],
             tools: &[ToolDef],
             deltas: DeltaSender,
-        ) -> Result<ToolReply, ProviderError> {
+        ) -> Result<ToolReply, ProviderReplyError> {
             self.requests.lock().unwrap().push((
                 messages.to_vec(),
                 tools.iter().map(|tool| tool.name.to_owned()).collect(),
@@ -774,6 +934,7 @@ mod tests {
         audits: Mutex<Vec<(String, ToolOutcome)>>,
         approvals: Mutex<Vec<ToolCall>>,
         refreshes: Mutex<usize>,
+        recorded_usage: Mutex<Vec<TokenUsage>>,
     }
 
     impl FakeSession {
@@ -788,6 +949,7 @@ mod tests {
                 audits: Mutex::new(Vec::new()),
                 approvals: Mutex::new(Vec::new()),
                 refreshes: Mutex::new(0),
+                recorded_usage: Mutex::new(Vec::new()),
             }
         }
 
@@ -798,6 +960,7 @@ mod tests {
                 audits: Mutex::new(Vec::new()),
                 approvals: Mutex::new(Vec::new()),
                 refreshes: Mutex::new(0),
+                recorded_usage: Mutex::new(Vec::new()),
             }
         }
     }
@@ -837,6 +1000,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((call.name.clone(), outcome));
+        }
+
+        async fn record_usage(
+            &self,
+            _caller: &(),
+            _reservation: BudgetReservation,
+            usage: TokenUsage,
+        ) -> Result<(), ToolError> {
+            self.recorded_usage.lock().unwrap().push(usage);
+            Ok(())
         }
     }
 
@@ -1076,7 +1249,7 @@ mod tests {
                 _messages: &[Message],
                 tools: &[ToolDef],
                 _deltas: DeltaSender,
-            ) -> Result<ToolReply, ProviderError> {
+            ) -> Result<ToolReply, ProviderReplyError> {
                 self.offered
                     .lock()
                     .unwrap()
@@ -1596,10 +1769,10 @@ mod tests {
                 _messages: &[Message],
                 _tools: &[ToolDef],
                 _deltas: DeltaSender,
-            ) -> Result<ToolReply, ProviderError> {
+            ) -> Result<ToolReply, ProviderReplyError> {
                 *self.calls.lock().unwrap() += 1;
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                final_reply("too late")
+                final_reply("too late").map_err(ProviderReplyError::from)
             }
 
             async fn test(&self) -> Result<ProviderTest, ProviderError> {
@@ -1674,5 +1847,222 @@ mod tests {
         .unwrap();
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
         assert!(executor.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn input_estimate_includes_offered_tool_schemas_when_provider_reports_no_usage() {
+        let mut list = tool("list_movies");
+        list.input_schema = json!({ "description": "D".repeat(400) });
+        let expected_tool_tokens = estimate_tokens(list.name)
+            .saturating_add(estimate_tokens(list.description))
+            .saturating_add(estimate_tokens(&list.input_schema.to_string()));
+        let provider = FakeProvider::scripted(vec![final_reply("Done.")]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![list]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+
+        run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &CancellationToken::new(),
+                limits: TurnLimits::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let recorded = session.recorded_usage.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            TokenUsage {
+                input: estimate_tokens("hi").saturating_add(expected_tool_tokens),
+                output: estimate_tokens("Done."),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_provider_call_records_its_prompt_and_partial_output() {
+        struct PartialHangProvider;
+
+        #[async_trait]
+        impl Provider for PartialHangProvider {
+            async fn chat(&self, _messages: &[ChatMessage]) -> Result<String, ProviderError> {
+                unreachable!()
+            }
+
+            async fn chat_stream_with_tools(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                deltas: DeltaSender,
+            ) -> Result<ToolReply, ProviderReplyError> {
+                let _ = deltas.send("partial answer".to_owned()).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                final_reply("too late").map_err(ProviderReplyError::from)
+            }
+
+            async fn test(&self) -> Result<ProviderTest, ProviderError> {
+                unreachable!()
+            }
+        }
+
+        let provider = PartialHangProvider;
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let error = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &CancellationToken::new(),
+                limits: TurnLimits {
+                    provider_timeout: Duration::from_millis(20),
+                    ..TurnLimits::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LoopError::Provider(ProviderError::Timeout));
+        let recorded = session.recorded_usage.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let expected_input =
+            estimate_tokens("hi").saturating_add(tool_tokens(&tool("list_movies")));
+        assert_eq!(recorded[0].input, expected_input);
+        assert_eq!(recorded[0].output, estimate_tokens("partial answer"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_provider_call_records_estimated_usage_and_reported_usage() {
+        struct FailingProvider {
+            reported: TokenUsage,
+        }
+
+        #[async_trait]
+        impl Provider for FailingProvider {
+            async fn chat(&self, _messages: &[ChatMessage]) -> Result<String, ProviderError> {
+                unreachable!()
+            }
+
+            async fn chat_stream_with_tools(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                deltas: DeltaSender,
+            ) -> Result<ToolReply, ProviderReplyError> {
+                let _ = deltas.send("partial".to_owned()).await;
+                Err(ProviderReplyError::new(
+                    ProviderError::Unavailable("boom".to_owned()),
+                    self.reported,
+                ))
+            }
+
+            async fn test(&self) -> Result<ProviderTest, ProviderError> {
+                unreachable!()
+            }
+        }
+
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let provider = FailingProvider {
+            reported: TokenUsage::default(),
+        };
+        let error = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &CancellationToken::new(),
+                limits: TurnLimits::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LoopError::Provider(ProviderError::Unavailable(_))
+        ));
+        {
+            let recorded = session.recorded_usage.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let expected_input =
+                estimate_tokens("hi").saturating_add(tool_tokens(&tool("list_movies")));
+            assert_eq!(recorded[0].input, expected_input);
+            assert_eq!(recorded[0].output, estimate_tokens("partial"));
+        }
+
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let reported = TokenUsage {
+            input: 11,
+            output: 7,
+        };
+        let provider = FailingProvider { reported };
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let _ = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &CancellationToken::new(),
+                limits: TurnLimits::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(*session.recorded_usage.lock().unwrap(), vec![reported]);
+    }
+
+    #[tokio::test]
+    async fn a_provider_call_refused_before_sending_records_no_usage() {
+        let provider = FakeProvider::scripted(vec![Err(ProviderError::Url(
+            unseenarr_core::http::UrlError::Address,
+        ))]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let error = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &CancellationToken::new(),
+                limits: TurnLimits::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, LoopError::Provider(ProviderError::Url(_))));
+        assert!(session.recorded_usage.lock().unwrap().is_empty());
     }
 }

@@ -11,9 +11,10 @@ use tools::ToolDef;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, TokenUsage, ToolCall,
-    ToolReply, answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer,
-    request, stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
+    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderReplyError, ProviderTest,
+    TokenUsage, ToolCall, ToolReply, answer, invalid_answer, missing_reply, next_chunk,
+    provider_error, read_answer, request, stream_request, stream_truncated, take_lines,
+    wire_messages, wire_tools,
 };
 
 pub struct OllamaClient {
@@ -93,7 +94,7 @@ impl OllamaClient {
         &self,
         body: Value,
         deltas: DeltaSender,
-    ) -> Result<StreamedReply, ProviderError> {
+    ) -> Result<StreamedReply, ProviderReplyError> {
         let request = stream_request(
             &self.http,
             &self.base_url,
@@ -108,19 +109,24 @@ impl OllamaClient {
         let mut total = 0usize;
         let mut state = StreamState::default();
         loop {
-            let Some(chunk) = next_chunk(&mut response).await? else {
+            let chunk = match next_chunk(&mut response).await {
+                Ok(chunk) => chunk,
+                Err(error) => return Err(ProviderReplyError::new(error, state.usage)),
+            };
+            let Some(chunk) = chunk else {
                 break;
             };
             total += chunk.len();
             if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
-                return Err(ProviderError::Unavailable(
-                    "the answer was too large".to_owned(),
+                return Err(ProviderReplyError::new(
+                    ProviderError::Unavailable("the answer was too large".to_owned()),
+                    state.usage,
                 ));
             }
             buffer.extend_from_slice(&chunk);
             for line in take_lines(&mut buffer) {
-                if ollama_line(&line, &deltas, &mut state).await? {
-                    break;
+                if let Err(error) = ollama_line(&line, &deltas, &mut state).await {
+                    return Err(ProviderReplyError::new(error, state.usage));
                 }
             }
             if state.saw_done {
@@ -130,15 +136,17 @@ impl OllamaClient {
         if !state.saw_done && !buffer.is_empty() {
             let tail = String::from_utf8_lossy(&buffer).into_owned();
             let tail = tail.trim();
-            if !tail.is_empty() {
-                let _ = ollama_line(tail, &deltas, &mut state).await?;
+            if !tail.is_empty()
+                && let Err(error) = ollama_line(tail, &deltas, &mut state).await
+            {
+                return Err(ProviderReplyError::new(error, state.usage));
             }
         }
         if !state.saw_done {
-            return Err(stream_truncated());
+            return Err(ProviderReplyError::new(stream_truncated(), state.usage));
         }
         if !state.saw_content && state.calls.is_empty() {
-            return Err(missing_reply());
+            return Err(ProviderReplyError::new(missing_reply(), state.usage));
         }
         Ok(StreamedReply {
             content: state.content,
@@ -315,7 +323,10 @@ impl Provider for OllamaClient {
             "messages": wire_messages(messages),
             "stream": true,
         });
-        let reply = self.stream(body, deltas).await?;
+        let reply = self
+            .stream(body, deltas)
+            .await
+            .map_err(|failure| failure.error)?;
         if !reply.saw_content {
             return Err(missing_reply());
         }
@@ -327,7 +338,7 @@ impl Provider for OllamaClient {
         messages: &[Message],
         tools: &[ToolDef],
         deltas: DeltaSender,
-    ) -> Result<ToolReply, ProviderError> {
+    ) -> Result<ToolReply, ProviderReplyError> {
         let mut body = json!({
             "model": self.model,
             "messages": wire_tool_messages(messages),

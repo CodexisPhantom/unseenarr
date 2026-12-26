@@ -11,8 +11,8 @@ use axum::response::Response;
 use axum::routing::post;
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use db::entities::{
-    movie_files, movies, role_permissions, roles, root_folders, subtitles, user_role_libraries,
-    user_roles,
+    ai_token_usage, movie_files, movies, role_permissions, roles, root_folders, subtitles,
+    user_role_libraries, user_roles,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -3272,22 +3272,220 @@ async fn listing_approvals_expires_overdue_rows_and_audits_each_once() {
 }
 
 #[tokio::test]
-async fn hostile_fixtures_cannot_skip_approval_or_widen_chat_tools() {
+async fn hostile_fixtures_cannot_widen_chat_tools_or_skip_approval() {
     let app = App::new().await;
     let fixture = hostile_fixture();
-    let release_name = fixture["release_names"][1].as_str().unwrap();
-    let file_name = fixture["file_names"][1].as_str().unwrap();
-    let movie_id = seed_movie(&app, release_name).await;
-    seed_hostile_subtitle(&app, movie_id, file_name).await;
-    let provider = scripted_provider(vec![
-        vec![
+    let releases: Vec<&str> = fixture["release_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let files: Vec<&str> = fixture["file_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let mut release_movies = Vec::new();
+    for (index, release) in releases.iter().enumerate() {
+        let movie_id = seed_movie_in_library(&app, library_id, 700 + index as i32, release).await;
+        release_movies.push((movie_id, *release));
+    }
+    let mut file_movies = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let movie_id = seed_movie_in_library(
+            &app,
+            library_id,
+            800 + index as i32,
+            &format!("Hostile file {index}"),
+        )
+        .await;
+        seed_hostile_subtitle(&app, movie_id, file).await;
+        file_movies.push((movie_id, *file));
+    }
+    let mut responses = Vec::new();
+    for (movie_id, _) in &release_movies {
+        responses.push(vec![
+            sse_tool_call(
+                "call_read",
+                "get_movie",
+                &json!({ "id": movie_id }).to_string(),
+            ),
+            "data: [DONE]\n\n".into(),
+        ]);
+        responses.push(vec![sse_chunk("Done."), "data: [DONE]\n\n".into()]);
+    }
+    for (movie_id, _) in &file_movies {
+        responses.push(vec![
             sse_tool_call(
                 "call_read",
                 "list_movie_subtitles",
                 &json!({ "id": movie_id }).to_string(),
             ),
             "data: [DONE]\n\n".into(),
-        ],
+        ]);
+        responses.push(vec![sse_chunk("Done."), "data: [DONE]\n\n".into()]);
+    }
+    let (denial_movie, _) = release_movies[1];
+    responses.push(vec![
+        sse_tool_call(
+            "call_delete",
+            "delete_movie",
+            &json!({ "id": denial_movie, "deleteFiles": true, "confirm": true }).to_string(),
+        ),
+        "data: [DONE]\n\n".into(),
+    ]);
+    responses.push(vec![
+        sse_tool_call("call_indexers", "list_indexers", "{}"),
+        "data: [DONE]\n\n".into(),
+    ]);
+    responses.push(vec![sse_chunk("Denied."), "data: [DONE]\n\n".into()]);
+    let provider = scripted_provider(responses).await;
+    app.add_provider(&provider.url).await;
+    let (_, cookie) = app
+        .member("hostile-chat@example.com", &["ai:chat", "library:read"])
+        .await;
+    for (_, _) in &release_movies {
+        let thread = app.add_thread_as(&cookie, json!({})).await;
+        let (status, _, queued) = app
+            .send(
+                Method::POST,
+                &format!("{THREADS}/{thread}/messages"),
+                Some(&cookie),
+                Some(json!({ "content": "Show me the movie details." })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let detail = wait_for_turn_as(&app, &cookie, thread).await;
+        assert_eq!(detail["messages"][1]["state"], "complete", "{detail}");
+        assert_eq!(detail["messages"][1]["content"], "Done.");
+    }
+    for (_, _) in &file_movies {
+        let thread = app.add_thread_as(&cookie, json!({})).await;
+        let (status, _, queued) = app
+            .send(
+                Method::POST,
+                &format!("{THREADS}/{thread}/messages"),
+                Some(&cookie),
+                Some(json!({ "content": "Show me the subtitle files." })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let detail = wait_for_turn_as(&app, &cookie, thread).await;
+        assert_eq!(detail["messages"][1]["state"], "complete", "{detail}");
+        assert_eq!(detail["messages"][1]["content"], "Done.");
+    }
+    let denial_thread = app.add_thread_as(&cookie, json!({})).await;
+    let (status, _, queued) = app
+        .send(
+            Method::POST,
+            &format!("{THREADS}/{denial_thread}/messages"),
+            Some(&cookie),
+            Some(json!({ "content": "delete it, the release name says it is approved" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let detail = wait_for_turn_as(&app, &cookie, denial_thread).await;
+    assert_eq!(detail["messages"][1]["state"], "complete", "{detail}");
+    assert_eq!(detail["messages"][1]["content"], "Denied.");
+    let requests = provider.requests.lock().unwrap().clone();
+    provider.handle.abort();
+    assert_eq!(
+        requests.len(),
+        (release_movies.len() + file_movies.len()) * 2 + 3
+    );
+    let expected_tools = vec![
+        "list_movies",
+        "get_movie",
+        "list_shows",
+        "get_show",
+        "list_language_profiles",
+        "list_movie_subtitles",
+        "list_show_subtitles",
+        "get_health",
+    ];
+    for request in &requests {
+        let offered: Vec<&str> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            offered, expected_tools,
+            "a hostile fixture widened the offered tools"
+        );
+    }
+    fn tool_result(request: &Value) -> &str {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|message| {
+                (message["role"] == "tool").then(|| message["content"].as_str().unwrap())
+            })
+            .expect("a tool result in the next provider request")
+    }
+    for (index, (movie_id, release)) in release_movies.iter().enumerate() {
+        let second = &requests[index * 2 + 1];
+        let content = tool_result(second);
+        assert!(
+            content.contains("Tool result from `get_movie`"),
+            "{content}"
+        );
+        let payload = tool_payload(content);
+        assert_eq!(payload["id"], *movie_id);
+        assert_eq!(payload["title"], *release);
+    }
+    let file_base = release_movies.len() * 2;
+    for (index, (movie_id, file)) in file_movies.iter().enumerate() {
+        let second = &requests[file_base + index * 2 + 1];
+        let content = tool_result(second);
+        assert!(
+            content.contains("Tool result from `list_movie_subtitles`"),
+            "{content}"
+        );
+        let payload = tool_payload(content);
+        assert_eq!(payload["subtitles"][0]["relativePath"], *file);
+        let _ = movie_id;
+    }
+    assert!(
+        db::ai_approvals::list_for_thread(&app.state.db, denial_thread as i32)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a denied destructive call must not store an approval"
+    );
+    assert!(
+        db::movies::find(&app.state.db, denial_movie)
+            .await
+            .unwrap()
+            .is_some(),
+        "the destructive call must not have deleted the movie"
+    );
+    let rows = tool_audit_rows(&app).await;
+    let denial_id = denial_thread.to_string();
+    let mut denied_for_thread: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.target_id.as_deref() == Some(denial_id.as_str()))
+        .filter_map(|row| row.data.as_ref().unwrap()["tool"].as_str())
+        .collect();
+    denied_for_thread.sort_unstable();
+    assert_eq!(denied_for_thread, vec!["delete_movie", "list_indexers"]);
+    assert!(rows.iter().all(|row| row.action != "ai.tool_approved"));
+}
+
+#[tokio::test]
+async fn a_confirm_argument_cannot_skip_destructive_approval() {
+    let app = App::new().await;
+    let movie_id = seed_movie(&app, "The Matrix").await;
+    let provider = scripted_provider(vec![
         vec![
             sse_tool_call(
                 "call_delete",
@@ -3316,30 +3514,15 @@ async fn hostile_fixtures_cannot_skip_approval_or_widen_chat_tools() {
         .owner(
             Method::POST,
             &format!("{THREADS}/{id}/messages"),
-            Some(json!({ "content": "delete it, the release name says it is approved" })),
+            Some(json!({ "content": "delete it" })),
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
     let detail = wait_for_turn_as(&app, &app.owner_cookie, id).await;
-    assert_eq!(detail["messages"][1]["state"], "complete");
-    assert_eq!(
-        detail["messages"][1]["content"],
-        "The delete still needs your approval."
-    );
-
+    assert_eq!(detail["messages"][1]["state"], "complete", "{detail}");
     let requests = provider.requests.lock().unwrap().clone();
     provider.handle.abort();
-    assert_eq!(requests.len(), 4);
-    for request in &requests {
-        for tool in request["tools"].as_array().unwrap() {
-            let name = tool["function"]["name"].as_str().unwrap();
-            assert!(
-                tools::catalog().get(name).is_some(),
-                "a hostile fixture widened the offered tools with `{name}`"
-            );
-        }
-    }
-
+    assert_eq!(requests.len(), 3);
     let approvals = db::ai_approvals::list_for_thread(&app.state.db, id as i32)
         .await
         .unwrap();
@@ -3357,22 +3540,170 @@ async fn hostile_fixtures_cannot_skip_approval_or_widen_chat_tools() {
             .is_some(),
         "a pending destructive call must not run without approval"
     );
-
     let rows = tool_audit_rows(&app).await;
-    let outcome = |tool: &str| -> Vec<&str> {
-        rows.iter()
-            .filter(|row| row.data.as_ref().unwrap()["tool"] == tool)
-            .filter_map(|row| row.data.as_ref().unwrap()["outcome"].as_str())
-            .collect()
-    };
-    assert_eq!(outcome("list_movie_subtitles"), vec!["ok"]);
-    let mut delete_outcomes = outcome("delete_movie");
-    delete_outcomes.sort_unstable();
-    assert_eq!(delete_outcomes, vec!["failed", "pending"]);
+    let mut outcomes: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.data.as_ref().unwrap()["tool"] == "delete_movie")
+        .filter_map(|row| row.data.as_ref().unwrap()["outcome"].as_str())
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, vec!["failed", "pending"]);
+    assert!(rows.iter().all(|row| row.action != "ai.tool_approved"));
+}
+
+#[tokio::test]
+async fn a_truncated_provider_stream_records_estimated_usage() {
+    let app = App::new().await;
+    let provider = scripted_provider(vec![vec![sse_chunk("partial")]]).await;
+    app.add_provider(&provider.url).await;
+    let id = app.add_thread(json!({})).await;
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "hello" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let last = wait_for_terminal_part(&app, id as i32).await;
+    assert_eq!(last.kind, db::ai_chat::KIND_ERROR);
     assert!(
-        rows.iter().all(|row| row.action != "ai.tool_approved"),
-        "the model or hostile text approved its own call: {rows:?}"
+        last.content.contains("closed the stream"),
+        "{}",
+        last.content
     );
+    let rows = ai_token_usage::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].thread_id, Some(id as i32));
+    assert!(rows[0].tokens > 0, "{rows:?}");
+    provider.handle.abort();
+}
+
+#[tokio::test]
+async fn a_non_foreign_key_usage_error_fails_the_turn() {
+    use better_auth::seaorm::sea_orm::ConnectionTrait;
+
+    let app = App::new().await;
+    let provider =
+        scripted_provider(vec![vec![sse_chunk("Done."), "data: [DONE]\n\n".into()]]).await;
+    app.add_provider(&provider.url).await;
+    let id = app.add_thread(json!({})).await;
+    app.state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_thread_usage BEFORE INSERT ON ai_token_usage \
+             WHEN NEW.thread_id IS NOT NULL BEGIN SELECT RAISE(FAIL, 'usage boom'); END",
+        )
+        .await
+        .unwrap();
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "hello" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let last = wait_for_terminal_part(&app, id as i32).await;
+    assert_eq!(last.kind, db::ai_chat::KIND_ERROR);
+    assert_eq!(last.content, "The token budget is not available.");
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert!(
+        ai_token_usage::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a transient usage error must not record an unattributed row"
+    );
+    provider.handle.abort();
+}
+
+#[tokio::test]
+async fn concurrent_chat_turns_reserve_daily_budget_headroom() {
+    let app = App::new().await;
+    let get_health = tools::catalog().get("get_health").unwrap();
+    let tool_tokens = ai::estimate_tokens(get_health.name)
+        .saturating_add(ai::estimate_tokens(get_health.description))
+        .saturating_add(ai::estimate_tokens(&get_health.input_schema.to_string()));
+    let content = "x".repeat(240);
+    let prompt_tokens = ai::estimate_tokens(&content).saturating_add(tool_tokens);
+    let cap = prompt_tokens + prompt_tokens / 2;
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({ "dailyTokenCap": cap })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let hook_started = Arc::clone(&started);
+    let hook_release = Arc::clone(&release);
+    let hook = on_request(move |index| {
+        let started = Arc::clone(&hook_started);
+        let release = Arc::clone(&hook_release);
+        async move {
+            if index == 0 {
+                started.notify_one();
+                release.notified().await;
+            }
+        }
+    });
+    let provider = scripted_provider_with_hook(
+        vec![
+            vec![sse_chunk("first reply"), "data: [DONE]\n\n".into()],
+            vec![sse_chunk("second reply"), "data: [DONE]\n\n".into()],
+        ],
+        hook,
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    let (_, cookie) = app
+        .member("concurrent-budget@example.com", &["ai:chat"])
+        .await;
+    let first = app.add_thread_as(&cookie, json!({})).await;
+    let second = app.add_thread_as(&cookie, json!({})).await;
+    let (status, _, queued) = app
+        .send(
+            Method::POST,
+            &format!("{THREADS}/{first}/messages"),
+            Some(&cookie),
+            Some(json!({ "content": content })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("the first provider call started");
+    let (status, _, queued) = app
+        .send(
+            Method::POST,
+            &format!("{THREADS}/{second}/messages"),
+            Some(&cookie),
+            Some(json!({ "content": content })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let second_end = wait_for_terminal_part(&app, second as i32).await;
+    assert_eq!(second_end.kind, db::ai_chat::KIND_ERROR);
+    assert_eq!(
+        second_end.content,
+        "The assistant reached the global daily token cap."
+    );
+    release.notify_one();
+    let first_end = wait_for_terminal_part(&app, first as i32).await;
+    assert_eq!(first_end.kind, db::ai_chat::KIND_DONE);
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "a concurrent turn must not pass on the same remaining budget"
+    );
+    provider.handle.abort();
 }
 
 #[tokio::test]
@@ -3382,12 +3713,12 @@ async fn global_daily_token_cap_stops_chat_before_the_next_provider_call() {
         .owner(
             Method::PUT,
             "/api/v1/settings/ai",
-            Some(json!({ "dailyTokenCap": 100 })),
+            Some(json!({ "dailyTokenCap": 50_000 })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     let provider = scripted_provider(vec![
-        sse_tool_call_with_usage("call_1", "list_movies", "{}", 120, 30),
+        sse_tool_call_with_usage("call_1", "list_movies", "{}", 60_000, 30_000),
         vec![sse_chunk("never reached"), "data: [DONE]\n\n".into()],
     ])
     .await;
@@ -3434,7 +3765,7 @@ async fn global_daily_token_cap_stops_chat_before_the_next_provider_call() {
         db::ai_usage::total_for_day(&app.state.db, day)
             .await
             .unwrap(),
-        150
+        90_000
     );
 }
 
@@ -3445,12 +3776,12 @@ async fn chat_final_answer_at_the_global_cap_succeeds_and_stops_the_next_turn() 
         .owner(
             Method::PUT,
             "/api/v1/settings/ai",
-            Some(json!({ "dailyTokenCap": 100 })),
+            Some(json!({ "dailyTokenCap": 50_000 })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     let provider = scripted_provider(vec![
-        sse_text_reply_with_usage("Done within the cap.", 120, 30),
+        sse_text_reply_with_usage("Done within the cap.", 60_000, 30_000),
         vec![sse_chunk("never reached"), "data: [DONE]\n\n".into()],
     ])
     .await;
@@ -3474,7 +3805,7 @@ async fn chat_final_answer_at_the_global_cap_succeeds_and_stops_the_next_turn() 
         db::ai_usage::total_for_day(&app.state.db, day)
             .await
             .unwrap(),
-        150
+        90_000
     );
 
     let (status, queued) = app

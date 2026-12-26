@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use ai::rules::{RuleEvent, matches_filters, render_prompt, validate_filters};
 use ai::{
-    BudgetLimit, DailyBudget, LoopError, Message, TokenUsage, ToolCall, ToolOutcome, TurnOptions,
-    TurnSession, run_tool_loop,
+    BudgetLimit, BudgetReservation, LoopError, Message, ReserveOutcome, TokenUsage, ToolCall,
+    ToolOutcome, TurnLimits, TurnOptions, TurnSession, run_tool_loop,
 };
 use axum::Json;
 use axum::extract::{Path, State};
@@ -41,8 +41,8 @@ pub const INTERVAL_SECONDS: u64 = 5;
 const MAX_DEBOUNCE_WAIT_SECONDS: i64 = 300;
 /// How many distinct rules run at once in one worker tick.
 const MAX_CONCURRENT_RULES: usize = 4;
-/// Longest one provider turn may run before it is marked failed.
-const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Extra time a run gets for its tool calls beyond its provider windows.
+const RUN_TOOL_SLACK: Duration = Duration::from_secs(30);
 /// Longest stored run output, truncation marker included.
 const MAX_RUN_OUTPUT_CHARS: usize = 16_000;
 /// Appended to run output that reached [`MAX_RUN_OUTPUT_CHARS`].
@@ -903,39 +903,54 @@ impl TurnSession for RuleToolExecutor {
         record(&self.state, &actor, &ClientIp::default(), event).await;
     }
 
-    async fn daily_budget(&self, _caller: &Caller) -> Result<DailyBudget, ToolError> {
+    async fn reserve_budget(
+        &self,
+        _caller: &Caller,
+        estimated_tokens: u64,
+    ) -> Result<ReserveOutcome, ToolError> {
         let rule = db::ai_rules::find(&self.state.db, self.rule_id)
             .await
             .map_err(|_| ToolError::Failed("could not read the AI rule budget".to_owned()))?
             .ok_or(ToolError::Forbidden)?;
-        let now = db::now();
-        let day = db::ai_usage::day_of(&now);
-        let scope_used = db::ai_usage::total_for_rule_day(&self.state.db, self.rule_id, day)
-            .await
-            .map_err(|_| ToolError::Failed("could not read token usage".to_owned()))?;
-        let global_used = db::ai_usage::total_for_day(&self.state.db, day)
-            .await
-            .map_err(|_| ToolError::Failed("could not read token usage".to_owned()))?;
+        let scope_cap = u64::try_from(rule.max_tokens_per_day).unwrap_or(0);
         let global_cap = crate::ai_settings::daily_token_cap(&self.state)
             .await
             .map_err(|_| ToolError::Failed("could not read the token budget".to_owned()))?;
-        Ok(DailyBudget {
-            scope_used,
-            scope_cap: u64::try_from(rule.max_tokens_per_day).unwrap_or(0),
-            global_used,
-            global_cap,
-        })
+        self.state
+            .ai_budget
+            .reserve(
+                &self.state.db,
+                Some(self.rule_id),
+                scope_cap,
+                global_cap,
+                estimated_tokens,
+            )
+            .await
+            .map_err(|_| ToolError::Failed("could not read token usage".to_owned()))
     }
 
-    async fn record_usage(&self, _caller: &Caller, usage: TokenUsage) -> Result<(), ToolError> {
-        let recorded =
-            db::ai_usage::record(&self.state.db, Some(self.rule_id), None, usage.total()).await;
-        if recorded.is_err() {
-            db::ai_usage::record(&self.state.db, None, None, usage.total())
-                .await
-                .map_err(|_| ToolError::Failed("could not record token usage".to_owned()))?;
-        }
-        Ok(())
+    async fn record_usage(
+        &self,
+        _caller: &Caller,
+        reservation: BudgetReservation,
+        usage: TokenUsage,
+    ) -> Result<(), ToolError> {
+        let day = reservation.day.clone();
+        let result: Result<(), ToolError> = if usage.total() == 0 {
+            Ok(())
+        } else {
+            db::ai_usage::record_attributed(
+                &self.state.db,
+                Some(self.rule_id),
+                None,
+                &day,
+                usage.total(),
+            )
+            .await
+            .map_err(|_| ToolError::Failed("could not record token usage".to_owned()))
+        };
+        drop(reservation);
+        result
     }
 }
 
@@ -1057,6 +1072,7 @@ async fn execute_run(
     run: &ai_rule_runs::Model,
     caller: Caller,
     actor_name: &str,
+    limits: TurnLimits,
 ) -> Result<&'static str, String> {
     let provider_model = match provider_for_rule(state, rule).await? {
         Some(provider) => provider,
@@ -1153,9 +1169,6 @@ async fn execute_run(
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let cancel = state.shutdown.clone();
-    let limits = crate::ai_settings::turn_limits(state)
-        .await
-        .unwrap_or_default();
     let result = run_tool_loop(
         &*provider,
         &executor,
@@ -1233,17 +1246,47 @@ async fn mark_skipped_counted(
     reason: &str,
     now: &str,
     summary: &mut ProcessSummary,
-) {
+) -> bool {
     match db::ai_rules::mark_skipped(&state.db, run.id, reason, now).await {
         Ok(true) => {
             summary.skipped += 1;
             audit_rule_run(state, rule, run, actor_name, "skipped", Some(reason)).await;
+            true
         }
-        Ok(false) => {}
+        Ok(false) => false,
         Err(error) => {
             tracing::error!(%error, run = run.id, "failed to mark AI rule run skipped");
+            false
         }
     }
+}
+
+async fn skip_for_budget(
+    state: &AppState,
+    rule: &ai_rules::Model,
+    run: &ai_rule_runs::Model,
+    actor_name: &str,
+    limit: BudgetLimit,
+    now: &str,
+    summary: &mut ProcessSummary,
+) {
+    let reason = match limit {
+        BudgetLimit::Rule => db::ai_rules::SKIP_DAILY_TOKEN_CAP,
+        BudgetLimit::Global => db::ai_rules::SKIP_GLOBAL_TOKEN_CAP,
+    };
+    if mark_skipped_counted(state, rule, run, actor_name, reason, now, summary).await {
+        audit_budget_exceeded(state, rule, run, actor_name, limit).await;
+    }
+}
+
+/// Outer timeout of one rule run from its provider timeout and iteration limit.
+fn run_timeout(limits: TurnLimits) -> Duration {
+    let provider_calls =
+        u32::try_from(limits.max_tool_iterations.saturating_add(1)).unwrap_or(u32::MAX);
+    limits
+        .provider_timeout
+        .saturating_mul(provider_calls)
+        .saturating_add(RUN_TOOL_SLACK)
 }
 
 /// Runs one worker pass using the current clock.
@@ -1396,6 +1439,30 @@ async fn process_rule(
             .filter(|run| run.due_at <= now_text)
             .collect()
     };
+    if candidates.is_empty() {
+        return Ok(summary);
+    }
+    let limits = match crate::ai_settings::turn_limits(state).await {
+        Ok(limits) => limits,
+        Err(problem) => {
+            tracing::error!(code = %problem.code, rule = rule.id, "failed to load AI turn limits");
+            let message = "The AI limits could not be loaded.";
+            for run in &candidates {
+                match db::ai_rules::mark_failed_pending(&state.db, run.id, message, &now_text).await
+                {
+                    Ok(true) => {
+                        summary.failed += 1;
+                        audit_rule_run(state, &rule, run, &actor_name, "failed", None).await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::error!(%error, run = run.id, "failed to store AI rule limit failure");
+                    }
+                }
+            }
+            return Ok(summary);
+        }
+    };
     for run in candidates {
         let caller = match rule_caller(state, &rule).await {
             Ok(caller) => caller,
@@ -1496,19 +1563,19 @@ async fn process_rule(
             continue;
         }
         let day = db::ai_usage::day_of(&now_text);
-        if rule.max_tokens_per_day > 0 {
-            let cap = u64::try_from(rule.max_tokens_per_day).unwrap_or(0);
+        let rule_cap = u64::try_from(rule.max_tokens_per_day).unwrap_or(0);
+        if rule_cap > 0 {
             let used = db::ai_usage::total_for_rule_day(&state.db, rule.id, day)
                 .await
-                .map_err(db_error("failed to count AI rule daily tokens"))?;
-            if used >= cap {
-                audit_budget_exceeded(state, &rule, &run, &actor_name, BudgetLimit::Rule).await;
-                mark_skipped_counted(
+                .map_err(db_error("failed to count AI rule daily tokens"))?
+                .saturating_add(state.ai_budget.reserved_rule(day, rule.id));
+            if crate::ai_settings::over_cap(rule_cap, used, 0) {
+                skip_for_budget(
                     state,
                     &rule,
                     &run,
                     &actor_name,
-                    db::ai_rules::SKIP_DAILY_TOKEN_CAP,
+                    BudgetLimit::Rule,
                     &now_text,
                     &mut summary,
                 )
@@ -1522,15 +1589,15 @@ async fn process_rule(
         if global_cap > 0 {
             let used = db::ai_usage::total_for_day(&state.db, day)
                 .await
-                .map_err(db_error("failed to count global daily tokens"))?;
-            if used >= global_cap {
-                audit_budget_exceeded(state, &rule, &run, &actor_name, BudgetLimit::Global).await;
-                mark_skipped_counted(
+                .map_err(db_error("failed to count global daily tokens"))?
+                .saturating_add(state.ai_budget.reserved_global(day));
+            if crate::ai_settings::over_cap(global_cap, used, 0) {
+                skip_for_budget(
                     state,
                     &rule,
                     &run,
                     &actor_name,
-                    db::ai_rules::SKIP_GLOBAL_TOKEN_CAP,
+                    BudgetLimit::Global,
                     &now_text,
                     &mut summary,
                 )
@@ -1545,9 +1612,10 @@ async fn process_rule(
             continue;
         }
         summary.ran += 1;
+        let timeout = run_timeout(limits);
         let outcome = match tokio::time::timeout(
-            RUN_TIMEOUT,
-            execute_run(state, &rule, &run, caller, &actor_name),
+            timeout,
+            execute_run(state, &rule, &run, caller, &actor_name, limits),
         )
         .await
         {
@@ -1558,7 +1626,7 @@ async fn process_rule(
                 "failed"
             }
             Err(_) => {
-                let message = format!("The run exceeded {} seconds.", RUN_TIMEOUT.as_secs());
+                let message = format!("The run exceeded {} seconds.", timeout.as_secs());
                 tracing::warn!(rule = rule.id, run = run.id, %message, "AI rule run timed out");
                 finish_run(state, &rule, &run, &actor_name, RunResult::failed(&message)).await;
                 "failed"
@@ -1587,4 +1655,91 @@ pub async fn run(state: &AppState) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_timeout_follows_the_configured_provider_timeout() {
+        let limits = TurnLimits {
+            max_tool_iterations: 8,
+            provider_timeout: Duration::from_secs(300),
+            ..TurnLimits::default()
+        };
+        assert_eq!(run_timeout(limits), Duration::from_secs(9 * 300 + 30));
+        let shorter = TurnLimits {
+            max_tool_iterations: 1,
+            provider_timeout: Duration::from_secs(30),
+            ..TurnLimits::default()
+        };
+        assert_eq!(run_timeout(shorter), Duration::from_secs(2 * 30 + 30));
+    }
+
+    #[tokio::test]
+    async fn budget_audit_is_written_only_when_the_run_is_marked_skipped() {
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let rule = db::ai_rules::create(
+            &db,
+            "u1",
+            db::ai_rules::Values {
+                name: "Budget race".into(),
+                enabled: true,
+                event_kind: "movie.added".into(),
+                filters: json!({}),
+                prompt_template: "Added".into(),
+                provider_id: None,
+                tools: vec![],
+                auto_approve: vec![],
+                debounce_seconds: 0,
+                cooldown_seconds: 0,
+                max_runs_per_hour: 10,
+                max_tokens_per_day: 100,
+            },
+        )
+        .await
+        .unwrap();
+        let run = db::ai_rules::create_run(&db, rule.id, None, "key:1", "2026-01-01T00:00:00.000Z")
+            .await
+            .unwrap()
+            .expect("run inserted");
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let now = db::now();
+        assert!(
+            db::ai_rules::mark_skipped(
+                &state.db,
+                run.id,
+                db::ai_rules::SKIP_DAILY_TOKEN_CAP,
+                &now,
+            )
+            .await
+            .unwrap()
+        );
+        let mut summary = ProcessSummary::default();
+        skip_for_budget(
+            &state,
+            &rule,
+            &run,
+            "u1",
+            BudgetLimit::Rule,
+            &now,
+            &mut summary,
+        )
+        .await;
+        assert_eq!(summary.skipped, 0);
+        let (rows, _) = db::audit::list(
+            &state.db,
+            &db::audit::Filter {
+                action: Some("ai.budget_exceeded".into()),
+                ..Default::default()
+            },
+            1,
+            50,
+        )
+        .await
+        .unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+    }
 }

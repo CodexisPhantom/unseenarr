@@ -12,9 +12,10 @@ use tools::ToolDef;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, TokenUsage, ToolCall,
-    ToolReply, answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer,
-    request, stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
+    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderReplyError, ProviderTest,
+    TokenUsage, ToolCall, ToolReply, answer, invalid_answer, missing_reply, next_chunk,
+    provider_error, read_answer, request, request_failed, status_failed, stream_request,
+    stream_truncated, take_lines, wire_messages, wire_tools,
 };
 
 pub struct OpenAiCompatibleClient {
@@ -240,6 +241,32 @@ struct StreamedReply {
     usage: TokenUsage,
 }
 
+enum StreamFailure {
+    Provider(ProviderReplyError),
+    Status(reqwest::StatusCode),
+}
+
+impl StreamFailure {
+    fn into_provider(self) -> ProviderReplyError {
+        match self {
+            Self::Provider(failure) => failure,
+            Self::Status(status) => {
+                ProviderReplyError::new(status_failed(status), TokenUsage::default())
+            }
+        }
+    }
+}
+
+impl From<ProviderError> for StreamFailure {
+    fn from(error: ProviderError) -> Self {
+        Self::Provider(error.into())
+    }
+}
+
+fn failed(error: ProviderError, state: &StreamState) -> StreamFailure {
+    StreamFailure::Provider(ProviderReplyError::new(error, state.usage))
+}
+
 impl OpenAiCompatibleClient {
     /// `base_url` is the OpenAI-compatible API root, for example
     /// `https://api.openai.com/v1`.
@@ -256,7 +283,7 @@ impl OpenAiCompatibleClient {
         &self,
         body: Value,
         deltas: DeltaSender,
-    ) -> Result<StreamedReply, ProviderError> {
+    ) -> Result<StreamedReply, StreamFailure> {
         let request = stream_request(
             &self.http,
             &self.base_url,
@@ -266,20 +293,30 @@ impl OpenAiCompatibleClient {
         )?
         .header(CONTENT_TYPE, "application/json")
         .body(body.to_string());
-        let mut response = answer(request).await?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| StreamFailure::from(request_failed(error)))?;
+        if !response.status().is_success() {
+            return Err(StreamFailure::Status(response.status()));
+        }
         let mut buffer = Vec::new();
         let mut raw = Vec::new();
         let mut total = 0usize;
         let mut state = StreamState::default();
         let mut finished = false;
         while !finished {
-            let Some(chunk) = next_chunk(&mut response).await? else {
+            let Some(chunk) = next_chunk(&mut response)
+                .await
+                .map_err(|error| failed(error, &state))?
+            else {
                 break;
             };
             total += chunk.len();
             if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
-                return Err(ProviderError::Unavailable(
-                    "the answer was too large".to_owned(),
+                return Err(failed(
+                    ProviderError::Unavailable("the answer was too large".to_owned()),
+                    &state,
                 ));
             }
             buffer.extend_from_slice(&chunk);
@@ -287,9 +324,13 @@ impl OpenAiCompatibleClient {
                 raw.extend_from_slice(&chunk);
             }
             for line in take_lines(&mut buffer) {
-                if openai_line(&line, &deltas, &mut state).await? {
-                    finished = true;
-                    break;
+                match openai_line(&line, &deltas, &mut state).await {
+                    Ok(true) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => return Err(failed(error, &state)),
                 }
             }
             if state.saw_data && !raw.is_empty() {
@@ -299,22 +340,29 @@ impl OpenAiCompatibleClient {
         if !finished && !buffer.is_empty() {
             let tail = String::from_utf8_lossy(&buffer).into_owned();
             let tail = tail.trim();
-            if !tail.is_empty() && openai_line(tail, &deltas, &mut state).await? {
-                finished = true;
+            if !tail.is_empty() {
+                match openai_line(tail, &deltas, &mut state).await {
+                    Ok(true) => finished = true,
+                    Ok(false) => {}
+                    Err(error) => return Err(failed(error, &state)),
+                }
             }
         }
         if !state.saw_data {
             if raw.iter().all(u8::is_ascii_whitespace) {
-                return Err(missing_reply());
+                return Err(failed(missing_reply(), &state));
             }
-            let value: Value = serde_json::from_slice(&raw).map_err(|_| invalid_answer())?;
-            openai_value(&value, &deltas, &mut state).await?;
+            let value: Value =
+                serde_json::from_slice(&raw).map_err(|_| failed(invalid_answer(), &state))?;
+            if let Err(error) = openai_value(&value, &deltas, &mut state).await {
+                return Err(failed(error, &state));
+            }
         } else if !finished && !state.saw_finish {
-            return Err(stream_truncated());
+            return Err(failed(stream_truncated(), &state));
         }
         let calls = state.calls.finish();
         if !state.saw_content && calls.is_empty() {
-            return Err(missing_reply());
+            return Err(failed(missing_reply(), &state));
         }
         Ok(StreamedReply {
             content: state.content,
@@ -492,7 +540,10 @@ impl Provider for OpenAiCompatibleClient {
             "messages": wire_messages(messages),
             "stream": true,
         });
-        let reply = self.stream(body, deltas).await?;
+        let reply = self
+            .stream(body, deltas)
+            .await
+            .map_err(|failure| failure.into_provider().error)?;
         if !reply.saw_content {
             return Err(missing_reply());
         }
@@ -504,7 +555,7 @@ impl Provider for OpenAiCompatibleClient {
         messages: &[Message],
         tools: &[ToolDef],
         deltas: DeltaSender,
-    ) -> Result<ToolReply, ProviderError> {
+    ) -> Result<ToolReply, ProviderReplyError> {
         let mut body = json!({
             "model": self.model,
             "messages": wire_tool_messages(messages),
@@ -514,7 +565,19 @@ impl Provider for OpenAiCompatibleClient {
         if !tools.is_empty() {
             body["tools"] = json!(wire_tools(tools));
         }
-        let reply = self.stream(body, deltas).await?;
+        let reply = match self.stream(body.clone(), deltas.clone()).await {
+            Err(StreamFailure::Status(
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            )) => {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("stream_options");
+                }
+                self.stream(body, deltas)
+                    .await
+                    .map_err(StreamFailure::into_provider)?
+            }
+            result => result.map_err(StreamFailure::into_provider)?,
+        };
         Ok(ToolReply {
             content: reply.content,
             tool_calls: reply.tool_calls,
@@ -553,7 +616,7 @@ impl Provider for OpenAiCompatibleClient {
 mod tests {
     use serde_json::json;
     use unseenarr_core::http::OutboundClient;
-    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::matchers::{body_json, body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -1342,5 +1405,84 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let body = requests[0].body_json::<serde_json::Value>().unwrap();
         assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_retries_once_without_stream_options_on_400_and_422() {
+        for status in [400u16, 422u16] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("\"stream_options\""))
+                .respond_with(ResponseTemplate::new(status))
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({ "choices": [{ "delta": { "content": "ok" } }] })
+                )))
+                .with_priority(2)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let tool = tools::catalog().get("list_movies").unwrap().clone();
+            let messages = vec![Message::User("movies?".to_owned())];
+            let (sender, _deltas) = tokio::sync::mpsc::channel(64);
+            let reply = client(&server, None, "gpt-test")
+                .chat_stream_with_tools(&messages, &[tool], sender)
+                .await
+                .unwrap();
+            assert_eq!(reply.content, "ok");
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2);
+            let first = requests[0].body_json::<serde_json::Value>().unwrap();
+            let second = requests[1].body_json::<serde_json::Value>().unwrap();
+            assert_eq!(first["stream_options"]["include_usage"], true);
+            assert!(second.get("stream_options").is_none(), "{second}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_reports_usage_seen_before_a_truncated_stream() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({ "choices": [{ "delta": { "content": "partial" } }] })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+                })
+            ),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .mount(&server)
+            .await;
+        let tool = tools::catalog().get("list_movies").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
+        let failure = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error, stream_truncated());
+        assert_eq!(
+            failure.usage,
+            TokenUsage {
+                input: 12,
+                output: 5
+            }
+        );
     }
 }

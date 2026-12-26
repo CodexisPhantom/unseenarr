@@ -2713,4 +2713,66 @@ mod tests {
             [(1, None), (2, Some(1)), (3, None), (4, Some(1)),]
         );
     }
+
+    #[tokio::test]
+    async fn m0056_adds_rule_token_caps_and_usage_through_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0056_ai_budgets")
+            .expect("the AI budgets migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        testing::insert_user(&db, "u1").await;
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO ai_rules \
+             (id, name, enabled, event_kind, filters, prompt_template, provider_id, tools, \
+              auto_approve, debounce_seconds, cooldown_seconds, max_runs_per_hour, created_by, \
+              created_at, updated_at) \
+             VALUES (1, 'Existing', 1, 'movie.added', '{}', 'Added {{title}}', NULL, '[]', '[]', \
+             0, 0, 60, 'u1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        let row = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT max_tokens_per_day FROM ai_rules WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("the existing rule");
+        let max: i64 = row.try_get("", "max_tokens_per_day").unwrap();
+        assert_eq!(max, 100_000);
+        assert!(tables(&db).await.contains(&"ai_token_usage".to_owned()));
+        assert!(
+            table_columns(&db, "ai_rules")
+                .await
+                .contains(&"max_tokens_per_day".to_owned())
+        );
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(!tables(&db).await.contains(&"ai_token_usage".to_owned()));
+        assert!(
+            !table_columns(&db, "ai_rules")
+                .await
+                .contains(&"max_tokens_per_day".to_owned())
+        );
+        let count: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT count(*) AS n FROM ai_rules WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("count row")
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }

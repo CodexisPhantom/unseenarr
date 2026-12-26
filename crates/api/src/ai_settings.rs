@@ -2,9 +2,15 @@
 //! token cap is global; the turn limits and provider timeout apply to every
 //! chat and rule turn. A zero daily cap is unlimited.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ai::{BudgetLimit, BudgetReservation, DailyBudget, ReserveOutcome};
 use axum::Json;
 use axum::extract::State;
 use db::settings::set_i64;
+use sea_orm::DbErr;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -113,13 +119,19 @@ fn default_for(key: &str) -> i64 {
 async fn resolve(state: &AppState, key: &str) -> Result<i64, Problem> {
     let (low, high) = range(key);
     if let Some(raw) = state.settings_overrides.get(key) {
-        return Ok(raw
+        let parsed = raw
             .expose()
             .trim()
             .parse::<i64>()
             .ok()
-            .filter(|value| (low..=high).contains(value))
-            .unwrap_or_else(|| default_for(key)));
+            .filter(|value| (low..=high).contains(value));
+        return Ok(match parsed {
+            Some(value) => value,
+            None => {
+                tracing::warn!(key, "invalid UNSEENARR_SETTING override; using the default");
+                default_for(key)
+            }
+        });
     }
     let stored = db::settings::get_i64(&state.db, key)
         .await
@@ -127,6 +139,144 @@ async fn resolve(state: &AppState, key: &str) -> Result<i64, Problem> {
     Ok(stored
         .filter(|value| (low..=high).contains(value))
         .unwrap_or_else(|| default_for(key)))
+}
+
+/// Whether `estimate` more tokens would cross `cap`, counting the tokens
+/// already committed. A zero cap is unlimited.
+pub(crate) fn over_cap(cap: u64, committed: u64, estimate: u64) -> bool {
+    cap > 0 && (committed >= cap || estimate > cap.saturating_sub(committed))
+}
+
+/// In-process headroom reserved against the daily token caps. Reservations
+/// make concurrent turns and rule runs share the remaining budget instead of
+/// all passing the same check before any usage is recorded.
+#[derive(Clone, Default)]
+pub(crate) struct BudgetReservations {
+    inner: Arc<BudgetReservationsInner>,
+}
+
+#[derive(Default)]
+struct BudgetReservationsInner {
+    check: tokio::sync::Mutex<()>,
+    reserved: Mutex<HashMap<(String, Option<i32>), u64>>,
+}
+
+impl BudgetReservations {
+    fn lock_reserved(&self) -> std::sync::MutexGuard<'_, HashMap<(String, Option<i32>), u64>> {
+        self.inner
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reserved_for(&self, day: &str, rule_id: Option<i32>) -> u64 {
+        self.lock_reserved()
+            .get(&(day.to_owned(), rule_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Tokens reserved globally on `day` but not yet recorded.
+    pub(crate) fn reserved_global(&self, day: &str) -> u64 {
+        self.reserved_for(day, None)
+    }
+
+    /// Tokens reserved for `rule_id` on `day` but not yet recorded.
+    pub(crate) fn reserved_rule(&self, day: &str, rule_id: i32) -> u64 {
+        self.reserved_for(day, Some(rule_id))
+    }
+
+    /// Atomically checks the caps and reserves `estimate` tokens until the
+    /// call settles.
+    pub(crate) async fn reserve(
+        &self,
+        db: &db::DatabaseConnection,
+        rule_id: Option<i32>,
+        scope_cap: u64,
+        global_cap: u64,
+        estimate: u64,
+    ) -> Result<ReserveOutcome, DbErr> {
+        let _check = self.inner.check.lock().await;
+        let day = db::ai_usage::day_of(&db::now()).to_owned();
+        {
+            let mut reserved = self.lock_reserved();
+            reserved.retain(|(reserved_day, _), _| reserved_day == &day);
+        }
+        let global_used = db::ai_usage::total_for_day(db, &day).await?;
+        let scope_used = match rule_id {
+            Some(rule_id) => db::ai_usage::total_for_rule_day(db, rule_id, &day).await?,
+            None => 0,
+        };
+        let budget = DailyBudget {
+            scope_used,
+            scope_cap,
+            global_used,
+            global_cap,
+        };
+        let scope_reserved = rule_id.map_or(0, |id| self.reserved_for(&day, Some(id)));
+        let global_reserved = self.reserved_for(&day, None);
+        if over_cap(
+            scope_cap,
+            scope_used.saturating_add(scope_reserved),
+            estimate,
+        ) {
+            return Ok(ReserveOutcome::Exceeded(BudgetLimit::Rule));
+        }
+        if over_cap(
+            global_cap,
+            global_used.saturating_add(global_reserved),
+            estimate,
+        ) {
+            return Ok(ReserveOutcome::Exceeded(BudgetLimit::Global));
+        }
+        {
+            let mut reserved = self.lock_reserved();
+            add_reserved(&mut reserved, (day.clone(), None), estimate);
+            if let Some(rule_id) = rule_id {
+                add_reserved(&mut reserved, (day.clone(), Some(rule_id)), estimate);
+            }
+        }
+        let tracker = self.clone();
+        let release_day = day.clone();
+        let reservation = BudgetReservation::new(day, estimate, budget).releasing(move || {
+            tracker.release(&release_day, rule_id, estimate);
+        });
+        Ok(ReserveOutcome::Reserved(reservation))
+    }
+
+    fn release(&self, day: &str, rule_id: Option<i32>, tokens: u64) {
+        let mut reserved = self.lock_reserved();
+        subtract_reserved(&mut reserved, &(day.to_owned(), None), tokens);
+        if let Some(rule_id) = rule_id {
+            subtract_reserved(&mut reserved, &(day.to_owned(), Some(rule_id)), tokens);
+        }
+    }
+}
+
+fn add_reserved(
+    reserved: &mut HashMap<(String, Option<i32>), u64>,
+    key: (String, Option<i32>),
+    tokens: u64,
+) {
+    let entry = reserved.entry(key).or_default();
+    *entry = entry.saturating_add(tokens);
+}
+
+fn subtract_reserved(
+    reserved: &mut HashMap<(String, Option<i32>), u64>,
+    key: &(String, Option<i32>),
+    tokens: u64,
+) {
+    let remove = match reserved.get_mut(key) {
+        Some(entry) => {
+            *entry = entry.saturating_sub(tokens);
+            *entry == 0
+        }
+        None => false,
+    };
+    if remove {
+        reserved.remove(key);
+    }
 }
 
 async fn current(state: &AppState) -> Result<AiSettings, Problem> {
@@ -149,17 +299,23 @@ pub(crate) async fn daily_token_cap(state: &AppState) -> Result<u64, Problem> {
     Ok(u64::try_from(resolve(state, DAILY_TOKEN_CAP_KEY).await?).unwrap_or(0))
 }
 
+/// Timeout of one AI provider call in force.
+pub(crate) async fn provider_timeout(state: &AppState) -> Result<Duration, Problem> {
+    let timeout = resolve(state, PROVIDER_TIMEOUT_SECONDS_KEY).await?;
+    Ok(Duration::from_secs(u64::try_from(timeout).unwrap_or(60)))
+}
+
 /// The per-turn limits and provider timeout in force.
 pub(crate) async fn turn_limits(state: &AppState) -> Result<ai::TurnLimits, Problem> {
     let iterations = resolve(state, MAX_TOOL_ITERATIONS_KEY).await?;
     let calls = resolve(state, MAX_TOOL_CALLS_PER_TURN_KEY).await?;
     let tokens = resolve(state, MAX_TOKENS_PER_TURN_KEY).await?;
-    let timeout = resolve(state, PROVIDER_TIMEOUT_SECONDS_KEY).await?;
+    let timeout = provider_timeout(state).await?;
     Ok(ai::TurnLimits {
         max_tool_iterations: usize::try_from(iterations).unwrap_or(ai::MAX_TOOL_ITERATIONS),
         max_tool_calls: usize::try_from(calls).unwrap_or(ai::MAX_TOOL_CALLS_PER_TURN),
         max_tokens: u64::try_from(tokens).unwrap_or(ai::MAX_TOKENS_PER_TURN),
-        provider_timeout: std::time::Duration::from_secs(u64::try_from(timeout).unwrap_or(60)),
+        provider_timeout: timeout,
     })
 }
 
@@ -294,5 +450,67 @@ mod tests {
         let settings = current(&state).await.unwrap();
         assert_eq!(settings.daily_token_cap, DEFAULT_DAILY_TOKEN_CAP);
         assert_eq!(settings.max_tokens_per_turn, DEFAULT_MAX_TOKENS_PER_TURN);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_override_warns_and_uses_the_default() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+
+        struct MessageVisitor(String);
+
+        impl tracing::field::Visit for MessageVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_owned();
+                }
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(format!(
+                    "{} {}",
+                    event.metadata().level().as_str(),
+                    visitor.0
+                ));
+            }
+        }
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (db, _dir) = temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.settings_overrides = db::settings::Overrides::from_vars([(
+            db::settings::Overrides::var_name(MAX_TOOL_ITERATIONS_KEY),
+            "not-a-number".to_owned(),
+        )]);
+        let settings = current(&state).await.unwrap();
+        assert_eq!(settings.max_tool_iterations, DEFAULT_MAX_TOOL_ITERATIONS);
+        let warnings = capture.0.lock().unwrap().clone();
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("WARN")
+                    && line.contains("invalid UNSEENARR_SETTING override")),
+            "{warnings:?}"
+        );
     }
 }

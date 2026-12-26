@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -599,4 +601,53 @@ async fn owner_and_catalog_hold_the_ai_permissions() {
         .map(|permission| permission.as_str().unwrap())
         .collect();
     assert_eq!(catalog.last(), Some(&"ai:manage"));
+}
+
+#[tokio::test]
+async fn test_endpoint_honours_the_provider_timeout() {
+    let app = App::new().await;
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({ "providerTimeoutSeconds": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(1800))
+                .set_body_json(json!({ "data": [{ "id": "gpt-test" }] })),
+        )
+        .mount(&server)
+        .await;
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Slow",
+                "url": format!("{}/v1", server.uri()),
+                "apiKey": "test-key",
+                "model": "gpt-test",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let started = Instant::now();
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "ai_provider_unavailable");
+    assert_eq!(reply["detail"], "the provider did not answer in time");
+    assert!(
+        started.elapsed() < Duration::from_millis(1600),
+        "the test endpoint waited {:?}",
+        started.elapsed()
+    );
 }

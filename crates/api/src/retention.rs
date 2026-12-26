@@ -139,16 +139,28 @@ pub async fn prune_history(state: &AppState) -> Result<u64, String> {
 
 /// Deletes AI chat threads whose `updated_at` is older than
 /// `ai.chat_retention_days` and returns how many were removed. A zero setting
-/// deletes nothing. Their messages and approvals cascade, and usage rows keep
-/// counting toward the global daily token total.
+/// deletes no threads. Their messages and approvals cascade, open streams
+/// close, and token usage rows older than the current UTC day are pruned.
 pub async fn prune_chats(state: &AppState) -> Result<u64, String> {
-    let retention_days = chat_retention_days(state).await;
-    let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
-        return Ok(0);
-    };
-    let removed = db::ai_chat::prune_threads_updated_before(&state.db, &cutoff)
+    let now = Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let usage_removed = db::ai_usage::prune_before_day(&state.db, &today)
         .await
         .map_err(|error| error.to_string())?;
+    if usage_removed > 0 {
+        tracing::info!(removed = usage_removed, "pruned AI token usage rows");
+    }
+    let retention_days = chat_retention_days(state).await;
+    let Some(cutoff) = cutoff(retention_days, now) else {
+        return Ok(0);
+    };
+    let removed_ids = db::ai_chat::prune_threads_updated_before(&state.db, &cutoff)
+        .await
+        .map_err(|error| error.to_string())?;
+    for id in &removed_ids {
+        state.ai_chat.close(*id);
+    }
+    let removed = removed_ids.len() as u64;
     if removed > 0 {
         tracing::info!(removed, retention_days, "pruned AI chat threads");
     }
@@ -168,7 +180,7 @@ async fn current(state: &AppState) -> RetentionSettings {
     }
 }
 
-/// The retention settings for audit log and history rows.
+/// The retention settings for audit log rows, history rows and AI chats.
 #[utoipa::path(
     get,
     path = "/api/v1/settings/retention",
@@ -186,8 +198,8 @@ pub async fn get_settings(
     Json(current(&state).await)
 }
 
-/// Changes the retention settings for audit log and history rows, then
-/// prunes with the new windows right away.
+/// Changes the retention settings for audit log rows, history rows and AI
+/// chats, then prunes with the new windows right away.
 #[utoipa::path(
     put,
     path = "/api/v1/settings/retention",

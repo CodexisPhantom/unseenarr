@@ -120,18 +120,28 @@ pub async fn delete_thread(db: &DatabaseConnection, id: i32, user_id: &str) -> R
         > 0)
 }
 
-/// Deletes threads whose `updated_at` is older than `cutoff` and returns how
-/// many rows were removed. Their messages, approvals and usage links go with
+/// Deletes threads whose `updated_at` is older than `cutoff` and returns
+/// the deleted thread ids. Their messages, approvals and usage links go with
 /// them by cascade or set null.
 pub async fn prune_threads_updated_before(
     db: &DatabaseConnection,
     cutoff: &str,
-) -> Result<u64, DbErr> {
-    let result = ai_threads::Entity::delete_many()
+) -> Result<Vec<i32>, DbErr> {
+    let ids: Vec<i32> = ai_threads::Entity::find()
         .filter(ai_threads::Column::UpdatedAt.lt(cutoff))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    ai_threads::Entity::delete_many()
+        .filter(ai_threads::Column::Id.is_in(ids.iter().copied()))
         .exec(db)
         .await?;
-    Ok(result.rows_affected)
+    Ok(ids)
 }
 
 /// Every part of a thread, oldest first.
@@ -392,7 +402,7 @@ mod tests {
             prune_threads_updated_before(&db, "2026-01-01T00:00:00.000Z")
                 .await
                 .unwrap(),
-            1
+            vec![old.id]
         );
         assert!(find_thread(&db, old.id).await.unwrap().is_none());
         assert!(find_thread(&db, fresh.id).await.unwrap().is_some());

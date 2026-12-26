@@ -466,7 +466,11 @@ pub async fn test_provider(
 ) -> Result<Json<AiProviderTestResult>, Problem> {
     let model = load(&state.db, id).await?;
     let (provider, _) = build_provider(&state, &model)?;
-    let found = provider.test().await.map_err(provider_error)?;
+    let timeout = crate::ai_settings::provider_timeout(&state).await?;
+    let found = match tokio::time::timeout(timeout, provider.test()).await {
+        Ok(result) => result.map_err(provider_error)?,
+        Err(_) => return Err(provider_error(ProviderError::Timeout)),
+    };
     Ok(Json(AiProviderTestResult {
         ok: true,
         message: format!(

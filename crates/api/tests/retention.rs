@@ -509,3 +509,90 @@ async fn chat_retention_can_be_overridden_from_the_environment() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "setting_overridden");
 }
+
+#[tokio::test]
+async fn pruning_a_chat_closes_its_stream_and_prunes_old_token_usage() {
+    let app = App::new().await;
+    let user_id = owner_id(&app).await;
+    let old = db::ai_chat::create_thread(&app.state.db, &user_id, "Old chat", None)
+        .await
+        .unwrap();
+    let mut active: ai_threads::ActiveModel = old.clone().into();
+    active.updated_at = Set(OLD.into());
+    active.update(&app.state.db).await.unwrap();
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/ai/threads/{}/stream?after=0", old.id))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &app.owner)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    ai_token_usage::ActiveModel {
+        day: Set("2020-01-01".into()),
+        rule_id: Set(None),
+        thread_id: Set(None),
+        tokens: Set(10),
+        created_at: Set(OLD.into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::ai_usage::record(&app.state.db, None, Some(old.id), 42)
+        .await
+        .unwrap();
+
+    assert_eq!(api::retention::prune_chats(&app.state).await.unwrap(), 1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the pruned thread's stream closes")
+    .unwrap();
+    let usage = ai_token_usage::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(usage.len(), 1, "{usage:?}");
+    assert_eq!(usage[0].day, db::ai_usage::day_of(&db::now()));
+    assert_eq!(usage[0].tokens, 42);
+    assert_eq!(usage[0].thread_id, None);
+
+    // Old token usage is pruned even when chat retention is off.
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/retention",
+            Some(json!({ "chatRetentionDays": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ai_token_usage::ActiveModel {
+        day: Set("2020-01-01".into()),
+        rule_id: Set(None),
+        thread_id: Set(None),
+        tokens: Set(11),
+        created_at: Set(OLD.into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(api::retention::prune_chats(&app.state).await.unwrap(), 0);
+    let days: Vec<String> = ai_token_usage::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.day)
+        .collect();
+    assert!(
+        days.iter()
+            .all(|day| day == db::ai_usage::day_of(&db::now())),
+        "{days:?}"
+    );
+}

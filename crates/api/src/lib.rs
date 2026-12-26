@@ -176,6 +176,8 @@ pub struct AppState {
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
     pub(crate) ai_turns: ai_chat::TurnSet,
+    /// In-process headroom reserved against the daily AI token caps.
+    pub(crate) ai_budget: ai_settings::BudgetReservations,
 }
 
 impl AppState {
@@ -458,6 +460,7 @@ impl AppState {
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
+            ai_budget: ai_settings::BudgetReservations::default(),
         })
     }
 
