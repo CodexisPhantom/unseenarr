@@ -5,8 +5,10 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{audit_log, history, role_permissions, roles, user_roles};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use db::entities::{
+    ai_threads, ai_token_usage, audit_log, history, role_permissions, roles, user_roles,
+};
 use db::settings::Overrides;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -343,4 +345,167 @@ async fn retention_settings_permissions_and_environment_override() {
         .send(Method::GET, "/api/v1/settings/retention", None, None)
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+async fn owner_id(app: &App) -> String {
+    db::auth_schema::user::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .expect("owner row")
+        .id
+}
+
+#[tokio::test]
+async fn chat_retention_defaults_to_90_days_and_really_deletes_old_chats() {
+    let app = App::new().await;
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/settings/retention", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chatRetentionDays"], 90);
+
+    let user_id = owner_id(&app).await;
+    let old = db::ai_chat::create_thread(&app.state.db, &user_id, "Old chat", None)
+        .await
+        .unwrap();
+    let fresh = db::ai_chat::create_thread(&app.state.db, &user_id, "Fresh chat", None)
+        .await
+        .unwrap();
+    db::ai_chat::append_part(
+        &app.state.db,
+        old.id,
+        db::ai_chat::ROLE_USER,
+        db::ai_chat::KIND_MESSAGE,
+        "ancient",
+    )
+    .await
+    .unwrap();
+    db::ai_approvals::create_pending(&app.state.db, old.id, "delete_movie", json!({ "id": 1 }))
+        .await
+        .unwrap();
+    db::ai_usage::record(&app.state.db, None, Some(old.id), 42)
+        .await
+        .unwrap();
+    let mut active: ai_threads::ActiveModel = old.clone().into();
+    active.updated_at = Set(OLD.into());
+    active.update(&app.state.db).await.unwrap();
+
+    assert_eq!(api::retention::prune_chats(&app.state).await.unwrap(), 1);
+    assert!(
+        db::ai_chat::find_thread(&app.state.db, old.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::ai_chat::find_thread(&app.state.db, fresh.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db::ai_chat::parts(&app.state.db, old.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db::ai_approvals::list_for_thread(&app.state.db, old.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let usage = ai_token_usage::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].thread_id, None);
+    assert_eq!(usage[0].tokens, 42);
+
+    // Changing the setting prunes with the new window at once.
+    let second = db::ai_chat::create_thread(&app.state.db, &user_id, "Second old", None)
+        .await
+        .unwrap();
+    let mut active: ai_threads::ActiveModel = second.clone().into();
+    active.updated_at = Set(OLD.into());
+    active.update(&app.state.db).await.unwrap();
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/retention",
+            Some(json!({ "chatRetentionDays": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chatRetentionDays"], 1);
+    assert!(
+        db::ai_chat::find_thread(&app.state.db, second.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::ai_chat::find_thread(&app.state.db, fresh.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Zero keeps chats forever, and out of range values are refused.
+    let kept = db::ai_chat::create_thread(&app.state.db, &user_id, "Kept", None)
+        .await
+        .unwrap();
+    let mut active: ai_threads::ActiveModel = kept.clone().into();
+    active.updated_at = Set(OLD.into());
+    active.update(&app.state.db).await.unwrap();
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/retention",
+            Some(json!({ "chatRetentionDays": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api::retention::prune_chats(&app.state).await.unwrap(), 0);
+    assert!(
+        db::ai_chat::find_thread(&app.state.db, kept.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for patch in [
+        json!({ "chatRetentionDays": -1 }),
+        json!({ "chatRetentionDays": 3651 }),
+    ] {
+        let (status, body) = app
+            .owner(Method::PUT, "/api/v1/settings/retention", Some(patch))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn chat_retention_can_be_overridden_from_the_environment() {
+    let app = App::with_overrides(Overrides::from_vars([(
+        "UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS".to_owned(),
+        "9".to_owned(),
+    )]))
+    .await;
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/settings/retention", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chatRetentionDays"], 9);
+    assert_eq!(body["overridden"], json!(["chatRetentionDays"]));
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/retention",
+            Some(json!({ "chatRetentionDays": 30 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "setting_overridden");
 }

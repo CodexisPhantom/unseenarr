@@ -113,7 +113,7 @@ fn provider_error(error: ProviderError) -> Problem {
             "ai_provider_rate_limited",
             "The AI provider is rate limiting requests",
         ),
-        ProviderError::Url(_) | ProviderError::Unavailable(_) => (
+        ProviderError::Url(_) | ProviderError::Unavailable(_) | ProviderError::Timeout => (
             "ai_provider_unavailable",
             "The AI provider is not available",
         ),

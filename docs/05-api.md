@@ -35,7 +35,7 @@ This document explains the conventions. The compat APIs are in
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -439,6 +439,36 @@ before any fetch. Items a sync adds publish the usual `movie.updated` /
 `show.updated` events and write the normal `movie.created` / `show.created`
 audit rows with the list id in `data`; there is no list-specific SSE event.
 
+## AI settings (#529)
+
+Routes need `settings:read` to read and `settings:manage` to change.
+`GET /api/v1/settings/ai` returns `dailyTokenCap` (default 1,000,000, zero is
+unlimited), `providerTimeoutSeconds` (default 60), `maxToolIterations`
+(default 8), `maxToolCallsPerTurn` (default 16), `maxTokensPerTurn` (default
+100,000) and `overridden`, the fields fixed by `UNSEENARR_SETTING_...`
+variables. `PUT` changes any present field and audits `setting.updated` with
+target `ai`. Out of range values answer 422; an overridden field answers 409
+`setting_overridden`. The same limits apply to chat turns and rule runs.
+
+A provider call that does not finish within `providerTimeoutSeconds` fails
+with `the provider did not answer in time`. A turn stops before its next
+provider call when its spent tokens reach `maxTokensPerTurn`, when its tool
+calls reach `maxToolCallsPerTurn`, or when its rule daily cap or the global
+daily cap is at or above the limit. Token usage is stored per provider call in
+`ai_token_usage`. A chat turn that hits a daily cap stores an error part, the
+assistant message `The assistant reached the global daily token cap.`, and an
+`ai.budget_exceeded` audit row with `limit`. A rule run that hits a cap is
+marked `skipped` with reason `daily_token_cap` or `global_token_cap`, makes no
+further provider call, and writes `ai.budget_exceeded` with `limit` `rule` or
+`global`.
+
+`GET /api/v1/settings/retention` and `PUT /api/v1/settings/retention` manage
+`auditLogRetentionDays` (default 0), `historyRetentionDays` (default 0) and
+`chatRetentionDays` (`ai.chat_retention_days`, default 90; zero keeps all).
+All accept 0 to 3650. The daily prune tasks delete rows or threads older than
+the stored window, and a `PUT` prunes with the new windows at once. Deleting
+old chat threads deletes their messages and approvals.
+
 ## AI providers (#521)
 
 Routes need `ai:manage`. `GET /api/v1/ai/providers` lists providers by name.
@@ -508,7 +538,10 @@ characters including the truncation marker, with the provider API key removed
 from object keys and string values. Text from successive tool iterations is
 separated by a blank line. A turn runs at most 8 tool iterations; the request
 after the eighth offers no tools, and an identical repeated call is refused in
-the turn. Destructive tools never auto-approve.
+the turn. It also stops before the next provider call after 16 tool calls or
+100,000 tokens spent in one turn, and when a daily token cap is reached
+(`maxTokensPerTurn`, `maxToolCallsPerTurn`, `dailyTokenCap`). A provider call
+is limited by `providerTimeoutSeconds`. Destructive tools never auto-approve.
 
 Every non-duplicate tool call writes an audit row with the thread id as target
 and `tool` and `outcome` in `data`. A read call that executes writes
@@ -567,7 +600,8 @@ Routes need `ai:manage`. `GET /api/v1/ai/rules` lists rules by name.
 `POST /api/v1/ai/rules` accepts `name`, `eventKind` (one of the persisted
 event kinds), optional `filters` (default `{}`), `promptTemplate`,
 `providerId`, `tools`, `autoApprove`, `debounceSeconds` (0 to 86400),
-`cooldownSeconds` (0 to 604800), `maxRunsPerHour` (1 to 10000, default 60) and
+`cooldownSeconds` (0 to 604800), `maxRunsPerHour` (1 to 10000, default 60),
+`maxTokensPerDay` (0 to 100000000, default 100000; zero turns the cap off) and
 `enabled` (default true). `GET /api/v1/ai/rules/{id}` returns one rule,
 `PATCH` changes present fields (`providerId: null` clears it), and `DELETE`
 removes the rule and its runs. Only the creator may change the behavior
@@ -606,7 +640,9 @@ tool call. `debounceSeconds` coalesces a burst into its newest run, with a
 maximum wait of the larger of `debounceSeconds` and 300 seconds after the
 earliest pending event. `cooldownSeconds` skips runs while the previous run
 is too recent, and `maxRunsPerHour` skips runs after the hourly cap; skipped
-runs record `debounced`, `cooldown` or `hourly_cap` in `reason`. A rule runs
+runs record `debounced`, `cooldown`, `hourly_cap`, `daily_token_cap` or
+`global_token_cap` in `reason`. A rule or global daily token cap stops a run
+before the next provider call and records `ai.budget_exceeded`. A rule runs
 as its creator and stops with `creator_disabled`, `permission_lost` or
 `two_factor_required` when that user is disabled, loses `ai:manage` or a
 configured tool's permission, or must enrol a second factor. Only `mutate`
@@ -634,7 +670,9 @@ declares elicitation gets a session bound to its API key. Other legacy clients
 stay stateless. Legacy sessions are capped at 8 per API key (429) and 64 in
 total (503), and the slot is released when the session closes or is deleted.
 Invalid destructive arguments and refused confirmations audit `mcp.tool_denied`.
-Allowed calls audit `mcp.tool_called`.
+Allowed calls audit `mcp.tool_called`. `/mcp` returns 404 when
+`mcp.enabled` is false; see docs/11-security.md for the header checks and
+session caps and docs/user-guide.md for connecting a client.
 
 ## SSE
 

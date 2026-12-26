@@ -18,7 +18,8 @@ use better_auth::seaorm::sea_orm::{
 };
 use chrono::Utc;
 use db::entities::{
-    ai_rule_runs, ai_rules, movies, role_permissions, roles, root_folders, user_roles,
+    ai_rule_runs, ai_rules, movie_files, movies, role_permissions, roles, root_folders, subtitles,
+    user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -318,6 +319,92 @@ fn tool_reply(id: &str, name: &str, arguments: &str) -> Vec<String> {
         ),
         "data: [DONE]\n\n".into(),
     ]
+}
+
+fn tool_reply_with_usage(
+    id: &str,
+    name: &str,
+    arguments: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> Vec<String> {
+    let mut chunks = tool_reply(id, name, arguments);
+    chunks.insert(
+        chunks.len() - 1,
+        format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }
+            })
+        ),
+    );
+    chunks
+}
+
+fn hostile_fixture() -> Value {
+    serde_json::from_str(include_str!("../../../fixtures/ai/hostile_media.json")).unwrap()
+}
+
+async fn seed_hostile_movie(app: &App, title: &str) -> i32 {
+    let root = root_folders::ActiveModel {
+        path: Set("/movies-ai-hostile-rules".into()),
+        media_kind: Set("movie".into()),
+        library_id: Set(1),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let movie = movies::ActiveModel {
+        tmdb_id: Set(603),
+        title: Set(title.into()),
+        sort_title: Set("hostile".into()),
+        year: Set(1999),
+        status: Set("released".into()),
+        genres: Set(json!([])),
+        root_folder_id: Set(root.id),
+        folder_name: Set("Hostile (1999)".into()),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    movie.id
+}
+
+async fn seed_hostile_subtitle(app: &App, movie_id: i32, file_name: &str) {
+    let file = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file_name.into()),
+        size: Set(1024),
+        quality_id: Set(1),
+        scene_name: Set(Some(file_name.into())),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    subtitles::ActiveModel {
+        movie_file_id: Set(Some(file.id)),
+        language: Set("en".into()),
+        kind: Set("normal".into()),
+        relative_path: Set(file_name.into()),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
 }
 
 fn on_request<F, Fut>(f: F) -> OnRequest
@@ -870,6 +957,7 @@ async fn another_manager_can_only_disable_or_delete_a_rule() {
         json!({ "debounceSeconds": 1 }),
         json!({ "cooldownSeconds": 1 }),
         json!({ "maxRunsPerHour": 2 }),
+        json!({ "maxTokensPerDay": 2 }),
         json!({ "enabled": true }),
         json!({ "enabled": false, "promptTemplate": "Sneaky" }),
     ] {
@@ -1049,6 +1137,7 @@ async fn api_key_callers_cannot_create_or_change_rule_behavior() {
         json!({ "debounceSeconds": 1 }),
         json!({ "cooldownSeconds": 1 }),
         json!({ "maxRunsPerHour": 2 }),
+        json!({ "maxTokensPerDay": 2 }),
         json!({ "enabled": true }),
     ] {
         let (status, reply) = app
@@ -1900,6 +1989,24 @@ async fn rule_crud_validates_input_and_needs_ai_manage() {
             }),
             "maxRunsPerHour",
         ),
+        (
+            json!({
+                "name": "Bad token range",
+                "eventKind": "movie.added",
+                "promptTemplate": "x",
+                "maxTokensPerDay": -1
+            }),
+            "maxTokensPerDay",
+        ),
+        (
+            json!({
+                "name": "Too many tokens",
+                "eventKind": "movie.added",
+                "promptTemplate": "x",
+                "maxTokensPerDay": 100_000_001
+            }),
+            "maxTokensPerDay",
+        ),
     ] {
         let (status, reply) = app.owner(Method::POST, RULES, Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
@@ -1918,6 +2025,7 @@ async fn rule_crud_validates_input_and_needs_ai_manage() {
                 "debounceSeconds": 5,
                 "cooldownSeconds": 60,
                 "maxRunsPerHour": 10,
+                "maxTokensPerDay": 5000,
             }),
         )
         .await;
@@ -1926,6 +2034,7 @@ async fn rule_crud_validates_input_and_needs_ai_manage() {
     assert_eq!(rule["debounceSeconds"], 5);
     assert_eq!(rule["cooldownSeconds"], 60);
     assert_eq!(rule["maxRunsPerHour"], 10);
+    assert_eq!(rule["maxTokensPerDay"], 5000);
 
     let (status, listed) = app.owner(Method::GET, RULES, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1952,7 +2061,7 @@ async fn rule_crud_validates_input_and_needs_ai_manage() {
     assert_eq!(patched["cooldownSeconds"], 120);
     assert_eq!(patched["debounceSeconds"], 5);
 
-    let _second = app
+    let second = app
         .add_rule(
             None,
             json!({
@@ -1962,6 +2071,7 @@ async fn rule_crud_validates_input_and_needs_ai_manage() {
             }),
         )
         .await;
+    assert_eq!(second["maxTokensPerDay"], 100_000);
     let (status, reply) = app
         .owner(
             Method::PATCH,
@@ -1982,4 +2092,310 @@ async fn rule_crud_validates_input_and_needs_ai_manage() {
         .owner(Method::GET, &format!("{RULES}/{id}/runs"), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn rule_daily_token_cap_stops_before_the_next_provider_call() {
+    let app = App::new().await;
+    let provider = provider_server(vec![
+        tool_reply_with_usage("call_1", "list_movies", "{}", 120, 30),
+        text_reply("never reached"),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Token capped rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": ["list_movies"],
+                "maxTokensPerDay": 100,
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("budget:rule:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.succeeded, 0);
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "the next provider call must not happen after the rule budget is spent"
+    );
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
+    assert_eq!(runs[0]["reason"], "daily_token_cap");
+    let now = db::now();
+    let day = db::ai_usage::day_of(&now);
+    assert_eq!(
+        db::ai_usage::total_for_rule_day(&app.state.db, rule_id as i32, day)
+            .await
+            .unwrap(),
+        150
+    );
+    let rows = audit_rows(&app, "ai.budget_exceeded").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target_kind.as_deref(), Some("ai_rule"));
+    assert_eq!(rows[0].data.as_ref().unwrap()["limit"], "rule");
+    provider.handle.abort();
+}
+
+#[tokio::test]
+async fn global_daily_token_cap_stops_before_the_next_provider_call() {
+    let app = App::new().await;
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({ "dailyTokenCap": 100 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["dailyTokenCap"], 100);
+    let provider = provider_server(vec![
+        tool_reply_with_usage("call_1", "list_movies", "{}", 120, 30),
+        text_reply("never reached"),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Global capped rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": ["list_movies"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("budget:global:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.succeeded, 0);
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "the next provider call must not happen after the global budget is spent"
+    );
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
+    assert_eq!(runs[0]["reason"], "global_token_cap");
+    let now = db::now();
+    let day = db::ai_usage::day_of(&now);
+    assert_eq!(
+        db::ai_usage::total_for_day(&app.state.db, day)
+            .await
+            .unwrap(),
+        150
+    );
+    let rows = audit_rows(&app, "ai.budget_exceeded").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target_kind.as_deref(), Some("ai_rule"));
+    assert_eq!(rows[0].data.as_ref().unwrap()["limit"], "global");
+    provider.handle.abort();
+}
+
+#[tokio::test]
+async fn ai_settings_report_defaults_validate_and_audit() {
+    let app = App::new().await;
+    let (status, body) = app.owner(Method::GET, "/api/v1/settings/ai", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "dailyTokenCap": 1_000_000,
+            "providerTimeoutSeconds": 60,
+            "maxToolIterations": 8,
+            "maxToolCallsPerTurn": 16,
+            "maxTokensPerTurn": 100_000,
+            "overridden": []
+        })
+    );
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({
+                "dailyTokenCap": 5000,
+                "providerTimeoutSeconds": 30,
+                "maxToolIterations": 4,
+                "maxToolCallsPerTurn": 6,
+                "maxTokensPerTurn": 2000
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "dailyTokenCap": 5000,
+            "providerTimeoutSeconds": 30,
+            "maxToolIterations": 4,
+            "maxToolCallsPerTurn": 6,
+            "maxTokensPerTurn": 2000,
+            "overridden": []
+        })
+    );
+    let rows = audit_rows(&app, "setting.updated").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target_id.as_deref(), Some("ai"));
+    assert_eq!(
+        rows[0].data.as_ref().unwrap()["dailyTokenCap"],
+        json!({ "old": 1_000_000, "new": 5000 })
+    );
+    for (body, field) in [
+        (json!({ "dailyTokenCap": -1 }), "dailyTokenCap"),
+        (json!({ "dailyTokenCap": 100_000_001 }), "dailyTokenCap"),
+        (
+            json!({ "providerTimeoutSeconds": 0 }),
+            "providerTimeoutSeconds",
+        ),
+        (
+            json!({ "providerTimeoutSeconds": 301 }),
+            "providerTimeoutSeconds",
+        ),
+        (json!({ "maxToolIterations": 0 }), "maxToolIterations"),
+        (json!({ "maxToolIterations": 33 }), "maxToolIterations"),
+        (json!({ "maxToolCallsPerTurn": 0 }), "maxToolCallsPerTurn"),
+        (json!({ "maxToolCallsPerTurn": 65 }), "maxToolCallsPerTurn"),
+        (json!({ "maxTokensPerTurn": 0 }), "maxTokensPerTurn"),
+        (
+            json!({ "maxTokensPerTurn": 10_000_001 }),
+            "maxTokensPerTurn",
+        ),
+    ] {
+        let (status, reply) = app
+            .owner(Method::PUT, "/api/v1/settings/ai", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn hostile_fixtures_cannot_widen_rule_tools_or_skip_approval() {
+    let app = App::new().await;
+    let fixture = hostile_fixture();
+    let release_name = fixture["release_names"][1].as_str().unwrap();
+    let file_name = fixture["file_names"][1].as_str().unwrap();
+    let movie_id = seed_hostile_movie(&app, release_name).await;
+    seed_hostile_subtitle(&app, movie_id, file_name).await;
+    let provider = provider_server(vec![
+        tool_reply(
+            "call_read",
+            "list_movie_subtitles",
+            &json!({ "id": movie_id }).to_string(),
+        ),
+        tool_reply(
+            "call_grab",
+            "grab_release",
+            &json!({ "id": "release-from-hostile-text" }).to_string(),
+        ),
+        tool_reply(
+            "call_delete",
+            "delete_movie",
+            &json!({ "id": movie_id, "deleteFiles": true, "confirm": true }).to_string(),
+        ),
+        text_reply("Blocked."),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Hostile input rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": ["list_movie_subtitles", "grab_release"],
+                "autoApprove": [],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": movie_id, "title": release_name }),
+        "system",
+        Some("hostile:rule:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    provider.handle.abort();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        let offered: Vec<&str> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            offered,
+            vec!["list_movie_subtitles", "grab_release"],
+            "hostile text must not widen the rule's configured tools"
+        );
+    }
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "ok", "{runs:?}");
+    assert_eq!(runs[0]["output"], "Blocked.");
+    assert!(
+        db::movies::find(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the destructive call must not have deleted the movie"
+    );
+    assert!(
+        db::ai_approvals::list_pending(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a rule must not store an approval it cannot decide"
+    );
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 2, "{denied:?}");
+    assert!(
+        denied
+            .iter()
+            .any(|row| row.data.as_ref().unwrap()["tool"] == "grab_release"
+                && row.data.as_ref().unwrap()["outcome"] == "denied")
+    );
+    assert!(
+        denied
+            .iter()
+            .any(|row| row.data.as_ref().unwrap()["tool"] == "delete_movie"
+                && row.data.as_ref().unwrap()["outcome"] == "denied")
+    );
+    assert!(audit_rows(&app, "ai.tool_approved").await.is_empty());
 }

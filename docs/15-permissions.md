@@ -101,6 +101,12 @@ Rules that come with them:
   hours. Denied and expired calls never run. Destructive tools never
   auto-approve, including `remove_queue_item` because `removeFromClient`
   defaults to true.
+- Daily token caps and per-turn limits apply before the next provider call.
+  `ai_rules.max_tokens_per_day` and `ai.daily_token_cap` stop an over-budget
+  run, and `ai.provider_timeout_seconds`, `ai.max_tool_iterations`,
+  `ai.max_tool_calls_per_turn` and `ai.max_tokens_per_turn` bound a turn.
+  Chat retention (`ai.chat_retention_days`, default 90 days) deletes old
+  threads and their messages and approvals.
 - MCP has no permission of its own: the API key's permission subset decides
   what the key may do over MCP. An allowed call or resource read is recorded as
   `mcp.tool_called` and a refused one as `mcp.tool_denied`, both with the key
@@ -283,9 +289,9 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `POST /quality-profiles`, `PATCH /quality-profiles/{id}`, `DELETE /quality-profiles/{id}`, `POST /custom-formats`, `PATCH /custom-formats/{id}`, `DELETE /custom-formats/{id}`, `POST /custom-formats/import`, `PATCH /quality-definitions/{qualityId}`, `PATCH /quality-definitions/{mediaKind}/{qualityId}`, `POST /trash-guides/apply` | `profiles:manage` |
 | `POST /trash-guides/sync` | `system:tasks` |
 | `GET /root-folders`, `GET /libraries` | `settings:read` |
-| `GET /settings/auth`, `GET /settings/import`, `GET /settings/naming`, `POST /settings/naming/preview`, `GET /settings/proxy`, `GET /settings/recycle-bin`, `GET /settings/scoring`, `GET /settings/search`, `GET /settings/downloads`, `GET /settings/tasks`, `GET /settings/requests`, `GET /settings/tmdb`, `GET /settings/tvdb`, `GET /settings/backup`, `GET /settings/logs`, `GET /settings/retention` | `settings:read` |
+| `GET /settings/auth`, `GET /settings/import`, `GET /settings/naming`, `POST /settings/naming/preview`, `GET /settings/proxy`, `GET /settings/recycle-bin`, `GET /settings/scoring`, `GET /settings/search`, `GET /settings/downloads`, `GET /settings/tasks`, `GET /settings/ai`, `GET /settings/requests`, `GET /settings/tmdb`, `GET /settings/tvdb`, `GET /settings/backup`, `GET /settings/logs`, `GET /settings/retention` | `settings:read` |
 | `POST /root-folders`, `PATCH /root-folders/{id}`, `DELETE /root-folders/{id}`, `POST /libraries`, `PATCH /libraries/{id}`, `DELETE /libraries/{id}`, `GET /filesystem` | `settings:manage` |
-| `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `PUT /settings/proxy`, `POST /settings/proxy/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
+| `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `PUT /settings/proxy`, `POST /settings/proxy/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/ai`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
 | `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |
 | `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test` | `indexers:manage` |

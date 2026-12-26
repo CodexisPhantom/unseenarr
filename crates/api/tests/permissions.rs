@@ -875,6 +875,12 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/settings/tasks",
                 Permission::SettingsManage
             ),
+            profiles(Method::GET, "/api/v1/settings/ai", Permission::SettingsRead),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/ai",
+                Permission::SettingsManage
+            ),
             profiles(
                 Method::GET,
                 "/api/v1/settings/requests",

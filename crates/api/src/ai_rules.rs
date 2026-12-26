@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ai::rules::{RuleEvent, matches_filters, render_prompt, validate_filters};
-use ai::{LoopError, Message, ToolCall, ToolOutcome, TurnOptions, TurnSession, run_tool_loop};
+use ai::{
+    BudgetLimit, DailyBudget, LoopError, Message, TokenUsage, ToolCall, ToolOutcome, TurnOptions,
+    TurnSession, run_tool_loop,
+};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -56,6 +59,10 @@ const MAX_COOLDOWN_SECONDS: i64 = 7 * 86_400;
 const MAX_RUNS_PER_HOUR: i64 = 10_000;
 /// Default cap when the request omits `maxRunsPerHour`.
 const DEFAULT_MAX_RUNS_PER_HOUR: i64 = 60;
+/// Default daily token cap per rule.
+const DEFAULT_MAX_TOKENS_PER_DAY: i64 = 100_000;
+/// Largest daily token cap accepted per rule. Zero turns the cap off.
+const MAX_TOKENS_PER_DAY: i64 = 100_000_000;
 /// Longest prompt template accepted, in characters.
 const MAX_PROMPT_CHARS: usize = 16_000;
 /// Longest rule name accepted, in characters.
@@ -80,6 +87,7 @@ pub struct AiRule {
     debounce_seconds: i32,
     cooldown_seconds: i32,
     max_runs_per_hour: i32,
+    max_tokens_per_day: i64,
     created_by: String,
     created_at: String,
     updated_at: String,
@@ -102,6 +110,7 @@ impl From<ai_rules::Model> for AiRule {
             debounce_seconds: row.debounce_seconds,
             cooldown_seconds: row.cooldown_seconds,
             max_runs_per_hour: row.max_runs_per_hour,
+            max_tokens_per_day: row.max_tokens_per_day,
             created_by: row.created_by,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -129,6 +138,7 @@ pub struct NewAiRule {
     debounce_seconds: Option<i64>,
     cooldown_seconds: Option<i64>,
     max_runs_per_hour: Option<i64>,
+    max_tokens_per_day: Option<i64>,
 }
 
 fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -156,6 +166,7 @@ pub struct AiRulePatch {
     debounce_seconds: Option<i64>,
     cooldown_seconds: Option<i64>,
     max_runs_per_hour: Option<i64>,
+    max_tokens_per_day: Option<i64>,
 }
 
 impl AiRulePatch {
@@ -172,6 +183,7 @@ impl AiRulePatch {
             && self.debounce_seconds.is_none()
             && self.cooldown_seconds.is_none()
             && self.max_runs_per_hour.is_none()
+            && self.max_tokens_per_day.is_none()
     }
 }
 
@@ -256,6 +268,7 @@ struct RuleInput {
     debounce_seconds: i64,
     cooldown_seconds: i64,
     max_runs_per_hour: i64,
+    max_tokens_per_day: i64,
 }
 
 fn validate_new(body: NewAiRule) -> Result<RuleInput, Problem> {
@@ -271,6 +284,9 @@ fn validate_new(body: NewAiRule) -> Result<RuleInput, Problem> {
         debounce_seconds: body.debounce_seconds.unwrap_or(0),
         cooldown_seconds: body.cooldown_seconds.unwrap_or(0),
         max_runs_per_hour: body.max_runs_per_hour.unwrap_or(DEFAULT_MAX_RUNS_PER_HOUR),
+        max_tokens_per_day: body
+            .max_tokens_per_day
+            .unwrap_or(DEFAULT_MAX_TOKENS_PER_DAY),
     })
 }
 
@@ -304,6 +320,9 @@ fn validate_patch(existing: &ai_rules::Model, patch: AiRulePatch) -> RuleInput {
         max_runs_per_hour: patch
             .max_runs_per_hour
             .unwrap_or(i64::from(existing.max_runs_per_hour)),
+        max_tokens_per_day: patch
+            .max_tokens_per_day
+            .unwrap_or(existing.max_tokens_per_day),
     }
 }
 
@@ -404,6 +423,12 @@ async fn checked_values(state: &AppState, input: RuleInput) -> Result<Values, Pr
         1,
         MAX_RUNS_PER_HOUR,
     )?;
+    let daily_tokens = checked_range(
+        "maxTokensPerDay",
+        input.max_tokens_per_day,
+        0,
+        MAX_TOKENS_PER_DAY,
+    )?;
     Ok(Values {
         name: name.to_owned(),
         enabled: input.enabled,
@@ -416,6 +441,7 @@ async fn checked_values(state: &AppState, input: RuleInput) -> Result<Values, Pr
         debounce_seconds: i32::try_from(debounce).unwrap_or(i32::MAX),
         cooldown_seconds: i32::try_from(cooldown).unwrap_or(i32::MAX),
         max_runs_per_hour: i32::try_from(cap).unwrap_or(i32::MAX),
+        max_tokens_per_day: daily_tokens,
     })
 }
 
@@ -876,6 +902,41 @@ impl TurnSession for RuleToolExecutor {
         let actor = Actor::named(&self.state, caller, &self.actor_name).await;
         record(&self.state, &actor, &ClientIp::default(), event).await;
     }
+
+    async fn daily_budget(&self, _caller: &Caller) -> Result<DailyBudget, ToolError> {
+        let rule = db::ai_rules::find(&self.state.db, self.rule_id)
+            .await
+            .map_err(|_| ToolError::Failed("could not read the AI rule budget".to_owned()))?
+            .ok_or(ToolError::Forbidden)?;
+        let now = db::now();
+        let day = db::ai_usage::day_of(&now);
+        let scope_used = db::ai_usage::total_for_rule_day(&self.state.db, self.rule_id, day)
+            .await
+            .map_err(|_| ToolError::Failed("could not read token usage".to_owned()))?;
+        let global_used = db::ai_usage::total_for_day(&self.state.db, day)
+            .await
+            .map_err(|_| ToolError::Failed("could not read token usage".to_owned()))?;
+        let global_cap = crate::ai_settings::daily_token_cap(&self.state)
+            .await
+            .map_err(|_| ToolError::Failed("could not read the token budget".to_owned()))?;
+        Ok(DailyBudget {
+            scope_used,
+            scope_cap: u64::try_from(rule.max_tokens_per_day).unwrap_or(0),
+            global_used,
+            global_cap,
+        })
+    }
+
+    async fn record_usage(&self, _caller: &Caller, usage: TokenUsage) -> Result<(), ToolError> {
+        let recorded =
+            db::ai_usage::record(&self.state.db, Some(self.rule_id), None, usage.total()).await;
+        if recorded.is_err() {
+            db::ai_usage::record(&self.state.db, None, None, usage.total())
+                .await
+                .map_err(|_| ToolError::Failed("could not record token usage".to_owned()))?;
+        }
+        Ok(())
+    }
 }
 
 async fn audit_rule_run(
@@ -897,6 +958,28 @@ async fn audit_rule_run(
     let event = Event::new("ai.rule_run")
         .target("ai_rule", rule.id)
         .data(data);
+    let actor = Actor::user(&rule.created_by, actor_name);
+    record(state, &actor, &ClientIp::default(), event).await;
+}
+
+async fn audit_budget_exceeded(
+    state: &AppState,
+    rule: &ai_rules::Model,
+    run: &ai_rule_runs::Model,
+    actor_name: &str,
+    limit: BudgetLimit,
+) {
+    let limit_name = match limit {
+        BudgetLimit::Rule => "rule",
+        BudgetLimit::Global => "global",
+    };
+    let event = Event::new("ai.budget_exceeded")
+        .target("ai_rule", rule.id)
+        .data(json!({
+            "ruleId": rule.id,
+            "runId": run.id,
+            "limit": limit_name,
+        }));
     let actor = Actor::user(&rule.created_by, actor_name);
     record(state, &actor, &ClientIp::default(), event).await;
 }
@@ -1070,6 +1153,9 @@ async fn execute_run(
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let cancel = state.shutdown.clone();
+    let limits = crate::ai_settings::turn_limits(state)
+        .await
+        .unwrap_or_default();
     let result = run_tool_loop(
         &*provider,
         &executor,
@@ -1080,6 +1166,7 @@ async fn execute_run(
         TurnOptions {
             secrets: &secret_refs,
             cancel: &cancel,
+            limits,
         },
     )
     .await;
@@ -1115,6 +1202,15 @@ async fn execute_run(
                 RunResult::skipped(db::ai_rules::SKIP_PERMISSION_LOST),
             )
             .await;
+            Ok("skipped")
+        }
+        Err(LoopError::BudgetExceeded(limit)) => {
+            let reason = match limit {
+                BudgetLimit::Rule => db::ai_rules::SKIP_DAILY_TOKEN_CAP,
+                BudgetLimit::Global => db::ai_rules::SKIP_GLOBAL_TOKEN_CAP,
+            };
+            audit_budget_exceeded(state, rule, run, actor_name, limit).await;
+            finish_run(state, rule, run, actor_name, RunResult::skipped(reason)).await;
             Ok("skipped")
         }
         Err(error) => {
@@ -1398,6 +1494,49 @@ async fn process_rule(
             )
             .await;
             continue;
+        }
+        let day = db::ai_usage::day_of(&now_text);
+        if rule.max_tokens_per_day > 0 {
+            let cap = u64::try_from(rule.max_tokens_per_day).unwrap_or(0);
+            let used = db::ai_usage::total_for_rule_day(&state.db, rule.id, day)
+                .await
+                .map_err(db_error("failed to count AI rule daily tokens"))?;
+            if used >= cap {
+                audit_budget_exceeded(state, &rule, &run, &actor_name, BudgetLimit::Rule).await;
+                mark_skipped_counted(
+                    state,
+                    &rule,
+                    &run,
+                    &actor_name,
+                    db::ai_rules::SKIP_DAILY_TOKEN_CAP,
+                    &now_text,
+                    &mut summary,
+                )
+                .await;
+                continue;
+            }
+        }
+        let global_cap = crate::ai_settings::daily_token_cap(state)
+            .await
+            .map_err(|problem| problem.title)?;
+        if global_cap > 0 {
+            let used = db::ai_usage::total_for_day(&state.db, day)
+                .await
+                .map_err(db_error("failed to count global daily tokens"))?;
+            if used >= global_cap {
+                audit_budget_exceeded(state, &rule, &run, &actor_name, BudgetLimit::Global).await;
+                mark_skipped_counted(
+                    state,
+                    &rule,
+                    &run,
+                    &actor_name,
+                    db::ai_rules::SKIP_GLOBAL_TOKEN_CAP,
+                    &now_text,
+                    &mut summary,
+                )
+                .await;
+                continue;
+            }
         }
         let claimed = db::ai_rules::mark_running(&state.db, run.id, &now_text)
             .await

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ai::{
-    ChatMessage, Message, Provider, Role, ToolOutcome, TurnOptions, TurnSession, run_tool_loop,
+    BudgetLimit, ChatMessage, DailyBudget, LoopError, Message, Provider, Role, TokenUsage,
+    ToolOutcome, TurnOptions, TurnSession, run_tool_loop,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -1014,6 +1015,42 @@ impl TurnSession for ChatToolExecutor {
         let actor = Actor::named(&self.state, caller, &self.actor_name).await;
         record(&self.state, &actor, &self.ip, event).await;
     }
+
+    async fn daily_budget(&self, _caller: &Caller) -> Result<DailyBudget, ::tools::ToolError> {
+        let now = db::now();
+        let day = db::ai_usage::day_of(&now);
+        let global_used = db::ai_usage::total_for_day(&self.state.db, day)
+            .await
+            .map_err(|_| ::tools::ToolError::Failed("could not read token usage".to_owned()))?;
+        let global_cap = crate::ai_settings::daily_token_cap(&self.state)
+            .await
+            .map_err(|_| {
+                ::tools::ToolError::Failed("could not read the token budget".to_owned())
+            })?;
+        Ok(DailyBudget {
+            scope_used: 0,
+            scope_cap: 0,
+            global_used,
+            global_cap,
+        })
+    }
+
+    async fn record_usage(
+        &self,
+        _caller: &Caller,
+        usage: TokenUsage,
+    ) -> Result<(), ::tools::ToolError> {
+        let recorded =
+            db::ai_usage::record(&self.state.db, None, Some(self.thread_id), usage.total()).await;
+        if recorded.is_err() {
+            db::ai_usage::record(&self.state.db, None, None, usage.total())
+                .await
+                .map_err(|_| {
+                    ::tools::ToolError::Failed("could not record token usage".to_owned())
+                })?;
+        }
+        Ok(())
+    }
 }
 
 /// Why a caller could not be refreshed from live grants and credentials.
@@ -1115,6 +1152,25 @@ pub(crate) async fn refresh_caller(
     })
 }
 
+async fn audit_budget_exceeded(
+    state: &AppState,
+    thread_id: i32,
+    caller: &Caller,
+    actor_name: &str,
+    ip: &ClientIp,
+    limit: BudgetLimit,
+) {
+    let limit_name = match limit {
+        BudgetLimit::Rule => "rule",
+        BudgetLimit::Global => "global",
+    };
+    let event = AuditEvent::new("ai.budget_exceeded")
+        .target("ai_thread", thread_id)
+        .data(serde_json::json!({ "limit": limit_name }));
+    let actor = Actor::named(state, caller, actor_name).await;
+    record(state, &actor, ip, event).await;
+}
+
 /// Reloads live access and discards why a refresh failed.
 pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
     refresh_caller(state, caller)
@@ -1166,25 +1222,30 @@ async fn run_turn(
         state: state.clone(),
         inner: crate::tools::ApiToolExecutor::new(state.clone()),
         thread_id,
-        ip,
-        actor_name,
+        ip: ip.clone(),
+        actor_name: actor_name.clone(),
     };
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let (sender, mut receiver) = mpsc::channel(64);
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
+    let limits = crate::ai_settings::turn_limits(state)
+        .await
+        .unwrap_or_default();
+    let turn_caller = caller.clone();
     let call = tokio::spawn(async move {
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         run_tool_loop(
             &*provider,
             &executor,
             &executor,
-            &caller,
+            &turn_caller,
             &mut messages,
             sender,
             TurnOptions {
                 secrets: &secret_refs,
                 cancel: &task_cancel,
+                limits,
             },
         )
         .await
@@ -1266,6 +1327,10 @@ async fn run_turn(
     }
     let outcome: Result<(), String> = match outcome {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(LoopError::BudgetExceeded(limit))) => {
+            audit_budget_exceeded(state, thread_id, &caller, &actor_name, &ip, limit).await;
+            Err(LoopError::BudgetExceeded(limit).to_string())
+        }
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => {
             tracing::error!(%error, thread = thread_id, "AI provider task failed");
@@ -1510,6 +1575,7 @@ mod tests {
                 Ok(ToolReply {
                     content: "late".into(),
                     tool_calls: Vec::new(),
+                    usage: Default::default(),
                 })
             }
 

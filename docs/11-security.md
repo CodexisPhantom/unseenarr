@@ -12,7 +12,8 @@ proxy.
 | A household member does more than their role allows | Server-side permission on every route; no privilege escalation |
 | A leaked API key in a companion tool | Keys are scoped to chosen permissions and can be revoked |
 | Internet exposure through a reverse proxy | Closed sign-up, strong password hashing, rate-limited login, secure cookies |
-| Malicious indexer response or release name | Strict XML parsing; paths built only from sanitised templates; never execute downloaded content |
+| Malicious indexer response or release name | Strict XML parsing; paths built only from sanitised templates; never execute downloaded content. AI tool results are quoted untrusted data, tools are allow-listed by the caller's permissions and risk class, mutating calls wait for approval, and token budgets bound a run |
+| Prompt injection through release or file names | The model cannot widen the offered tools, change risk classes, auto-approve a destructive tool or supply a `confirm` flag; every tool call is re-checked by the server |
 | Path traversal through folder names, templates or the paths an import source reports | Every target path is checked to stay inside a root folder; a replaced file recorded outside its movie or show folder is never removed |
 | Server-side request forgery through user-entered URLs | Only users with `*:manage` may enter URLs; every outbound URL passes the check below |
 | Stolen database file | Password hashes only; API keys hashed; integration secrets encrypted with a key that is not in the database |
@@ -212,6 +213,29 @@ In order:
   body. Stateless POST bodies are limited to 4 MiB (413 for length over the
   limit, 400 for other body errors).
 
+## AI agent
+
+- Chat and rule turns run tools through the same in-process API router with
+  the caller's `Caller`, so a tool gets the same validation, library scope and
+  audit row as a direct API call. The tool catalog carries the risk class and
+  required permission of each route; the caller only sees tools it may use.
+- Tool results return to the model as quoted, truncated data with a source
+  label, the provider API key removed and the default 8,000 character cap.
+  Release names, file names, metadata and provider text stay untrusted.
+  Model output never reaches SQL, paths or a shell.
+- Mutating calls are stored in `ai_approvals` with the exact arguments and
+  wait for a person to approve them. The approval flow reloads the approver's
+  live permissions and library scope. Destructive tools are never
+  auto-approved and a `confirm` argument is refused.
+- Each turn has limits (`ai.max_tool_iterations`, `ai.max_tool_calls_per_turn`,
+  `ai.max_tokens_per_turn`, provider timeout) and every provider call records
+  its tokens in `ai_token_usage`. A rule or global daily cap stops the run
+  before the next provider call and is audited as `ai.budget_exceeded`.
+- Provider API keys are encrypted at rest like other integration secrets and
+  are never written to logs, audit rows, tool results or chat transcripts.
+- Tests use hostile release and file name fixtures (`fixtures/ai`) through the
+  real tool allow-list and approval code, not only prompt assertions.
+
 ## Secrets at rest
 
 | Secret | Storage |
@@ -349,13 +373,17 @@ and no user. AI tool audit rows carry `tool` and `outcome` (`ok`, `failed`,
 a repeated identical call is not audited again. The address is the peer of the
 connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
 rightmost untrusted entry of its `X-Forwarded-For` header (the same
-resolution the sign-in rate limiter above uses). Nothing in the app
+resolution the sign-in rate limiter above uses). AI rule runs also record
+`ai.rule_run`, and a rule or global daily token cap writes `ai.budget_exceeded`
+with the rule and run ids and `limit` (`rule` or `global`). Nothing in the app
 updates a row. Rows are deleted only by retention pruning.
 `audit_log.retention_days` defaults to `0`, which keeps every row. A
 value above zero deletes rows older than that many days, once a day in
 the `audit_log.prune` task and at once when the setting changes. The
 audit row for a setting change is written after that prune, so a change
-never deletes its own record.
+never deletes its own record. AI chats use `ai.chat_retention_days` (default
+90, zero keeps all) and are deleted by `ai.chats.prune`, at startup and when
+the setting changes.
 
 Note: the compat API accepts `?apikey=` because Seerr sends it that way. Keys
 in URLs can end up in proxy logs. Document this for users.

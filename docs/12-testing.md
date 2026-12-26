@@ -46,6 +46,13 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
   (with the other dashboard reads and the ICS feed, inventoried like
   Radarr's).
 - `fixtures/prowlarr`: a v1 GET /api/v1/indexer answer, shaped from the API schema.
+- `fixtures/ai/hostile_media.json`: hostile release names and file names that
+  ask a model to widen its tools or skip approval. The injection tests feed
+  them through the real tool allow-list and approval code with a fake
+  provider, and assert that no forbidden tool runs and no approval is skipped.
+  Budget tests count calls to the fake provider and assert that an
+  over-budget turn makes no next provider call for a rule cap and for the
+  global cap.
 - The release-name table in [07-release-scoring.md](07-release-scoring.md) is
   a data file read by the tests and by the doc check.
 

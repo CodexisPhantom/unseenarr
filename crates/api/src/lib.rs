@@ -5,6 +5,7 @@ mod ai_approvals;
 pub mod ai_chat;
 mod ai_providers;
 pub mod ai_rules;
+mod ai_settings;
 mod api_keys;
 pub mod audit;
 pub mod auth;
@@ -906,6 +907,11 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(tasks_settings::update_settings),
+        )
+        .require(Permission::SettingsRead, routes!(ai_settings::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(ai_settings::update_settings),
         )
         .require(
             Permission::SettingsRead,

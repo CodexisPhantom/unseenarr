@@ -102,8 +102,8 @@ yet).
 
 ## Documentation
 
-- [User guide](docs/user-guide.md): install, first run, migration, and daily
-  operation.
+- [User guide](docs/user-guide.md): install, first run, migration, daily
+  operation, the AI assistant and rules, and the MCP server.
 - [Configuration reference](docs/10-configuration.md): environment variables
   and settings.
 - [Deployment and operations](docs/13-deployment.md): compose examples,

@@ -93,6 +93,12 @@ Settings. A missing row means the default below.
 | `auth.session_days` | `30`; sliding session lifetime in days (1 to 3650). Read at startup, so a change applies after a restart | `settings:manage` |
 | `auth.require_two_factor` | `off` (`off`, `owners`, `all`) | `settings:manage` |
 | `mcp.enabled` | `true`; when `false`, `/mcp` answers 404. Read from `UNSEENARR_SETTING_MCP_ENABLED` or the `settings` table; there is no settings route or form | not editable in the UI or API |
+| `ai.daily_token_cap` | `1000000`; daily tokens across all AI chat and rule turns, from 0 to 100000000. Zero is unlimited. Checked before the next provider call | `settings:manage` |
+| `ai.provider_timeout_seconds` | `60`; timeout of one AI provider call, from 1 to 300 | `settings:manage` |
+| `ai.max_tool_iterations` | `8`; tool iterations in one AI turn, from 1 to 32 | `settings:manage` |
+| `ai.max_tool_calls_per_turn` | `16`; tool calls in one AI turn, from 1 to 64 | `settings:manage` |
+| `ai.max_tokens_per_turn` | `100000`; tokens in one AI turn, from 1 to 10000000. The turn stops before its next provider call after this many tokens | `settings:manage` |
+| `ai.chat_retention_days` | `90`; AI chat threads whose `updated_at` is older are deleted at startup, daily in `ai.chats.prune`, and when the setting changes, from 0 to 3650. Zero keeps every chat | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `subtitles:manage` |
 | `subtitles.exclude_machine_translated` | `true` | `subtitles:manage` |

@@ -353,7 +353,7 @@ Created by migration `m0055_ai_rules` (#526, ADR 0015).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `ai_rules` | `id` int PK, `name` text, `enabled` bool default true, `event_kind` text, `filters` json, `prompt_template` text, `provider_id` int null FK `ai_providers` set null, `tools` json, `auto_approve` json, `debounce_seconds` int default 0, `cooldown_seconds` int default 0, `max_runs_per_hour` int default 60, `created_by` text FK `user` cascade, `created_at`, `updated_at` | unique(`name`); index(`event_kind`, `enabled`); checks: `debounce_seconds >= 0`, `cooldown_seconds >= 0`, `max_runs_per_hour >= 1` |
+| `ai_rules` | `id` int PK, `name` text, `enabled` bool default true, `event_kind` text, `filters` json, `prompt_template` text, `provider_id` int null FK `ai_providers` set null, `tools` json, `auto_approve` json, `debounce_seconds` int default 0, `cooldown_seconds` int default 0, `max_runs_per_hour` int default 60, `max_tokens_per_day` int default 100000 (migration `m0056_ai_budgets`, zero turns the cap off), `created_by` text FK `user` cascade, `created_at`, `updated_at` | unique(`name`); index(`event_kind`, `enabled`); checks: `debounce_seconds >= 0`, `cooldown_seconds >= 0`, `max_runs_per_hour >= 1`, `max_tokens_per_day >= 0` |
 | `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`) |
 
 `filters` is a JSON object of event field paths to conditions. A condition is
@@ -380,7 +380,9 @@ older pending runs of the same rule are marked `skipped` with reason
 larger of `debounce_seconds` and 300 seconds after its earliest pending run.
 A run skipped for `cooldown` or `hourly_cap` has the same terminal `skipped`
 status with that reason; started runs in the last 3600 seconds count against
-`max_runs_per_hour`. A run runs as the rule's creator with live grants: a
+`max_runs_per_hour`. A run whose rule daily token cap or the global daily token
+cap is reached is skipped with reason `daily_token_cap` or `global_token_cap`
+before the next provider call, and writes an `ai.budget_exceeded` audit row. A run runs as the rule's creator with live grants: a
 disabled creator, a lost `ai:manage` or configured tool permission, or an
 unmet `auth.require_two_factor` requirement marks it `skipped` with
 `creator_disabled`, `permission_lost` or `two_factor_required` and makes no
@@ -390,6 +392,31 @@ worker reloads the rule and the creator's grants again before each provider
 request and tool call. A run left `running` by a killed process is marked
 `failed` on startup; scheduler shutdown marks `running` runs skipped
 `cancelled`. Deleting a rule or its creator removes the rule's runs.
+
+## AI token usage
+
+Created by migration `m0056_ai_budgets` (issue #529, ADR 0015).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `ai_token_usage` | `id` int PK, `day` text (`YYYY-MM-DD` UTC), `rule_id` int null FK `ai_rules` set null, `thread_id` int null FK `ai_threads` set null, `tokens` int, `created_at` | check `tokens >= 0`; index(`day`); index(`day`, `rule_id`); index(`thread_id`) |
+
+One row records the tokens of one provider call, using the provider's reported
+usage or a four-characters-per-token estimate when it reports none. A rule
+call sets `rule_id`, a chat call sets `thread_id`. The daily totals count the
+rows of one UTC day: the rule scope filters `rule_id`, the global scope counts
+all rows. A deleted rule or thread leaves the row with its id null, so the
+global total stays correct. `ai_rules.max_tokens_per_day` and the
+`ai.daily_token_cap` setting stop a run before the next provider call when
+their day total is at or above the cap.
+
+## AI chat retention
+
+Deleting a user deletes the user's threads and their messages and approvals.
+The daily `ai.chats.prune` task deletes threads whose `updated_at` is older
+than `ai.chat_retention_days` (default 90, zero keeps all); their messages and
+approvals cascade and their token usage rows keep counting globally. The same
+prune runs at startup and when the retention setting changes.
 
 ## Events
 

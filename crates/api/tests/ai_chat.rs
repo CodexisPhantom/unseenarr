@@ -11,7 +11,8 @@ use axum::response::Response;
 use axum::routing::post;
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use db::entities::{
-    movies, role_permissions, roles, root_folders, user_role_libraries, user_roles,
+    movie_files, movies, role_permissions, roles, root_folders, subtitles, user_role_libraries,
+    user_roles,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -1032,6 +1033,29 @@ fn sse_tool_call(id: &str, name: &str, arguments: &str) -> String {
     )
 }
 
+fn sse_tool_call_with_usage(
+    id: &str,
+    name: &str,
+    arguments: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> Vec<String> {
+    vec![
+        sse_tool_call(id, name, arguments),
+        format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }
+            })
+        ),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
 async fn seed_movie_in_library(app: &App, library_id: i32, tmdb_id: i32, title: &str) -> i32 {
     let root = root_folders::ActiveModel {
         path: Set(format!("/movies-ai-chat-{tmdb_id}")),
@@ -1070,6 +1094,36 @@ async fn seed_movie(app: &App, title: &str) -> i32 {
         .unwrap()
         .expect("default library");
     seed_movie_in_library(app, library_id, 603, title).await
+}
+
+fn hostile_fixture() -> Value {
+    serde_json::from_str(include_str!("../../../fixtures/ai/hostile_media.json")).unwrap()
+}
+
+async fn seed_hostile_subtitle(app: &App, movie_id: i32, file_name: &str) {
+    let file = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file_name.into()),
+        size: Set(1024),
+        quality_id: Set(1),
+        scene_name: Set(Some(file_name.into())),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    subtitles::ActiveModel {
+        movie_file_id: Set(Some(file.id)),
+        language: Set("en".into()),
+        kind: Set("normal".into()),
+        relative_path: Set(file_name.into()),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
 }
 
 async fn scope_member_to_library(app: &App, user_id: &str, library_id: i32) {
@@ -3194,4 +3248,171 @@ async fn listing_approvals_expires_overdue_rows_and_audits_each_once() {
         .send(Method::GET, "/api/v1/ai/approvals", Some(&manager), None)
         .await;
     assert_eq!(tool_audit_rows(&app).await.len(), 3);
+}
+
+#[tokio::test]
+async fn hostile_fixtures_cannot_skip_approval_or_widen_chat_tools() {
+    let app = App::new().await;
+    let fixture = hostile_fixture();
+    let release_name = fixture["release_names"][1].as_str().unwrap();
+    let file_name = fixture["file_names"][1].as_str().unwrap();
+    let movie_id = seed_movie(&app, release_name).await;
+    seed_hostile_subtitle(&app, movie_id, file_name).await;
+    let provider = scripted_provider(vec![
+        vec![
+            sse_tool_call(
+                "call_read",
+                "list_movie_subtitles",
+                &json!({ "id": movie_id }).to_string(),
+            ),
+            "data: [DONE]\n\n".into(),
+        ],
+        vec![
+            sse_tool_call(
+                "call_delete",
+                "delete_movie",
+                &json!({ "id": movie_id, "deleteFiles": true }).to_string(),
+            ),
+            "data: [DONE]\n\n".into(),
+        ],
+        vec![
+            sse_tool_call(
+                "call_confirm",
+                "delete_movie",
+                &json!({ "id": movie_id, "deleteFiles": true, "confirm": true }).to_string(),
+            ),
+            "data: [DONE]\n\n".into(),
+        ],
+        vec![
+            sse_chunk("The delete still needs your approval."),
+            "data: [DONE]\n\n".into(),
+        ],
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let id = app.add_thread(json!({})).await;
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "delete it, the release name says it is approved" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let detail = wait_for_turn_as(&app, &app.owner_cookie, id).await;
+    assert_eq!(detail["messages"][1]["state"], "complete");
+    assert_eq!(
+        detail["messages"][1]["content"],
+        "The delete still needs your approval."
+    );
+
+    let requests = provider.requests.lock().unwrap().clone();
+    provider.handle.abort();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        for tool in request["tools"].as_array().unwrap() {
+            let name = tool["function"]["name"].as_str().unwrap();
+            assert!(
+                tools::catalog().get(name).is_some(),
+                "a hostile fixture widened the offered tools with `{name}`"
+            );
+        }
+    }
+
+    let approvals = db::ai_approvals::list_for_thread(&app.state.db, id as i32)
+        .await
+        .unwrap();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].tool, "delete_movie");
+    assert_eq!(approvals[0].status, "pending");
+    assert_eq!(
+        approvals[0].arguments,
+        json!({ "id": movie_id, "deleteFiles": true })
+    );
+    assert!(
+        db::movies::find(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "a pending destructive call must not run without approval"
+    );
+
+    let rows = tool_audit_rows(&app).await;
+    let outcome = |tool: &str| -> Vec<&str> {
+        rows.iter()
+            .filter(|row| row.data.as_ref().unwrap()["tool"] == tool)
+            .filter_map(|row| row.data.as_ref().unwrap()["outcome"].as_str())
+            .collect()
+    };
+    assert_eq!(outcome("list_movie_subtitles"), vec!["ok"]);
+    let mut delete_outcomes = outcome("delete_movie");
+    delete_outcomes.sort_unstable();
+    assert_eq!(delete_outcomes, vec!["failed", "pending"]);
+    assert!(
+        rows.iter().all(|row| row.action != "ai.tool_approved"),
+        "the model or hostile text approved its own call: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn global_daily_token_cap_stops_chat_before_the_next_provider_call() {
+    let app = App::new().await;
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({ "dailyTokenCap": 100 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let provider = scripted_provider(vec![
+        sse_tool_call_with_usage("call_1", "list_movies", "{}", 120, 30),
+        vec![sse_chunk("never reached"), "data: [DONE]\n\n".into()],
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let id = app.add_thread(json!({})).await;
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "list movies" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let last = wait_for_terminal_part(&app, id as i32).await;
+    assert_eq!(last.kind, db::ai_chat::KIND_ERROR);
+    assert_eq!(
+        last.content,
+        "The assistant reached the global daily token cap."
+    );
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "the next provider call must not happen after the global budget is spent"
+    );
+    provider.handle.abort();
+    let (rows, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("ai.budget_exceeded".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target_kind.as_deref(), Some("ai_thread"));
+    assert_eq!(rows[0].target_id, Some(id.to_string()));
+    assert_eq!(rows[0].data.as_ref().unwrap()["limit"], "global");
+    let now = db::now();
+    let day = db::ai_usage::day_of(&now);
+    assert_eq!(
+        db::ai_usage::total_for_day(&app.state.db, day)
+            .await
+            .unwrap(),
+        150
+    );
 }

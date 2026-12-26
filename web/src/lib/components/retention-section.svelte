@@ -20,9 +20,14 @@
 		}
 	}));
 
-	let draft = $state<{ auditLogRetentionDays: number | null; historyRetentionDays: number | null }>({
+	let draft = $state<{
+		auditLogRetentionDays: number | null;
+		historyRetentionDays: number | null;
+		chatRetentionDays: number | null;
+	}>({
 		auditLogRetentionDays: 0,
-		historyRetentionDays: 0
+		historyRetentionDays: 0,
+		chatRetentionDays: 90
 	});
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
@@ -31,7 +36,8 @@
 		if (settings.data) {
 			draft = {
 				auditLogRetentionDays: settings.data.auditLogRetentionDays,
-				historyRetentionDays: settings.data.historyRetentionDays
+				historyRetentionDays: settings.data.historyRetentionDays,
+				chatRetentionDays: settings.data.chatRetentionDays
 			};
 		}
 	});
@@ -44,13 +50,18 @@
 	const dirty = $derived(
 		settings.data
 			? changed(draft.auditLogRetentionDays, settings.data.auditLogRetentionDays) ||
-					changed(draft.historyRetentionDays, settings.data.historyRetentionDays)
+					changed(draft.historyRetentionDays, settings.data.historyRetentionDays) ||
+					changed(draft.chatRetentionDays, settings.data.chatRetentionDays)
 			: false
 	);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
-		mutationFn: async (patch: { auditLogRetentionDays?: number; historyRetentionDays?: number }) => {
+		mutationFn: async (patch: {
+			auditLogRetentionDays?: number;
+			historyRetentionDays?: number;
+			chatRetentionDays?: number;
+		}) => {
 			const { error } = await api.PUT('/api/v1/settings/retention', { body: patch });
 			if (error) throw problemError(error);
 		},
@@ -60,7 +71,7 @@
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['auditLogRetentionDays', 'historyRetentionDays']
+				fields: ['auditLogRetentionDays', 'historyRetentionDays', 'chatRetentionDays']
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -71,11 +82,17 @@
 	function submit() {
 		const current = settings.data;
 		if (!current) return;
-		const patch: { auditLogRetentionDays?: number; historyRetentionDays?: number } = {};
+		const patch: {
+			auditLogRetentionDays?: number;
+			historyRetentionDays?: number;
+			chatRetentionDays?: number;
+		} = {};
 		const audit = draft.auditLogRetentionDays;
 		const history = draft.historyRetentionDays;
+		const chat = draft.chatRetentionDays;
 		if (changed(audit, current.auditLogRetentionDays)) patch.auditLogRetentionDays = audit;
 		if (changed(history, current.historyRetentionDays)) patch.historyRetentionDays = history;
+		if (changed(chat, current.chatRetentionDays)) patch.chatRetentionDays = chat;
 		if (Object.keys(patch).length > 0) save.mutate(patch);
 	}
 </script>
@@ -83,8 +100,8 @@
 <section aria-labelledby="retention-title">
 	<h2 id="retention-title" class="text-lg font-semibold">Retention</h2>
 	<p class="mt-1 text-sm text-muted-foreground">
-		How long audit log and history rows are kept. Zero keeps every row. A value above zero
-		deletes older rows once a day and when this setting changes.
+		How long audit log and history rows and AI chats are kept. Zero keeps every row or chat.
+		A value above zero deletes older rows or chats once a day and when this setting changes.
 	</p>
 
 	{#if settings.isPending}
@@ -127,6 +144,21 @@
 				/>
 				<FieldError message={fieldErrors.historyRetentionDays} />
 				{#if current.overridden.includes('historyRetentionDays')}
+					<Badge variant="secondary">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="grid gap-2">
+				<Label for="retention-chat">AI chats kept for, in days</Label>
+				<Input
+					id="retention-chat"
+					type="number"
+					min="0"
+					max="3650"
+					disabled={!manage || current.overridden.includes('chatRetentionDays')}
+					bind:value={draft.chatRetentionDays}
+				/>
+				<FieldError message={fieldErrors.chatRetentionDays} />
+				{#if current.overridden.includes('chatRetentionDays')}
 					<Badge variant="secondary">Set by an environment variable</Badge>
 				{/if}
 			</div>
