@@ -4,6 +4,8 @@
 pub mod ai_approvals;
 pub mod ai_messages;
 pub mod ai_providers;
+pub mod ai_rule_runs;
+pub mod ai_rules;
 pub mod ai_threads;
 pub mod audit_log;
 pub mod blocklist;

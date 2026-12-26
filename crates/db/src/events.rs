@@ -100,6 +100,14 @@ async fn find_by_dedupe(
         .await
 }
 
+/// One event by id.
+pub async fn find(
+    db: &impl sea_orm::ConnectionTrait,
+    id: i32,
+) -> Result<Option<events::Model>, DbErr> {
+    events::Entity::find_by_id(id).one(db).await
+}
+
 /// Every event in insertion order.
 pub async fn list(db: &DatabaseConnection) -> Result<Vec<events::Model>, DbErr> {
     events::Entity::find()
