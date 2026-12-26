@@ -6,6 +6,7 @@
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import NoAccess from '#lib/components/no-access.svelte';
+	import ShowDeleteDialog from '#lib/components/show-delete-dialog.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -77,6 +78,7 @@
 	}));
 
 	let failure = $state('');
+	let deleteOpen = $state(false);
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
 	const openSeasons = new SvelteSet<number>();
@@ -283,9 +285,14 @@
 				/>
 			{/if}
 			<div class="min-w-0 flex-1">
-				<h1 class="text-2xl font-semibold">
-					{s.title} <span class="font-normal text-muted-foreground">({s.year})</span>
-				</h1>
+				<div class="flex flex-wrap items-start justify-between gap-2">
+					<h1 class="text-2xl font-semibold">
+						{s.title} <span class="font-normal text-muted-foreground">({s.year})</span>
+					</h1>
+					{#if remove}
+						<Button variant="outline" size="sm" onclick={() => (deleteOpen = true)}>Delete</Button>
+					{/if}
+				</div>
 				{#if s.originalTitle && s.originalTitle !== s.title}
 					<p class="text-sm text-muted-foreground">{s.originalTitle}</p>
 				{/if}
@@ -513,6 +520,9 @@
 					</section>
 				{/each}
 			</div>
+		{/if}
+		{#if remove}
+			<ShowDeleteDialog bind:open={deleteOpen} show={s} />
 		{/if}
 	{/if}
 
