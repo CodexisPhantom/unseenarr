@@ -32,8 +32,11 @@ describe('canManageBlocklist', () => {
 });
 
 describe('blocklistDate', () => {
-	it('keeps only the day of the creation timestamp', () => {
-		expect(blocklistDate('2026-12-05T10:00:00.000Z')).toBe('2026-12-05');
+	it('shows the local day of the creation timestamp', () => {
+		const iso = '2026-12-05T23:30:00.000Z';
+		expect(blocklistDate(iso)).toBe(new Date(iso).toLocaleDateString());
+		expect(blocklistDate(iso)).not.toBe('2026-12-05');
+		expect(blocklistDate('2026-12-05')).toBe('2026-12-05');
 	});
 
 	it('falls back to a dash for an empty value', () => {

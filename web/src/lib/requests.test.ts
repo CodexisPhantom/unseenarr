@@ -67,7 +67,10 @@ describe('request state helpers', () => {
 		expect(requestKindLabel('movie')).toBe('Movie');
 		expect(requestKindLabel('show')).toBe('TV show');
 		expect(requestKindLabel('episode')).toBe('episode');
-		expect(formatRequestDate('2026-12-10T12:00:00.000Z')).toBe('2026-12-10');
+		const iso = '2026-12-10T23:30:00.000Z';
+		expect(formatRequestDate(iso)).toBe(new Date(iso).toLocaleDateString());
+		expect(formatRequestDate(iso)).not.toBe('2026-12-10');
+		expect(formatRequestDate('2026-12-10')).toBe('2026-12-10');
 		expect(formatRequestDate(null)).toBe('');
 	});
 

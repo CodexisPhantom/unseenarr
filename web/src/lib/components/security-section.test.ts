@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { QueryClient } from '@tanstack/svelte-query';
 import { goto } from '$app/navigation';
-import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, setup, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
+import { authClient } from '#lib/auth-client.js';
 import SecuritySectionTestFixture from '#lib/components/security-section-test-fixture.svelte';
 import { events } from '#lib/events.svelte.js';
 import { session } from '#lib/session.svelte.js';
@@ -195,5 +196,62 @@ describe('SecuritySection password change', () => {
 		expect(input.getAttribute('aria-describedby')).toContain('new-password-hint');
 		expect(input.getAttribute('minlength')).toBe('10');
 		expect(input.getAttribute('maxlength')).toBe('128');
+	});
+});
+
+describe('SecuritySection policy and passkeys', () => {
+	it('shows the selected two-factor policy label before the select opens', async () => {
+		session.me = {
+			user: {
+				id: 'u1',
+				name: 'Owner',
+				email: 'owner@example.com',
+				twoFactorEnabled: false,
+				twoFactorRequired: false
+			},
+			roles: [],
+			isOwner: true,
+			permissions: ['settings:read', 'settings:manage'],
+			scopedPermissions: []
+		};
+		vi.mocked(api.GET).mockResolvedValueOnce({
+			data: { requireTwoFactor: 'owners', sessionDays: 30, overridden: [] },
+			error: undefined
+		} as never);
+		render(SecuritySectionTestFixture, { props: { client: new QueryClient() } });
+
+		const select = await screen.findByRole('combobox', {
+			name: 'Required two-factor authentication'
+		});
+		expect(select.textContent?.trim()).toBe('Owners');
+		expect(select.textContent).not.toContain('owners');
+	});
+
+	it('asks for confirmation before removing a passkey', async () => {
+		vi.mocked(authClient.passkey.listUserPasskeys).mockResolvedValueOnce({
+			data: [{ id: 'pk-1', name: 'Laptop' }],
+			error: null
+		} as never);
+		vi.mocked(authClient.passkey.deletePasskey).mockResolvedValue({
+			data: undefined,
+			error: null
+		} as never);
+		render(SecuritySectionTestFixture, { props: { client: new QueryClient() } });
+		const row = (await screen.findByText('Laptop')).closest('li');
+		if (!row) throw new Error('The passkey row did not render.');
+
+		await fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
+		expect(authClient.passkey.deletePasskey).not.toHaveBeenCalled();
+		const dialog = await screen.findByRole('alertdialog');
+		expect(within(dialog).getByText('Remove this passkey?')).toBeTruthy();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(authClient.passkey.deletePasskey).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
+		const confirming = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(confirming).getByRole('button', { name: 'Remove' }));
+		await vi.waitFor(() =>
+			expect(authClient.passkey.deletePasskey).toHaveBeenCalledWith({ id: 'pk-1' })
+		);
 	});
 });

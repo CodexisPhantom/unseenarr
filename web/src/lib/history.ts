@@ -1,4 +1,5 @@
 import type { components } from './api/schema.js';
+import { formatTimestamp } from './logs.js';
 import type { Permission } from './session.svelte.js';
 
 export type HistoryItem = components['schemas']['HistoryItem'];
@@ -80,9 +81,9 @@ export function historyDetail(item: HistoryItem): string | null {
 	);
 }
 
-/** `2026-12-05 14:30` from a stored timestamp, or a dash. */
+/** A stored timestamp in local time, or a dash. */
 export function historyDate(createdAt: string): string {
 	if (!createdAt) return '-';
-	if (createdAt.length < 16) return createdAt.slice(0, 10);
-	return `${createdAt.slice(0, 10)} ${createdAt.slice(11, 16)}`;
+	if (createdAt.length <= 10) return createdAt;
+	return formatTimestamp(createdAt);
 }

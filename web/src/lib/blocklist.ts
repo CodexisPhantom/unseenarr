@@ -11,9 +11,13 @@ export function canManageBlocklist(permissions: readonly Permission[]): boolean 
 	return permissions.includes(BLOCKLIST_PERMISSION);
 }
 
-/** The day an entry was added, e.g. `2026-12-05`, or a dash. */
+/** The local day an entry was added, or a dash. */
 export function blocklistDate(createdAt: string): string {
-	return createdAt ? createdAt.slice(0, 10) : '-';
+	if (!createdAt) return '-';
+	if (createdAt.length <= 10) return createdAt;
+	const date = new Date(createdAt);
+	if (Number.isNaN(date.getTime())) return createdAt.slice(0, 10);
+	return date.toLocaleDateString();
 }
 
 /** Newest first, then by id so equal timestamps keep a stable order. */

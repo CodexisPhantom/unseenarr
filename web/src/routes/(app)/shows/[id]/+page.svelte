@@ -7,6 +7,7 @@
 	import { api } from '#lib/api/client.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
@@ -77,6 +78,7 @@
 
 	let failure = $state('');
 	let newProfileId = $state<number | null>(null);
+	let removingProfile = $state<{ id: number; name: string } | null>(null);
 	const openSeasons = new SvelteSet<number>();
 	let openedFor = $state<number | null>(null);
 
@@ -89,6 +91,13 @@
 		openSeasons.clear();
 		if (first !== null) openSeasons.add(first);
 	});
+
+	function openRemoveProfile(profile: { id: number; qualityProfileId: number }) {
+		const name =
+			allProfiles.data?.find((entry) => entry.id === profile.qualityProfileId)?.name ??
+			`Profile ${profile.qualityProfileId}`;
+		removingProfile = { id: profile.id, name };
+	}
 
 	function toggleSeason(seasonNumber: number) {
 		if (openSeasons.has(seasonNumber)) {
@@ -385,7 +394,7 @@
 											variant="outline"
 											size="sm"
 											disabled={removeProfile.isPending || s.profiles.length === 1}
-											onclick={() => removeProfile.mutate(profile.id)}
+											onclick={() => openRemoveProfile(profile)}
 										>
 											Remove
 										</Button>
@@ -506,4 +515,29 @@
 			</div>
 		{/if}
 	{/if}
+
+	<AlertDialog.Root
+		open={removingProfile !== null}
+		onOpenChange={(open) => !open && (removingProfile = null)}
+	>
+		<AlertDialog.Content>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Remove {removingProfile?.name} from this show?</AlertDialog.Title>
+				<AlertDialog.Description>
+					The show stops searching for episodes with this profile. Files already imported stay.
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action
+					onclick={() => {
+						if (removingProfile) removeProfile.mutate(removingProfile.id);
+						removingProfile = null;
+					}}
+				>
+					Remove
+				</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
 {/if}

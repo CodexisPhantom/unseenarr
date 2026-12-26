@@ -65,7 +65,11 @@ export function requestLookupYear(
 }
 
 export function formatRequestDate(value: string | null | undefined): string {
-	return value ? value.slice(0, 10) : '';
+	if (!value) return '';
+	if (value.length <= 10) return value;
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return value.slice(0, 10);
+	return date.toLocaleDateString();
 }
 
 /** The denial or failure reason a requester reads, labelled by the state it explains. */
