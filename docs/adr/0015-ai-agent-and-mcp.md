@@ -3,7 +3,8 @@
 Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
 (listed under Consequences). Built so far: #519 (tool catalog), #520 (MCP
 endpoint), #521 (providers), #522 (chat), #523 (tool loop), #524 (approval flow),
-#525 (events), #526 (rules) and #527 (MCP read tools, resources and prompts).
+#525 (events), #526 (rules), #527 (MCP read tools, resources and prompts) and
+#528 (MCP write and destructive tools with confirmation).
 
 ## Context
 
@@ -103,9 +104,12 @@ names and provider text are written by strangers.
 - Tools come from the same catalog, hand-curated, not generated from the
   OpenAPI document. Read tools first, then write tools, then destructive ones.
 - **Destructive tools** ask the client to confirm through elicitation. The
-  confirmation is sealed to the key and the exact arguments with an HMAC and a
-  2 minute expiry. A client without elicitation does not see destructive tools.
-  A confirm flag set by the model is never accepted.
+  confirmation is sealed to the key and the exact arguments with an HMAC, a
+  single-use random nonce and a 2 minute expiry. The accepted response must
+  carry `confirm: true` in its content. A client without elicitation does not
+  see destructive tools. A confirm flag set by the model is never accepted.
+  Legacy elicitation sessions are bound to the API key and capped at 8 per key
+  and 64 in total.
 - Resources (`unseenarr://movie/{id}` and similar, permission-filtered) and a
   few prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
 - Audit rows `mcp.tool_called` and `mcp.tool_denied` with the key id.

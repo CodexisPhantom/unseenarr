@@ -985,7 +985,7 @@ mod tests {
     async fn denied_and_non_read_calls_are_audited_as_denied() {
         let provider = FakeProvider::scripted(vec![
             call_reply("get_movie", json!({ "id": 7 })),
-            call_reply("delete_movie", json!({ "id": 7 })),
+            call_reply("drop_everything", json!({ "id": 7 })),
             final_reply("no"),
         ]);
         let executor = FakeExecutor {
@@ -993,7 +993,7 @@ mod tests {
             fail_with: Some(ToolError::Forbidden),
         };
         let mut non_read = tool("list_movies");
-        non_read.name = "delete_movie";
+        non_read.name = "drop_everything";
         non_read.risk = Risk::Mutate;
         let session = FakeSession::new(vec![tool("list_movies"), non_read]);
         let mut messages = vec![Message::User("hi".to_owned())];
@@ -1020,7 +1020,7 @@ mod tests {
             *session.audits.lock().unwrap(),
             vec![
                 ("get_movie".to_owned(), ToolOutcome::Denied),
-                ("delete_movie".to_owned(), ToolOutcome::Denied),
+                ("drop_everything".to_owned(), ToolOutcome::Denied),
             ]
         );
         let requests = provider.requests.lock().unwrap();

@@ -36,6 +36,7 @@ mod library;
 pub mod logs;
 mod lookup;
 pub mod mcp;
+mod mcp_confirm;
 mod me;
 mod metrics;
 pub mod missing_search;
@@ -115,6 +116,12 @@ pub struct AppState {
     pub setup: setup::Setup,
     /// Encrypts the integration secrets (ADR 0011).
     pub secrets: db::secret::SecretKey,
+    /// Signs destructive MCP confirmations (ADR 0015).
+    pub(crate) mcp_confirmation_key: [u8; 32],
+    /// Outstanding destructive MCP confirmation nonces.
+    pub(crate) mcp_confirmations: mcp_confirm::Outstanding,
+    /// How long a destructive MCP confirmation stays valid.
+    pub mcp_confirmation_ttl: std::time::Duration,
     /// The client for TMDB and the other metadata calls.
     pub http: unseenarr_core::http::OutboundClient,
     /// Tests point this at a mock server.
@@ -422,6 +429,9 @@ impl AppState {
             policy,
             setup: setup::Setup::default(),
             secrets: db::secret::SecretKey::derive(secret),
+            mcp_confirmation_key: mcp_confirm::derive_key(secret),
+            mcp_confirmations: mcp_confirm::Outstanding::default(),
+            mcp_confirmation_ttl: mcp_confirm::DEFAULT_TTL,
             http: unseenarr_core::http::OutboundClient::new()
                 .map_err(|error| AuthError::internal(format!("build http client: {error}")))?,
             tmdb_base_url: unseenarr_core::tmdb::DEFAULT_BASE_URL.to_owned(),

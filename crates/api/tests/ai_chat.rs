@@ -1213,6 +1213,9 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
         names,
         vec![
             "add_movie",
+            "delete_file",
+            "delete_movie",
+            "delete_show",
             "get_custom_format",
             "get_health",
             "get_indexer",
@@ -1235,6 +1238,7 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
             "list_shows",
             "match_queue_item",
             "remove_queue_item",
+            "request_media",
             "retry_queue_item",
             "set_monitored",
         ]

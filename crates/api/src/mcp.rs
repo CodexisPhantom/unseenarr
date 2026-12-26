@@ -5,28 +5,39 @@
 //! executor with the key's `Caller`, and every call is audited with the key
 //! id.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::body::Body;
+use axum::extract::{Extension, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::routing::any;
 use db::settings::get_bool;
+use futures_util::{Stream, StreamExt};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonObject,
-    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
-    ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities,
+    ClientJsonRpcMessage, ClientResult, ContentBlock, ElicitRequest, ElicitRequestParams,
+    ElicitResult, ElicitationAction, ElicitationSchema, ErrorCode, GetExtensions,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, InputRequest,
+    InputRequests, InputRequiredResult, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument,
+    PromptMessage, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities,
+    ServerConfig, ServerJsonRpcMessage, ServerRequest, Tool,
 };
 use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::session::{
+    RestoreOutcome, ServerSseMessage, SessionId, SessionManager,
 };
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tools::{Risk, ToolDef, ToolError, ToolExecutor, catalog};
 
@@ -34,7 +45,15 @@ use crate::AppState;
 use crate::access::{ApiKeyRejection, Caller, caller_from_api_key};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::mcp_confirm;
 use crate::tools::ApiToolExecutor;
+
+/// Maximum MCP request body buffered to inspect the initialize capability.
+const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum active legacy MCP sessions for one API key.
+pub const MAX_SESSIONS_PER_KEY: usize = 8;
+/// Maximum active legacy MCP sessions across all API keys.
+pub const MAX_SESSIONS: usize = 64;
 
 /// Setting key in the `settings` table. On by default.
 pub const ENABLED_KEY: &str = "mcp.enabled";
@@ -65,29 +84,450 @@ fn parse_enabled(raw: &str) -> bool {
 /// validation.
 pub fn router(state: &AppState) -> Router<AppState> {
     let executor = Arc::new(ApiToolExecutor::new(state.clone()));
-    let server_state = state.clone();
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(McpServer {
-                state: server_state.clone(),
-                executor: executor.clone(),
-            })
-        },
-        // Stateless: every request authenticates its own key and runs with
-        // that Caller. There is no server-side session to bind to a key, cap
-        // per key, or keep alive after the key is revoked.
-        Arc::new(NeverSessionManager::default()),
-        // The guard below validates Host and Origin against UNSEENARR_BASE_URL
-        // (or the request Host) before rmcp sees the request.
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .disable_allowed_hosts()
-            .disable_allowed_origins()
-            .with_cancellation_token(state.shutdown.clone()),
+    let sessions = Arc::new(KeyedSessionManager::new());
+    let stateful = StreamableHttpService::new(
+        server_factory(state.clone(), executor.clone()),
+        sessions.clone(),
+        // Legacy clients that declare elicitation need a session for
+        // `elicitation/create`; 2026-07-28 requests are still served
+        // statelessly by rmcp.
+        service_config(state, true),
     );
+    let stateless = StreamableHttpService::new(
+        server_factory(state.clone(), executor),
+        // Every other request stays stateless: each request authenticates its
+        // own key and runs with that Caller.
+        Arc::new(NeverSessionManager::default()),
+        service_config(state, false),
+    );
+    let services = Arc::new(McpServices {
+        stateful,
+        stateless,
+        sessions,
+    });
     Router::new()
-        .route_service("/mcp", service)
+        .route("/mcp", any(mcp_handler))
+        .layer(Extension(services))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), guard))
+}
+
+fn server_factory(
+    state: AppState,
+    executor: Arc<ApiToolExecutor>,
+) -> impl Fn() -> Result<McpServer, std::io::Error> + Send + Sync + 'static {
+    move || {
+        Ok(McpServer {
+            state: state.clone(),
+            executor: executor.clone(),
+        })
+    }
+}
+
+fn service_config(state: &AppState, legacy_session_mode: bool) -> StreamableHttpServerConfig {
+    // The guard validates Host and Origin against UNSEENARR_BASE_URL (or the
+    // request Host) before rmcp sees the request.
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(legacy_session_mode)
+        .disable_allowed_hosts()
+        .disable_allowed_origins()
+        .with_cancellation_token(state.shutdown.clone())
+}
+
+struct KeyedSessionManager {
+    inner: LocalSessionManager,
+    entries: tokio::sync::RwLock<HashMap<String, Option<i32>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionLimit {
+    Key,
+    Global,
+}
+
+impl KeyedSessionManager {
+    fn new() -> Self {
+        Self {
+            inner: LocalSessionManager::default(),
+            entries: tokio::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    async fn binding(&self, id: &str) -> Option<i32> {
+        self.entries.read().await.get(id).copied().flatten()
+    }
+
+    async fn check_capacity(&self, key_id: i32) -> Result<(), SessionLimit> {
+        let entries = self.entries.read().await;
+        if entries.len() >= MAX_SESSIONS {
+            return Err(SessionLimit::Global);
+        }
+        if entries
+            .values()
+            .filter(|bound| **bound == Some(key_id))
+            .count()
+            >= MAX_SESSIONS_PER_KEY
+        {
+            return Err(SessionLimit::Key);
+        }
+        Ok(())
+    }
+}
+
+fn caller_key_from_message(message: &ClientJsonRpcMessage) -> Option<i32> {
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    request
+        .request
+        .extensions()
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<Caller>())
+        .and_then(Caller::api_key)
+}
+
+impl SessionManager for KeyedSessionManager {
+    type Error = std::io::Error;
+    type Transport = <LocalSessionManager as SessionManager>::Transport;
+
+    async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
+        let (id, transport) = self
+            .inner
+            .create_session()
+            .await
+            .map_err(std::io::Error::other)?;
+        let mut entries = self.entries.write().await;
+        if entries.len() >= MAX_SESSIONS {
+            drop(entries);
+            let _ = self.inner.close_session(&id).await;
+            return Err(std::io::Error::other("MCP session limit reached"));
+        }
+        entries.insert(id.to_string(), None);
+        Ok((id, transport))
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<ServerJsonRpcMessage, Self::Error> {
+        let Some(key_id) = caller_key_from_message(&message) else {
+            self.entries.write().await.remove(id.as_ref());
+            let _ = self.inner.close_session(id).await;
+            return Err(std::io::Error::other("MCP initialize without an API key"));
+        };
+        {
+            let mut entries = self.entries.write().await;
+            let existing = entries
+                .get(id.as_ref())
+                .copied()
+                .ok_or_else(|| std::io::Error::other("unknown MCP session"))?;
+            match existing {
+                Some(bound) if bound == key_id => {}
+                Some(_) => {
+                    return Err(std::io::Error::other(
+                        "MCP session belongs to another API key",
+                    ));
+                }
+                None => {
+                    let count = entries
+                        .values()
+                        .filter(|bound| **bound == Some(key_id))
+                        .count();
+                    if count >= MAX_SESSIONS_PER_KEY {
+                        entries.remove(id.as_ref());
+                        drop(entries);
+                        let _ = self.inner.close_session(id).await;
+                        return Err(std::io::Error::other(
+                            "MCP session limit reached for this API key",
+                        ));
+                    }
+                    entries.insert(id.to_string(), Some(key_id));
+                }
+            }
+        }
+        match self.inner.initialize_session(id, message).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.entries.write().await.remove(id.as_ref());
+                let _ = self.inner.close_session(id).await;
+                Err(std::io::Error::other(error))
+            }
+        }
+    }
+
+    async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+        let bound = self
+            .entries
+            .read()
+            .await
+            .get(id.as_ref())
+            .is_some_and(Option::is_some);
+        if !bound {
+            return Ok(false);
+        }
+        self.inner
+            .has_session(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
+        self.entries.write().await.remove(id.as_ref());
+        self.inner
+            .close_session(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn create_stream(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        self.inner
+            .create_stream(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn accept_message(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .accept_message(id, message)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &SessionId,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        self.inner
+            .create_standalone_stream(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn resume(
+        &self,
+        id: &SessionId,
+        last_event_id: String,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        self.inner
+            .resume(id, last_event_id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    async fn restore_session(
+        &self,
+        id: SessionId,
+    ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
+        self.inner
+            .restore_session(id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    fn event_store(
+        &self,
+    ) -> Option<Arc<dyn rmcp::transport::streamable_http_server::session::EventStore>> {
+        self.inner.event_store()
+    }
+}
+
+struct McpServices {
+    stateful: StreamableHttpService<McpServer, KeyedSessionManager>,
+    stateless: StreamableHttpService<McpServer, NeverSessionManager>,
+    sessions: Arc<KeyedSessionManager>,
+}
+
+async fn mcp_handler(
+    Extension(services): Extension<Arc<McpServices>>,
+    request: Request,
+) -> Response {
+    let Some(caller_key) = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(Caller::api_key)
+    else {
+        return Problem::unauthorized().into_response();
+    };
+    let method = request.method().clone();
+    let session = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if let Some(session_id) = session.as_deref() {
+        match services.sessions.binding(session_id).await {
+            Some(bound) if bound == caller_key => {
+                return dispatch_mcp(&services, request, true).await;
+            }
+            Some(_) => {
+                return Problem::refused(
+                    "invalid_session",
+                    "The MCP session belongs to another API key",
+                )
+                .into_response();
+            }
+            None => {}
+        }
+    }
+    if method != Method::POST {
+        return dispatch_mcp(&services, request, false).await;
+    }
+    if let Err(response) = validate_post_headers(request.headers()) {
+        return response;
+    }
+    let (mut parts, body) = request.into_parts();
+    let bytes = match read_mcp_body(body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let stateful = initialize_wants_session(&bytes);
+    if stateful {
+        match services.sessions.check_capacity(caller_key).await {
+            Ok(()) => {}
+            Err(SessionLimit::Key) => {
+                return Problem::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "session_limit",
+                    "Too many MCP sessions for this API key",
+                )
+                .into_response();
+            }
+            Err(SessionLimit::Global) => {
+                return Problem::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "session_limit",
+                    "Too many MCP sessions",
+                )
+                .into_response();
+            }
+        }
+    }
+    parts.extensions.remove::<Arc<McpServices>>();
+    let request = Request::from_parts(parts, Body::from(bytes));
+    dispatch_mcp(&services, request, stateful).await
+}
+
+async fn dispatch_mcp(services: &McpServices, request: Request, stateful: bool) -> Response {
+    let response = if stateful {
+        services.stateful.handle(request).await
+    } else {
+        services.stateless.handle(request).await
+    };
+    response.map(Body::new)
+}
+
+fn validate_post_headers(headers: &HeaderMap) -> Result<(), Response> {
+    let mut accepts_json = false;
+    let mut accepts_sse = false;
+    for value in headers.get_all(header::ACCEPT).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for entry in text.split(',') {
+            let mut parts = entry.split(';');
+            let Some(essence) = parts.next() else {
+                continue;
+            };
+            if !parts.all(quality_allows) {
+                continue;
+            }
+            let essence = essence.trim();
+            accepts_json |= essence.eq_ignore_ascii_case("application/json");
+            accepts_sse |= essence.eq_ignore_ascii_case("text/event-stream");
+        }
+    }
+    if !accepts_json || !accepts_sse {
+        return Err((
+            StatusCode::NOT_ACCEPTABLE,
+            "Not Acceptable: Client must accept both application/json and text/event-stream",
+        )
+            .into_response());
+    }
+    let content_type_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split_once(';')
+                .map_or(value, |(essence, _)| essence)
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+    if !content_type_ok {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Unsupported Media Type: Content-Type must be application/json",
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+fn quality_allows(parameter: &str) -> bool {
+    let Some((name, value)) = parameter.split_once('=') else {
+        return true;
+    };
+    if !name.trim().eq_ignore_ascii_case("q") {
+        return true;
+    }
+    let value = value.trim().trim_matches('"');
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        return true;
+    }
+    whole != "0" || fraction.bytes().any(|digit| digit != b'0')
+}
+
+async fn read_mcp_body(body: Body) -> Result<Vec<u8>, Response> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(_) => return Err((StatusCode::BAD_REQUEST, "Bad Request").into_response()),
+        };
+        if bytes.len().saturating_add(chunk.len()) > MAX_MCP_BODY_BYTES {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct ProbeRequest {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    params: Option<ProbeParams>,
+}
+
+#[derive(Deserialize)]
+struct ProbeParams {
+    #[serde(default)]
+    capabilities: Option<ClientCapabilities>,
+}
+
+fn initialize_wants_session(body: &[u8]) -> bool {
+    let Ok(probe) = serde_json::from_slice::<ProbeRequest>(body) else {
+        return false;
+    };
+    if probe.method.as_deref() != Some("initialize") {
+        return false;
+    }
+    probe
+        .params
+        .and_then(|params| params.capabilities)
+        .and_then(|capabilities| capabilities.elicitation)
+        .is_some_and(|capability| capability.supports_form())
 }
 
 async fn guard(
@@ -284,10 +724,11 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let caller = context_caller(&context)?;
+        let supports_elicitation = client_supports_elicitation(&context);
         let tools = catalog()
             .visible_to(caller.permissions())
             .into_iter()
-            .filter(|tool| tool.risk == Risk::Read)
+            .filter(|tool| tool.risk != Risk::Destructive || supports_elicitation)
             .map(mcp_tool)
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
@@ -436,14 +877,24 @@ impl ServerHandler for McpServer {
         let caller = context_caller(&context)?;
         let ip = context_ip(&context);
         let name = request.name.to_string();
-        let args = Value::Object(request.arguments.unwrap_or_default());
+        let CallToolRequestParams {
+            arguments,
+            input_responses,
+            request_state,
+            ..
+        } = request;
+        let args = Value::Object(arguments.unwrap_or_default());
         let Some(tool) = catalog().get(&name) else {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
             return Err(unknown_tool(&name));
         };
-        if tool.risk != Risk::Read {
+        let supports_elicitation = client_supports_elicitation(&context);
+        if tool.risk == Risk::Destructive && !supports_elicitation {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
-            return Ok(tool_error("permission denied".to_owned()));
+            return Ok(tool_error(
+                "this client does not support elicitation; destructive tools are not available"
+                    .to_owned(),
+            ));
         }
         if let Some(permission) = tool.permission
             && !caller.has(permission)
@@ -451,25 +902,350 @@ impl ServerHandler for McpServer {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
             return Ok(tool_error(format!("permission denied: `{permission}`")));
         }
-        match self.executor.execute(&name, args, &caller).await {
+        if tool.risk != Risk::Destructive {
+            return self.execute_tool(&name, args, &caller, &ip).await;
+        }
+        if let Err(error) = crate::tools::validate_arguments(&name, &args) {
+            audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
+            return Ok(tool_error(error.to_string()));
+        }
+        let Some(_) = caller.api_key() else {
+            audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
+            return Ok(tool_error("permission denied".to_owned()));
+        };
+        if is_modern_protocol(&context) {
+            self.call_destructive_modern(&name, args, input_responses, request_state, &caller, &ip)
+                .await
+        } else {
+            if input_responses.is_some() || request_state.is_some() {
+                return Ok(self
+                    .refuse_confirmation(
+                        &caller,
+                        &ip,
+                        &name,
+                        "confirmation state is not valid for this protocol".to_owned(),
+                    )
+                    .await);
+            }
+            self.call_destructive_legacy(&name, args, &caller, &ip, &context)
+                .await
+        }
+    }
+}
+
+impl McpServer {
+    async fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+        caller: &Caller,
+        ip: &ClientIp,
+    ) -> Result<CallToolResponse, McpError> {
+        match self.executor.execute(name, args, caller).await {
             Ok(value) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_called", &name).await;
+                audit(&self.state, caller, ip, "mcp.tool_called", name).await;
                 Ok(CallToolResult::structured(value).into())
             }
             Err(ToolError::Forbidden) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
+                audit(&self.state, caller, ip, "mcp.tool_denied", name).await;
                 Ok(tool_error("permission denied".to_owned()))
             }
             Err(ToolError::UnknownTool(_)) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
-                Err(unknown_tool(&name))
+                audit(&self.state, caller, ip, "mcp.tool_denied", name).await;
+                Err(unknown_tool(name))
             }
             Err(error) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_called", &name).await;
+                audit(&self.state, caller, ip, "mcp.tool_called", name).await;
                 Ok(tool_error(error.to_string()))
             }
         }
     }
+
+    async fn refuse_confirmation(
+        &self,
+        caller: &Caller,
+        ip: &ClientIp,
+        name: &str,
+        message: String,
+    ) -> CallToolResponse {
+        audit(&self.state, caller, ip, "mcp.tool_denied", name).await;
+        tool_error(message)
+    }
+
+    async fn call_destructive_modern(
+        &self,
+        name: &str,
+        args: Value,
+        input_responses: Option<rmcp::model::InputResponses>,
+        request_state: Option<String>,
+        caller: &Caller,
+        ip: &ClientIp,
+    ) -> Result<CallToolResponse, McpError> {
+        let key_id = caller
+            .api_key()
+            .ok_or_else(|| McpError::internal_error("missing API key", None))?;
+        if input_responses.is_none() && request_state.is_none() {
+            let now = mcp_confirm::now_ms();
+            let issued = mcp_confirm::seal(
+                &self.state.mcp_confirmation_key,
+                key_id,
+                name,
+                &args,
+                self.state.mcp_confirmation_ttl,
+                now,
+            )
+            .map_err(|_| McpError::internal_error("could not seal confirmation", None))?;
+            self.state
+                .mcp_confirmations
+                .issue(issued.nonce.clone(), issued.expires_at_ms, now);
+            let mut requests = InputRequests::new();
+            requests.insert(
+                "confirm".to_owned(),
+                InputRequest::Elicitation(ElicitRequest::new(confirmation_elicitation(
+                    name, &args,
+                ))),
+            );
+            return Ok(CallToolResponse::InputRequired(InputRequiredResult::new(
+                Some(requests),
+                Some(issued.token),
+            )));
+        }
+        let Some(token) = request_state else {
+            return Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation state is missing".to_owned())
+                .await);
+        };
+        let now = mcp_confirm::now_ms();
+        let verified = match mcp_confirm::open(
+            &self.state.mcp_confirmation_key,
+            &token,
+            key_id,
+            name,
+            &args,
+            now,
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                let message = confirmation_error_message(error).to_owned();
+                return Ok(self.refuse_confirmation(caller, ip, name, message).await);
+            }
+        };
+        if !self.state.mcp_confirmations.consume(&verified.nonce, now) {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation has expired or was already used".to_owned(),
+                )
+                .await);
+        }
+        let Some(response) = input_responses
+            .as_ref()
+            .and_then(|responses| responses.get("confirm"))
+        else {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation response is missing".to_owned(),
+                )
+                .await);
+        };
+        let Ok(result) = serde_json::from_value::<ElicitResult>(response.clone()) else {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation response is invalid".to_owned(),
+                )
+                .await);
+        };
+        match result.action {
+            ElicitationAction::Accept => {
+                if !confirmation_accepted(&result) {
+                    return Ok(self
+                        .refuse_confirmation(
+                            caller,
+                            ip,
+                            name,
+                            "confirmation was not accepted".to_owned(),
+                        )
+                        .await);
+                }
+                self.execute_tool(name, args, caller, ip).await
+            }
+            ElicitationAction::Decline | ElicitationAction::Cancel => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation declined".to_owned())
+                .await),
+            _ => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation was not accepted".to_owned())
+                .await),
+        }
+    }
+
+    async fn call_destructive_legacy(
+        &self,
+        name: &str,
+        args: Value,
+        caller: &Caller,
+        ip: &ClientIp,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let key_id = caller
+            .api_key()
+            .ok_or_else(|| McpError::internal_error("missing API key", None))?;
+        let now = mcp_confirm::now_ms();
+        let issued = mcp_confirm::seal(
+            &self.state.mcp_confirmation_key,
+            key_id,
+            name,
+            &args,
+            self.state.mcp_confirmation_ttl,
+            now,
+        )
+        .map_err(|_| McpError::internal_error("could not seal confirmation", None))?;
+        self.state
+            .mcp_confirmations
+            .issue(issued.nonce.clone(), issued.expires_at_ms, now);
+        let request =
+            ServerRequest::ElicitRequest(ElicitRequest::new(confirmation_elicitation(name, &args)));
+        let response = match tokio::time::timeout(
+            self.state.mcp_confirmation_ttl,
+            context.peer.send_request(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                self.state.mcp_confirmations.cancel(&issued.nonce);
+                let message = format!("confirmation failed: {error}");
+                return Ok(self.refuse_confirmation(caller, ip, name, message).await);
+            }
+            Err(_) => {
+                self.state.mcp_confirmations.cancel(&issued.nonce);
+                return Ok(self
+                    .refuse_confirmation(caller, ip, name, "confirmation expired".to_owned())
+                    .await);
+            }
+        };
+        let now = mcp_confirm::now_ms();
+        let verified = match mcp_confirm::open(
+            &self.state.mcp_confirmation_key,
+            &issued.token,
+            key_id,
+            name,
+            &args,
+            now,
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                self.state.mcp_confirmations.cancel(&issued.nonce);
+                let message = confirmation_error_message(error).to_owned();
+                return Ok(self.refuse_confirmation(caller, ip, name, message).await);
+            }
+        };
+        if !self.state.mcp_confirmations.consume(&verified.nonce, now) {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation has expired or was already used".to_owned(),
+                )
+                .await);
+        }
+        let ClientResult::ElicitResult(result) = response else {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation received an unexpected response".to_owned(),
+                )
+                .await);
+        };
+        match result.action {
+            ElicitationAction::Accept => {
+                if !confirmation_accepted(&result) {
+                    return Ok(self
+                        .refuse_confirmation(
+                            caller,
+                            ip,
+                            name,
+                            "confirmation was not accepted".to_owned(),
+                        )
+                        .await);
+                }
+                self.execute_tool(name, args, caller, ip).await
+            }
+            ElicitationAction::Decline | ElicitationAction::Cancel => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation declined".to_owned())
+                .await),
+            _ => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation was not accepted".to_owned())
+                .await),
+        }
+    }
+}
+
+fn confirmation_accepted(result: &ElicitResult) -> bool {
+    result.action == ElicitationAction::Accept
+        && result
+            .content
+            .as_ref()
+            .and_then(|content| content.get("confirm"))
+            .is_some_and(|confirm| *confirm == Value::Bool(true))
+}
+
+fn confirmation_error_message(error: mcp_confirm::ConfirmationError) -> &'static str {
+    match error {
+        mcp_confirm::ConfirmationError::Expired => "confirmation expired",
+        mcp_confirm::ConfirmationError::Invalid => {
+            "confirmation is invalid or does not match this request"
+        }
+    }
+}
+
+fn confirmation_elicitation(tool: &str, args: &Value) -> ElicitRequestParams {
+    let arguments = serde_json::to_string(args).unwrap_or_else(|_| "null".to_owned());
+    ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: format!(
+            "Allow destructive tool `{tool}` to run with these arguments? {arguments}"
+        ),
+        requested_schema: confirmation_schema(),
+    }
+}
+
+fn confirmation_schema() -> ElicitationSchema {
+    serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "confirm": {
+                "type": "boolean",
+                "title": "Confirm",
+                "description": "Confirm this destructive action."
+            }
+        },
+        "required": ["confirm"]
+    }))
+    .unwrap_or_else(|_| ElicitationSchema::new(std::collections::BTreeMap::new()))
+}
+
+fn client_supports_elicitation(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .client_capabilities()
+        .and_then(|capabilities| capabilities.elicitation)
+        .is_some_and(|capability| capability.supports_form())
+}
+
+fn is_modern_protocol(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .protocol_version()
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
 }
 
 fn mcp_tool(tool: ToolDef) -> Tool {
@@ -881,6 +1657,33 @@ mod tests {
         ] {
             assert_eq!(resource_target(uri), None, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn session_capacity_limits_each_key_and_the_total() {
+        let manager = KeyedSessionManager::new();
+        {
+            let mut entries = manager.entries.write().await;
+            for index in 0..MAX_SESSIONS_PER_KEY {
+                entries.insert(format!("key-one-{index}"), Some(1));
+            }
+        }
+        assert_eq!(manager.check_capacity(1).await, Err(SessionLimit::Key));
+        assert_eq!(manager.check_capacity(2).await, Ok(()));
+
+        {
+            let mut entries = manager.entries.write().await;
+            for index in 0..(MAX_SESSIONS - MAX_SESSIONS_PER_KEY - 1) {
+                entries.insert(format!("other-{index}"), Some(2));
+            }
+        }
+        assert_eq!(manager.check_capacity(3).await, Ok(()));
+        manager
+            .entries
+            .write()
+            .await
+            .insert("last".to_owned(), Some(2));
+        assert_eq!(manager.check_capacity(3).await, Err(SessionLimit::Global));
     }
 
     #[tokio::test]

@@ -7,13 +7,14 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tools::{
-    AddMovieInput, GetCustomFormatInput, GetHealthInput, GetIndexerInput, GetMovieInput,
-    GetQualityProfileInput, GetShowInput, GrabReleaseInput, ListCustomFormatsInput,
-    ListHistoryInput, ListIndexersInput, ListLanguageProfilesInput, ListMovieSubtitlesInput,
-    ListMoviesInput, ListMyRequestsInput, ListQualityDefinitionsInput, ListQualityProfilesInput,
-    ListQueueInput, ListRequestsInput, ListShowSubtitlesInput, ListShowsInput, MatchQueueItemInput,
-    MonitoredTarget, RemoveQueueItemInput, RetryQueueItemInput, SetMonitoredInput, ToolDef,
-    ToolError, ToolExecutor, catalog,
+    AddMovieInput, DeleteFileInput, DeleteMovieInput, DeleteShowInput, GetCustomFormatInput,
+    GetHealthInput, GetIndexerInput, GetMovieInput, GetQualityProfileInput, GetShowInput,
+    GrabReleaseInput, ListCustomFormatsInput, ListHistoryInput, ListIndexersInput,
+    ListLanguageProfilesInput, ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput,
+    ListQualityDefinitionsInput, ListQualityProfilesInput, ListQueueInput, ListRequestsInput,
+    ListShowSubtitlesInput, ListShowsInput, MatchQueueItemInput, MonitoredTarget,
+    RemoveQueueItemInput, RequestMediaInput, RequestTargetKind, RetryQueueItemInput,
+    SetMonitoredInput, ToolDef, ToolError, ToolExecutor, catalog,
 };
 use tower::ServiceExt;
 use unseenarr_core::http::MAX_RESPONSE_BYTES;
@@ -51,10 +52,14 @@ pub fn backing_routes(tool: &str) -> Vec<(Method, &'static str)> {
             (Method::PATCH, "/api/v1/movies/{id}"),
             (Method::PATCH, "/api/v1/shows/{id}"),
         ],
+        "request_media" => vec![(Method::POST, "/api/v1/requests")],
         "grab_release" => vec![(Method::POST, "/api/v1/releases/grab")],
         "remove_queue_item" => vec![(Method::DELETE, "/api/v1/queue/{id}")],
         "retry_queue_item" => vec![(Method::POST, "/api/v1/queue/{id}/retry")],
         "match_queue_item" => vec![(Method::POST, "/api/v1/queue/{id}/match")],
+        "delete_movie" => vec![(Method::DELETE, "/api/v1/movies/{id}")],
+        "delete_show" => vec![(Method::DELETE, "/api/v1/shows/{id}")],
+        "delete_file" => vec![(Method::DELETE, "/api/v1/movies/{id}/files/{fid}")],
         _ => Vec::new(),
     }
 }
@@ -260,6 +265,30 @@ impl ToolExecutor for ApiToolExecutor {
                 let body = serde_json::json!({ "monitored": input.monitored });
                 (path, false, Some(body))
             }
+            "request_media" => {
+                let input: RequestMediaInput = parse_args(args)?;
+                let target_kind = match input.target_kind {
+                    RequestTargetKind::Movie => "movie",
+                    RequestTargetKind::Show => "show",
+                };
+                let mut body = serde_json::json!({
+                    "targetKind": target_kind,
+                    "rootFolderId": input.root_folder_id,
+                });
+                if let Some(tmdb_id) = input.tmdb_id {
+                    body["tmdbId"] = serde_json::json!(tmdb_id);
+                }
+                if let Some(tvdb_id) = input.tvdb_id {
+                    body["tvdbId"] = serde_json::json!(tvdb_id);
+                }
+                if let Some(quality_profile_id) = input.quality_profile_id {
+                    body["qualityProfileId"] = serde_json::json!(quality_profile_id);
+                }
+                if let Some(message) = input.message {
+                    body["message"] = serde_json::json!(message);
+                }
+                (template.to_owned(), false, Some(body))
+            }
             "grab_release" => {
                 let input: GrabReleaseInput = parse_args(args)?;
                 let body = serde_json::json!({ "id": input.id });
@@ -291,6 +320,45 @@ impl ToolExecutor for ApiToolExecutor {
                     Some(body),
                 )
             }
+            "delete_movie" => {
+                let input: DeleteMovieInput = parse_args(args)?;
+                let params = vec![
+                    ("deleteFiles", input.delete_files.to_string()),
+                    ("addImportExclusion", input.add_import_exclusion.to_string()),
+                ];
+                (
+                    format!(
+                        "{}{}",
+                        template.replace("{id}", &input.id.to_string()),
+                        query(params)
+                    ),
+                    false,
+                    None,
+                )
+            }
+            "delete_show" => {
+                let input: DeleteShowInput = parse_args(args)?;
+                let params = vec![
+                    ("deleteFiles", input.delete_files.to_string()),
+                    ("addImportExclusion", input.add_import_exclusion.to_string()),
+                ];
+                (
+                    format!(
+                        "{}{}",
+                        template.replace("{id}", &input.id.to_string()),
+                        query(params)
+                    ),
+                    false,
+                    None,
+                )
+            }
+            "delete_file" => {
+                let input: DeleteFileInput = parse_args(args)?;
+                let path = template
+                    .replace("{id}", &input.movie_id.to_string())
+                    .replace("{fid}", &input.file_id.to_string());
+                (path, false, None)
+            }
             _ => return Err(ToolError::UnknownTool(name.to_owned())),
         };
         self.request(method, &path, caller, accept_degraded, body)
@@ -319,10 +387,38 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
             Ok(())
         }
         "set_monitored" => parse_stored::<SetMonitoredInput>(args).map(|_| ()),
+        "request_media" => {
+            let input = parse_stored::<RequestMediaInput>(args)?;
+            match input.target_kind {
+                RequestTargetKind::Movie => {
+                    if input.tmdb_id.is_none() {
+                        return Err(ToolError::InvalidArguments(
+                            "tmdbId is required for a movie request".to_owned(),
+                        ));
+                    }
+                    if input.tvdb_id.is_some() {
+                        return Err(ToolError::InvalidArguments(
+                            "tvdbId must be absent for a movie request".to_owned(),
+                        ));
+                    }
+                }
+                RequestTargetKind::Show => {
+                    if input.tmdb_id.is_none() && input.tvdb_id.is_none() {
+                        return Err(ToolError::InvalidArguments(
+                            "one of tmdbId or tvdbId is required for a show request".to_owned(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         "grab_release" => parse_stored::<GrabReleaseInput>(args).map(|_| ()),
         "remove_queue_item" => parse_stored::<RemoveQueueItemInput>(args).map(|_| ()),
         "retry_queue_item" => parse_stored::<RetryQueueItemInput>(args).map(|_| ()),
         "match_queue_item" => parse_stored::<MatchQueueItemInput>(args).map(|_| ()),
+        "delete_movie" => parse_stored::<DeleteMovieInput>(args).map(|_| ()),
+        "delete_show" => parse_stored::<DeleteShowInput>(args).map(|_| ()),
+        "delete_file" => parse_stored::<DeleteFileInput>(args).map(|_| ()),
         _ => Err(ToolError::UnknownTool(name.to_owned())),
     }
 }
@@ -516,6 +612,43 @@ mod tests {
             Err(ToolError::UnknownTool("no_such_tool".to_owned()))
         );
         assert!(validate_arguments("remove_queue_item", &serde_json::json!({ "id": 1 })).is_ok());
+        assert!(validate_arguments("delete_movie", &serde_json::json!({ "id": 1 })).is_ok());
+        assert!(validate_arguments("delete_show", &serde_json::json!({ "id": 1 })).is_ok());
+        assert!(
+            validate_arguments(
+                "delete_file",
+                &serde_json::json!({ "movieId": 1, "fileId": 2 })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arguments(
+                "delete_movie",
+                &serde_json::json!({ "id": 1, "confirm": true })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arguments(
+                "request_media",
+                &serde_json::json!({
+                    "targetKind": "movie",
+                    "rootFolderId": 1
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arguments(
+                "request_media",
+                &serde_json::json!({
+                    "targetKind": "movie",
+                    "tmdbId": 603,
+                    "rootFolderId": 1
+                })
+            )
+            .is_ok()
+        );
     }
 
     #[test]

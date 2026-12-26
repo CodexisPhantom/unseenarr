@@ -104,7 +104,13 @@ Rules that come with them:
 - MCP has no permission of its own: the API key's permission subset decides
   what the key may do over MCP. An allowed call or resource read is recorded as
   `mcp.tool_called` and a refused one as `mcp.tool_denied`, both with the key
-  id.
+  id. Destructive MCP tools are listed and callable only for clients that
+  declare form elicitation. Each destructive call needs a fresh confirmation
+  sealed to the API key and exact arguments, valid for two minutes, with a
+  single-use nonce and an explicit `confirm: true` in the accepted response
+  content. A confirm flag in tool arguments is never accepted. Invalid
+  destructive arguments audit `mcp.tool_denied`. Legacy elicitation sessions
+  are bound to the API key and capped at 8 per key and 64 in total.
 
 ## Import lists (design, ADR 0014)
 
