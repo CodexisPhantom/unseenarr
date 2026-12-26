@@ -893,7 +893,6 @@ async fn fail(
     .await
     {
         Ok(Some((before, after))) => {
-            publish_state(state, download_id, &before.state, &after.state, library);
             let history = serde_json::json!({
                 "movieId": after.movie_id,
                 "movieTitle": after.movie_id.map(|_| movie_title),
@@ -931,6 +930,7 @@ async fn fail(
                     "could not record the import failure in history"
                 );
             }
+            publish_state(state, download_id, &before.state, &after.state, library);
             crate::events::emit(
                 state,
                 "import.failed",
