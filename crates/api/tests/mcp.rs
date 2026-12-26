@@ -239,7 +239,7 @@ impl App {
         rpc(&reply)
     }
 
-    async fn initialize_eliciting(&self, key: &str) -> String {
+    async fn initialize_eliciting_response(&self, key: &str) -> (StatusCode, HeaderMap, String) {
         let authorization = format!("Bearer {key}");
         let body = json!({
             "jsonrpc": "2.0",
@@ -251,16 +251,20 @@ impl App {
                 "clientInfo": { "name": "test", "version": "1.0" }
             }
         });
-        let (status, headers, reply) = self
-            .mcp_request(
-                &self.mcp_path(),
-                &body,
-                &self.host,
-                None,
-                None,
-                &[("Authorization", &authorization)],
-            )
-            .await;
+        self.mcp_request(
+            &self.mcp_path(),
+            &body,
+            &self.host,
+            None,
+            None,
+            &[("Authorization", &authorization)],
+        )
+        .await
+    }
+
+    async fn initialize_eliciting(&self, key: &str) -> String {
+        let authorization = format!("Bearer {key}");
+        let (status, headers, reply) = self.initialize_eliciting_response(key).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
         let session = headers
             .get("mcp-session-id")
@@ -284,6 +288,21 @@ impl App {
             .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         session
+    }
+
+    async fn delete_session(&self, key: &str, session: &str) -> StatusCode {
+        let authorization = format!("Bearer {key}");
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri(self.mcp_path())
+            .header(header::HOST, &self.host)
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Mcp-Session-Id", session)
+            .header(header::AUTHORIZATION, &authorization)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = self.send(request).await;
+        status
     }
 
     async fn call_with_session(&self, key: &str, session: &str, body: &Value) -> Value {
@@ -440,6 +459,28 @@ fn legacy_tool_call(name: &str, arguments: Value) -> Value {
 
 fn modern_params(name: &str, arguments: Value) -> Value {
     json!({ "name": name, "arguments": arguments })
+}
+
+async fn modern_confirmation_token(app: &App, key: &str, movie_id: i32) -> String {
+    let (status, first) = app
+        .modern_call(
+            key,
+            "tools/call",
+            Some("delete_movie"),
+            modern_params("delete_movie", json!({ "id": movie_id })),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        first["result"]["resultType"],
+        json!("input_required"),
+        "{first}"
+    );
+    first["result"]["requestState"]
+        .as_str()
+        .expect("request state")
+        .to_owned()
 }
 
 fn rpc(body: &str) -> Value {
@@ -2188,6 +2229,32 @@ async fn legacy_elicitation_accept_reject_and_expiry() {
             .is_some()
     );
 
+    for answer in [
+        json!({"action": "accept"}),
+        json!({"action": "accept", "content": {}}),
+        json!({"action": "accept", "content": {"confirm": false}}),
+    ] {
+        let refused = app
+            .legacy_call_with_elicitation(
+                &key,
+                &session,
+                &legacy_tool_call("delete_movie", json!({ "id": movie_id })),
+                Some(answer.clone()),
+            )
+            .await;
+        assert_eq!(
+            refused["result"]["isError"],
+            json!(true),
+            "{answer}: {refused}"
+        );
+        assert!(
+            db::movies::find(&app.state.db, movie_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
     let tampered = app
         .call_with_session(
             &key,
@@ -2229,7 +2296,7 @@ async fn legacy_elicitation_accept_reject_and_expiry() {
             .is_none()
     );
 
-    let expired = app
+    let deleted_after_accept = app
         .legacy_call_with_elicitation(
             &key,
             &session,
@@ -2237,7 +2304,11 @@ async fn legacy_elicitation_accept_reject_and_expiry() {
             Some(accepted_confirmation()),
         )
         .await;
-    assert_eq!(expired["result"]["isError"], json!(false), "{expired}");
+    assert_eq!(
+        deleted_after_accept["result"]["isError"],
+        json!(false),
+        "{deleted_after_accept}"
+    );
     assert!(
         db::movies::find(&app.state.db, movie_id)
             .await
@@ -2312,7 +2383,7 @@ async fn modern_elicitation_accept_reject_and_model_confirm() {
 
     let mut rejected_params = modern_params("delete_movie", json!({ "id": movie_id }));
     rejected_params["inputResponses"] = json!({ "confirm": {"action": "decline"} });
-    rejected_params["requestState"] = json!(state_token);
+    rejected_params["requestState"] = json!(&state_token);
     let (status, rejected) = app
         .modern_call(
             &key,
@@ -2324,6 +2395,28 @@ async fn modern_elicitation_accept_reject_and_model_confirm() {
         .await;
     assert_eq!(status, StatusCode::OK, "{rejected}");
     assert_eq!(rejected["result"]["isError"], json!(true), "{rejected}");
+    assert!(
+        db::movies::find(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let mut replay_after_decline = modern_params("delete_movie", json!({ "id": movie_id }));
+    replay_after_decline["inputResponses"] = json!({ "confirm": accepted_confirmation() });
+    replay_after_decline["requestState"] = json!(&state_token);
+    let (_, replayed) = app
+        .modern_call(
+            &key,
+            "tools/call",
+            Some("delete_movie"),
+            replay_after_decline,
+            true,
+        )
+        .await;
+    assert_eq!(replayed["result"]["isError"], json!(true), "{replayed}");
+    let text = replayed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("confirmation"), "{text}");
     assert!(
         db::movies::find(&app.state.db, movie_id)
             .await
@@ -2348,27 +2441,30 @@ async fn modern_elicitation_accept_reject_and_model_confirm() {
             .unwrap()
             .is_some()
     );
+    let (items, total) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("mcp.tool_denied".into()),
+            ..Default::default()
+        },
+        1,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(items[0].target_id.as_deref(), Some("delete_movie"));
 
-    let (status, first) = app
-        .modern_call(
-            &key,
-            "tools/call",
-            Some("delete_movie"),
-            modern_params("delete_movie", json!({ "id": movie_id })),
-            true,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    let state_token = first["result"]["requestState"].as_str().unwrap().to_owned();
+    let token = modern_confirmation_token(&app, &key, movie_id).await;
     let mut accepted_params = modern_params("delete_movie", json!({ "id": movie_id }));
     accepted_params["inputResponses"] = json!({ "confirm": accepted_confirmation() });
-    accepted_params["requestState"] = json!(state_token);
+    accepted_params["requestState"] = json!(token);
     let (status, accepted) = app
         .modern_call(
             &key,
             "tools/call",
             Some("delete_movie"),
-            accepted_params,
+            accepted_params.clone(),
             true,
         )
         .await;
@@ -2380,6 +2476,77 @@ async fn modern_elicitation_accept_reject_and_model_confirm() {
             .unwrap()
             .is_none()
     );
+
+    let (_, replayed) = app
+        .modern_call(
+            &key,
+            "tools/call",
+            Some("delete_movie"),
+            accepted_params,
+            true,
+        )
+        .await;
+    assert_eq!(replayed["result"]["isError"], json!(true), "{replayed}");
+    let text = replayed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("confirmation"), "{text}");
+}
+
+#[tokio::test]
+async fn modern_elicitation_replay_after_failure_is_refused() {
+    let app = App::new(None).await;
+    let (key, _) = app.key(&["library:delete"]).await;
+    let token = modern_confirmation_token(&app, &key, 999_999).await;
+    let mut params = modern_params("delete_movie", json!({ "id": 999_999 }));
+    params["inputResponses"] = json!({ "confirm": accepted_confirmation() });
+    params["requestState"] = json!(token);
+    let (_, failed) = app
+        .modern_call(
+            &key,
+            "tools/call",
+            Some("delete_movie"),
+            params.clone(),
+            true,
+        )
+        .await;
+    assert_eq!(failed["result"]["isError"], json!(true), "{failed}");
+    let (_, replayed) = app
+        .modern_call(&key, "tools/call", Some("delete_movie"), params, true)
+        .await;
+    assert_eq!(replayed["result"]["isError"], json!(true), "{replayed}");
+    let text = replayed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("confirmation"), "{text}");
+}
+
+#[tokio::test]
+async fn modern_elicitation_requires_confirm_content() {
+    let app = App::new(None).await;
+    let movie_id = seed_movie(&app.state).await;
+    let (key, _) = app.key(&["library:delete"]).await;
+
+    for answer in [
+        json!({"action": "accept"}),
+        json!({"action": "accept", "content": {}}),
+        json!({"action": "accept", "content": {"confirm": false}}),
+    ] {
+        let token = modern_confirmation_token(&app, &key, movie_id).await;
+        let mut params = modern_params("delete_movie", json!({ "id": movie_id }));
+        params["inputResponses"] = json!({ "confirm": answer.clone() });
+        params["requestState"] = json!(token);
+        let (_, refused) = app
+            .modern_call(&key, "tools/call", Some("delete_movie"), params, true)
+            .await;
+        assert_eq!(
+            refused["result"]["isError"],
+            json!(true),
+            "{answer}: {refused}"
+        );
+        assert!(
+            db::movies::find(&app.state.db, movie_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 #[tokio::test]
@@ -2512,4 +2679,111 @@ async fn legacy_session_rejects_another_api_key() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn legacy_sessions_are_capped_and_delete_frees_a_slot() {
+    let app = App::new(None).await;
+    let (key, _) = app.key(&["library:read"]).await;
+    let (other_key, _) = app.key(&["library:read"]).await;
+
+    let mut sessions = Vec::new();
+    for index in 0..mcp::MAX_SESSIONS_PER_KEY {
+        let (status, headers, body) = app.initialize_eliciting_response(&key).await;
+        assert_eq!(status, StatusCode::OK, "session {index}: {body}");
+        sessions.push(
+            headers
+                .get("mcp-session-id")
+                .expect("session id")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let (status, _, body) = app.initialize_eliciting_response(&key).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    let (status, _, body) = app.initialize_eliciting_response(&other_key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(
+        app.delete_session(&key, &sessions[0]).await,
+        StatusCode::ACCEPTED
+    );
+    let (status, _, body) = app.initialize_eliciting_response(&key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn stateless_post_checks_headers_then_limits_and_parse_errors() {
+    let app = App::new(None).await;
+    let (key, _) = app.key(&["library:read"]).await;
+    let authorization = format!("Bearer {key}");
+    let oversized = || Body::from(vec![b'x'; 4 * 1024 * 1024 + 1]);
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(app.mcp_path())
+        .header(header::HOST, &app.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(oversized())
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{body}");
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(app.mcp_path())
+        .header(header::HOST, &app.host)
+        .header(header::CONTENT_TYPE, "text/plain")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(oversized())
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(app.mcp_path())
+        .header(header::HOST, &app.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(oversized())
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(app.mcp_path())
+        .header(header::HOST, &app.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(Body::from("not json"))
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let failing_body = Body::from_stream(futures_util::stream::iter(vec![Err::<
+        axum::body::Bytes,
+        std::io::Error,
+    >(
+        std::io::Error::other("boom"),
+    )]));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(app.mcp_path())
+        .header(header::HOST, &app.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(failing_body)
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

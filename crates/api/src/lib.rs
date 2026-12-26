@@ -117,6 +117,8 @@ pub struct AppState {
     pub secrets: db::secret::SecretKey,
     /// Signs destructive MCP confirmations (ADR 0015).
     pub(crate) mcp_confirmation_key: [u8; 32],
+    /// Outstanding destructive MCP confirmation nonces.
+    pub(crate) mcp_confirmations: mcp_confirm::Outstanding,
     /// How long a destructive MCP confirmation stays valid.
     pub mcp_confirmation_ttl: std::time::Duration,
     /// The client for TMDB and the other metadata calls.
@@ -427,6 +429,7 @@ impl AppState {
             setup: setup::Setup::default(),
             secrets: db::secret::SecretKey::derive(secret),
             mcp_confirmation_key: mcp_confirm::derive_key(secret),
+            mcp_confirmations: mcp_confirm::Outstanding::default(),
             mcp_confirmation_ttl: mcp_confirm::DEFAULT_TTL,
             http: unseenarr_core::http::OutboundClient::new()
                 .map_err(|error| AuthError::internal(format!("build http client: {error}")))?,

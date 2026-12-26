@@ -197,11 +197,20 @@ In order:
 - MCP write tools run with the key's permissions. Destructive tools are only
   listed and callable for clients that declare form elicitation. A destructive
   call asks the client to confirm, and the confirmation is sealed to the API
-  key and the exact arguments with an HMAC-SHA256 tag and a two minute expiry.
-  A confirmation flag in the tool arguments is never accepted. Clients on the
-  2026-07-28 protocol receive the request as multi round-trip input; a
-  2025-11-25 client that declares elicitation gets a session bound to its key,
-  and other legacy clients stay stateless.
+  key and the exact arguments with an HMAC-SHA256 tag, a random single-use
+  nonce and a two minute expiry. The response must have action `accept` and
+  `confirm: true` in its content. A confirmation flag in the tool arguments is
+  never accepted. Clients on the 2026-07-28 protocol receive the request as
+  multi round-trip input. A 2025-11-25 client that declares elicitation gets a
+  session bound to its API key in the session manager, and the binding is
+  removed when the session closes. Routes only use the stateful service when
+  the binding equals the caller key. Other legacy clients stay stateless.
+  Legacy sessions are capped at 8 per API key and 64 in total; a new session
+  over the cap answers 429 or 503. Expired confirmation nonces are evicted and
+  the outstanding set is bounded.
+- `/mcp` checks the POST Content-Type and Accept headers before buffering the
+  body. Stateless POST bodies are limited to 4 MiB (413 for length over the
+  limit, 400 for other body errors).
 
 ## Secrets at rest
 

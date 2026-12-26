@@ -561,6 +561,24 @@ also ends when the caller is disabled, the session or API key is revoked,
 A dropped connection resumes without loss by passing the last seen `seq` as
 `after`.
 
+## MCP
+
+`/mcp` is Streamable HTTP with bearer API keys. Tools come from the shared
+catalog and are listed and callable only when the key holds their backing
+permission. Write tools run with the key's permissions. Destructive tools are
+listed only for clients that declare form elicitation, and a direct call from
+another client is refused. A destructive call asks the client to confirm. The
+confirmation is sealed to the API key and exact arguments with an HMAC-SHA256
+tag, a random single-use nonce and a two minute expiry. A terminal response is
+accepted only when the elicitation action is `accept` and its content has
+`confirm: true`. A confirm flag in tool arguments is refused. Tokens on the
+2026-07-28 protocol use multi round-trip input; a 2025-11-25 client that
+declares elicitation gets a session bound to its API key. Other legacy clients
+stay stateless. Legacy sessions are capped at 8 per API key (429) and 64 in
+total (503), and the slot is released when the session closes or is deleted.
+Invalid destructive arguments and refused confirmations audit `mcp.tool_denied`.
+Allowed calls audit `mcp.tool_called`.
+
 ## SSE
 
 `GET /api/v1/events`, `text/event-stream`. Events are filtered by the
