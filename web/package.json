@@ -33,7 +33,7 @@
 		"@sveltejs/kit": "^3.5.2",
 		"@sveltejs/vite-plugin-svelte": "^7.3.2",
 		"@tailwindcss/vite": "^4.3.5",
-		"@tanstack/svelte-query": "^6.4.10",
+		"@tanstack/svelte-query": "^6.4.12",
 		"@testing-library/svelte": "^5.4.2",
 		"@types/node": "^26.6.11",
 		"@vitest/coverage-v8": "5.1.2",
