@@ -2449,6 +2449,269 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
 }
 
 #[tokio::test]
+async fn rss_sync_grabs_both_single_episode_releases_of_one_season() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+                "guid-rss-two-e01",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+                "guid-rss-two-e02",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows-rss-two-episodes").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 2, "RSS sync grabs each wanted episode");
+    let mut grabbed = Vec::new();
+    for row in &rows {
+        assert_eq!(row.show_id, Some(show_id));
+        let linked = db::shows::episodes_of_download(&state.db, row.id)
+            .await
+            .unwrap();
+        assert_eq!(linked.len(), 1, "each release covers one episode");
+        grabbed.push(linked[0].id);
+    }
+    grabbed.sort_unstable();
+    let mut expected = vec![episode_ids[0], episode_ids[1]];
+    expected.sort_unstable();
+    assert_eq!(grabbed, expected);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_prefers_a_season_pack_over_the_single_episodes_it_covers() {
+    let hash3 = "5555666677778888999900001111222233334444";
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01.1080p.WEBDL.x264-GRP",
+                "guid-rss-pack",
+                15_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+                "guid-rss-pack-e01",
+                5_000_000_000,
+                HASH2,
+            ),
+            (
+                "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+                "guid-rss-pack-e02",
+                5_000_000_000,
+                hash3,
+            ),
+        ]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows-rss-pack-wins").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "the pack wins and covers every episode");
+    assert_eq!(rows[0].show_id, Some(show_id));
+    assert_eq!(
+        rows[0].release_title,
+        "Example.Show.S01.1080p.WEBDL.x264-GRP"
+    );
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(linked.iter().map(|e| e.id).collect::<Vec<_>>(), episode_ids);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_skips_a_partially_overlapping_pack_and_grabs_uncovered_episodes() {
+    let hash3 = "5555666677778888999900001111222233334444";
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP",
+                "guid-rss-overlap-first",
+                10_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E02E03.1080p.WEBDL.x264-GRP",
+                "guid-rss-overlap-second",
+                10_000_000_000,
+                HASH2,
+            ),
+            (
+                "Example.Show.S01E03.1080p.WEBDL.x264-GRP",
+                "guid-rss-overlap-single",
+                5_000_000_000,
+                hash3,
+            ),
+        ]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows-rss-overlap").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the overlapping pack is skipped while the uncovered episode is grabbed"
+    );
+    let mut titles: Vec<&str> = rows.iter().map(|row| row.release_title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        [
+            "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP",
+            "Example.Show.S01E03.1080p.WEBDL.x264-GRP",
+        ]
+    );
+    for row in &rows {
+        assert_eq!(row.show_id, Some(show_id));
+    }
+    let pack = rows
+        .iter()
+        .find(|row| row.release_title.contains("E01E02"))
+        .expect("the first pack was grabbed");
+    let pack_episodes = db::shows::episodes_of_download(&state.db, pack.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        pack_episodes.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[0], episode_ids[1]]
+    );
+    let single = rows
+        .iter()
+        .find(|row| row.release_title.contains("E03"))
+        .expect("the uncovered episode was grabbed");
+    let single_episodes = db::shows::episodes_of_download(&state.db, single.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        single_episodes.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[2]]
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_tries_the_next_release_when_a_grab_fails() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E01.1080p.Bluray.x264-GRP",
+                "guid-rss-failed",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+                "guid-rss-fallback",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(HASH))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(HASH2))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&qbittorrent)
+        .await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows-rss-failed-grab").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the failed release does not cover the episode"
+    );
+    assert_eq!(rows[0].show_id, Some(show_id));
+    assert_eq!(
+        rows[0].release_title,
+        "Example.Show.S01E01.1080p.WEBDL.x264-GRP"
+    );
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[0]]
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn rss_sync_rejects_a_tagged_indexer_without_a_shared_show_tag() {
     let tagged = MockServer::start().await;
     mount_rss_torznab(
