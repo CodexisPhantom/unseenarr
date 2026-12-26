@@ -67,6 +67,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0053EpisodeFileShowProfiles),
             Box::new(M0054AiApprovals),
             Box::new(M0055AiRules),
+            Box::new(M0056AiBudgets),
         ]
     }
 }
@@ -3953,5 +3954,55 @@ CREATE INDEX IF NOT EXISTS ai_rule_runs_rule_started_idx
             "DROP TABLE IF EXISTS ai_rule_runs; DROP TABLE IF EXISTS ai_rules",
         )
         .await
+    }
+}
+
+struct M0056AiBudgets;
+
+impl MigrationName for M0056AiBudgets {
+    fn name(&self) -> &str {
+        "m0056_ai_budgets"
+    }
+}
+
+/// Daily token budgets (issue #529, ADR 0015, docs/04-database.md,
+/// "AI token usage"). Each rule gets a daily cap and usage rows record the
+/// tokens of every provider call for the rule scope and the global cap.
+#[async_trait::async_trait]
+impl MigrationTrait for M0056AiBudgets {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "ai_rules",
+            "max_tokens_per_day",
+            r#"ALTER TABLE ai_rules ADD COLUMN max_tokens_per_day integer NOT NULL DEFAULT 100000 CHECK (max_tokens_per_day >= 0)"#,
+        )
+        .await?;
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS ai_token_usage (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    day text NOT NULL,
+    rule_id integer REFERENCES ai_rules (id) ON DELETE SET NULL,
+    thread_id integer REFERENCES ai_threads (id) ON DELETE SET NULL,
+    tokens integer NOT NULL CHECK (tokens >= 0),
+    created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_token_usage_day_idx ON ai_token_usage (day);
+CREATE INDEX IF NOT EXISTS ai_token_usage_day_rule_idx ON ai_token_usage (day, rule_id);
+CREATE INDEX IF NOT EXISTS ai_token_usage_thread_idx ON ai_token_usage (thread_id);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS ai_token_usage").await?;
+        drop_column_if_exists(manager, "ai_rules", "max_tokens_per_day").await
     }
 }

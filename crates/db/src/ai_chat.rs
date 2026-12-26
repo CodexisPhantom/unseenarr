@@ -120,6 +120,20 @@ pub async fn delete_thread(db: &DatabaseConnection, id: i32, user_id: &str) -> R
         > 0)
 }
 
+/// Deletes threads whose `updated_at` is older than `cutoff` and returns how
+/// many rows were removed. Their messages, approvals and usage links go with
+/// them by cascade or set null.
+pub async fn prune_threads_updated_before(
+    db: &DatabaseConnection,
+    cutoff: &str,
+) -> Result<u64, DbErr> {
+    let result = ai_threads::Entity::delete_many()
+        .filter(ai_threads::Column::UpdatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
 /// Every part of a thread, oldest first.
 pub async fn parts(
     db: &DatabaseConnection,
@@ -350,5 +364,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(renamed.title, "Renamed");
+    }
+
+    #[tokio::test]
+    async fn prunes_only_threads_older_than_the_cutoff() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let old = create_thread(&db, "u1", "Old", None).await.unwrap();
+        let fresh = create_thread(&db, "u1", "Fresh", None).await.unwrap();
+        append_part(&db, old.id, ROLE_USER, KIND_MESSAGE, "Hello")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::ai_approvals::create_pending(
+            &db,
+            old.id,
+            "delete_movie",
+            serde_json::json!({ "id": 1 }),
+        )
+        .await
+        .unwrap();
+        let mut active: ai_threads::ActiveModel = old.clone().into();
+        active.updated_at = Set("2020-01-01T00:00:00.000Z".into());
+        active.update(&db).await.unwrap();
+
+        assert_eq!(
+            prune_threads_updated_before(&db, "2026-01-01T00:00:00.000Z")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(find_thread(&db, old.id).await.unwrap().is_none());
+        assert!(find_thread(&db, fresh.id).await.unwrap().is_some());
+        assert!(parts(&db, old.id).await.unwrap().is_empty());
+        assert!(
+            crate::ai_approvals::list_for_thread(&db, old.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

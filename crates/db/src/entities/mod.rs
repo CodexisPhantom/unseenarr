@@ -7,6 +7,7 @@ pub mod ai_providers;
 pub mod ai_rule_runs;
 pub mod ai_rules;
 pub mod ai_threads;
+pub mod ai_token_usage;
 pub mod audit_log;
 pub mod blocklist;
 pub mod collections;
