@@ -55,8 +55,8 @@
 
 	// Tester state
 	let releaseName = $state('');
-	let sizeGib = $state('');
-	let movieYear = $state('');
+	let sizeGib = $state<number | null>(null);
+	let movieYear = $state<number | null>(null);
 	let testResult = $state.raw<CustomFormatTestResult | null>(null);
 	let testError = $state('');
 	let testFieldErrors = $state<Record<string, string>>({});
@@ -123,8 +123,8 @@
 
 	const runTest = createMutation(() => ({
 		mutationFn: async () => {
-			const parsedSize = sizeGib.trim() ? Math.round(Number(sizeGib) * 1024 ** 3) : undefined;
-			const parsedYear = movieYear.trim() ? Number(movieYear) : undefined;
+			const parsedSize = sizeGib === null ? undefined : Math.round(sizeGib * 1024 ** 3);
+			const parsedYear = movieYear ?? undefined;
 			const { data, error } = await api.POST('/api/v1/custom-formats/test', {
 				body: {
 					releaseName: releaseName.trim(),

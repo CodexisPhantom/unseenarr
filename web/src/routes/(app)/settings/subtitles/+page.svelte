@@ -67,10 +67,6 @@
 	const dirty = $derived(Object.keys(body).length > 0);
 	const problem = $derived(settingsProblem(draft));
 
-	function parseScore(value: string): number {
-		return value.trim() === '' ? 0 : Number(value);
-	}
-
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
 		mutationFn: async (patch: SubtitleSettingsPatch) => {
@@ -171,8 +167,7 @@
 					max="100"
 					class="w-32 tabular-nums"
 					disabled={!manage || current.overridden.includes('minimumScore')}
-					value={draft.minimumScore}
-					oninput={(event) => (draft.minimumScore = parseScore(event.currentTarget.value))}
+					bind:value={draft.minimumScore}
 				/>
 				<FieldError message={fieldErrors.minimumScore} />
 				<p class="text-xs text-muted-foreground">From 0 to 100.</p>

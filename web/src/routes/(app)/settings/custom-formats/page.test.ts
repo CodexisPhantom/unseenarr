@@ -12,6 +12,18 @@ vi.mock('#lib/api/client.js', () => ({
 }));
 
 const get = vi.mocked(api.GET);
+const post = vi.mocked(api.POST);
+
+const testResult = {
+	matchedFormats: [],
+	parsed: {
+		title: 'The Matrix',
+		languages: [],
+		qualityModifier: 0,
+		source: 7
+	},
+	profileScores: []
+};
 
 const format: CustomFormat = {
 	id: 3,
@@ -62,8 +74,71 @@ describe('CustomFormatsPage', () => {
 
 		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
 
-		expect((await screen.findByLabelText('Name') as HTMLInputElement).value).toBe('x265');
+		expect(((await screen.findByLabelText('Name')) as HTMLInputElement).value).toBe('x265');
 		expect((screen.getByLabelText('Condition name') as HTMLInputElement).value).toBe('HEVC');
 		expect((screen.getByLabelText('Regular expression') as HTMLInputElement).value).toBe('hevc');
+	});
+
+	it('types, changes and empties the size and year in the tester', async () => {
+		get.mockResolvedValue({ data: [], error: undefined } as never);
+		post.mockResolvedValue({ data: testResult, error: undefined } as never);
+		render(CustomFormatsPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.input(await screen.findByLabelText('Release name'), {
+			target: { value: 'The.Matrix.1999.1080p.BluRay.x264-GROUP' }
+		});
+		const size = screen.getByLabelText('Size (GiB, optional)') as HTMLInputElement;
+		const year = screen.getByLabelText('Movie year (optional)') as HTMLInputElement;
+		await fireEvent.input(size, { target: { value: '15.5' } });
+		await fireEvent.input(year, { target: { value: '1999' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Test release' }));
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenLastCalledWith('/api/v1/custom-formats/test', {
+				body: {
+					releaseName: 'The.Matrix.1999.1080p.BluRay.x264-GROUP',
+					sizeBytes: Math.round(15.5 * 1024 ** 3),
+					movieYear: 1999
+				}
+			})
+		);
+		await vi.waitFor(() =>
+			expect(
+				(screen.getByRole('button', { name: 'Test release' }) as HTMLButtonElement).disabled
+			).toBe(false)
+		);
+
+		await fireEvent.input(size, { target: { value: '20' } });
+		await fireEvent.input(year, { target: { value: '2001' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Test release' }));
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenLastCalledWith('/api/v1/custom-formats/test', {
+				body: {
+					releaseName: 'The.Matrix.1999.1080p.BluRay.x264-GROUP',
+					sizeBytes: 20 * 1024 ** 3,
+					movieYear: 2001
+				}
+			})
+		);
+		await vi.waitFor(() =>
+			expect(
+				(screen.getByRole('button', { name: 'Test release' }) as HTMLButtonElement).disabled
+			).toBe(false)
+		);
+
+		await fireEvent.input(size, { target: { value: '' } });
+		await fireEvent.input(year, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Test release' }));
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenLastCalledWith('/api/v1/custom-formats/test', {
+				body: {
+					releaseName: 'The.Matrix.1999.1080p.BluRay.x264-GROUP',
+					sizeBytes: undefined,
+					movieYear: undefined
+				}
+			})
+		);
 	});
 });

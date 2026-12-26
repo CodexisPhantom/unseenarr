@@ -271,6 +271,12 @@ describe('settings changes', () => {
 		const draft = settingsDraftOf(settings);
 		expect(settingsProblem({ ...draft, minimumScore: 101 })).toContain('Minimum score');
 		expect(settingsProblem({ ...draft, minimumScore: 60 })).toBe('');
+		expect(settingsProblem({ ...draft, minimumScore: null })).toContain('Minimum score');
+	});
+
+	it('does not send an emptied minimum score', () => {
+		const draft = { ...settingsDraftOf(settings), minimumScore: null };
+		expect(settingsChanges(draft, settings)).toEqual({});
 	});
 });
 

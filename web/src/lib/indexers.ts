@@ -35,9 +35,9 @@ export interface Draft {
   tvCategories: string;
   /** Tag ids. Empty: the indexer serves every movie and show. */
   tags: number[];
-  priority: string;
+  priority: number | null;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
-  minimumDelaySeconds: string;
+  minimumDelaySeconds: number | null;
   enabled: boolean;
 }
 
@@ -51,8 +51,8 @@ export function draftOf(indexer: Indexer | null): Draft {
     categories: indexer?.categories.join(', ') ?? '2000',
     tvCategories: indexer?.tvCategories.join(', ') ?? '',
     tags: [...(indexer?.tags ?? [])],
-    priority: String(indexer?.priority ?? 25),
-    minimumDelaySeconds: String(indexer?.minimumDelaySeconds ?? 0),
+    priority: indexer?.priority ?? 25,
+    minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
     enabled: indexer?.enabled ?? true
   };
 }
@@ -75,17 +75,19 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (parseCategories(draft.tvCategories) === undefined) {
     return 'TV categories are whole numbers separated by commas, for example 5000.';
   }
-  const priority = Number(draft.priority);
-  if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
+  if (
+    draft.priority === null ||
+    !Number.isInteger(draft.priority) ||
+    draft.priority < 1 ||
+    draft.priority > 50
+  ) {
     return 'Priority is a whole number from 1 to 50.';
   }
-  const minimumDelayText = String(draft.minimumDelaySeconds ?? '').trim();
-  const minimumDelay = Number(minimumDelayText);
   if (
-    minimumDelayText === '' ||
-    !Number.isInteger(minimumDelay) ||
-    minimumDelay < 0 ||
-    minimumDelay > 86400
+    draft.minimumDelaySeconds === null ||
+    !Number.isInteger(draft.minimumDelaySeconds) ||
+    draft.minimumDelaySeconds < 0 ||
+    draft.minimumDelaySeconds > 86400
   ) {
     return 'Minimum delay is a whole number of seconds from 0 to 86400.';
   }
@@ -106,8 +108,8 @@ export function requestBody(draft: Draft) {
     categories: parseCategories(draft.categories) ?? [],
     tvCategories: parseCategories(draft.tvCategories) ?? [],
     tags: draft.tags,
-    priority: Number(draft.priority),
-    minimumDelaySeconds: Number(draft.minimumDelaySeconds),
+    priority: draft.priority ?? 0,
+    minimumDelaySeconds: draft.minimumDelaySeconds ?? 0,
     enabled: draft.enabled
   };
 }
