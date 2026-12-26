@@ -276,7 +276,7 @@ pub(crate) fn local_path(
 /// `path` below `folder`, with `/` between the parts. Separators are
 /// normalized only for Windows paths, and a Windows drive or UNC folder
 /// prefix matches without regard to case.
-fn relative_to(folder: &str, path: &str) -> Option<String> {
+pub(crate) fn relative_to(folder: &str, path: &str) -> Option<String> {
     let windows = is_windows_path(folder) || is_windows_path(path);
     let normalize = |value: &str| {
         if windows {
@@ -303,7 +303,7 @@ fn relative_to(folder: &str, path: &str) -> Option<String> {
 /// Whether a mapped file path outside the show or movie folder can be stored
 /// as it is: an absolute POSIX or Windows file path that is not a bare root
 /// and has no `..` component.
-fn absolute_file_path(path: &str) -> bool {
+pub(crate) fn absolute_file_path(path: &str) -> bool {
     if path.is_empty() || path.ends_with(['/', '\\']) {
         return false;
     }
@@ -1275,41 +1275,47 @@ impl Run<'_> {
 
     /// The source file resolved against the existing movie's folder. A file
     /// outside the folder is kept at its mapped absolute path and named in
-    /// the report; an invalid outside path is left out.
+    /// the report; a file with no full path or an invalid outside path is
+    /// left out.
     fn source_movie_file(
         &mut self,
         movie: &MovieResource,
         existing: &movies::Movie,
         file: &MovieFileResource,
     ) -> Option<NewFile> {
-        let mut new = new_file(file);
-        if let Some(mapped) = non_empty(&file.path)
+        let Some(mapped) = non_empty(&file.path)
             .map(|path| self.path(&path))
             .filter(|path| !path.is_empty())
-        {
-            let root = self
-                .roots
-                .iter()
-                .find(|entry| entry.id == existing.model.root_folder_id)
-                .map(|entry| entry.path.clone())
-                .unwrap_or_default();
-            let folder = format!("{root}/{}", existing.model.folder_name);
-            if let Some(relative) = relative_to(&folder, &mapped) {
-                new.relative_path = relative;
-            } else if absolute_file_path(&mapped) {
-                self.report.notes.push(format!(
-                    "Movie \"{}\": the file stays at {mapped}, outside the movie folder.",
-                    movie.title
-                ));
-                new.relative_path = mapped;
-            } else {
-                self.report.notes.push(format!(
-                    "Movie \"{}\": the file at {mapped} is outside the movie folder and is not an absolute file path, so it was not adopted.",
-                    movie.title
-                ));
-                return None;
-            }
-        }
+        else {
+            self.report.notes.push(format!(
+                "Movie \"{}\": the file has no full path, so it was not adopted.",
+                movie.title
+            ));
+            return None;
+        };
+        let mut new = new_file(file);
+        let root = self
+            .roots
+            .iter()
+            .find(|entry| entry.id == existing.model.root_folder_id)
+            .map(|entry| entry.path.clone())
+            .unwrap_or_default();
+        let folder = format!("{root}/{}", existing.model.folder_name);
+        if let Some(relative) = relative_to(&folder, &mapped) {
+            new.relative_path = relative;
+        } else if absolute_file_path(&mapped) {
+            self.report.notes.push(format!(
+                "Movie \"{}\": the file stays at {mapped}, outside the movie folder.",
+                movie.title
+            ));
+            new.relative_path = mapped;
+        } else {
+            self.report.notes.push(format!(
+                "Movie \"{}\": the file at {mapped} is outside the movie folder and is not an absolute file path, so it was not adopted.",
+                movie.title
+            ));
+            return None;
+        };
         (!new.relative_path.is_empty()).then_some(new)
     }
 

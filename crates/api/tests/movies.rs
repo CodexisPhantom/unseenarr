@@ -1099,6 +1099,179 @@ async fn files_are_listed_and_deleted_from_disk_and_library() {
 }
 
 #[tokio::test]
+async fn deleting_a_movie_file_stored_with_an_absolute_path_removes_it_and_its_row() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_str().unwrap().to_owned()),
+        size: Set(5),
+        quality_id: Set(7),
+        movie_profile_id: Set(Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!file.exists(), "the stored absolute file is deleted");
+    assert!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_outside_the_library_folders_is_refused() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let outside = tempfile::tempdir().unwrap();
+    let folder = outside.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_str().unwrap().to_owned()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
+    assert!(file.exists(), "a file outside the library folders stays");
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_in_another_library_needs_that_librarys_delete_permission() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let (status, kids) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids}");
+    let kids_id = kids["id"].as_i64().unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let folder = other_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other_root.path().to_str().unwrap(),
+                "libraryId": kids_id,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_str().unwrap().to_owned()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    let (user_id, cookie, _role) = lib.app.member("movies@example.com", &[]).await;
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    lib.app
+        .add_scoped_role(&user_id, &["library:delete"], &[default_lib])
+        .await;
+
+    let (status, _cookie, reply) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            Some(&cookie),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert!(file.exists(), "the other library's file stays");
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn deleting_a_movie_with_an_import_failed_download_is_a_409_and_lists_it() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
@@ -1362,6 +1535,62 @@ async fn a_movie_from_a_slash_folder_template_imports_and_deletes() {
         .owner(Method::GET, &format!("{MOVIES}/{}", movie["id"]), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_rescan_keeps_and_updates_a_file_stored_at_its_absolute_path() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    std::fs::create_dir_all(lib.dir.path().join("The Matrix (1999)")).unwrap();
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_str().unwrap().to_owned()),
+        size: Set(1),
+        quality_id: Set(7),
+        movie_profile_id: Set(Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/library/rescan",
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["filesRemoved"], 0, "{reply}");
+    assert_eq!(reply["filesUpdated"], 1, "{reply}");
+    let files = db::movies::files_of(&lib.app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].id, row.id);
+    assert_eq!(files[0].size, 5);
+    assert!(file.exists());
 }
 
 #[tokio::test]
@@ -1632,7 +1861,8 @@ async fn a_file_through_a_symlinked_sub_folder_is_refused() {
         )
         .await;
 
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
     assert_eq!(std::fs::read(&escaped).unwrap(), b"outside");
     let files = db::movies::files_of(&lib.app.state.db, movie["id"].as_i64().unwrap() as i32)
         .await

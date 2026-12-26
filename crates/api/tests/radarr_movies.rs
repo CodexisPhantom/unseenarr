@@ -882,6 +882,78 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
 }
 
 #[tokio::test]
+async fn movie_resources_keep_a_stored_file_path_outside_the_movie_folder() {
+    let app = App::new(None).await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+    let root = seed_root_folder(&app, "/media/movies").await;
+    let qp = seed_profile(&app, "Outside-1080p").await;
+    let movie = movies::ActiveModel {
+        tmdb_id: Set(603),
+        imdb_id: Set(Some("tt0133093".to_owned())),
+        title: Set("The Matrix".to_owned()),
+        original_title: Set(Some("The Matrix".to_owned())),
+        sort_title: Set("matrix".to_owned()),
+        year: Set(1999),
+        overview: Set(Some("A hacker learns the truth.".to_owned())),
+        runtime: Set(Some(136)),
+        status: Set("released".to_owned()),
+        minimum_availability: Set("released".to_owned()),
+        root_folder_id: Set(root),
+        folder_name: Set("The Matrix (1999)".to_owned()),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let link = movie_profiles::ActiveModel {
+        movie_id: Set(movie.id),
+        quality_profile_id: Set(qp),
+        is_primary: Set(true),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    movie_files::ActiveModel {
+        movie_id: Set(movie.id),
+        relative_path: Set("/movies-4k/The Matrix (1999)/uhd.mkv".to_owned()),
+        size: Set(5_000),
+        quality_id: Set(Quality::Bluray1080p.id()),
+        movie_profile_id: Set(Some(link.id)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let one = app
+        .send(req(&format!("/radarr/api/v3/movie/{}", movie.id), &key))
+        .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(
+        one.body["movieFile"]["path"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+    assert_eq!(
+        one.body["movieFile"]["relativePath"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+    assert_eq!(one.body["path"], "/media/movies/The Matrix (1999)");
+
+    let list = app.send(req("/radarr/api/v3/movie", &key)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(
+        list.body[0]["movieFile"]["path"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+}
+
+#[tokio::test]
 async fn lookup_returns_library_movie_with_id_or_tmdb_movie_without_id() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

@@ -1988,6 +1988,21 @@ mod tests {
         assert_eq!(time_span(93_784), "1.02:03:04");
     }
     #[test]
+    fn a_movie_file_outside_the_movie_folder_keeps_its_stored_path() {
+        let mut movie = view();
+        movie.file = Some(FileView {
+            id: 11,
+            relative_path: "/movies-4k/The Matrix (1999)/uhd.mkv".to_owned(),
+            size: 5_000,
+            ..FileView::default()
+        });
+        let resource = movie_resource(&movie, "2026-11-25");
+        let file = resource.movie_file.expect("a file");
+        assert_eq!(file.path, "/movies-4k/The Matrix (1999)/uhd.mkv");
+        assert_eq!(file.relative_path, "/movies-4k/The Matrix (1999)/uhd.mkv");
+    }
+
+    #[test]
     fn absolute_file_paths_are_not_joined_to_the_movie_folder() {
         assert_eq!(
             join(

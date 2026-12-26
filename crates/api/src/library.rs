@@ -1463,11 +1463,17 @@ impl RescanSummary {
     }
 }
 
-/// The size of a stored file that still exists below the movie folder, even
+/// The size of a stored file that still exists at its resolved path, even
 /// when the scan rules skip its folder. A symlink at the file itself counts
 /// when its target is a file.
-fn recorded_file_size(dir: &FsPath, relative: &str) -> Option<i64> {
-    let path = crate::movies::movie_file_path(dir, relative)?;
+fn recorded_file_size(
+    roots: &[db::entities::root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: &FsPath,
+    relative: &str,
+) -> Option<i64> {
+    let path = crate::movies::stored_file_path(roots, root, root_folder_id, dir, relative)?;
     let metadata = std::fs::metadata(path).ok()?;
     metadata
         .is_file()
@@ -1523,6 +1529,9 @@ async fn reconcile_movie(
     let stored = db::movies::files_of(&state.db, movie.id)
         .await
         .map_err(|error| error.to_string())?;
+    let roots = db::root_folders::list(&state.db)
+        .await
+        .map_err(|error| error.to_string())?;
     let on_disk: HashMap<&str, i64> = disk
         .iter()
         .map(|file| {
@@ -1538,7 +1547,15 @@ async fn reconcile_movie(
         let size = on_disk
             .get(file.relative_path.as_str())
             .copied()
-            .or_else(|| recorded_file_size(&dir, &file.relative_path));
+            .or_else(|| {
+                recorded_file_size(
+                    &roots,
+                    &root.path,
+                    movie.root_folder_id,
+                    &dir,
+                    &file.relative_path,
+                )
+            });
         match size {
             None => {
                 db::movies::delete_file(&state.db, file.id)
