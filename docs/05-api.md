@@ -572,7 +572,11 @@ removes the rule and its runs. Only the creator may change the behavior
 fields (`eventKind`, `filters`, `promptTemplate`, `providerId`, `tools`,
 `autoApprove` and limits) or re-enable a rule. Another `ai:manage` user may
 only send `enabled: false` to disable it or delete it; any other change
-answers 403 `rule_creator_only`. `GET /api/v1/ai/rules/{id}/runs` lists the
+answers 403 `rule_creator_only`. Creating a rule and any `PATCH` other than
+`enabled: false` need a session, not an API key, because a rule runs with its
+creator's full live grants rather than the key's permission subset; an API
+key caller answers 403 `session_required`. An API key with `ai:manage` may
+still disable or delete a rule. `GET /api/v1/ai/rules/{id}/runs` lists the
 latest 200 runs newest first with `id`, `ruleId`, `eventId`, `dedupeKey`,
 `status` (`pending`, `running`, `ok`, `failed`, `skipped`), `dueAt`,
 `startedAt`, `finishedAt`, optional `output`, `error`, `reason` and

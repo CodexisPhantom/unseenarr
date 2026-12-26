@@ -219,6 +219,16 @@ fn rule_creator_only() -> Problem {
     )
 }
 
+fn require_session(caller: &Caller, action: &str) -> Result<(), Problem> {
+    if caller.api_key().is_some() {
+        return Err(Problem::refused(
+            "session_required",
+            &format!("{action} AI rules signed in, not with an API key"),
+        ));
+    }
+    Ok(())
+}
+
 struct RuleInput {
     name: String,
     enabled: bool,
@@ -467,6 +477,7 @@ pub async fn create_rule(
     Json(body): Json<NewAiRule>,
 ) -> Result<(StatusCode, Json<AiRule>), Problem> {
     let caller = caller.into_caller();
+    require_session(&caller, "Create")?;
     let input = validate_new(body)?;
     let values = checked_values(&state, input).await?;
     let created = db::ai_rules::create(&state.db, caller.user_id(), values)
@@ -506,11 +517,15 @@ pub async fn update_rule(
     Json(body): Json<AiRulePatch>,
 ) -> Result<Json<AiRule>, Problem> {
     let caller = caller.into_caller();
+    let disable_only = body.disables_only();
+    if !disable_only {
+        require_session(&caller, "Change")?;
+    }
     let existing = db::ai_rules::find(&state.db, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    if caller.user_id() != existing.created_by && !body.disables_only() {
+    if caller.user_id() != existing.created_by && !disable_only {
         return Err(rule_creator_only());
     }
     let input = validate_patch(&existing, body);

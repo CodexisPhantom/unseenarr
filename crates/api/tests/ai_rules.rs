@@ -152,6 +152,55 @@ impl App {
         reply["id"].as_i64().unwrap()
     }
 
+    async fn add_api_key(&self, permissions: &[&str]) -> (String, i32) {
+        let (status, _, created) = self
+            .send(
+                Method::POST,
+                "/api/v1/me/api-keys",
+                Some(&self.owner),
+                Some(json!({ "name": "Rule key", "permissions": permissions })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let key = created["key"].as_str().unwrap().to_owned();
+        let id = created["apiKey"]["id"].as_i64().unwrap() as i32;
+        (key, id)
+    }
+
+    async fn send_with_key(
+        &self,
+        method: Method,
+        path: &str,
+        key: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN)
+            .header("X-Api-Key", key);
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
     async fn add_rule(&self, cookie: Option<&str>, body: Value) -> Value {
         let (status, _, reply) = self
             .send(
@@ -894,6 +943,98 @@ async fn a_rule_offers_and_runs_its_configured_tools() {
     let runs = app.runs(rule_id).await;
     assert_eq!(runs[0]["status"], "ok");
     assert_eq!(runs[0]["output"], "Updated.");
+}
+
+#[tokio::test]
+async fn api_key_callers_cannot_create_or_change_rule_behavior() {
+    let app = App::new().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Owner rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": ["list_movies"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let path = format!("{RULES}/{rule_id}");
+    let (key, _) = app.add_api_key(&["ai:manage"]).await;
+
+    let (status, reply) = app
+        .send_with_key(
+            Method::POST,
+            RULES,
+            &key,
+            Some(json!({
+                "name": "Key rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
+
+    for patch in [
+        json!({ "name": "Renamed" }),
+        json!({ "eventKind": "import.failed" }),
+        json!({ "filters": {} }),
+        json!({ "promptTemplate": "Changed" }),
+        json!({ "providerId": null }),
+        json!({ "tools": ["list_movies", "set_monitored"] }),
+        json!({ "autoApprove": [] }),
+        json!({ "debounceSeconds": 1 }),
+        json!({ "cooldownSeconds": 1 }),
+        json!({ "maxRunsPerHour": 2 }),
+        json!({ "enabled": true }),
+    ] {
+        let (status, reply) = app
+            .send_with_key(Method::PATCH, &path, &key, Some(patch.clone()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{patch}: {reply}");
+        assert_eq!(reply["code"], "session_required", "{patch}: {reply}");
+    }
+
+    // Disabling and deleting stay available to an API key with ai:manage.
+    let (status, disabled) = app
+        .send_with_key(
+            Method::PATCH,
+            &path,
+            &key,
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["enabled"], false);
+
+    let (status, reply) = app
+        .send_with_key(Method::PATCH, &path, &key, Some(json!({ "enabled": true })))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
+
+    let second = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Delete with key",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added",
+            }),
+        )
+        .await;
+    let second_id = second["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .send_with_key(Method::DELETE, &format!("{RULES}/{second_id}"), &key, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (status, _) = app
+        .owner(Method::GET, &format!("{RULES}/{second_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
