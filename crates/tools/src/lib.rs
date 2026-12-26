@@ -230,6 +230,83 @@ pub enum MonitoredTarget {
     Show,
 }
 
+/// Which kind of record a media request targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestTargetKind {
+    Movie,
+    Show,
+}
+
+impl RequestTargetKind {
+    /// The wire value stored by the route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Show => "show",
+        }
+    }
+}
+
+/// Input of `request_media`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RequestMediaInput {
+    pub target_kind: RequestTargetKind,
+    /// Required for a movie. For a show, `tmdbId` or `tvdbId` (or both) is
+    /// required.
+    #[serde(default)]
+    pub tmdb_id: Option<i32>,
+    /// Shows only.
+    #[serde(default)]
+    pub tvdb_id: Option<i32>,
+    pub root_folder_id: i32,
+    /// Optional quality profile of the target kind.
+    #[serde(default)]
+    pub quality_profile_id: Option<i32>,
+    /// Optional message for the approver.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Input of `delete_movie`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteMovieInput {
+    pub id: i32,
+    /// Also delete the movie's folder on disk.
+    #[serde(default)]
+    pub delete_files: bool,
+    /// Put the movie on the import exclusion list.
+    #[serde(default)]
+    pub add_import_exclusion: bool,
+}
+
+/// Input of `delete_show`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteShowInput {
+    pub id: i32,
+    /// Also delete the show's folder on disk.
+    #[serde(default)]
+    pub delete_files: bool,
+    /// Put the show on the import exclusion list.
+    #[serde(default)]
+    pub add_import_exclusion: bool,
+}
+
+/// Input of `delete_file`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteFileInput {
+    /// Movie id that owns the file.
+    #[serde(alias = "id")]
+    pub movie_id: i32,
+    /// File id.
+    pub file_id: i32,
+}
+
 /// Input of `set_monitored`.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -477,18 +554,18 @@ impl Catalog {
                     input_schema: schema_of::<SetMonitoredInput>(),
                 },
                 ToolDef {
+                    name: "request_media",
+                    description: "Create a media request for a movie or show. Needs approval before it runs.",
+                    permission: Some(Permission::RequestsCreate),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<RequestMediaInput>(),
+                },
+                ToolDef {
                     name: "grab_release",
                     description: "Send a searched release to its download client. Needs approval before it runs.",
                     permission: Some(Permission::ReleaseGrab),
                     risk: Risk::Mutate,
                     input_schema: schema_of::<GrabReleaseInput>(),
-                },
-                ToolDef {
-                    name: "remove_queue_item",
-                    description: "Remove an active download from the queue. removeFromClient defaults to true and deletes the item and its files from the download client. blocklist defaults to false. Needs approval before it runs and never auto-approves.",
-                    permission: Some(Permission::QueueManage),
-                    risk: Risk::Destructive,
-                    input_schema: schema_of::<RemoveQueueItemInput>(),
                 },
                 ToolDef {
                     name: "retry_queue_item",
@@ -503,6 +580,34 @@ impl Catalog {
                     permission: Some(Permission::QueueManage),
                     risk: Risk::Mutate,
                     input_schema: schema_of::<MatchQueueItemInput>(),
+                },
+                ToolDef {
+                    name: "remove_queue_item",
+                    description: "Remove an active download from the queue. removeFromClient defaults to true and deletes the item and its files from the download client. blocklist defaults to false. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<RemoveQueueItemInput>(),
+                },
+                ToolDef {
+                    name: "delete_movie",
+                    description: "Remove a movie from the library. deleteFiles defaults to false and, when true, deletes the movie's folder from disk. addImportExclusion defaults to false. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::LibraryDelete),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<DeleteMovieInput>(),
+                },
+                ToolDef {
+                    name: "delete_show",
+                    description: "Remove a show from the library. deleteFiles defaults to false and, when true, deletes the show's folder from disk. addImportExclusion defaults to false. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::LibraryDelete),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<DeleteShowInput>(),
+                },
+                ToolDef {
+                    name: "delete_file",
+                    description: "Delete a movie's video file from disk and from the library. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::LibraryDelete),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<DeleteFileInput>(),
                 },
             ],
         }
@@ -559,6 +664,9 @@ pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
         "set_monitored" => serde_json::from_value::<SetMonitoredInput>(args.clone())
             .ok()
             .and_then(|input| serde_json::to_value(input).ok()),
+        "request_media" => serde_json::from_value::<RequestMediaInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
         "grab_release" => serde_json::from_value::<GrabReleaseInput>(args.clone())
             .ok()
             .and_then(|input| serde_json::to_value(input).ok()),
@@ -571,6 +679,15 @@ pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
         "match_queue_item" => serde_json::from_value::<MatchQueueItemInput>(args.clone())
             .ok()
             .and_then(|input| serde_json::to_value(input).ok()),
+        "delete_movie" => serde_json::from_value::<DeleteMovieInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "delete_show" => serde_json::from_value::<DeleteShowInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
+        "delete_file" => serde_json::from_value::<DeleteFileInput>(args.clone())
+            .ok()
+            .and_then(|input| serde_json::to_value(input).ok()),
         _ => None,
     }
 }
@@ -578,6 +695,7 @@ pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn catalog_get_finds_a_tool_by_name() {
@@ -678,6 +796,7 @@ mod tests {
         let expected = [
             ("add_movie", Permission::LibraryAdd),
             ("set_monitored", Permission::LibraryEdit),
+            ("request_media", Permission::RequestsCreate),
             ("grab_release", Permission::ReleaseGrab),
             ("retry_queue_item", Permission::QueueManage),
             ("match_queue_item", Permission::QueueManage),
@@ -708,9 +827,39 @@ mod tests {
                 .description
                 .contains("removeFromClient defaults to true")
         );
+        for (name, permission) in [
+            ("delete_movie", Permission::LibraryDelete),
+            ("delete_show", Permission::LibraryDelete),
+            ("delete_file", Permission::LibraryDelete),
+        ] {
+            let tool = catalog()
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert_eq!(tool.permission, Some(permission), "{name}");
+            assert_eq!(tool.risk, Risk::Destructive, "{name}");
+            assert!(!tool.may_auto_approve(), "{name}");
+        }
         let mut tool = catalog().get("set_monitored").unwrap().clone();
         tool.risk = Risk::Destructive;
         assert!(!tool.may_auto_approve());
+    }
+
+    #[test]
+    fn destructive_tools_have_no_model_confirm_flag() {
+        for name in [
+            "remove_queue_item",
+            "delete_movie",
+            "delete_show",
+            "delete_file",
+        ] {
+            let schema = &catalog().get(name).unwrap().input_schema;
+            let properties = schema["properties"].as_object().expect("properties");
+            assert!(!properties.contains_key("confirm"), "{name}: {schema}");
+            assert!(
+                schema["additionalProperties"] == serde_json::json!(false),
+                "{name}: {schema}"
+            );
+        }
     }
 
     #[test]
@@ -749,6 +898,46 @@ mod tests {
             None,
             "unknown tools have no effective arguments"
         );
+        assert_eq!(
+            effective_arguments("delete_movie", &json!({ "id": 7 })),
+            Some(json!({
+                "id": 7,
+                "deleteFiles": false,
+                "addImportExclusion": false,
+            }))
+        );
+        assert_eq!(
+            effective_arguments("delete_file", &json!({ "movieId": 7, "fileId": 9 })),
+            Some(json!({ "movieId": 7, "fileId": 9 }))
+        );
+        assert_eq!(
+            effective_arguments(
+                "request_media",
+                &json!({
+                    "targetKind": "movie",
+                    "tmdbId": 603,
+                    "rootFolderId": 1,
+                })
+            ),
+            Some(json!({
+                "targetKind": "movie",
+                "tmdbId": 603,
+                "tvdbId": null,
+                "rootFolderId": 1,
+                "qualityProfileId": null,
+                "message": null,
+            }))
+        );
+    }
+
+    #[test]
+    fn destructive_inputs_reject_a_confirm_flag() {
+        assert!(
+            effective_arguments("delete_movie", &json!({ "id": 1, "confirm": true })).is_none()
+        );
+        let schema = &catalog().get("delete_movie").unwrap().input_schema;
+        let required = schema["required"].as_array().expect("required array");
+        assert!(required.iter().any(|name| name == "id"), "schema: {schema}");
     }
 
     #[test]
