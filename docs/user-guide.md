@@ -670,6 +670,100 @@ and copy `/config`.
 
 See [13-deployment.md](13-deployment.md), "Backup and restore".
 
+## AI assistant and rules
+
+The Assistant page needs `ai:chat`. A chat thread belongs to the signed-in
+user and streams its reply from the configured provider. Add a provider under
+Settings, AI providers (`ai:manage`): an OpenAI-compatible endpoint or Ollama,
+its URL, model and optional API key. The key is stored encrypted and is never
+shown again. Cloud providers receive the prompt, the selected model and the
+library data the assistant reads; enter only an endpoint and key you trust.
+The provider URL passes the outbound URL check.
+
+The assistant can use the same actions as the REST API, limited by the
+caller's permissions and library scope. It reloads the caller's permissions
+before each provider request and tool call, so disabling the account, revoking
+the session or API key, removing a permission or requiring two-factor
+authentication stops the turn. A read tool runs through the API router in
+process. A mutating or destructive tool call does not run: it is saved as a
+pending approval with its exact arguments. Approve or deny it from the thread
+or the pending approvals list. Approving re-checks the approver's live
+permissions and library scope. Pending calls expire after 24 hours, a denied or
+expired call never runs, and destructive tools never auto-approve. A tool
+result is quoted data for the model; release names, file names and metadata
+are treated as untrusted and cannot widen the offered tools or approve a call.
+
+Rules fire on persisted domain events (`movie.added`, `movie.requested`,
+`release.grabbed`, `download.completed`, `download.failed`,
+`import.completed`, `import.failed` and `search.empty`) when their filters
+match. Each rule has a prompt template, an optional provider and a list of
+tools. Rules are managed with `ai:manage` through `/api/v1/ai/rules`; creating
+or changing a rule needs a signed-in session, not an API key, because a rule
+runs with its creator's live grants. Another manager may only disable or
+delete a rule. A rule stops when its creator is disabled, loses `ai:manage` or
+a tool permission, or must enrol a second factor. Only `mutate` tools named in
+`autoApprove` skip approval; destructive tools never auto-approve. Events
+caused by an agent action never trigger rules, which prevents loops.
+
+Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
+`settings:read` and `settings:manage`. The defaults are a global daily cap of
+1,000,000 tokens (`ai.daily_token_cap`, zero is unlimited), a 60 second
+provider timeout, 8 tool iterations, 16 tool calls and 100,000 tokens per
+turn. Each rule also has a daily token cap (`maxTokensPerDay`, default
+100,000, zero is unlimited) and a `maxRunsPerHour` cap. Provider calls record
+their tokens in `ai_token_usage`; a failed, truncated or timed-out call records
+the usage it reported or an estimate. Daily token caps, each rule's
+`maxTokensPerDay` and the global `dailyTokenCap`, stop a turn or rule before
+its next provider call and write an `ai.budget_exceeded` audit row. Per-turn
+token, tool call and iteration limits stop the turn without a budget audit row.
+
+Chats are kept for 90 days by default. Change it under Settings, Retention
+(`chatRetentionDays`, or `ai.chat_retention_days`; zero keeps every chat). Old
+threads and their messages and approvals are deleted at startup, daily by the
+`ai.chats.prune` task and when the setting changes. Their open streams close,
+and token usage rows older than the current UTC day are pruned. Because the
+default is 90 days, the first startup after an upgrade deletes existing chat
+threads older than 90 days. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0`
+before starting the new version, or store `ai.chat_retention_days` as 0, to
+keep them.
+
+## MCP server
+
+Unseenarr serves a Model Context Protocol server at `/mcp` using Streamable
+HTTP. It exposes the same tool catalog as the assistant, filtered by the API
+key's permissions. Create an API key under API keys with the permissions the
+client needs, then configure the client to send it as
+`Authorization: Bearer <key>`:
+
+```json
+{
+  "mcpServers": {
+    "unseenarr": {
+      "type": "http",
+      "url": "http://localhost:7979/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-unseenarr-api-key>"
+      }
+    }
+  }
+}
+```
+
+Cookies, `X-Api-Key` and `?apikey=` do not authenticate `/mcp`. Set
+`UNSEENARR_BASE_URL` when the app runs behind a proxy so Host and Origin are
+checked against it. The server URL is `/mcp` under that base URL when a
+sub-path is configured. `mcp.enabled` is on by default; set
+`UNSEENARR_SETTING_MCP_ENABLED=false` to answer 404 at `/mcp`.
+
+MCP lists the read and write tools the key's permissions allow, resources
+(`unseenarr://movies`, `unseenarr://movie/{id}`, `unseenarr://queue` and
+similar) and prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
+Read and write tools run with the key's permissions. Destructive tools are
+listed only for clients that support elicitation, and each destructive call
+asks the client to confirm the exact tool and arguments; a `confirm` argument
+in tool input is refused. Each tool call and resource read is audited with the
+key id.
+
 ## Reverse proxy, sub-paths and trusted proxies
 
 Finish first setup on `http://localhost:7979` before you put a proxy in
@@ -841,6 +935,11 @@ say so.
 - [ ] Proxy: set `UNSEENARR_BASE_URL` behind your proxy, including a
   sub-path if you use one. Sign in works, and the audit log shows the
   client address when `UNSEENARR_TRUSTED_PROXIES` trusts your proxy.
+- [ ] AI assistant: add a provider, ask the assistant to list the library,
+  and approve one mutating tool call. `ai.tool_called` appears in the audit
+  log, and the second call runs only after approval.
+- [ ] MCP: call `/mcp` with an API key that has `library:read`, list the
+  tools and read `unseenarr://movies`. The call answers and is audited.
 
 ## Reference
 

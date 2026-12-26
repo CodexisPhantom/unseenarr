@@ -19,8 +19,10 @@ mod tool_loop;
 pub use ollama::OllamaClient;
 pub use openai::OpenAiCompatibleClient;
 pub use tool_loop::{
-    LoopError, MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, ToolCall, ToolOutcome,
-    ToolReply, TurnOptions, TurnSession, quote_result, run_tool_loop,
+    BudgetLimit, BudgetReservation, DailyBudget, LoopError, MAX_TOKENS_PER_TURN,
+    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, PROVIDER_TIMEOUT,
+    ReserveOutcome, TokenUsage, ToolCall, ToolOutcome, ToolReply, TurnLimits, TurnOptions,
+    TurnSession, estimate_tokens, quote_result, run_tool_loop,
 };
 
 /// The OpenAI-compatible provider kind, stored in `ai_providers.kind`.
@@ -94,6 +96,8 @@ pub enum ProviderError {
     ModelMissing(String),
     /// The provider answered 429.
     RateLimited,
+    /// The provider did not answer within the configured timeout.
+    Timeout,
     /// No answer, an HTTP failure, or an answer that is not the provider's.
     Unavailable(String),
 }
@@ -105,12 +109,45 @@ impl fmt::Display for ProviderError {
             Self::Unauthorized => f.write_str("the provider refused the API key"),
             Self::ModelMissing(model) => write!(f, "the provider does not list `{model}`"),
             Self::RateLimited => f.write_str("the provider is rate limiting requests"),
+            Self::Timeout => f.write_str("the provider did not answer in time"),
             Self::Unavailable(reason) => write!(f, "the provider is not available: {reason}"),
         }
     }
 }
 
 impl std::error::Error for ProviderError {}
+
+/// A failed provider call plus any token usage the provider saw before the
+/// failure.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProviderReplyError {
+    pub error: ProviderError,
+    pub usage: TokenUsage,
+}
+
+impl ProviderReplyError {
+    #[must_use]
+    pub const fn new(error: ProviderError, usage: TokenUsage) -> Self {
+        Self { error, usage }
+    }
+}
+
+impl From<ProviderError> for ProviderReplyError {
+    fn from(error: ProviderError) -> Self {
+        Self {
+            error,
+            usage: TokenUsage::default(),
+        }
+    }
+}
+
+impl fmt::Display for ProviderReplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ProviderReplyError {}
 
 impl From<UrlError> for ProviderError {
     fn from(error: UrlError) -> Self {
@@ -148,11 +185,12 @@ pub trait Provider: Send + Sync {
         messages: &[Message],
         tools: &[ToolDef],
         deltas: DeltaSender,
-    ) -> Result<ToolReply, ProviderError> {
+    ) -> Result<ToolReply, ProviderReplyError> {
         let _ = (messages, tools, deltas);
-        Err(ProviderError::Unavailable(
-            "the provider does not support tool calls".to_owned(),
-        ))
+        Err(
+            ProviderError::Unavailable("the provider does not support tool calls".to_owned())
+                .into(),
+        )
     }
     /// Checks the endpoint, key and configured model.
     async fn test(&self) -> Result<ProviderTest, ProviderError>;

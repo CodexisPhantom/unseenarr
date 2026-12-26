@@ -79,6 +79,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_logs_dir(logs_dir)
         .with_backups_dir(backups_dir);
     api::logs::prune_expired_on_startup(&state).await;
+    if let Err(error) = api::retention::prune_chats(&state).await {
+        tracing::warn!(%error, "prune AI chat threads on startup failed");
+    }
     api::downloads::reconcile_on_startup(&state).await;
     let scheduler = api::scheduler::Scheduler::new(state.clone()).await?;
     let state = state.with_scheduler(scheduler.clone());

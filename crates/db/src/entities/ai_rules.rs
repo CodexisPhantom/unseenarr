@@ -17,6 +17,7 @@ pub struct Model {
     pub debounce_seconds: i32,
     pub cooldown_seconds: i32,
     pub max_runs_per_hour: i32,
+    pub max_tokens_per_day: i64,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,

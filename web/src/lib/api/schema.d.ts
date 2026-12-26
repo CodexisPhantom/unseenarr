@@ -2133,6 +2133,24 @@ export interface paths {
         patch: operations["update_root_folder"];
         trace?: never;
     };
+    "/api/v1/settings/ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The AI budget and turn settings. */
+        get: operations["get_ai_settings"];
+        /** Changes the AI budget and turn settings. */
+        put: operations["update_ai_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/auth": {
         parameters: {
             query?: never;
@@ -2417,11 +2435,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The retention settings for audit log and history rows. */
+        /** The retention settings for audit log rows, history rows and AI chats. */
         get: operations["get_retention_settings"];
         /**
-         * Changes the retention settings for audit log and history rows, then
-         *     prunes with the new windows right away.
+         * Changes the retention settings for audit log rows, history rows and AI
+         *     chats, then prunes with the new windows right away.
          */
         put: operations["update_retention_settings"];
         post?: never;
@@ -3194,6 +3212,8 @@ export interface components {
             id: number;
             /** Format: int32 */
             maxRunsPerHour: number;
+            /** Format: int64 */
+            maxTokensPerDay: number;
             name: string;
             promptTemplate: string;
             /** Format: int32 */
@@ -3212,6 +3232,8 @@ export interface components {
             filters?: Record<string, never> | null;
             /** Format: int64 */
             maxRunsPerHour?: number | null;
+            /** Format: int64 */
+            maxTokensPerDay?: number | null;
             name?: string | null;
             promptTemplate?: string | null;
             /** Format: int32 */
@@ -3237,6 +3259,52 @@ export interface components {
             startedAt?: string | null;
             /** @description `pending`, `running`, `ok`, `failed` or `skipped`. */
             status: string;
+        };
+        /** @description The AI budget and turn settings. */
+        AiSettings: {
+            /**
+             * Format: int64
+             * @description Daily tokens across all AI turns. Zero is unlimited.
+             */
+            dailyTokenCap: number;
+            /**
+             * Format: int64
+             * @description Most tokens in one turn.
+             */
+            maxTokensPerTurn: number;
+            /**
+             * Format: int64
+             * @description Most tool calls in one turn.
+             */
+            maxToolCallsPerTurn: number;
+            /**
+             * Format: int64
+             * @description Most tool iterations in one turn.
+             */
+            maxToolIterations: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /**
+             * Format: int64
+             * @description Seconds one provider call may take.
+             */
+            providerTimeoutSeconds: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        AiSettingsPatch: {
+            /** Format: int64 */
+            dailyTokenCap?: number | null;
+            /** Format: int64 */
+            maxTokensPerTurn?: number | null;
+            /** Format: int64 */
+            maxToolCallsPerTurn?: number | null;
+            /** Format: int64 */
+            maxToolIterations?: number | null;
+            /** Format: int64 */
+            providerTimeoutSeconds?: number | null;
         };
         ApiKey: {
             createdAt: string;
@@ -4558,6 +4626,8 @@ export interface components {
             filters?: Record<string, never> | null;
             /** Format: int64 */
             maxRunsPerHour?: number | null;
+            /** Format: int64 */
+            maxTokensPerDay?: number | null;
             name: string;
             promptTemplate: string;
             /** Format: int32 */
@@ -5418,15 +5488,22 @@ export interface components {
             /** Format: int64 */
             auditLogRetentionDays?: number | null;
             /** Format: int64 */
+            chatRetentionDays?: number | null;
+            /** Format: int64 */
             historyRetentionDays?: number | null;
         };
-        /** @description The retention settings for audit log and history rows. */
+        /** @description The retention settings for audit log, history and AI chat rows. */
         RetentionSettings: {
             /**
              * Format: int64
              * @description Days audit log rows are kept. Zero keeps them all.
              */
             auditLogRetentionDays: number;
+            /**
+             * Format: int64
+             * @description Days AI chat threads are kept. Zero keeps them all.
+             */
+            chatRetentionDays: number;
             /**
              * Format: int64
              * @description Days history rows are kept. Zero keeps them all.
@@ -13235,6 +13312,86 @@ export interface operations {
             };
             /** @description No such root folder or library */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_ai_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_ai_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

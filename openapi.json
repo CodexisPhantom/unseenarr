@@ -6872,8 +6872,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -8779,6 +8779,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/ai": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The AI budget and turn settings.",
+        "operationId": "get_ai_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the AI budget and turn settings.",
+        "operationId": "update_ai_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/auth": {
       "get": {
         "tags": [
@@ -10099,7 +10191,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "The retention settings for audit log and history rows.",
+        "summary": "The retention settings for audit log rows, history rows and AI chats.",
         "operationId": "get_retention_settings",
         "responses": {
           "200": {
@@ -10129,7 +10221,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the retention settings for audit log and history rows, then\nprunes with the new windows right away.",
+        "summary": "Changes the retention settings for audit log rows, history rows and AI\nchats, then prunes with the new windows right away.",
         "operationId": "update_retention_settings",
         "requestBody": {
           "content": {
@@ -13264,6 +13356,7 @@
           "debounceSeconds",
           "cooldownSeconds",
           "maxRunsPerHour",
+          "maxTokensPerDay",
           "createdBy",
           "createdAt",
           "updatedAt"
@@ -13305,6 +13398,10 @@
           "maxRunsPerHour": {
             "type": "integer",
             "format": "int32"
+          },
+          "maxTokensPerDay": {
+            "type": "integer",
+            "format": "int64"
           },
           "name": {
             "type": "string"
@@ -13375,6 +13472,13 @@
             ]
           },
           "maxRunsPerHour": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxTokensPerDay": {
             "type": [
               "integer",
               "null"
@@ -13482,6 +13586,93 @@
           "status": {
             "type": "string",
             "description": "`pending`, `running`, `ok`, `failed` or `skipped`."
+          }
+        }
+      },
+      "AiSettings": {
+        "type": "object",
+        "description": "The AI budget and turn settings.",
+        "required": [
+          "dailyTokenCap",
+          "providerTimeoutSeconds",
+          "maxToolIterations",
+          "maxToolCallsPerTurn",
+          "maxTokensPerTurn",
+          "overridden"
+        ],
+        "properties": {
+          "dailyTokenCap": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Daily tokens across all AI turns. Zero is unlimited."
+          },
+          "maxTokensPerTurn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Most tokens in one turn."
+          },
+          "maxToolCallsPerTurn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Most tool calls in one turn."
+          },
+          "maxToolIterations": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Most tool iterations in one turn."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "providerTimeoutSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds one provider call may take."
+          }
+        }
+      },
+      "AiSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "dailyTokenCap": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxTokensPerTurn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxToolCallsPerTurn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxToolIterations": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "providerTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -17095,6 +17286,13 @@
             ],
             "format": "int64"
           },
+          "maxTokensPerDay": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "name": {
             "type": "string"
           },
@@ -19287,6 +19485,13 @@
             ],
             "format": "int64"
           },
+          "chatRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "historyRetentionDays": {
             "type": [
               "integer",
@@ -19298,10 +19503,11 @@
       },
       "RetentionSettings": {
         "type": "object",
-        "description": "The retention settings for audit log and history rows.",
+        "description": "The retention settings for audit log, history and AI chat rows.",
         "required": [
           "auditLogRetentionDays",
           "historyRetentionDays",
+          "chatRetentionDays",
           "overridden"
         ],
         "properties": {
@@ -19309,6 +19515,11 @@
             "type": "integer",
             "format": "int64",
             "description": "Days audit log rows are kept. Zero keeps them all."
+          },
+          "chatRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days AI chat threads are kept. Zero keeps them all."
           },
           "historyRetentionDays": {
             "type": "integer",

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ai::{
-    ChatMessage, Message, Provider, Role, ToolOutcome, TurnOptions, TurnSession, run_tool_loop,
+    BudgetLimit, BudgetReservation, ChatMessage, LoopError, Message, Provider, ReserveOutcome,
+    Role, TokenUsage, ToolOutcome, TurnOptions, TurnSession, run_tool_loop,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -1014,6 +1015,47 @@ impl TurnSession for ChatToolExecutor {
         let actor = Actor::named(&self.state, caller, &self.actor_name).await;
         record(&self.state, &actor, &self.ip, event).await;
     }
+
+    async fn reserve_budget(
+        &self,
+        _caller: &Caller,
+        estimated_tokens: u64,
+    ) -> Result<ReserveOutcome, ::tools::ToolError> {
+        let global_cap = crate::ai_settings::daily_token_cap(&self.state)
+            .await
+            .map_err(|_| {
+                ::tools::ToolError::Failed("could not read the token budget".to_owned())
+            })?;
+        self.state
+            .ai_budget
+            .reserve(&self.state.db, None, 0, global_cap, estimated_tokens)
+            .await
+            .map_err(|_| ::tools::ToolError::Failed("could not read token usage".to_owned()))
+    }
+
+    async fn record_usage(
+        &self,
+        _caller: &Caller,
+        reservation: BudgetReservation,
+        usage: TokenUsage,
+    ) -> Result<(), ::tools::ToolError> {
+        let day = reservation.day.clone();
+        let result: Result<(), ::tools::ToolError> = if usage.total() == 0 {
+            Ok(())
+        } else {
+            db::ai_usage::record_attributed(
+                &self.state.db,
+                None,
+                Some(self.thread_id),
+                &day,
+                usage.total(),
+            )
+            .await
+            .map_err(|_| ::tools::ToolError::Failed("could not record token usage".to_owned()))
+        };
+        drop(reservation);
+        result
+    }
 }
 
 /// Why a caller could not be refreshed from live grants and credentials.
@@ -1115,6 +1157,25 @@ pub(crate) async fn refresh_caller(
     })
 }
 
+async fn audit_budget_exceeded(
+    state: &AppState,
+    thread_id: i32,
+    caller: &Caller,
+    actor_name: &str,
+    ip: &ClientIp,
+    limit: BudgetLimit,
+) {
+    let limit_name = match limit {
+        BudgetLimit::Rule => "rule",
+        BudgetLimit::Global => "global",
+    };
+    let event = AuditEvent::new("ai.budget_exceeded")
+        .target("ai_thread", thread_id)
+        .data(serde_json::json!({ "limit": limit_name }));
+    let actor = Actor::named(state, caller, actor_name).await;
+    record(state, &actor, ip, event).await;
+}
+
 /// Reloads live access and discards why a refresh failed.
 pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
     refresh_caller(state, caller)
@@ -1154,6 +1215,24 @@ async fn run_turn(
     if parts.is_empty() {
         return;
     }
+    let limits = match crate::ai_settings::turn_limits(state).await {
+        Ok(limits) => limits,
+        Err(problem) => {
+            tracing::error!(code = %problem.code, "failed to load AI turn limits");
+            if let Ok(Some(_)) = db::ai_chat::append_part(
+                &state.db,
+                thread_id,
+                db::ai_chat::ROLE_ASSISTANT,
+                db::ai_chat::KIND_ERROR,
+                "The assistant limits could not be loaded.",
+            )
+            .await
+            {
+                state.ai_chat.notify(thread_id);
+            }
+            return;
+        }
+    };
     let actor_name = match db::users::find(&state.db, caller.user_id()).await {
         Ok(Some(detail)) => detail.user.name,
         _ => caller.user_id().to_owned(),
@@ -1166,25 +1245,27 @@ async fn run_turn(
         state: state.clone(),
         inner: crate::tools::ApiToolExecutor::new(state.clone()),
         thread_id,
-        ip,
-        actor_name,
+        ip: ip.clone(),
+        actor_name: actor_name.clone(),
     };
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let (sender, mut receiver) = mpsc::channel(64);
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
+    let turn_caller = caller.clone();
     let call = tokio::spawn(async move {
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         run_tool_loop(
             &*provider,
             &executor,
             &executor,
-            &caller,
+            &turn_caller,
             &mut messages,
             sender,
             TurnOptions {
                 secrets: &secret_refs,
                 cancel: &task_cancel,
+                limits,
             },
         )
         .await
@@ -1266,6 +1347,10 @@ async fn run_turn(
     }
     let outcome: Result<(), String> = match outcome {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(LoopError::BudgetExceeded(limit))) => {
+            audit_budget_exceeded(state, thread_id, &caller, &actor_name, &ip, limit).await;
+            Err(LoopError::BudgetExceeded(limit).to_string())
+        }
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => {
             tracing::error!(%error, thread = thread_id, "AI provider task failed");
@@ -1505,11 +1590,12 @@ mod tests {
                 _messages: &[Message],
                 _tools: &[::tools::ToolDef],
                 _deltas: DeltaSender,
-            ) -> Result<ToolReply, ProviderError> {
+            ) -> Result<ToolReply, ai::ProviderReplyError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(ToolReply {
                     content: "late".into(),
                     tool_calls: Vec::new(),
+                    usage: Default::default(),
                 })
             }
 
@@ -1602,5 +1688,119 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let parts = db::ai_chat::parts(&state.db, thread_id).await.unwrap();
         assert_eq!(parts.len(), 1);
+    }
+    #[tokio::test]
+    async fn invalid_turn_limits_fail_the_turn_without_a_provider_call() {
+        use ai::{DeltaSender, ProviderReplyError, ToolReply};
+        use better_auth::seaorm::sea_orm::ConnectionTrait;
+
+        struct PanickingProvider;
+
+        #[async_trait::async_trait]
+        impl Provider for PanickingProvider {
+            async fn chat(&self, _messages: &[ChatMessage]) -> Result<String, ai::ProviderError> {
+                panic!("the provider must not be called")
+            }
+
+            async fn chat_stream_with_tools(
+                &self,
+                _messages: &[Message],
+                _tools: &[::tools::ToolDef],
+                _deltas: DeltaSender,
+            ) -> Result<ToolReply, ProviderReplyError> {
+                panic!("the provider must not be called")
+            }
+
+            async fn test(&self) -> Result<ai::ProviderTest, ai::ProviderError> {
+                unreachable!()
+            }
+        }
+
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let thread = db::ai_chat::create_thread(&state.db, "u1", "New chat", None)
+            .await
+            .unwrap();
+        db::ai_chat::append_part(
+            &state.db,
+            thread.id,
+            db::ai_chat::ROLE_USER,
+            db::ai_chat::KIND_MESSAGE,
+            "hello",
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+        let caller = Caller::new(
+            "u1",
+            EffectivePermissions::new(true, Vec::<&str>::new()),
+            None,
+            None,
+        );
+        run_turn(
+            &state,
+            thread.id,
+            Box::new(PanickingProvider),
+            caller,
+            None,
+            ClientIp::default(),
+        )
+        .await;
+        let parts = db::ai_chat::parts(&state.db, thread.id).await.unwrap();
+        let last = parts.last().expect("an error part");
+        assert_eq!(last.kind, db::ai_chat::KIND_ERROR);
+        assert_eq!(last.content, "The assistant limits could not be loaded.");
+    }
+
+    #[tokio::test]
+    async fn usage_is_recorded_on_the_reserved_day() {
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let thread = db::ai_chat::create_thread(&state.db, "u1", "New chat", None)
+            .await
+            .unwrap();
+        let executor = ChatToolExecutor {
+            state: state.clone(),
+            inner: crate::tools::ApiToolExecutor::new(state.clone()),
+            thread_id: thread.id,
+            ip: ClientIp::default(),
+            actor_name: "u1".into(),
+        };
+        let caller = Caller::new(
+            "u1",
+            EffectivePermissions::new(true, Vec::<&str>::new()),
+            None,
+            None,
+        );
+        let reservation = ai::BudgetReservation::new("2000-01-01", 50, ai::DailyBudget::default());
+        <ChatToolExecutor as TurnSession>::record_usage(
+            &executor,
+            &caller,
+            reservation,
+            TokenUsage {
+                input: 30,
+                output: 20,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db::ai_usage::total_for_day(&state.db, "2000-01-01")
+                .await
+                .unwrap(),
+            50
+        );
+        let today = db::now();
+        let today = db::ai_usage::day_of(&today);
+        assert_eq!(
+            db::ai_usage::total_for_day(&state.db, today).await.unwrap(),
+            0
+        );
     }
 }

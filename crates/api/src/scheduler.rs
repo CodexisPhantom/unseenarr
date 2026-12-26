@@ -413,6 +413,15 @@ impl Scheduler {
             })
         });
 
+        let chat_prune_state = state.clone();
+        let chat_prune: TaskHandler = Arc::new(move || {
+            let state = chat_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_chats(&state).await?;
+                Ok(None)
+            })
+        });
+
         let missing_state = state.clone();
         let missing: TaskHandler = Arc::new(move || {
             let state = missing_state.clone();
@@ -569,6 +578,11 @@ impl Scheduler {
                     crate::retention::HISTORY_PRUNE_TASK,
                     Interval::Fixed(RETENTION_PRUNE_SECONDS),
                     history_prune,
+                ),
+                Task::new(
+                    crate::retention::CHAT_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    chat_prune,
                 ),
             ],
         )

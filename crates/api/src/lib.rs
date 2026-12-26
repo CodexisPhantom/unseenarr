@@ -5,6 +5,7 @@ mod ai_approvals;
 pub mod ai_chat;
 mod ai_providers;
 pub mod ai_rules;
+mod ai_settings;
 mod api_keys;
 pub mod audit;
 pub mod auth;
@@ -175,6 +176,8 @@ pub struct AppState {
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
     pub(crate) ai_turns: ai_chat::TurnSet,
+    /// In-process headroom reserved against the daily AI token caps.
+    pub(crate) ai_budget: ai_settings::BudgetReservations,
 }
 
 impl AppState {
@@ -457,6 +460,7 @@ impl AppState {
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
+            ai_budget: ai_settings::BudgetReservations::default(),
         })
     }
 
@@ -906,6 +910,11 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(tasks_settings::update_settings),
+        )
+        .require(Permission::SettingsRead, routes!(ai_settings::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(ai_settings::update_settings),
         )
         .require(
             Permission::SettingsRead,

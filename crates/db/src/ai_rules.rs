@@ -27,6 +27,10 @@ pub const SKIP_DEBOUNCED: &str = "debounced";
 pub const SKIP_COOLDOWN: &str = "cooldown";
 /// The hourly run cap was reached.
 pub const SKIP_HOURLY_CAP: &str = "hourly_cap";
+/// The rule's daily token cap was reached.
+pub const SKIP_DAILY_TOKEN_CAP: &str = "daily_token_cap";
+/// The global daily token cap was reached.
+pub const SKIP_GLOBAL_TOKEN_CAP: &str = "global_token_cap";
 /// The rule is disabled.
 pub const SKIP_RULE_DISABLED: &str = "rule_disabled";
 /// The rule's creator account is disabled.
@@ -70,6 +74,7 @@ pub struct Values {
     pub debounce_seconds: i32,
     pub cooldown_seconds: i32,
     pub max_runs_per_hour: i32,
+    pub max_tokens_per_day: i64,
 }
 
 /// Every rule, ordered by name.
@@ -115,6 +120,7 @@ pub async fn create(
         debounce_seconds: Set(values.debounce_seconds),
         cooldown_seconds: Set(values.cooldown_seconds),
         max_runs_per_hour: Set(values.max_runs_per_hour),
+        max_tokens_per_day: Set(values.max_tokens_per_day),
         created_by: Set(created_by.to_owned()),
         created_at: Set(now.clone()),
         updated_at: Set(now),
@@ -145,6 +151,7 @@ pub async fn update(
     active.debounce_seconds = Set(values.debounce_seconds);
     active.cooldown_seconds = Set(values.cooldown_seconds);
     active.max_runs_per_hour = Set(values.max_runs_per_hour);
+    active.max_tokens_per_day = Set(values.max_tokens_per_day);
     active.updated_at = Set(crate::now());
     Ok(active.update(db).await?)
 }
@@ -444,6 +451,7 @@ mod tests {
             debounce_seconds: 5,
             cooldown_seconds: 60,
             max_runs_per_hour: 10,
+            max_tokens_per_day: 1000,
         }
     }
 
