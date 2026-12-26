@@ -23,7 +23,10 @@ fn quality_of_name(name: &str) -> Quality {
 /// the file inside the movie folder (`/` between parts) and `folder_name`
 /// the name of that folder. [`Quality::Unknown`] when neither name says.
 pub fn file_quality(relative_path: &str, folder_name: &str) -> Quality {
-    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let file_name = relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(relative_path);
     match quality_of_name(file_name) {
         Quality::Unknown => quality_of_name(folder_name),
         quality => quality,
@@ -34,7 +37,10 @@ pub fn file_quality(relative_path: &str, folder_name: &str) -> Quality {
 /// back to the movie folder name when the file name carries no language tag.
 #[must_use]
 pub fn file_languages(relative_path: &str, folder_name: &str) -> Vec<String> {
-    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let file_name = relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(relative_path);
     let from_file = release::parse(file_name).languages;
     let langs = if from_file.is_empty() {
         release::parse(folder_name).languages
@@ -105,5 +111,19 @@ mod tests {
             vec!["multi"]
         );
         assert!(file_languages("The Matrix (1999).mkv", "The Matrix (1999)").is_empty());
+    }
+    #[test]
+    fn windows_separators_are_split_from_the_file_name() {
+        assert_eq!(
+            file_quality(r"Season 1\Dune (2021) Bluray-1080p.mkv", "Dune (2021)"),
+            Quality::Bluray1080p
+        );
+        assert_eq!(
+            file_languages(
+                r"Season 1\Amelie.2001.FRENCH.1080p.BluRay.x264-GRP.mkv",
+                "Amelie (2001)"
+            ),
+            vec!["fr"]
+        );
     }
 }

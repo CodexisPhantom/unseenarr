@@ -571,6 +571,9 @@ fn clean_title(title: &str) -> String {
 }
 
 fn join(root: &str, name: &str) -> String {
+    if crate::is_absolute_path(name) {
+        return name.to_owned();
+    }
     let separator = if root.contains('\\') && !root.contains('/') {
         '\\'
     } else {
@@ -1983,5 +1986,23 @@ mod tests {
         assert_eq!(time_span(59), "00:00:59");
         assert_eq!(time_span(3_661), "01:01:01");
         assert_eq!(time_span(93_784), "1.02:03:04");
+    }
+    #[test]
+    fn absolute_file_paths_are_not_joined_to_the_movie_folder() {
+        assert_eq!(
+            join(
+                "/media/movies/The Matrix (1999)",
+                "/movies-4k/The Matrix (1999)/uhd.mkv"
+            ),
+            "/movies-4k/The Matrix (1999)/uhd.mkv"
+        );
+        assert_eq!(
+            join(r"C:\media\movies\The Matrix (1999)", r"D:\movies\uhd.mkv"),
+            r"D:\movies\uhd.mkv"
+        );
+        assert_eq!(
+            join("/media/movies/The Matrix (1999)", "hd.mkv"),
+            "/media/movies/The Matrix (1999)/hd.mkv"
+        );
     }
 }

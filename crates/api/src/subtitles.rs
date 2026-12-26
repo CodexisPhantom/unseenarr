@@ -181,7 +181,7 @@ impl SubtitleDiscard {
                             );
                             continue;
                         }
-                        let relative = match video.relative_path.rsplit_once('/') {
+                        let relative = match video.relative_path.rsplit_once(['/', '\\']) {
                             Some((folder, _)) => format!("{folder}/{name}"),
                             None => name.to_owned(),
                         };
@@ -1217,11 +1217,20 @@ fn subtitle_exists() -> Problem {
     )
 }
 
+fn outside_show_folder() -> Problem {
+    let mut problem = Problem::conflict(
+        "subtitles_outside_show_folder",
+        "Subtitles are not managed for files outside the show folder",
+    );
+    problem.detail = Some("subtitles are not managed for files outside the show folder".to_owned());
+    problem
+}
+
 /// The file name of `file` and the match a candidate is scored against. A
 /// movie is searched by its TMDB id, so the id points always count.
 fn video_name(file: &movie_files::Model) -> &str {
     file.relative_path
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(&file.relative_path)
 }
@@ -1615,7 +1624,7 @@ async fn load_episode_file(
 /// The file name of an episode file, for scoring and hashing.
 fn episode_video_name(file: &episode_files::Model) -> &str {
     file.relative_path
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(&file.relative_path)
 }
@@ -1723,6 +1732,12 @@ pub async fn search_episode_subtitles(
     if let Some(language) = &params.language {
         checked_language(language)?;
     }
+    let Some(dir) = show_dir_for(&state, &show).await? else {
+        return Err(failed("the show folder is not a valid path"));
+    };
+    if movie_file_path(&dir, &file.relative_path).is_none() {
+        return Err(outside_show_folder());
+    }
     let kind: Option<Kind> = params.kind.map(Into::into);
     let candidates =
         search_episode_candidates(&state, &show, &file, params.language.as_deref(), kind).await?;
@@ -1796,6 +1811,12 @@ pub async fn download_episode_subtitle(
     .await?;
     let file = load_episode_file(&state, id, fid).await?;
     checked_language(&body.language)?;
+    let Some(dir) = show_dir_for(&state, &show).await? else {
+        return Err(failed("the show folder is not a valid path"));
+    };
+    if movie_file_path(&dir, &file.relative_path).is_none() {
+        return Err(outside_show_folder());
+    }
     let provider_id = body.provider_id.trim();
     if provider_id.is_empty() {
         return Err(Problem::validation("providerId", "must not be empty"));
@@ -1863,9 +1884,6 @@ pub async fn download_episode_subtitle(
         kind,
         &downloaded.extension,
     );
-    let Some(dir) = show_dir_for(&state, &show).await? else {
-        return Err(failed("the show folder is not a valid path"));
-    };
     let Some(target) = movie_file_path(&dir, &relative) else {
         return Err(failed("the subtitle path is not a valid path"));
     };
@@ -2009,7 +2027,7 @@ fn extension_rank(name: &str) -> usize {
 /// The subtitle files in the folder of `video`, found by name.
 fn sidecars_of(dir: &std::path::Path, relative_video: &str) -> std::io::Result<Vec<Found>> {
     let (folder, video_name) = relative_video
-        .rsplit_once('/')
+        .rsplit_once(['/', '\\'])
         .map_or(("", relative_video), |(folder, name)| (folder, name));
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir.join(folder))? {
@@ -2480,7 +2498,7 @@ async fn fetch(state: &AppState, wanted: Vec<FetchOne>) -> Result<Fetch, String>
         };
         let video_name = item
             .relative_path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&item.relative_path)
             .to_owned();
@@ -2626,7 +2644,7 @@ async fn movie_dir_for(state: &AppState, movie: &movies::Model) -> Result<Option
 /// name, the language, the kind when it is not normal, and the extension.
 fn subtitle_relative_path(video: &str, language: &str, kind: Kind, extension: &str) -> String {
     let (folder, name) = video
-        .rsplit_once('/')
+        .rsplit_once(['/', '\\'])
         .map_or(("", video), |(folder, name)| (folder, name));
     let base = name.rsplit_once('.').map_or(name, |(base, _)| base);
     let suffix = match kind {
@@ -2694,5 +2712,17 @@ mod tests {
             FsPath::new("Season 1").join("Movie.en.srt").as_path(),
             FsPath::new("Season 1").join("Movie.en.srt").as_path()
         ));
+    }
+    #[test]
+    fn subtitle_paths_split_windows_separators() {
+        assert_eq!(
+            subtitle_relative_path(
+                r"Season 1\Example Show - S01E01.mkv",
+                "en",
+                Kind::Normal,
+                "srt"
+            ),
+            "Season 1/Example Show - S01E01.en.srt"
+        );
     }
 }

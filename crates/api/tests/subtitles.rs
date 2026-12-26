@@ -2,7 +2,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{
     episode_file_episodes, episode_files, episodes, role_permissions, roles, root_folders, seasons,
@@ -2549,6 +2549,51 @@ async fn deleting_an_episode_subtitle_fails_when_the_root_folder_is_missing_or_e
             assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn episode_subtitles_outside_the_show_folder_are_refused_with_a_clear_message() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let seed = seed_show(&app).await;
+    let mut row: episode_files::ActiveModel =
+        episode_files::Entity::find_by_id(seed.file_id as i32)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    row.relative_path = Set("../outside.mkv".into());
+    row.update(&app.state.db).await.unwrap();
+    let phrase = "subtitles are not managed for files outside the show folder";
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!(
+                "/api/v1/shows/{}/files/{}/subtitles/search?language=en",
+                seed.show_id, seed.file_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitles_outside_show_folder", "{reply}");
+    assert!(reply.to_string().to_lowercase().contains(phrase), "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!(
+                "/api/v1/shows/{}/files/{}/subtitles/download",
+                seed.show_id, seed.file_id
+            ),
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitles_outside_show_folder", "{reply}");
+    assert!(reply.to_string().to_lowercase().contains(phrase), "{reply}");
 }
 
 #[tokio::test]

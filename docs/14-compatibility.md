@@ -38,7 +38,7 @@ streams, one item at a time, instead of one `Vec`. A source run reads its
 selected resource groups in order and one run per source at a time is allowed:
 a second `POST /api/v1/import-sources/{id}/run` answers `409 import_running`,
 while separate sources can run together. A preview runs the same path with
-writes suppressed and counts what a run would do.
+writes suppressed, reports the same notes and counts what a run would do.
 
 | Radarr resource | Endpoint | Becomes in Unseenarr |
 |---|---|---|
@@ -87,17 +87,23 @@ resource groups and the report. `POST /import-sources/test` takes a `kind`
 of `sonarr` for these sources. A show present in two instances is merged
 like a movie in two instances: one show profile per instance with that
 instance's files adopted, the first source provides the monitored state,
-root folder and folder name, and tags are the union. If both instances map
-to the same quality profile, the show gets one show profile and keeps the
-managed selection from [09-filesystem.md](09-filesystem.md#adopting-a-sonarr-library);
-equal sizes keep the earlier source's file. The other files stay unmanaged.
-Two instances can report the same `relative_path` under different quality
-profiles. One episode file row has one path per show, so the earlier source
-keeps the file and the show profile imported later gets no file for that
-path. The report adds a note naming the show and the path. A show on the
-import exclusion list that is not already in the library is skipped instead of
-imported, in a preview and a run alike, and the report names it. Merging a
-show that is already in the library is not an add and is unaffected.
+root folder and folder name, and tags are the union. Each file is placed
+from its full path after path mapping. A file of the second instance in a
+different folder stays where it is and is recorded with its mapped full
+path, and the report names it. A file outside the show folder must be an
+absolute file path without `..`; otherwise it is left out and named. If
+both instances map to the same quality profile, the show gets one show
+profile and keeps the managed selection from
+[09-filesystem.md](09-filesystem.md#adopting-a-sonarr-library); equal sizes
+keep the earlier source's file. The other files stay unmanaged. Two
+instances that share a show folder can report the same `relative_path`
+under different quality profiles. One episode file row has one path per
+show, so the earlier source keeps the file and the show profile imported
+later gets no file for that path. The report adds a note naming the show
+and the path. A show on the import exclusion list that is not already in
+the library is skipped instead of imported, in a preview and a run alike,
+and the report names it. Merging a show that is already in the library is
+not an add and is unaffected.
 Custom formats and quality definitions are not imported from Sonarr.
 
 A show created from Sonarr stores TVDB as its numbering provider when Sonarr
@@ -150,8 +156,16 @@ The paths a source reports are not trusted:
   have to exist yet. A refused folder is counted as skipped and named in the
   report, and the movies and shows in it are skipped.
 - A movie or show whose folder name is not a plain name is skipped.
-- A relative file path that is absolute or contains `..` is not used. The file
-  is recorded by its name (Radarr) or by its full path (Sonarr).
+- A file path from the source is not trusted. A relative path that is
+  absolute or contains `..` is not used. Radarr records a new movie's file
+  with no usable relative path by its name. On a merge, Radarr stores the
+  file relative to the movie folder when its mapped full path is inside,
+  and keeps it at its mapped full path when outside. Sonarr resolves every
+  file from its full path after path mapping: inside the show folder it is
+  stored relative to it, outside it is stored at its mapped full path. A
+  mapped path outside the folder that is not absolute, is a bare root or
+  contains `..` is left out, as is a Sonarr file with no full path. The
+  report names every file left out.
 
 A movie on the import exclusion list that is not already in the library is
 skipped instead of imported, in a preview and a run alike, and the report

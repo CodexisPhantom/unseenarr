@@ -945,3 +945,70 @@ fn sonarr_test_matches_its_fixture() {
     sonarr_test_keys(&payload);
     check("sonarr", "webhook-test.json", payload);
 }
+
+#[test]
+fn radarr_webhook_keeps_an_absolute_movie_file_path() {
+    let movie = movie_view();
+    let mut file = movie_file_view();
+    file.relative_path = "/movies-4k/The Matrix (1999)/uhd.mkv".to_owned();
+    let client = download_client();
+    let tags = ["hd".to_owned()];
+    let formats = radarr_formats();
+    let context = radarr_webhook::RequestContext {
+        client: &client,
+        tag_names: &tags,
+        custom_format_info: &formats,
+        instance_name: "Unseenarr",
+        application_url: "http://unseenarr:7878",
+    };
+    let payload = radarr_webhook::download_payload(
+        &movie,
+        &file,
+        &radarr_download_release(),
+        false,
+        None,
+        &context,
+    );
+    assert_eq!(
+        payload["movieFile"]["path"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+    assert_eq!(
+        payload["movieFile"]["relativePath"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+}
+
+#[test]
+fn sonarr_webhook_keeps_an_absolute_episode_file_path() {
+    let show = series_view();
+    let mut file = episode_file_view();
+    file.relative_path = "/tv-4k/The Expanse/Season 1/uhd.mkv".to_owned();
+    let client = sonarr_client();
+    let tags = ["hd".to_owned()];
+    let formats = sonarr_formats();
+    let context = sonarr_webhook::RequestContext {
+        client: &client,
+        tag_names: &tags,
+        custom_format_info: &formats,
+        instance_name: "Unseenarr",
+        application_url: "http://unseenarr:8989",
+    };
+    let payload = sonarr_webhook::download_payload(
+        &show,
+        &[episode_view()],
+        &file,
+        &sonarr_download_release(),
+        false,
+        None,
+        &context,
+    );
+    assert_eq!(
+        payload["episodeFile"]["path"],
+        "/tv-4k/The Expanse/Season 1/uhd.mkv"
+    );
+    assert_eq!(
+        payload["episodeFile"]["relativePath"],
+        "/tv-4k/The Expanse/Season 1/uhd.mkv"
+    );
+}

@@ -397,6 +397,13 @@ pub(crate) fn links_by_file(
     by_file
 }
 
+fn stored_file_name(relative_path: &str) -> &str {
+    relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(relative_path)
+}
+
 /// The managed file of each episode that has one for `show_profile_id`:
 /// the highest-quality file of that profile covering it, with how many
 /// episodes that file covers. With no profile named, every file counts, as
@@ -416,13 +423,10 @@ pub(crate) fn existing_episode_files_from(
             .get(&file.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let name = file.scene_name.clone().unwrap_or_else(|| {
-            file.relative_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&file.relative_path)
-                .to_owned()
-        });
+        let name = file
+            .scene_name
+            .clone()
+            .unwrap_or_else(|| stored_file_name(&file.relative_path).to_owned());
         let parsed = unseenarr_core::tv_release::parse(&name);
         let stored_languages: Vec<String> = file
             .languages
@@ -1083,4 +1087,18 @@ pub async fn search_season_releases(
     )
     .await?;
     Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_file_name_splits_both_separators() {
+        assert_eq!(
+            stored_file_name(r"Season 1\Show.S01E01.1080p.WEB-DL.mkv"),
+            "Show.S01E01.1080p.WEB-DL.mkv"
+        );
+        assert_eq!(stored_file_name("Show.S01E01.mkv"), "Show.S01E01.mkv");
+    }
 }
