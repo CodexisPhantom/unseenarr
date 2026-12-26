@@ -12,9 +12,9 @@ use tools::ToolDef;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, ToolCall, ToolReply,
-    answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer, request,
-    stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
+    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, TokenUsage, ToolCall,
+    ToolReply, answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer,
+    request, stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
 };
 
 pub struct OpenAiCompatibleClient {
@@ -230,12 +230,14 @@ struct StreamState {
     saw_data: bool,
     saw_finish: bool,
     calls: ToolCallAccumulator,
+    usage: TokenUsage,
 }
 
 struct StreamedReply {
     content: String,
     tool_calls: Vec<ToolCall>,
     saw_content: bool,
+    usage: TokenUsage,
 }
 
 impl OpenAiCompatibleClient {
@@ -318,6 +320,7 @@ impl OpenAiCompatibleClient {
             content: state.content,
             tool_calls: calls,
             saw_content: state.saw_content,
+            usage: state.usage,
         })
     }
 }
@@ -350,6 +353,19 @@ async fn openai_value(
 ) -> Result<(), ProviderError> {
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(provider_error());
+    }
+    if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+        let input = usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if input > 0 || output > 0 {
+            state.usage = TokenUsage { input, output };
+        }
     }
     for choice in value
         .get("choices")
@@ -493,6 +509,7 @@ impl Provider for OpenAiCompatibleClient {
             "model": self.model,
             "messages": wire_tool_messages(messages),
             "stream": true,
+            "stream_options": { "include_usage": true },
         });
         if !tools.is_empty() {
             body["tools"] = json!(wire_tools(tools));
@@ -501,6 +518,7 @@ impl Provider for OpenAiCompatibleClient {
         Ok(ToolReply {
             content: reply.content,
             tool_calls: reply.tool_calls,
+            usage: reply.usage,
         })
     }
 
@@ -1270,5 +1288,59 @@ mod tests {
                 arguments: json!({ "id": 7 }),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_reads_reported_token_usage() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": { "name": "list_movies", "arguments": "{}" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tool = tools::catalog().get("list_movies").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.usage,
+            TokenUsage {
+                input: 12,
+                output: 5
+            }
+        );
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["stream_options"]["include_usage"], true);
     }
 }

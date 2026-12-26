@@ -1,9 +1,11 @@
 //! The AI tool loop (ADR 0015). Runs read tools with the caller attached,
-//! sends quoted, truncated, redacted results back to the model, and limits
+//! sends quoted, truncated, redacted results back to the model, enforces
+//! per-turn and daily token limits before the next provider call, and limits
 //! one turn to eight tool iterations with no repeated identical call.
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -13,12 +15,93 @@ use crate::{ChatMessage, DeltaSender, Provider, ProviderError, Role};
 
 /// Most tool rounds one assistant turn may run.
 pub const MAX_TOOL_ITERATIONS: usize = 8;
+/// Most tool calls one assistant turn may execute.
+pub const MAX_TOOL_CALLS_PER_TURN: usize = 16;
+/// Most tokens one assistant turn may spend, estimated or reported.
+pub const MAX_TOKENS_PER_TURN: u64 = 100_000;
+/// Longest one provider call may take before the turn stops with a timeout.
+pub const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Characters per estimated token when a provider reports no usage.
+pub const ESTIMATED_CHARS_PER_TOKEN: usize = 4;
 /// Most characters of one tool result sent to the model, marker included.
 pub const MAX_TOOL_RESULT_CHARS: usize = 8_000;
 /// Text appended to a truncated tool result.
 const TRUNCATION_MARKER: &str = "… (truncated)";
 /// Between the visible text of two provider calls in one turn.
 const ITERATION_SEPARATOR: &str = "\n\n";
+
+/// Token counts of one provider call, as the provider reported them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+}
+
+impl TokenUsage {
+    /// Total tokens of the call, saturating at `u64::MAX`.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    /// Whether the provider reported no counts at all.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.input == 0 && self.output == 0
+    }
+}
+
+/// Limits applied to one assistant turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnLimits {
+    /// Most tool rounds before the next request offers no tools.
+    pub max_tool_iterations: usize,
+    /// Most tool calls a turn may execute.
+    pub max_tool_calls: usize,
+    /// Most tokens a turn may spend. Zero disables the per-turn cap.
+    pub max_tokens: u64,
+    /// Longest one provider call may run.
+    pub provider_timeout: Duration,
+}
+
+impl Default for TurnLimits {
+    fn default() -> Self {
+        Self {
+            max_tool_iterations: MAX_TOOL_ITERATIONS,
+            max_tool_calls: MAX_TOOL_CALLS_PER_TURN,
+            max_tokens: MAX_TOKENS_PER_TURN,
+            provider_timeout: PROVIDER_TIMEOUT,
+        }
+    }
+}
+
+/// Tokens already spent today in the narrower scope and globally, with the
+/// configured caps. A zero cap is unlimited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DailyBudget {
+    pub scope_used: u64,
+    pub scope_cap: u64,
+    pub global_used: u64,
+    pub global_cap: u64,
+}
+
+/// Which daily token cap stopped a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetLimit {
+    /// The rule's daily token cap.
+    Rule,
+    /// The global daily token cap.
+    Global,
+}
+
+impl fmt::Display for BudgetLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rule => f.write_str("the rule daily token cap"),
+            Self::Global => f.write_str("the global daily token cap"),
+        }
+    }
+}
 
 /// One tool call requested by the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,12 +111,14 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// What one tool-aware provider call produced: streamed text and any tool
-/// calls the assistant requested.
+/// What one tool-aware provider call produced: streamed text, any tool
+/// calls the assistant requested, and the token usage if the provider
+/// reported it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolReply {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: TokenUsage,
 }
 
 /// One message in a tool-aware provider request.
@@ -115,13 +200,32 @@ pub trait TurnSession: Send + Sync {
 
     /// Records the outcome of one non-duplicate tool call.
     async fn audit(&self, caller: &Self::Caller, call: &ToolCall, outcome: ToolOutcome);
+
+    /// Tokens spent today in this session's rule scope (or zero for chat)
+    /// and globally, with the configured daily caps. Zero caps are unlimited.
+    async fn daily_budget(&self, _caller: &Self::Caller) -> Result<DailyBudget, ToolError> {
+        Ok(DailyBudget::default())
+    }
+
+    /// Records the token usage of one completed provider call.
+    async fn record_usage(
+        &self,
+        _caller: &Self::Caller,
+        _usage: TokenUsage,
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
 }
 
 /// Why a turn stopped without a final model answer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoopError {
     Provider(ProviderError),
-    TooManyToolIterations,
+    TooManyToolIterations { limit: usize },
+    TooManyToolCalls { limit: usize },
+    TurnTokenLimit { limit: u64 },
+    BudgetExceeded(BudgetLimit),
+    BudgetUnavailable,
     AccessDenied,
     Cancelled,
 }
@@ -130,10 +234,26 @@ impl fmt::Display for LoopError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Provider(error) => error.fmt(f),
-            Self::TooManyToolIterations => write!(
+            Self::TooManyToolIterations { limit } => {
+                write!(f, "The assistant stopped after {limit} tool iterations.")
+            }
+            Self::TooManyToolCalls { limit } => {
+                write!(
+                    f,
+                    "The assistant stopped after {limit} tool calls in one turn."
+                )
+            }
+            Self::TurnTokenLimit { limit } => write!(
                 f,
-                "The assistant stopped after {MAX_TOOL_ITERATIONS} tool iterations."
+                "The assistant reached the per-turn token limit of {limit}."
             ),
+            Self::BudgetExceeded(BudgetLimit::Rule) => {
+                f.write_str("The AI rule reached its daily token cap.")
+            }
+            Self::BudgetExceeded(BudgetLimit::Global) => {
+                f.write_str("The assistant reached the global daily token cap.")
+            }
+            Self::BudgetUnavailable => f.write_str("The token budget is not available."),
             Self::AccessDenied => {
                 f.write_str("You no longer have permission to use the assistant.")
             }
@@ -156,6 +276,8 @@ pub struct TurnOptions<'a> {
     pub secrets: &'a [&'a str],
     /// Cancelled when the turn is interrupted by shutdown or thread deletion.
     pub cancel: &'a CancellationToken,
+    /// Per-turn limits and the provider timeout.
+    pub limits: TurnLimits,
 }
 
 /// Runs the assistant/tool loop for one turn.
@@ -168,8 +290,10 @@ pub struct TurnOptions<'a> {
 /// it. A mutating or destructive tool the caller may use is stored by the
 /// session for approval and never executed here; the model receives the
 /// pending result. Text deltas from successive provider calls are separated
-/// by a blank line. After [`MAX_TOOL_ITERATIONS`] rounds the next request
-/// offers no tools.
+/// by a blank line. After `limits.max_tool_iterations` rounds the next request
+/// offers no tools. Token usage is recorded after every provider call and the
+/// daily and per-turn caps are checked before the next provider call and tool
+/// action.
 pub async fn run_tool_loop<C, E, S>(
     provider: &dyn Provider,
     executor: &E,
@@ -184,20 +308,38 @@ where
     E: ToolExecutor<Caller = C>,
     S: TurnSession<Caller = C>,
 {
+    let limits = options.limits;
     let mut caller = caller.clone();
     let mut seen_calls = HashSet::new();
     let mut iterations = 0usize;
+    let mut tool_calls_made = 0usize;
+    let mut turn_tokens = 0u64;
     let mut wrote_text = false;
     loop {
         if options.cancel.is_cancelled() {
             return Err(LoopError::Cancelled);
+        }
+        if limits.max_tokens > 0 && turn_tokens >= limits.max_tokens {
+            return Err(LoopError::TurnTokenLimit {
+                limit: limits.max_tokens,
+            });
         }
         let (fresh_caller, tools) = session
             .refresh(&caller)
             .await
             .ok_or(LoopError::AccessDenied)?;
         caller = fresh_caller;
-        let offered: &[ToolDef] = if iterations >= MAX_TOOL_ITERATIONS {
+        let budget = session
+            .daily_budget(&caller)
+            .await
+            .map_err(|_| LoopError::BudgetUnavailable)?;
+        if budget.scope_cap > 0 && budget.scope_used >= budget.scope_cap {
+            return Err(LoopError::BudgetExceeded(BudgetLimit::Rule));
+        }
+        if budget.global_cap > 0 && budget.global_used >= budget.global_cap {
+            return Err(LoopError::BudgetExceeded(BudgetLimit::Global));
+        }
+        let offered: &[ToolDef] = if iterations >= limits.max_tool_iterations {
             &[]
         } else {
             &tools
@@ -209,14 +351,38 @@ where
             deltas.clone(),
             wrote_text,
             options.cancel,
+            limits.provider_timeout,
         )
         .await?;
+        let usage = effective_usage(&reply, messages);
+        turn_tokens = turn_tokens.saturating_add(usage.total());
+        if usage.total() > 0 {
+            session
+                .record_usage(&caller, usage)
+                .await
+                .map_err(|_| LoopError::BudgetUnavailable)?;
+            let scope_used = budget.scope_used.saturating_add(usage.total());
+            let global_used = budget.global_used.saturating_add(usage.total());
+            if budget.scope_cap > 0 && scope_used >= budget.scope_cap {
+                return Err(LoopError::BudgetExceeded(BudgetLimit::Rule));
+            }
+            if budget.global_cap > 0 && global_used >= budget.global_cap {
+                return Err(LoopError::BudgetExceeded(BudgetLimit::Global));
+            }
+        }
+        if limits.max_tokens > 0 && turn_tokens >= limits.max_tokens {
+            return Err(LoopError::TurnTokenLimit {
+                limit: limits.max_tokens,
+            });
+        }
         wrote_text = wrote_text || !reply.content.is_empty();
         if reply.tool_calls.is_empty() {
             return Ok(());
         }
-        if iterations >= MAX_TOOL_ITERATIONS {
-            return Err(LoopError::TooManyToolIterations);
+        if iterations >= limits.max_tool_iterations {
+            return Err(LoopError::TooManyToolIterations {
+                limit: limits.max_tool_iterations,
+            });
         }
         iterations += 1;
         let calls = reply.tool_calls;
@@ -228,6 +394,12 @@ where
             if options.cancel.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
+            if tool_calls_made >= limits.max_tool_calls {
+                return Err(LoopError::TooManyToolCalls {
+                    limit: limits.max_tool_calls,
+                });
+            }
+            tool_calls_made += 1;
             let key = (call.name.clone(), canonical_json(&call.arguments));
             let content = if seen_calls.insert(key) {
                 let (outcome, content) =
@@ -249,6 +421,59 @@ where
     }
 }
 
+fn effective_usage(reply: &ToolReply, messages: &[Message]) -> TokenUsage {
+    if !reply.usage.is_zero() {
+        return reply.usage;
+    }
+    let input = messages
+        .iter()
+        .map(message_tokens)
+        .fold(0u64, u64::saturating_add);
+    let output = estimate_tokens(&reply.content).saturating_add(
+        reply
+            .tool_calls
+            .iter()
+            .map(|call| {
+                estimate_tokens(&call.name)
+                    .saturating_add(estimate_tokens(&call.arguments.to_string()))
+            })
+            .fold(0u64, u64::saturating_add),
+    );
+    TokenUsage { input, output }
+}
+
+fn message_tokens(message: &Message) -> u64 {
+    match message {
+        Message::System(content) | Message::User(content) => estimate_tokens(content),
+        Message::Assistant {
+            content,
+            tool_calls,
+        } => estimate_tokens(content).saturating_add(
+            tool_calls
+                .iter()
+                .map(|call| {
+                    estimate_tokens(&call.name)
+                        .saturating_add(estimate_tokens(&call.arguments.to_string()))
+                })
+                .fold(0u64, u64::saturating_add),
+        ),
+        Message::Tool { name, content, .. } => {
+            estimate_tokens(name).saturating_add(estimate_tokens(content))
+        }
+    }
+}
+
+/// Estimated tokens for `text`, rounding up at four characters per token.
+#[must_use]
+pub fn estimate_tokens(text: &str) -> u64 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        return 0;
+    }
+    let divisor = ESTIMATED_CHARS_PER_TOKEN as u64;
+    (chars as u64).saturating_add(divisor - 1) / divisor
+}
+
 /// Streams one provider reply, inserting a blank line before the first text
 /// delta of a later iteration.
 async fn stream_reply(
@@ -258,6 +483,7 @@ async fn stream_reply(
     deltas: DeltaSender,
     separate: bool,
     cancel: &CancellationToken,
+    provider_timeout: Duration,
 ) -> Result<ToolReply, LoopError> {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(64);
     let output = deltas;
@@ -277,8 +503,13 @@ async fn stream_reply(
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(LoopError::Cancelled),
-        result = provider.chat_stream_with_tools(messages, tools, sender) => {
-            result.map_err(LoopError::from)
+        result = tokio::time::timeout(
+            provider_timeout,
+            provider.chat_stream_with_tools(messages, tools, sender),
+        ) => match result {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(error)) => Err(LoopError::from(error)),
+            Err(_) => Err(LoopError::Provider(ProviderError::Timeout)),
         }
     };
     let _ = forward.await;
@@ -618,6 +849,7 @@ mod tests {
         Ok(ToolReply {
             content: content.to_owned(),
             tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
         })
     }
 
@@ -629,6 +861,7 @@ mod tests {
                 name: name.to_owned(),
                 arguments,
             }],
+            usage: TokenUsage::default(),
         })
     }
 
@@ -698,6 +931,7 @@ mod tests {
             TurnOptions {
                 secrets: &["top-secret-key"],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -743,6 +977,7 @@ mod tests {
                     name: "list_movies".to_owned(),
                     arguments: json!({}),
                 }],
+                usage: TokenUsage::default(),
             }),
             final_reply("Done."),
         ]);
@@ -762,6 +997,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -797,6 +1033,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -851,6 +1088,7 @@ mod tests {
                         name: "list_movies".to_owned(),
                         arguments: json!({ "n": *count }),
                     }],
+                    usage: TokenUsage::default(),
                 })
             }
 
@@ -879,11 +1117,17 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
         .unwrap_err();
-        assert_eq!(error, LoopError::TooManyToolIterations);
+        assert_eq!(
+            error,
+            LoopError::TooManyToolIterations {
+                limit: MAX_TOOL_ITERATIONS,
+            }
+        );
         assert_eq!(*provider.calls.lock().unwrap(), MAX_TOOL_ITERATIONS + 1);
         assert_eq!(executor.calls.lock().unwrap().len(), MAX_TOOL_ITERATIONS);
         let offered = provider.offered.lock().unwrap();
@@ -919,6 +1163,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -965,6 +1210,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -1010,6 +1256,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -1057,6 +1304,7 @@ mod tests {
                 TurnOptions {
                     secrets: &[],
                     cancel: &cancel,
+                    limits: TurnLimits::default(),
                 },
             )
             .await
@@ -1085,6 +1333,7 @@ mod tests {
                 TurnOptions {
                     secrets: &[],
                     cancel: &cancel,
+                    limits: TurnLimits::default(),
                 },
             )
             .await
@@ -1105,6 +1354,7 @@ mod tests {
                 TurnOptions {
                     secrets: &[],
                     cancel: &CancellationToken::new(),
+                    limits: TurnLimits::default(),
                 },
             )
             .await
@@ -1138,6 +1388,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &CancellationToken::new(),
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -1171,6 +1422,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -1218,6 +1470,7 @@ mod tests {
             TurnOptions {
                 secrets: &[],
                 cancel: &cancel,
+                limits: TurnLimits::default(),
             },
         )
         .await
@@ -1234,5 +1487,153 @@ mod tests {
             panic!("expected the refused tool result");
         };
         assert!(content.contains("permission denied"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn per_turn_token_limit_stops_before_the_next_provider_call() {
+        let provider = FakeProvider::scripted(vec![Ok(ToolReply {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "list_movies".to_owned(),
+                arguments: json!({}),
+            }],
+            usage: TokenUsage {
+                input: 6,
+                output: 4,
+            },
+        })]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let error = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &cancel,
+                limits: TurnLimits {
+                    max_tokens: 10,
+                    ..TurnLimits::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LoopError::TurnTokenLimit { limit: 10 });
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert!(executor.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_many_tool_calls_in_one_turn_stops_the_loop() {
+        let provider = FakeProvider::scripted(vec![Ok(ToolReply {
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "list_movies".to_owned(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: "call_2".to_owned(),
+                    name: "list_movies".to_owned(),
+                    arguments: json!({ "second": true }),
+                },
+            ],
+            usage: TokenUsage::default(),
+        })]);
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let error = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &cancel,
+                limits: TurnLimits {
+                    max_tool_calls: 1,
+                    ..TurnLimits::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LoopError::TooManyToolCalls { limit: 1 });
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(executor.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_provider_hits_the_provider_timeout() {
+        struct HangingProvider {
+            calls: Mutex<usize>,
+        }
+
+        #[async_trait]
+        impl Provider for HangingProvider {
+            async fn chat(&self, _messages: &[ChatMessage]) -> Result<String, ProviderError> {
+                unreachable!()
+            }
+
+            async fn chat_stream_with_tools(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                _deltas: DeltaSender,
+            ) -> Result<ToolReply, ProviderError> {
+                *self.calls.lock().unwrap() += 1;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                final_reply("too late")
+            }
+
+            async fn test(&self) -> Result<ProviderTest, ProviderError> {
+                unreachable!()
+            }
+        }
+
+        let provider = HangingProvider {
+            calls: Mutex::new(0),
+        };
+        let executor = FakeExecutor::default();
+        let session = FakeSession::new(vec![tool("list_movies")]);
+        let mut messages = vec![Message::User("hi".to_owned())];
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let started = std::time::Instant::now();
+        let error = run_tool_loop(
+            &provider,
+            &executor,
+            &session,
+            &(),
+            &mut messages,
+            deltas,
+            TurnOptions {
+                secrets: &[],
+                cancel: &cancel,
+                limits: TurnLimits {
+                    provider_timeout: Duration::from_millis(20),
+                    ..TurnLimits::default()
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LoopError::Provider(ProviderError::Timeout));
+        assert_eq!(*provider.calls.lock().unwrap(), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

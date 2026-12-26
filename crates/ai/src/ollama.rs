@@ -11,9 +11,9 @@ use tools::ToolDef;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, ToolCall, ToolReply,
-    answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer, request,
-    stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
+    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, TokenUsage, ToolCall,
+    ToolReply, answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer,
+    request, stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
 };
 
 pub struct OllamaClient {
@@ -61,12 +61,14 @@ struct StreamState {
     saw_content: bool,
     saw_done: bool,
     calls: Vec<ToolCall>,
+    usage: TokenUsage,
 }
 
 struct StreamedReply {
     content: String,
     tool_calls: Vec<ToolCall>,
     saw_content: bool,
+    usage: TokenUsage,
 }
 
 impl OllamaClient {
@@ -142,6 +144,7 @@ impl OllamaClient {
             content: state.content,
             tool_calls: state.calls,
             saw_content: state.saw_content,
+            usage: state.usage,
         })
     }
 }
@@ -214,6 +217,14 @@ async fn ollama_line(
         }
     }
     if value.get("done").and_then(Value::as_bool) == Some(true) {
+        let input = value
+            .get("prompt_eval_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = value.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
+        if input > 0 || output > 0 {
+            state.usage = TokenUsage { input, output };
+        }
         state.saw_done = true;
         return Ok(true);
     }
@@ -329,6 +340,7 @@ impl Provider for OllamaClient {
         Ok(ToolReply {
             content: reply.content,
             tool_calls: reply.tool_calls,
+            usage: reply.usage,
         })
     }
 
@@ -758,6 +770,36 @@ mod tests {
         assert_eq!(
             body["messages"][1]["tool_calls"][0]["function"]["arguments"],
             json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_reads_reported_token_usage() {
+        let server = MockServer::start().await;
+        let body = format!(
+            "{}\n{}\n",
+            json!({ "message": { "content": "ok" }, "done": false }),
+            json!({ "done": true, "prompt_eval_count": 12, "eval_count": 5 })
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tool = tools::catalog().get("list_movies").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
+        let reply = client(&server, None, "llama3.2")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.usage,
+            TokenUsage {
+                input: 12,
+                output: 5
+            }
         );
     }
 }

@@ -19,8 +19,10 @@ mod tool_loop;
 pub use ollama::OllamaClient;
 pub use openai::OpenAiCompatibleClient;
 pub use tool_loop::{
-    LoopError, MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, ToolCall, ToolOutcome,
-    ToolReply, TurnOptions, TurnSession, quote_result, run_tool_loop,
+    BudgetLimit, DailyBudget, LoopError, MAX_TOKENS_PER_TURN, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, PROVIDER_TIMEOUT, TokenUsage, ToolCall,
+    ToolOutcome, ToolReply, TurnLimits, TurnOptions, TurnSession, estimate_tokens, quote_result,
+    run_tool_loop,
 };
 
 /// The OpenAI-compatible provider kind, stored in `ai_providers.kind`.
@@ -94,6 +96,8 @@ pub enum ProviderError {
     ModelMissing(String),
     /// The provider answered 429.
     RateLimited,
+    /// The provider did not answer within the configured timeout.
+    Timeout,
     /// No answer, an HTTP failure, or an answer that is not the provider's.
     Unavailable(String),
 }
@@ -105,6 +109,7 @@ impl fmt::Display for ProviderError {
             Self::Unauthorized => f.write_str("the provider refused the API key"),
             Self::ModelMissing(model) => write!(f, "the provider does not list `{model}`"),
             Self::RateLimited => f.write_str("the provider is rate limiting requests"),
+            Self::Timeout => f.write_str("the provider did not answer in time"),
             Self::Unavailable(reason) => write!(f, "the provider is not available: {reason}"),
         }
     }
