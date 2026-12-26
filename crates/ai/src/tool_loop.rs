@@ -107,6 +107,12 @@ pub trait TurnSession: Send + Sync {
         call: &ToolCall,
     ) -> Result<Value, ToolError>;
 
+    /// Whether this session lets a rule auto-approve `call`. Only `mutate`
+    /// tools may be auto-approved; `destructive` tools never are.
+    async fn auto_approve(&self, _caller: &Self::Caller, _call: &ToolCall) -> bool {
+        false
+    }
+
     /// Records the outcome of one non-duplicate tool call.
     async fn audit(&self, caller: &Self::Caller, call: &ToolCall, outcome: ToolOutcome);
 }
@@ -307,10 +313,21 @@ where
                     ToolOutcome::Ok,
                 )
             }
-            Risk::Mutate | Risk::Destructive if offered => (
-                session.request_approval(caller, call).await,
-                ToolOutcome::Pending,
-            ),
+            Risk::Mutate | Risk::Destructive if offered => {
+                if tool.may_auto_approve() && session.auto_approve(caller, call).await {
+                    (
+                        executor
+                            .execute(&call.name, call.arguments.clone(), caller)
+                            .await,
+                        ToolOutcome::Ok,
+                    )
+                } else {
+                    (
+                        session.request_approval(caller, call).await,
+                        ToolOutcome::Pending,
+                    )
+                }
+            }
             Risk::Mutate | Risk::Destructive => (Err(ToolError::Forbidden), ToolOutcome::Denied),
         }
     } else if tools

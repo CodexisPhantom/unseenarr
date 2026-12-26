@@ -13,6 +13,7 @@ use unseenarr_core::http::{MAX_RESPONSE_BYTES, OutboundClient, UrlError};
 
 mod ollama;
 mod openai;
+pub mod rules;
 mod tool_loop;
 
 pub use ollama::OllamaClient;
