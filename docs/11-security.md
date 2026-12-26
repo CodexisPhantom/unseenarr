@@ -194,6 +194,14 @@ In order:
   missing `Origin` is accepted for non-browser clients.
 - `mcp.enabled` (default `true`) turns the endpoint off; a disabled `/mcp`
   answers 404. When enabled, every request still needs a key.
+- MCP write tools run with the key's permissions. Destructive tools are only
+  listed and callable for clients that declare form elicitation. A destructive
+  call asks the client to confirm, and the confirmation is sealed to the API
+  key and the exact arguments with an HMAC-SHA256 tag and a two minute expiry.
+  A confirmation flag in the tool arguments is never accepted. Clients on the
+  2026-07-28 protocol receive the request as multi round-trip input; a
+  2025-11-25 client that declares elicitation gets a session bound to its key,
+  and other legacy clients stay stateless.
 
 ## Secrets at rest
 

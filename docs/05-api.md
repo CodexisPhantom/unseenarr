@@ -489,9 +489,11 @@ turn running.
 
 During a chat turn the model receives the catalog tools the caller may use,
 with their input schemas. The catalog includes mutating tools (`add_movie`,
-`set_monitored`, `grab_release`, `retry_queue_item` and `match_queue_item`)
-and the destructive `remove_queue_item`, which deletes the item and its files
-from the download client because `removeFromClient` defaults to true. Each
+`set_monitored`, `request_media`, `grab_release`, `retry_queue_item` and
+`match_queue_item`) and the destructive `remove_queue_item`, `delete_movie`,
+`delete_show` and `delete_file` tools. `remove_queue_item` deletes the item and
+its files from the download client because `removeFromClient` defaults to
+true, and `delete_file` deletes a movie file from disk. Each
 tool carries its risk class and the permission of its backing route. The
 worker reloads the caller's permissions, library scope, session or API key,
 and two-factor requirement before each provider request and again when a tool

@@ -24,11 +24,13 @@ tools.workspace = true
 ai.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 better-auth = { workspace = true, features = ["axum"] }
 chrono.workspace = true
 fs4.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
+hmac.workspace = true
 ipnet.workspace = true
 rand.workspace = true
 rmcp.workspace = true

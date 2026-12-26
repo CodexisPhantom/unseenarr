@@ -996,3 +996,151 @@ async fn queue_tools_run_through_their_backing_routes() {
     let after_match = db::downloads::find(&db, matched.id).await.unwrap().unwrap();
     assert_eq!(after_match.movie_id, Some(right_movie));
 }
+
+#[tokio::test]
+async fn request_media_runs_through_its_backing_route() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(TMDB_MOVIE.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let (mut state, dir) = state().await;
+    state.tmdb_base_url = server.uri();
+    db::testing::insert_user(&state.db, "user-1").await;
+    db::settings::set_secret(
+        &state.db,
+        &state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    let root_path = dir.path().join("request-movies");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let root_id = seed_movie_root(&state, &root_path.to_string_lossy()).await;
+    let executor = ApiToolExecutor::new(state);
+    let requester = caller(&["requests:create"]);
+
+    let created = executor
+        .execute(
+            "request_media",
+            json!({
+                "targetKind": "movie",
+                "tmdbId": 603,
+                "rootFolderId": root_id,
+                "message": "Please add this"
+            }),
+            &requester,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["targetKind"], "movie");
+    assert_eq!(created["tmdbId"], 603);
+    assert_eq!(created["title"], "The Matrix");
+    assert_eq!(created["state"], "pending");
+    assert!(created["id"].as_i64().is_some());
+}
+
+#[tokio::test]
+async fn destructive_tools_run_through_their_backing_routes() {
+    let (state, dir) = state().await;
+    let root_path = dir.path().join("delete-library-root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let root_id = seed_movie_root(&state, &root_path.to_string_lossy()).await;
+    let (movie_id, _) = seed_movie_with_profile(&state, 603, "The Matrix", root_id).await;
+    let movie_dir = root_path.join("The Matrix (1999)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let file_path = movie_dir.join("matrix.mkv");
+    std::fs::write(&file_path, b"video").unwrap();
+    let file_ids = db::movies::adopt_files(
+        &state.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: "matrix.mkv".into(),
+            size: 5,
+            quality_id: 7,
+            languages: Vec::new(),
+            scene_name: None,
+            release_group: None,
+            edition: None,
+            indexer_flags: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let file_id = file_ids[0];
+
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let show_root = root_folders::ActiveModel {
+        path: Set("/shows-tools-delete".into()),
+        media_kind: Set("show".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let show_id = shows::ActiveModel {
+        tvdb_id: Set(Some(9001)),
+        tmdb_id: Set(Some(2001)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Delete Show".into()),
+        sort_title: Set("delete show".into()),
+        year: Set(2024),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(show_root.id),
+        folder_name: Set("Delete Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap()
+    .id;
+    let db = state.db.clone();
+    let executor = ApiToolExecutor::new(state);
+    let deleter = caller(&["library:delete"]);
+
+    let deleted_file = executor
+        .execute(
+            "delete_file",
+            json!({ "movieId": movie_id, "fileId": file_id }),
+            &deleter,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted_file, Value::Null);
+    assert!(!file_path.exists());
+    assert!(
+        db::movies::files_of(&db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let deleted_show = executor
+        .execute("delete_show", json!({ "id": show_id }), &deleter)
+        .await
+        .unwrap();
+    assert_eq!(deleted_show, Value::Null);
+    assert!(db::shows::find(&db, show_id).await.unwrap().is_none());
+
+    let deleted_movie = executor
+        .execute("delete_movie", json!({ "id": movie_id }), &deleter)
+        .await
+        .unwrap();
+    assert_eq!(deleted_movie, Value::Null);
+    assert!(db::movies::find(&db, movie_id).await.unwrap().is_none());
+}

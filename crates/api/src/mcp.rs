@@ -5,27 +5,34 @@
 //! executor with the key's `Caller`, and every call is audited with the key
 //! id.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::body::{Body, to_bytes};
+use axum::extract::{Extension, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::routing::any;
 use db::settings::get_bool;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonObject,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientResult,
+    ContentBlock, ElicitRequest, ElicitRequestParams, ElicitResult, ElicitationAction,
+    ElicitationSchema, ErrorCode, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    Implementation, InputRequest, InputRequests, InputRequiredResult, JsonObject,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
-    ServerCapabilities, ServerConfig, Tool,
+    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, Role, ServerCapabilities, ServerConfig, ServerRequest,
+    Tool,
 };
 use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
-};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager};
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 use tools::{Risk, ToolDef, ToolError, ToolExecutor, catalog};
@@ -34,7 +41,11 @@ use crate::AppState;
 use crate::access::{ApiKeyRejection, Caller, caller_from_api_key};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::mcp_confirm;
 use crate::tools::ApiToolExecutor;
+
+/// Maximum MCP request body buffered to inspect the initialize capability.
+const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Setting key in the `settings` table. On by default.
 pub const ENABLED_KEY: &str = "mcp.enabled";
@@ -65,29 +76,165 @@ fn parse_enabled(raw: &str) -> bool {
 /// validation.
 pub fn router(state: &AppState) -> Router<AppState> {
     let executor = Arc::new(ApiToolExecutor::new(state.clone()));
-    let server_state = state.clone();
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(McpServer {
-                state: server_state.clone(),
-                executor: executor.clone(),
-            })
-        },
-        // Stateless: every request authenticates its own key and runs with
-        // that Caller. There is no server-side session to bind to a key, cap
-        // per key, or keep alive after the key is revoked.
-        Arc::new(NeverSessionManager::default()),
-        // The guard below validates Host and Origin against UNSEENARR_BASE_URL
-        // (or the request Host) before rmcp sees the request.
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .disable_allowed_hosts()
-            .disable_allowed_origins()
-            .with_cancellation_token(state.shutdown.clone()),
+    let sessions = Arc::new(LocalSessionManager::default());
+    let stateful = StreamableHttpService::new(
+        server_factory(state.clone(), executor.clone()),
+        sessions.clone(),
+        // Legacy clients that declare elicitation need a session for
+        // `elicitation/create`; 2026-07-28 requests are still served
+        // statelessly by rmcp.
+        service_config(state, true),
     );
+    let stateless = StreamableHttpService::new(
+        server_factory(state.clone(), executor),
+        // Every other request stays stateless: each request authenticates its
+        // own key and runs with that Caller.
+        Arc::new(NeverSessionManager::default()),
+        service_config(state, false),
+    );
+    let services = Arc::new(McpServices {
+        stateful,
+        stateless,
+        sessions,
+        session_keys: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+    });
     Router::new()
-        .route_service("/mcp", service)
+        .route("/mcp", any(mcp_handler))
+        .layer(Extension(services))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), guard))
+}
+
+fn server_factory(
+    state: AppState,
+    executor: Arc<ApiToolExecutor>,
+) -> impl Fn() -> Result<McpServer, std::io::Error> + Send + Sync + 'static {
+    move || {
+        Ok(McpServer {
+            state: state.clone(),
+            executor: executor.clone(),
+        })
+    }
+}
+
+fn service_config(state: &AppState, legacy_session_mode: bool) -> StreamableHttpServerConfig {
+    // The guard validates Host and Origin against UNSEENARR_BASE_URL (or the
+    // request Host) before rmcp sees the request.
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(legacy_session_mode)
+        .disable_allowed_hosts()
+        .disable_allowed_origins()
+        .with_cancellation_token(state.shutdown.clone())
+}
+
+struct McpServices {
+    stateful: StreamableHttpService<McpServer, LocalSessionManager>,
+    stateless: StreamableHttpService<McpServer, NeverSessionManager>,
+    sessions: Arc<LocalSessionManager>,
+    session_keys: Arc<tokio::sync::Mutex<HashMap<String, i32>>>,
+}
+
+async fn mcp_handler(
+    Extension(services): Extension<Arc<McpServices>>,
+    request: Request,
+) -> Response {
+    let Some(caller_key) = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(Caller::api_key)
+    else {
+        return Problem::unauthorized().into_response();
+    };
+    let method = request.method().clone();
+    let session = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if let Some(session_id) = session.as_deref() {
+        let bound = services.session_keys.lock().await.get(session_id).copied();
+        if let Some(bound) = bound
+            && bound != caller_key
+        {
+            return Problem::refused(
+                "invalid_session",
+                "The MCP session belongs to another API key",
+            )
+            .into_response();
+        }
+        let active = services
+            .sessions
+            .has_session(&SessionId::from(session_id.to_owned()))
+            .await
+            .unwrap_or(false);
+        if active || bound.is_some() {
+            return dispatch_mcp(&services, request, true, caller_key).await;
+        }
+    }
+    if method != Method::POST {
+        return dispatch_mcp(&services, request, false, caller_key).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let bytes = match to_bytes(body, MAX_MCP_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response(),
+    };
+    let stateful = initialize_wants_session(&bytes);
+    parts.extensions.remove::<Arc<McpServices>>();
+    let request = Request::from_parts(parts, Body::from(bytes));
+    dispatch_mcp(&services, request, stateful, caller_key).await
+}
+
+async fn dispatch_mcp(
+    services: &McpServices,
+    request: Request,
+    stateful: bool,
+    caller_key: i32,
+) -> Response {
+    let response = if stateful {
+        services.stateful.handle(request).await
+    } else {
+        services.stateless.handle(request).await
+    };
+    if stateful
+        && let Some(session) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    {
+        let active: std::collections::HashSet<String> = services
+            .sessions
+            .sessions
+            .read()
+            .await
+            .keys()
+            .map(|id| id.to_string())
+            .collect();
+        let mut keys = services.session_keys.lock().await;
+        keys.retain(|id, _| active.contains(id));
+        keys.insert(session, caller_key);
+    }
+    response.map(Body::new)
+}
+
+fn initialize_wants_session(body: &[u8]) -> bool {
+    let Ok(message) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    if message.get("method").and_then(Value::as_str) != Some("initialize") {
+        return false;
+    }
+    let Some(capabilities) = message.pointer("/params/capabilities") else {
+        return false;
+    };
+    let Ok(capabilities) = serde_json::from_value::<ClientCapabilities>(capabilities.clone())
+    else {
+        return false;
+    };
+    capabilities
+        .elicitation
+        .as_ref()
+        .is_some_and(|capability| capability.supports_form())
 }
 
 async fn guard(
@@ -284,10 +431,11 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let caller = context_caller(&context)?;
+        let supports_elicitation = client_supports_elicitation(&context);
         let tools = catalog()
             .visible_to(caller.permissions())
             .into_iter()
-            .filter(|tool| tool.risk == Risk::Read)
+            .filter(|tool| tool.risk != Risk::Destructive || supports_elicitation)
             .map(mcp_tool)
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
@@ -436,14 +584,24 @@ impl ServerHandler for McpServer {
         let caller = context_caller(&context)?;
         let ip = context_ip(&context);
         let name = request.name.to_string();
-        let args = Value::Object(request.arguments.unwrap_or_default());
+        let CallToolRequestParams {
+            arguments,
+            input_responses,
+            request_state,
+            ..
+        } = request;
+        let args = Value::Object(arguments.unwrap_or_default());
         let Some(tool) = catalog().get(&name) else {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
             return Err(unknown_tool(&name));
         };
-        if tool.risk != Risk::Read {
+        let supports_elicitation = client_supports_elicitation(&context);
+        if tool.risk == Risk::Destructive && !supports_elicitation {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
-            return Ok(tool_error("permission denied".to_owned()));
+            return Ok(tool_error(
+                "this client does not support elicitation; destructive tools are not available"
+                    .to_owned(),
+            ));
         }
         if let Some(permission) = tool.permission
             && !caller.has(permission)
@@ -451,25 +609,312 @@ impl ServerHandler for McpServer {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
             return Ok(tool_error(format!("permission denied: `{permission}`")));
         }
-        match self.executor.execute(&name, args, &caller).await {
+        if tool.risk != Risk::Destructive {
+            return self.execute_tool(&name, args, &caller, &ip).await;
+        }
+        if let Err(error) = crate::tools::validate_arguments(&name, &args) {
+            audit(&self.state, &caller, &ip, "mcp.tool_called", &name).await;
+            return Ok(tool_error(error.to_string()));
+        }
+        let Some(_) = caller.api_key() else {
+            audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
+            return Ok(tool_error("permission denied".to_owned()));
+        };
+        if is_modern_protocol(&context) {
+            self.call_destructive_modern(&name, args, input_responses, request_state, &caller, &ip)
+                .await
+        } else {
+            if input_responses.is_some() || request_state.is_some() {
+                return Ok(self
+                    .refuse_confirmation(
+                        &caller,
+                        &ip,
+                        &name,
+                        "confirmation state is not valid for this protocol".to_owned(),
+                    )
+                    .await);
+            }
+            self.call_destructive_legacy(&name, args, &caller, &ip, &context)
+                .await
+        }
+    }
+}
+
+impl McpServer {
+    async fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+        caller: &Caller,
+        ip: &ClientIp,
+    ) -> Result<CallToolResponse, McpError> {
+        match self.executor.execute(name, args, caller).await {
             Ok(value) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_called", &name).await;
+                audit(&self.state, caller, ip, "mcp.tool_called", name).await;
                 Ok(CallToolResult::structured(value).into())
             }
             Err(ToolError::Forbidden) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
+                audit(&self.state, caller, ip, "mcp.tool_denied", name).await;
                 Ok(tool_error("permission denied".to_owned()))
             }
             Err(ToolError::UnknownTool(_)) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
-                Err(unknown_tool(&name))
+                audit(&self.state, caller, ip, "mcp.tool_denied", name).await;
+                Err(unknown_tool(name))
             }
             Err(error) => {
-                audit(&self.state, &caller, &ip, "mcp.tool_called", &name).await;
+                audit(&self.state, caller, ip, "mcp.tool_called", name).await;
                 Ok(tool_error(error.to_string()))
             }
         }
     }
+
+    async fn refuse_confirmation(
+        &self,
+        caller: &Caller,
+        ip: &ClientIp,
+        name: &str,
+        message: String,
+    ) -> CallToolResponse {
+        audit(&self.state, caller, ip, "mcp.tool_denied", name).await;
+        tool_error(message)
+    }
+
+    async fn call_destructive_modern(
+        &self,
+        name: &str,
+        args: Value,
+        input_responses: Option<rmcp::model::InputResponses>,
+        request_state: Option<String>,
+        caller: &Caller,
+        ip: &ClientIp,
+    ) -> Result<CallToolResponse, McpError> {
+        let key_id = caller
+            .api_key()
+            .ok_or_else(|| McpError::internal_error("missing API key", None))?;
+        if input_responses.is_none() && request_state.is_none() {
+            let token = mcp_confirm::seal(
+                &self.state.mcp_confirmation_key,
+                key_id,
+                name,
+                &args,
+                self.state.mcp_confirmation_ttl,
+                mcp_confirm::now_ms(),
+            )
+            .map_err(|_| McpError::internal_error("could not seal confirmation", None))?;
+            let mut requests = InputRequests::new();
+            requests.insert(
+                "confirm".to_owned(),
+                InputRequest::Elicitation(ElicitRequest::new(confirmation_elicitation(
+                    name, &args,
+                ))),
+            );
+            return Ok(CallToolResponse::InputRequired(InputRequiredResult::new(
+                Some(requests),
+                Some(token),
+            )));
+        }
+        let Some(token) = request_state else {
+            return Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation state is missing".to_owned())
+                .await);
+        };
+        if let Err(error) = mcp_confirm::open(
+            &self.state.mcp_confirmation_key,
+            &token,
+            key_id,
+            name,
+            &args,
+            mcp_confirm::now_ms(),
+        ) {
+            let message = confirmation_error_message(error).to_owned();
+            return Ok(self.refuse_confirmation(caller, ip, name, message).await);
+        }
+        let Some(response) = input_responses
+            .as_ref()
+            .and_then(|responses| responses.get("confirm"))
+        else {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation response is missing".to_owned(),
+                )
+                .await);
+        };
+        let Ok(result) = serde_json::from_value::<ElicitResult>(response.clone()) else {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation response is invalid".to_owned(),
+                )
+                .await);
+        };
+        match result.action {
+            ElicitationAction::Accept => {
+                if result
+                    .content
+                    .as_ref()
+                    .and_then(|content| content.get("confirm"))
+                    .is_some_and(|confirm| *confirm != Value::Bool(true))
+                {
+                    return Ok(self
+                        .refuse_confirmation(
+                            caller,
+                            ip,
+                            name,
+                            "confirmation was not accepted".to_owned(),
+                        )
+                        .await);
+                }
+                self.execute_tool(name, args, caller, ip).await
+            }
+            ElicitationAction::Decline | ElicitationAction::Cancel => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation declined".to_owned())
+                .await),
+            _ => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation was not accepted".to_owned())
+                .await),
+        }
+    }
+
+    async fn call_destructive_legacy(
+        &self,
+        name: &str,
+        args: Value,
+        caller: &Caller,
+        ip: &ClientIp,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let key_id = caller
+            .api_key()
+            .ok_or_else(|| McpError::internal_error("missing API key", None))?;
+        let token = mcp_confirm::seal(
+            &self.state.mcp_confirmation_key,
+            key_id,
+            name,
+            &args,
+            self.state.mcp_confirmation_ttl,
+            mcp_confirm::now_ms(),
+        )
+        .map_err(|_| McpError::internal_error("could not seal confirmation", None))?;
+        let request =
+            ServerRequest::ElicitRequest(ElicitRequest::new(confirmation_elicitation(name, &args)));
+        let response = match tokio::time::timeout(
+            self.state.mcp_confirmation_ttl,
+            context.peer.send_request(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                let message = format!("confirmation failed: {error}");
+                return Ok(self.refuse_confirmation(caller, ip, name, message).await);
+            }
+            Err(_) => {
+                return Ok(self
+                    .refuse_confirmation(caller, ip, name, "confirmation expired".to_owned())
+                    .await);
+            }
+        };
+        if let Err(error) = mcp_confirm::open(
+            &self.state.mcp_confirmation_key,
+            &token,
+            key_id,
+            name,
+            &args,
+            mcp_confirm::now_ms(),
+        ) {
+            let message = confirmation_error_message(error).to_owned();
+            return Ok(self.refuse_confirmation(caller, ip, name, message).await);
+        }
+        let ClientResult::ElicitResult(result) = response else {
+            return Ok(self
+                .refuse_confirmation(
+                    caller,
+                    ip,
+                    name,
+                    "confirmation received an unexpected response".to_owned(),
+                )
+                .await);
+        };
+        match result.action {
+            ElicitationAction::Accept => {
+                if result
+                    .content
+                    .as_ref()
+                    .and_then(|content| content.get("confirm"))
+                    .is_some_and(|confirm| *confirm != Value::Bool(true))
+                {
+                    return Ok(self
+                        .refuse_confirmation(
+                            caller,
+                            ip,
+                            name,
+                            "confirmation was not accepted".to_owned(),
+                        )
+                        .await);
+                }
+                self.execute_tool(name, args, caller, ip).await
+            }
+            ElicitationAction::Decline | ElicitationAction::Cancel => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation declined".to_owned())
+                .await),
+            _ => Ok(self
+                .refuse_confirmation(caller, ip, name, "confirmation was not accepted".to_owned())
+                .await),
+        }
+    }
+}
+
+fn confirmation_error_message(error: mcp_confirm::ConfirmationError) -> &'static str {
+    match error {
+        mcp_confirm::ConfirmationError::Expired => "confirmation expired",
+        mcp_confirm::ConfirmationError::Invalid => {
+            "confirmation is invalid or does not match this request"
+        }
+    }
+}
+
+fn confirmation_elicitation(tool: &str, args: &Value) -> ElicitRequestParams {
+    let arguments = serde_json::to_string(args).unwrap_or_else(|_| "null".to_owned());
+    ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: format!(
+            "Allow destructive tool `{tool}` to run with these arguments? {arguments}"
+        ),
+        requested_schema: confirmation_schema(),
+    }
+}
+
+fn confirmation_schema() -> ElicitationSchema {
+    serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "confirm": {
+                "type": "boolean",
+                "title": "Confirm",
+                "description": "Confirm this destructive action."
+            }
+        },
+        "required": ["confirm"]
+    }))
+    .unwrap_or_else(|_| ElicitationSchema::new(std::collections::BTreeMap::new()))
+}
+
+fn client_supports_elicitation(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .client_capabilities()
+        .and_then(|capabilities| capabilities.elicitation)
+        .is_some_and(|capability| capability.supports_form())
+}
+
+fn is_modern_protocol(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .protocol_version()
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
 }
 
 fn mcp_tool(tool: ToolDef) -> Tool {

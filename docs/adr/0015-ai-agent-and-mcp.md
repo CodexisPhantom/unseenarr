@@ -3,7 +3,8 @@
 Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
 (listed under Consequences). Built so far: #519 (tool catalog), #520 (MCP
 endpoint), #521 (providers), #522 (chat), #523 (tool loop), #524 (approval flow),
-#525 (events) and #527 (MCP read tools, resources and prompts).
+#525 (events), #527 (MCP read tools, resources and prompts) and #528 (MCP write
+and destructive tools with confirmation).
 
 ## Context
 
