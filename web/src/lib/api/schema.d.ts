@@ -2435,11 +2435,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The retention settings for audit log and history rows. */
+        /** The retention settings for audit log rows, history rows and AI chats. */
         get: operations["get_retention_settings"];
         /**
-         * Changes the retention settings for audit log and history rows, then
-         *     prunes with the new windows right away.
+         * Changes the retention settings for audit log rows, history rows and AI
+         *     chats, then prunes with the new windows right away.
          */
         put: operations["update_retention_settings"];
         post?: never;

@@ -6852,8 +6852,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -10171,7 +10171,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "The retention settings for audit log and history rows.",
+        "summary": "The retention settings for audit log rows, history rows and AI chats.",
         "operationId": "get_retention_settings",
         "responses": {
           "200": {
@@ -10201,7 +10201,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the retention settings for audit log and history rows, then\nprunes with the new windows right away.",
+        "summary": "Changes the retention settings for audit log rows, history rows and AI\nchats, then prunes with the new windows right away.",
         "operationId": "update_retention_settings",
         "requestBody": {
           "content": {

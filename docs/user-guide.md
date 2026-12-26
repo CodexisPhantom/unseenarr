@@ -711,13 +711,21 @@ Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
 provider timeout, 8 tool iterations, 16 tool calls and 100,000 tokens per
 turn. Each rule also has a daily token cap (`maxTokensPerDay`, default
 100,000, zero is unlimited) and a `maxRunsPerHour` cap. Provider calls record
-their tokens in `ai_token_usage`. A turn or rule that reaches a cap stops
-before its next provider call and writes an `ai.budget_exceeded` audit row.
+their tokens in `ai_token_usage`; a failed, truncated or timed-out call records
+the usage it reported or an estimate. Daily token caps, each rule's
+`maxTokensPerDay` and the global `dailyTokenCap`, stop a turn or rule before
+its next provider call and write an `ai.budget_exceeded` audit row. Per-turn
+token, tool call and iteration limits stop the turn without a budget audit row.
 
 Chats are kept for 90 days by default. Change it under Settings, Retention
 (`chatRetentionDays`, or `ai.chat_retention_days`; zero keeps every chat). Old
 threads and their messages and approvals are deleted at startup, daily by the
-`ai.chats.prune` task and when the setting changes.
+`ai.chats.prune` task and when the setting changes. Their open streams close,
+and token usage rows older than the current UTC day are pruned. Because the
+default is 90 days, the first startup after an upgrade deletes existing chat
+threads older than 90 days. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0`
+before starting the new version, or store `ai.chat_retention_days` as 0, to
+keep them.
 
 ## MCP server
 
@@ -747,13 +755,14 @@ checked against it. The server URL is `/mcp` under that base URL when a
 sub-path is configured. `mcp.enabled` is on by default; set
 `UNSEENARR_SETTING_MCP_ENABLED=false` to answer 404 at `/mcp`.
 
-MCP lists read tools, resources (`unseenarr://movies`, `unseenarr://movie/{id}`,
-`unseenarr://queue` and similar) and prompts (`request_movie`,
-`triage_queue`, `why_not_downloaded`). Read and write tools run with the key's
-permissions. Destructive tools are listed only for clients that support
-elicitation, and each destructive call asks the client to confirm the exact
-tool and arguments; a `confirm` argument in tool input is refused. Each tool
-call and resource read is audited with the key id.
+MCP lists the read and write tools the key's permissions allow, resources
+(`unseenarr://movies`, `unseenarr://movie/{id}`, `unseenarr://queue` and
+similar) and prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
+Read and write tools run with the key's permissions. Destructive tools are
+listed only for clients that support elicitation, and each destructive call
+asks the client to confirm the exact tool and arguments; a `confirm` argument
+in tool input is refused. Each tool call and resource read is audited with the
+key id.
 
 ## Reverse proxy, sub-paths and trusted proxies
 

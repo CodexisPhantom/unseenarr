@@ -370,8 +370,9 @@ key prefixed `key:`, or `event:<id>` when the event has none, so an explicit
 key can never collide with a synthesized one. The unique(`rule_id`,
 `dedupe_key`) index makes a redelivered event schedule one run at most. The
 scheduler task `ai.rules` runs every 5 seconds. One tick runs up to 4
-distinct rules concurrently and keeps each rule's runs in id order. One run
-has a 120 second timeout and stores at most 16,000 characters of output with
+distinct rules concurrently and keeps each rule's runs in id order. One run's
+outer timeout is `(maxToolIterations + 1)` provider timeout windows plus 30
+seconds for tool calls, and it stores at most 16,000 characters of output with
 a truncation marker.
 
 A rule with `debounce_seconds > 0` waits for its newest pending run's `due_at`;
@@ -402,11 +403,15 @@ Created by migration `m0056_ai_budgets` (issue #529, ADR 0015).
 | `ai_token_usage` | `id` int PK, `day` text (`YYYY-MM-DD` UTC), `rule_id` int null FK `ai_rules` set null, `thread_id` int null FK `ai_threads` set null, `tokens` int, `created_at` | check `tokens >= 0`; index(`day`); index(`day`, `rule_id`); index(`thread_id`) |
 
 One row records the tokens of one provider call, using the provider's reported
-usage or a four-characters-per-token estimate when it reports none. A rule
-call sets `rule_id`, a chat call sets `thread_id`. The daily totals count the
-rows of one UTC day: the rule scope filters `rule_id`, the global scope counts
-all rows. A deleted rule or thread leaves the row with its id null, so the
-global total stays correct. `ai_rules.max_tokens_per_day` and the
+usage or a four-characters-per-token estimate when it reports none. A failed,
+truncated or timed-out call records any usage it saw or an estimate of the
+prompt, offered tool schemas and partial output, on the UTC day the call
+started. A rule call sets `rule_id`, a chat call sets `thread_id`. The daily
+totals count the rows of one UTC day: the rule scope filters `rule_id`, the
+global scope counts all rows. A deleted rule or thread leaves the row with its
+id null, so the global total stays correct. In-flight calls reserve their
+estimated prompt tokens so concurrent turns and rule runs cannot all pass on
+the same remaining budget. `ai_rules.max_tokens_per_day` and the
 `ai.daily_token_cap` setting stop a run before the next provider call when
 their day total is at or above the cap.
 
@@ -414,9 +419,13 @@ their day total is at or above the cap.
 
 Deleting a user deletes the user's threads and their messages and approvals.
 The daily `ai.chats.prune` task deletes threads whose `updated_at` is older
-than `ai.chat_retention_days` (default 90, zero keeps all); their messages and
-approvals cascade and their token usage rows keep counting globally. The same
-prune runs at startup and when the retention setting changes.
+than `ai.chat_retention_days` (default 90, zero keeps all). Their messages and
+approvals cascade, their open streams close, and their token usage rows stay
+for the current UTC day before older rows are pruned. The same prune runs at
+startup and when the retention setting changes. The 90-day default deletes
+existing threads older than 90 days on the first startup after an upgrade.
+Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` or store
+`ai.chat_retention_days` as 0 before starting the new version to keep them.
 
 ## Events
 

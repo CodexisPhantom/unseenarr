@@ -106,7 +106,11 @@ Rules that come with them:
   run, and `ai.provider_timeout_seconds`, `ai.max_tool_iterations`,
   `ai.max_tool_calls_per_turn` and `ai.max_tokens_per_turn` bound a turn.
   Chat retention (`ai.chat_retention_days`, default 90 days) deletes old
-  threads and their messages and approvals.
+  threads and their messages and approvals, closes their streams and prunes
+  token usage rows older than the current UTC day. The 90-day default applies
+  on the first startup after an upgrade, so set
+  `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` before starting to keep older
+  threads.
 - MCP has no permission of its own: the API key's permission subset decides
   what the key may do over MCP. An allowed call or resource read is recorded as
   `mcp.tool_called` and a refused one as `mcp.tool_denied`, both with the key

@@ -451,23 +451,30 @@ target `ai`. Out of range values answer 422; an overridden field answers 409
 `setting_overridden`. The same limits apply to chat turns and rule runs.
 
 A provider call that does not finish within `providerTimeoutSeconds` fails
-with `the provider did not answer in time`. A turn stops before its next
-provider call when its spent tokens reach `maxTokensPerTurn`, when its tool
-calls reach `maxToolCallsPerTurn`, or when its rule daily cap or the global
-daily cap is at or above the limit. Token usage is stored per provider call in
-`ai_token_usage`. A chat turn that hits a daily cap stores an error part, the
-assistant message `The assistant reached the global daily token cap.`, and an
-`ai.budget_exceeded` audit row with `limit`. A rule run that hits a cap is
-marked `skipped` with reason `daily_token_cap` or `global_token_cap`, makes no
-further provider call, and writes `ai.budget_exceeded` with `limit` `rule` or
-`global`.
+with `the provider did not answer in time`. A provider call that fails,
+truncates or times out records the usage it reported, or estimates the prompt
+and partial output, on the UTC day the call started. A turn stops before its
+next provider call when its spent tokens reach `maxTokensPerTurn` or when its
+rule daily cap or the global daily cap is at or above the limit. It stops
+before the next tool call when its tool calls reach `maxToolCallsPerTurn`.
+Token usage is stored per provider call in `ai_token_usage`. A chat turn that
+reaches the global cap stores an error part, the assistant message `The
+assistant reached the global daily token cap.`, and an `ai.budget_exceeded`
+audit row with `limit`. A rule run that reaches a cap is marked `skipped` with
+reason `daily_token_cap` or `global_token_cap`, makes no further provider
+call, and writes `ai.budget_exceeded` with `limit` `rule` or `global`.
 
 `GET /api/v1/settings/retention` and `PUT /api/v1/settings/retention` manage
 `auditLogRetentionDays` (default 0), `historyRetentionDays` (default 0) and
 `chatRetentionDays` (`ai.chat_retention_days`, default 90; zero keeps all).
 All accept 0 to 3650. The daily prune tasks delete rows or threads older than
 the stored window, and a `PUT` prunes with the new windows at once. Deleting
-old chat threads deletes their messages and approvals.
+old chat threads deletes their messages and approvals, closes open streams
+and prunes `ai_token_usage` rows older than the current UTC day. Because the
+chat default is 90 days, the first startup after an upgrade deletes existing
+chat threads older than 90 days. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0`
+or store `ai.chat_retention_days` as 0 before starting the new version to keep
+them.
 
 ## AI providers (#521)
 
@@ -485,8 +492,9 @@ readable to use the provider.
 endpoint: OpenAI-compatible calls `GET /models`, Ollama calls `GET /api/tags`,
 and the configured model must be listed. It answers `{ ok, message }` on
 success, 409 when the stored key cannot be read, and 502 with a stable
-`ai_provider_*` code when the endpoint refuses the key, lacks the model or does
-not answer. The message never contains the raw response body.
+`ai_provider_*` code when the endpoint refuses the key, lacks the model, times
+out within `providerTimeoutSeconds` or does not answer. The message never
+contains the raw response body.
 
 ## AI chat (#522)
 
@@ -536,12 +544,14 @@ scoping and audit stay on the backing route when the call is approved. Results
 return to the model as quoted data with a source label, truncated to 8,000
 characters including the truncation marker, with the provider API key removed
 from object keys and string values. Text from successive tool iterations is
-separated by a blank line. A turn runs at most 8 tool iterations; the request
-after the eighth offers no tools, and an identical repeated call is refused in
-the turn. It also stops before the next provider call after 16 tool calls or
-100,000 tokens spent in one turn, and when a daily token cap is reached
-(`maxTokensPerTurn`, `maxToolCallsPerTurn`, `dailyTokenCap`). A provider call
-is limited by `providerTimeoutSeconds`. Destructive tools never auto-approve.
+separated by a blank line. A turn runs at most `maxToolIterations` tool rounds
+(default 8); the request after that many offers no tools, and an identical
+repeated call is refused in the turn. It stops before the next tool call after
+`maxToolCallsPerTurn` tool calls (default 16) and before the next provider
+call after `maxTokensPerTurn` tokens (default 100,000), when the rule's
+`maxTokensPerDay` cap (default 100,000, zero unlimited) or the global
+`dailyTokenCap` is reached. A provider call is limited by
+`providerTimeoutSeconds` (default 60). Destructive tools never auto-approve.
 
 Every non-duplicate tool call writes an audit row with the thread id as target
 and `tool` and `outcome` in `data`. A read call that executes writes
@@ -633,10 +643,11 @@ A matching event stores a pending run with the event dedupe key prefixed
 `key:` or `event:<id>`, unique per rule and key, so a redelivered event runs
 once. Events with an `agent:` actor never trigger rules. The scheduler task
 `ai.rules` runs every 5 seconds and runs up to 4 distinct rules concurrently,
-keeping one rule's runs in order. One run times out after 120 seconds and
-stores at most 16,000 characters of output with a truncation marker. A rule
-or creator permission change takes effect before the next provider request or
-tool call. `debounceSeconds` coalesces a burst into its newest run, with a
+keeping one rule's runs in order. One run's outer timeout is
+`(maxToolIterations + 1)` provider timeout windows plus 30 seconds for tool
+calls, and it stores at most 16,000 characters of output with a truncation
+marker. A rule or creator permission change takes effect before the next
+provider request or tool call. `debounceSeconds` coalesces a burst into its newest run, with a
 maximum wait of the larger of `debounceSeconds` and 300 seconds after the
 earliest pending event. `cooldownSeconds` skips runs while the previous run
 is too recent, and `maxRunsPerHour` skips runs after the hourly cap; skipped

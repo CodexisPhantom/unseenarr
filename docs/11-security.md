@@ -220,7 +220,7 @@ In order:
   audit row as a direct API call. The tool catalog carries the risk class and
   required permission of each route; the caller only sees tools it may use.
 - Tool results return to the model as quoted, truncated data with a source
-  label, the provider API key removed and the default 8,000 character cap.
+  label, the provider API key removed and the 8,000 character cap.
   Release names, file names, metadata and provider text stay untrusted.
   Model output never reaches SQL, paths or a shell.
 - Mutating calls are stored in `ai_approvals` with the exact arguments and
@@ -229,7 +229,8 @@ In order:
   auto-approved and a `confirm` argument is refused.
 - Each turn has limits (`ai.max_tool_iterations`, `ai.max_tool_calls_per_turn`,
   `ai.max_tokens_per_turn`, provider timeout) and every provider call records
-  its tokens in `ai_token_usage`. A rule or global daily cap stops the run
+  its tokens in `ai_token_usage`, using reported usage or an estimate for a
+  failed, truncated or timed-out call. A rule or global daily cap stops the run
   before the next provider call and is audited as `ai.budget_exceeded`.
 - Provider API keys are encrypted at rest like other integration secrets and
   are never written to logs, audit rows, tool results or chat transcripts.
@@ -374,16 +375,22 @@ a repeated identical call is not audited again. The address is the peer of the
 connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
 rightmost untrusted entry of its `X-Forwarded-For` header (the same
 resolution the sign-in rate limiter above uses). AI rule runs also record
-`ai.rule_run`, and a rule or global daily token cap writes `ai.budget_exceeded`
-with the rule and run ids and `limit` (`rule` or `global`). Nothing in the app
-updates a row. Rows are deleted only by retention pruning.
+`ai.rule_run`. A rule or global daily token cap writes `ai.budget_exceeded`
+with target `ai_rule`, the rule and run ids and `limit` (`rule` or `global`).
+A chat turn that reaches the global daily cap writes `ai.budget_exceeded` with
+target `ai_thread` and `{"limit":"global"}`. Nothing in the app updates a row.
+Rows are deleted only by retention pruning.
 `audit_log.retention_days` defaults to `0`, which keeps every row. A
 value above zero deletes rows older than that many days, once a day in
 the `audit_log.prune` task and at once when the setting changes. The
 audit row for a setting change is written after that prune, so a change
 never deletes its own record. AI chats use `ai.chat_retention_days` (default
 90, zero keeps all) and are deleted by `ai.chats.prune`, at startup and when
-the setting changes.
+the setting changes. The prune closes streams of deleted threads and deletes
+`ai_token_usage` rows older than the current UTC day. Because the default is
+90 days, the first startup after an upgrade deletes existing threads older
+than 90 days unless `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` is set before
+starting.
 
 Note: the compat API accepts `?apikey=` because Seerr sends it that way. Keys
 in URLs can end up in proxy logs. Document this for users.
