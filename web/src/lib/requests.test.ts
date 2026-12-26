@@ -63,15 +63,29 @@ describe('request state helpers', () => {
 		expect(requestStateBadgeVariant('cancelled')).toBe('outline');
 	});
 
-	it('names the media kind and formats dates', () => {
+	it('names the media kind', () => {
 		expect(requestKindLabel('movie')).toBe('Movie');
 		expect(requestKindLabel('show')).toBe('TV show');
 		expect(requestKindLabel('episode')).toBe('episode');
-		const iso = '2026-12-10T23:30:00.000Z';
-		expect(formatRequestDate(iso)).toBe(new Date(iso).toLocaleDateString());
-		expect(formatRequestDate(iso)).not.toBe('2026-12-10');
+	});
+
+	it('formats dates in local time', () => {
+		for (const iso of [
+			'2026-12-10T00:30:00.000Z',
+			'2026-12-10T23:30:00.000Z',
+			'2026-12-10T00:30:00.000+05:00',
+			'2026-12-10T23:30:00.000-05:00'
+		]) {
+			expect(formatRequestDate(iso)).toBe(new Date(iso).toLocaleDateString());
+		}
 		expect(formatRequestDate('2026-12-10')).toBe('2026-12-10');
 		expect(formatRequestDate(null)).toBe('');
+	});
+
+	it('falls back for an empty value and an invalid timestamp', () => {
+		expect(formatRequestDate('')).toBe('');
+		expect(formatRequestDate(undefined)).toBe('');
+		expect(formatRequestDate('2026-13-40T00:00:00.000Z')).toBe('2026-13-40');
 	});
 
 	it('takes a lookup year from the date when year is missing', () => {

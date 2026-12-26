@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { api } from '#lib/api/client.js';
 import MovieSubtitles from '#lib/components/movie-subtitles.svelte';
 import { session } from '#lib/session.svelte.js';
+import type { MovieSubtitles as MovieSubtitlesResponse } from '#lib/subtitles.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 
 vi.mock('#lib/api/client.js', () => ({
@@ -12,6 +13,22 @@ vi.mock('#lib/api/client.js', () => ({
 
 const get = vi.mocked(api.GET);
 const addedAt = '2026-12-05T23:30:00.000Z';
+const subtitles: MovieSubtitlesResponse = {
+	languageProfileId: null,
+	subtitles: [
+		{
+			id: 1,
+			movieFileId: 1,
+			episodeFileId: null,
+			language: 'en',
+			kind: 'normal',
+			relativePath: 'Movie.en.srt',
+			provider: 'opensubtitles',
+			score: 95,
+			addedAt
+		}
+	]
+};
 
 beforeEach(async () => {
 	await setup();
@@ -39,24 +56,7 @@ afterEach(() => {
 describe('movie-subtitles', () => {
 	it('shows when a subtitle was added in local time', async () => {
 		get.mockImplementation((async (path: string) => ({
-			data: path.includes('subtitles')
-				? {
-						languageProfileId: null,
-						missingLanguages: [],
-						subtitles: [
-							{
-								id: 1,
-								movieFileId: 1,
-								language: 'en',
-								path: 'Movie.en.srt',
-								source: 'external',
-								forced: false,
-								hearingImpaired: false,
-								addedAt
-							}
-						]
-					}
-				: [],
+			data: path.includes('subtitles') ? subtitles : [],
 			error: undefined
 		})) as never);
 

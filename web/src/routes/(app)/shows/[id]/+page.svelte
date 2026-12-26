@@ -524,7 +524,8 @@
 			<AlertDialog.Header>
 				<AlertDialog.Title>Remove {removingProfile?.name} from this show?</AlertDialog.Title>
 				<AlertDialog.Description>
-					The show stops searching for episodes with this profile. Files already imported stay.
+					The show stops searching for episodes with this profile. Its episode files stay in the
+					library as unmanaged files.
 				</AlertDialog.Description>
 			</AlertDialog.Header>
 			<AlertDialog.Footer>

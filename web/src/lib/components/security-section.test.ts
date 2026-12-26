@@ -244,6 +244,9 @@ describe('SecuritySection policy and passkeys', () => {
 		expect(authClient.passkey.deletePasskey).not.toHaveBeenCalled();
 		const dialog = await screen.findByRole('alertdialog');
 		expect(within(dialog).getByText('Remove this passkey?')).toBeTruthy();
+		expect(
+			within(dialog).getByText(/you must set up a second factor again to use the app\./)
+		).toBeTruthy();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 		expect(authClient.passkey.deletePasskey).not.toHaveBeenCalled();
 

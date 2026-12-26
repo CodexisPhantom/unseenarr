@@ -494,7 +494,9 @@
 			<AlertDialog.Header>
 				<AlertDialog.Title>Remove this passkey?</AlertDialog.Title>
 				<AlertDialog.Description>
-					{removingPasskey?.name} can no longer be used to sign in. Other ways to sign in stay.
+					{removingPasskey?.name} can no longer be used to sign in. Other ways to sign in stay. If
+					two-factor authentication is required for your account, this is your last passkey, and you
+					have no authenticator app, you must set up a second factor again to use the app.
 				</AlertDialog.Description>
 			</AlertDialog.Header>
 			<AlertDialog.Footer>

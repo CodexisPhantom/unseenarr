@@ -101,6 +101,9 @@ describe('ShowPage', () => {
 		expect(del).not.toHaveBeenCalled();
 		const dialog = await screen.findByRole('alertdialog');
 		expect(within(dialog).getByText('Remove Movies HD from this show?')).toBeTruthy();
+		expect(
+			within(dialog).getByText(/Its episode files stay in the library as unmanaged files\./)
+		).toBeTruthy();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 		expect(del).not.toHaveBeenCalled();
 

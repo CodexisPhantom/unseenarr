@@ -83,9 +83,14 @@ describe('history helpers', () => {
 	});
 
 	it('formats the timestamp in local time', () => {
-		const iso = '2026-12-05T23:30:00.000Z';
-		expect(historyDate(iso)).toBe(new Date(iso).toLocaleString());
-		expect(historyDate(iso)).not.toBe('2026-12-05 23:30');
+		for (const iso of [
+			'2026-12-05T00:30:00.000Z',
+			'2026-12-05T23:30:00.000Z',
+			'2026-12-05T00:30:00.000+05:00',
+			'2026-12-05T23:30:00.000-05:00'
+		]) {
+			expect(historyDate(iso)).toBe(new Date(iso).toLocaleString());
+		}
 		expect(historyDate('2026-12-05')).toBe('2026-12-05');
 		expect(historyDate('')).toBe('-');
 	});
