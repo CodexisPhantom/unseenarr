@@ -8,11 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// How long a destructive confirmation stays valid.
 pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(120);
@@ -39,11 +38,10 @@ struct Payload {
 
 /// Derives the confirmation HMAC key from the root secret.
 pub(crate) fn derive_key(secret: &str) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(None, secret.as_bytes())
-        .expand(KEY_LABEL, &mut key)
-        .expect("32 bytes is a valid HKDF-SHA256 output length");
-    key
+    let mut hasher = Sha256::new();
+    hasher.update(KEY_LABEL);
+    hasher.update(secret.as_bytes());
+    hasher.finalize().into()
 }
 
 /// The current time in Unix milliseconds.
