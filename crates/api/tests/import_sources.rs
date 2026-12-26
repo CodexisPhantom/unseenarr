@@ -2623,13 +2623,29 @@ async fn two_sonarr_sources_with_different_root_folders_record_the_second_file_r
         .with("qualityprofile", sonarr_profile())
         .with("series", json!(series_b))
         .with_episodes(json!(episodes_b))
-        .mount(&b, 1)
+        .mount(&b, 2)
         .await;
     let source_a = add_sonarr_source(&app, "A", &a, None).await;
     let source_b = add_sonarr_source(&app, "B", &b, None).await;
 
     let first = import(&app, source_a, "run").await;
     assert_eq!(created(&first, "series"), 1, "{first}");
+    let preview = import(&app, source_b, "preview").await;
+    assert_eq!(preview["series"]["matched"], 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| {
+            let note = note.as_str().unwrap();
+            note.contains("outside the show folder")
+                && note.contains("/tv-4k/The Expanse/Season 1/uhd.mkv")
+        }),
+        "the preview names the file outside the show folder: {preview}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "preview writes no file: {files:?}");
+
     let report = import(&app, source_b, "run").await;
     assert_eq!(created(&report, "series"), 0, "{report}");
     assert_eq!(report["series"]["matched"], 1, "{report}");
@@ -2667,6 +2683,88 @@ async fn two_sonarr_sources_with_different_root_folders_record_the_second_file_r
             .any(|file| file.relative_path == "Season 1/uhd.mkv"),
         "the second file is not recorded under the first show folder: {files:?}"
     );
+}
+
+#[tokio::test]
+async fn a_sonarr_import_skips_outside_files_with_relative_or_climbing_paths() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["relativePath"] = json!("Season 1/relative.mkv");
+    episodes[0]["episodeFile"]["path"] = json!("Season 1/relative.mkv");
+    let mut second = episodes[0].clone();
+    second["id"] = json!(102);
+    second["episodeNumber"] = json!(2);
+    second["tvdbId"] = json!(5000002);
+    second["episodeFileId"] = json!(202);
+    second["episodeFile"]["id"] = json!(202);
+    second["episodeFile"]["relativePath"] = json!("Season 1/climbing.mkv");
+    second["episodeFile"]["path"] = json!("/tv/The Expanse/../etc/climbing.mkv");
+    episodes.push(second);
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    for expected in [
+        "episode file 201 (S01E01)",
+        "episode file 202 (S01E02)",
+        "Season 1/relative.mkv",
+        "/tv/The Expanse/../etc/climbing.mkv",
+    ] {
+        assert!(
+            report["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note.as_str().unwrap().contains(expected)),
+            "the report names {expected}: {report}"
+        );
+    }
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    assert!(
+        db::shows::files_of(&app.state.db, shows[0].id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "invalid outside paths are not adopted"
+    );
+}
+
+#[tokio::test]
+async fn a_radarr_preview_reports_a_merged_movie_file_outside_its_folder() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    let (hd, uhd) = (fixture_profile(0), fixture_profile(1));
+    single(&hd, "/movies", "hd.mkv", 1_000).mount(&a, 1).await;
+    single(&uhd, "/movies-4k", "uhd.mkv", 5_000)
+        .mount(&b, 1)
+        .await;
+    let source_a = add_source(&app, "HD", &a, None).await;
+    let source_b = add_source(&app, "UHD", &b, None).await;
+    import(&app, source_a, "run").await;
+
+    let preview = import(&app, source_b, "preview").await;
+    assert_eq!(preview["movies"]["matched"], 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| {
+            let note = note.as_str().unwrap();
+            note.contains("outside the movie folder")
+                && note.contains("/movies-4k/The Matrix (1999)/uhd.mkv")
+        }),
+        "the preview names the file outside the movie folder: {preview}"
+    );
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let matrix: Vec<_> = movies.iter().filter(|m| m.model.tmdb_id == 603).collect();
+    assert_eq!(matrix.len(), 1);
+    let files = db::movies::files_of(&app.state.db, matrix[0].model.id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "preview writes no movie file: {files:?}");
 }
 
 #[tokio::test]
@@ -2737,21 +2835,53 @@ async fn a_sonarr_file_without_a_full_path_is_left_out_and_reported() {
     let sonarr = MockServer::start().await;
     let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
     episodes[0]["episodeFile"]["path"] = json!("");
+    let mut second = episodes[0].clone();
+    second["id"] = json!(102);
+    second["episodeNumber"] = json!(2);
+    second["tvdbId"] = json!(5000002);
+    episodes.push(second);
     FakeSonarr::new()
         .with_episodes(json!(episodes))
-        .mount(&sonarr, 1)
+        .mount(&sonarr, 2)
         .await;
     let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
 
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 1, "{preview}");
+    for expected in [
+        "The Expanse",
+        "episode file 201 (S01E01)",
+        "episode file 201 (S01E02)",
+        "no full path",
+    ] {
+        assert!(
+            preview["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note.as_str().unwrap().contains(expected)),
+            "the preview names {expected}: {preview}"
+        );
+    }
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+
     let report = import(&app, id, "run").await;
     assert_eq!(created(&report, "series"), 1, "{report}");
-    assert!(
-        report["notes"].as_array().unwrap().iter().any(|note| {
-            let note = note.as_str().unwrap();
-            note.contains("The Expanse") && note.contains("no full path")
-        }),
-        "the report names the unplaced file: {report}"
-    );
+    for expected in [
+        "The Expanse",
+        "episode file 201 (S01E01)",
+        "episode file 201 (S01E02)",
+        "no full path",
+    ] {
+        assert!(
+            report["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note.as_str().unwrap().contains(expected)),
+            "the report names {expected}: {report}"
+        );
+    }
     let shows = db::shows::list(&app.state.db).await.unwrap();
     assert!(
         db::shows::files_of(&app.state.db, shows[0].id)

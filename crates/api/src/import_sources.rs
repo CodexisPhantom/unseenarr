@@ -273,12 +273,60 @@ pub(crate) fn local_path(
     }
 }
 
-/// `path` below `folder`, with `/` between the parts.
+/// `path` below `folder`, with `/` between the parts. Separators are
+/// normalized only for Windows paths, and a Windows drive or UNC folder
+/// prefix matches without regard to case.
 fn relative_to(folder: &str, path: &str) -> Option<String> {
-    let folder = trim_separators(folder).replace('\\', "/");
-    let path = path.replace('\\', "/");
-    let rest = path.strip_prefix(&format!("{folder}/"))?;
+    let windows = is_windows_path(folder) || is_windows_path(path);
+    let normalize = |value: &str| {
+        if windows {
+            value.replace('\\', "/")
+        } else {
+            value.to_owned()
+        }
+    };
+    let folder = normalize(folder);
+    let folder = if windows {
+        trim_separators(&folder)
+    } else {
+        folder.trim_end_matches('/')
+    };
+    let path = normalize(path);
+    let rest = if windows {
+        strip_prefix_ignore_ascii_case(&path, &format!("{folder}/"))?
+    } else {
+        path.strip_prefix(&format!("{folder}/"))?
+    };
     stays_inside(rest).then(|| rest.to_owned())
+}
+
+/// Whether a mapped file path outside the show or movie folder can be stored
+/// as it is: an absolute POSIX or Windows file path that is not a bare root
+/// and has no `..` component.
+fn absolute_file_path(path: &str) -> bool {
+    if path.is_empty() || path.ends_with(['/', '\\']) {
+        return false;
+    }
+    let normalized = if is_windows_path(path) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    if normalized.split('/').any(|part| part == "..") {
+        return false;
+    }
+    if is_unc_path(path) {
+        let rest = normalized.trim_start_matches('/');
+        let mut parts = rest.split('/').filter(|part| !part.is_empty());
+        return parts.next().is_some() && parts.next().is_some() && parts.next().is_some();
+    }
+    if is_drive_path(path) {
+        let bytes = normalized.as_bytes();
+        return bytes.len() > 3 && bytes[2] == b'/' && bytes[3..].iter().any(|byte| *byte != b'/');
+    }
+    normalized
+        .strip_prefix('/')
+        .is_some_and(|rest| !rest.trim_matches('/').is_empty())
 }
 
 /// Whether a path the source names stays below the folder it is joined to.
@@ -1070,6 +1118,8 @@ impl Run<'_> {
                         .await?;
                     self.remember(store::MOVIE, movie.id, existing.model.id)
                         .await?;
+                } else if let Some(file) = &movie.movie_file {
+                    let _ = self.source_movie_file(movie, &existing, file);
                 }
             }
             None => {
@@ -1223,16 +1273,20 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Stores the source's file as a file of the existing movie. Returns its
-    /// id and size, whether it was new or already stored.
-    async fn adopt(
+    /// The source file resolved against the existing movie's folder. A file
+    /// outside the folder is kept at its mapped absolute path and named in
+    /// the report; an invalid outside path is left out.
+    fn source_movie_file(
         &mut self,
         movie: &MovieResource,
         existing: &movies::Movie,
         file: &MovieFileResource,
-    ) -> Result<Option<(i32, i64)>, Problem> {
+    ) -> Option<NewFile> {
         let mut new = new_file(file);
-        if let Some(mapped) = non_empty(&file.path).map(|path| self.path(&path)) {
+        if let Some(mapped) = non_empty(&file.path)
+            .map(|path| self.path(&path))
+            .filter(|path| !path.is_empty())
+        {
             let root = self
                 .roots
                 .iter()
@@ -1242,17 +1296,34 @@ impl Run<'_> {
             let folder = format!("{root}/{}", existing.model.folder_name);
             if let Some(relative) = relative_to(&folder, &mapped) {
                 new.relative_path = relative;
-            } else {
+            } else if absolute_file_path(&mapped) {
                 self.report.notes.push(format!(
                     "Movie \"{}\": the file stays at {mapped}, outside the movie folder.",
                     movie.title
                 ));
                 new.relative_path = mapped;
+            } else {
+                self.report.notes.push(format!(
+                    "Movie \"{}\": the file at {mapped} is outside the movie folder and is not an absolute file path, so it was not adopted.",
+                    movie.title
+                ));
+                return None;
             }
         }
-        if new.relative_path.is_empty() {
+        (!new.relative_path.is_empty()).then_some(new)
+    }
+
+    /// Stores the source's file as a file of the existing movie. Returns its
+    /// id and size, whether it was new or already stored.
+    async fn adopt(
+        &mut self,
+        movie: &MovieResource,
+        existing: &movies::Movie,
+        file: &MovieFileResource,
+    ) -> Result<Option<(i32, i64)>, Problem> {
+        let Some(new) = self.source_movie_file(movie, existing, file) else {
             return Ok(None);
-        }
+        };
         let db = &self.state.db;
         movies::adopt_files(db, existing.model.id, std::slice::from_ref(&new))
             .await
@@ -2049,21 +2120,18 @@ impl SonarrRun<'_> {
         folder: &str,
     ) -> Vec<(i32, shows::AdoptedEpisodeFile)> {
         let mut files: Vec<(i32, shows::AdoptedEpisodeFile)> = Vec::new();
-        let mut seen: HashSet<i32> = HashSet::new();
         for episode in episodes {
             let Some(file) = &episode.episode_file else {
                 continue;
             };
             let key = (episode.season_number, episode.episode_number);
-            if !seen.insert(file.id) {
-                if let Some((_, known)) = files.iter_mut().find(|(id, _)| *id == file.id)
-                    && !known.episodes.contains(&key)
-                {
+            if let Some((_, known)) = files.iter_mut().find(|(id, _)| *id == file.id) {
+                if !known.episodes.contains(&key) {
                     known.episodes.push(key);
                 }
                 continue;
             }
-            let Some(mut adopted) = self.adopted_file(series, file, folder) else {
+            let Some(mut adopted) = self.adopted_file(series, file, folder, key) else {
                 continue;
             };
             adopted.episodes.push(key);
@@ -2077,25 +2145,34 @@ impl SonarrRun<'_> {
         series: &SeriesResource,
         file: &EpisodeFileResource,
         folder: &str,
+        (season, episode): (i32, i32),
     ) -> Option<shows::AdoptedEpisodeFile> {
+        let label = format!("episode file {} (S{season:02}E{episode:02})", file.id);
         let Some(mapped) = non_empty(&file.path)
             .map(|path| self.path(&path))
             .filter(|path| !path.is_empty())
         else {
             self.report.notes.push(format!(
-                "Show \"{}\": an episode file has no full path, so it was not adopted.",
+                "Show \"{}\": {label} has no full path, so it was not adopted.",
                 series.title
             ));
             return None;
         };
         let relative_path = match relative_to(folder, &mapped) {
             Some(relative) => relative,
-            None => {
+            None if absolute_file_path(&mapped) => {
                 self.report.notes.push(format!(
                     "Show \"{}\": the file stays at {mapped}, outside the show folder.",
                     series.title
                 ));
                 mapped
+            }
+            None => {
+                self.report.notes.push(format!(
+                    "Show \"{}\": {label} at {mapped} is outside the show folder and is not an absolute file path, so it was not adopted.",
+                    series.title
+                ));
+                return None;
             }
         };
         Some(shows::AdoptedEpisodeFile {
@@ -2237,6 +2314,9 @@ impl SonarrRun<'_> {
                     if !mapped {
                         self.remember(store::SHOW, series.id, model.id).await?;
                     }
+                } else {
+                    let folder = self.show_folder(&model);
+                    let _ = self.episode_files(series, episodes, &folder);
                 }
             }
             None => {
@@ -2356,14 +2436,6 @@ impl SonarrRun<'_> {
         // Sonarr numbers seasons and episodes by TVDB. A show with no TVDB id
         // cannot refresh from TVDB, so it uses the TMDB id Sonarr gave.
         let metadata_provider = if series.tvdb_id != 0 { "tvdb" } else { "tmdb" };
-        if !self.apply {
-            self.taken_show_folders.insert(folder_key);
-            self.report.series.created += 1;
-            if metadata_provider == "tvdb" {
-                self.tvdb_numbered_created += 1;
-            }
-            return Ok(());
-        }
         let root_stored = self
             .roots
             .iter()
@@ -2372,6 +2444,14 @@ impl SonarrRun<'_> {
             .unwrap_or_default();
         let folder = format!("{root_stored}/{folder_name}");
         let files = self.episode_files(series, episodes, &folder);
+        if !self.apply {
+            self.taken_show_folders.insert(folder_key);
+            self.report.series.created += 1;
+            if metadata_provider == "tvdb" {
+                self.tvdb_numbered_created += 1;
+            }
+            return Ok(());
+        }
         let stored_files: Vec<shows::AdoptedEpisodeFile> =
             files.iter().map(|(_, file)| file.clone()).collect();
         let flags: Vec<(i32, bool)> = if series.seasons.is_empty() {
@@ -2463,6 +2543,16 @@ impl SonarrRun<'_> {
         Ok(())
     }
 
+    fn show_folder(&self, model: &db::entities::shows::Model) -> String {
+        let root = self
+            .roots
+            .iter()
+            .find(|entry| entry.id == model.root_folder_id)
+            .map(|entry| entry.path.clone())
+            .unwrap_or_default();
+        format!("{root}/{}", model.folder_name)
+    }
+
     /// Merges a show the library has into the source's view of it. The first
     /// source keeps monitoring, root folder and folder name. A re-run of an
     /// already mapped show still adopts its files, so files stored before
@@ -2491,13 +2581,7 @@ impl SonarrRun<'_> {
                     .id
             }
         };
-        let root = self
-            .roots
-            .iter()
-            .find(|entry| entry.id == model.root_folder_id)
-            .map(|entry| entry.path.clone())
-            .unwrap_or_default();
-        let folder = format!("{root}/{}", model.folder_name);
+        let folder = self.show_folder(model);
         let files = self.episode_files(series, episodes, &folder);
         let stored_files: Vec<shows::AdoptedEpisodeFile> =
             files.iter().map(|(_, file)| file.clone()).collect();
@@ -4233,6 +4317,52 @@ mod tests {
         );
         assert_eq!(relative_to("/data/Dune", "/data/Dune2/a.mkv"), None);
         assert_eq!(relative_to("/data/Dune", "/data/Dune"), None);
+    }
+
+    #[test]
+    fn relative_to_normalizes_only_windows_paths() {
+        assert_eq!(
+            relative_to(r"C:\TV\Show", r"c:\tv\show\Season 1\a.mkv"),
+            Some("Season 1/a.mkv".to_owned())
+        );
+        assert_eq!(
+            relative_to(r"\\Server\Share\Show", "//server/share/show/Season 1/a.mkv"),
+            Some("Season 1/a.mkv".to_owned())
+        );
+        assert_eq!(relative_to("/data/Show", "/data/show/a.mkv"), None);
+        assert_eq!(
+            relative_to("/data/Show", r"/data/Show/Season 1\a.mkv"),
+            Some(r"Season 1\a.mkv".to_owned())
+        );
+    }
+
+    #[test]
+    fn absolute_file_path_accepts_absolute_files_only() {
+        for good in [
+            "/tv-4k/The Expanse/Season 1/uhd.mkv",
+            "C:/tv/The Expanse/Season 1/uhd.mkv",
+            r"C:\tv\The Expanse\Season 1\uhd.mkv",
+            r"\\server\share\Show\Season 1\uhd.mkv",
+            "//server/share/Show/Season 1/uhd.mkv",
+        ] {
+            assert!(absolute_file_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "//",
+            "C:/",
+            r"C:\",
+            "C:relative.mkv",
+            "relative.mkv",
+            "/tv/../etc/passwd",
+            r"C:\tv\..\etc\passwd",
+            r"\\server\share",
+            r"\\server\share\",
+            "/tv-4k/The Expanse/Season 1/",
+        ] {
+            assert!(!absolute_file_path(bad), "{bad}");
+        }
     }
 
     #[tokio::test]
