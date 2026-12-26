@@ -61,6 +61,8 @@ export interface TaskStatusEvent {
 	status: string;
 }
 
+const DOWNLOAD_STATE_QUERY_KEYS: QueryKey[] = [['queue'], ['history'], ['blocklist']];
+
 function parseJson<T>(raw: unknown): T | null {
 	if (typeof raw !== 'string') return null;
 	try {
@@ -145,7 +147,9 @@ class Events {
 		source.addEventListener('download.state', (event) => {
 			const payload = parseJson<DownloadStateEvent>((event as MessageEvent).data);
 			if (!payload) return;
-			void this.queryClient?.invalidateQueries({ queryKey: ['queue'] });
+			for (const queryKey of DOWNLOAD_STATE_QUERY_KEYS) {
+				void this.queryClient?.invalidateQueries({ queryKey });
+			}
 		});
 
 		source.addEventListener('movie.updated', (event) => {

@@ -43,7 +43,11 @@
 		},
 		onSuccess: async () => {
 			open = false;
-			await queryClient.invalidateQueries({ queryKey: ['queue'] });
+			await Promise.all([
+				queryClient.invalidateQueries({ queryKey: ['queue'] }),
+				queryClient.invalidateQueries({ queryKey: ['history'] }),
+				queryClient.invalidateQueries({ queryKey: ['blocklist'] })
+			]);
 		},
 		onError: (error) => (failure = error.message)
 	}));
@@ -64,12 +68,10 @@
 				<Checkbox bind:checked={removeFromClient} />
 				Remove from download client
 			</Label>
-			{#if !item?.showId}
-				<Label class="gap-2 font-normal">
-					<Checkbox bind:checked={blocklist} />
-					Add release to blocklist
-				</Label>
-			{/if}
+			<Label class="gap-2 font-normal">
+				<Checkbox bind:checked={blocklist} />
+				Add release to blocklist
+			</Label>
 		</div>
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>

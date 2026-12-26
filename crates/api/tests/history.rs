@@ -4,7 +4,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{
     libraries, quality_profiles, role_permissions, roles, root_folders, user_role_libraries,
@@ -486,5 +486,70 @@ async fn a_failed_import_writes_a_failed_history_row() {
     assert_eq!(
         body["items"][0]["data"]["releaseTitle"],
         "The.Matrix.1999.1080p.BluRay"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_import_still_publishes_state_when_history_write_fails() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, _, profile_id) = app
+        .create_movie(
+            900_603,
+            &library.path().to_string_lossy(),
+            "The Matrix",
+            None,
+        )
+        .await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-import-without-history".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let source = library.path().join("The.Matrix.1999.1080p.mkv");
+    db::downloads::set_content_path(&app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    app.state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_history_insert BEFORE INSERT ON history \
+             BEGIN SELECT RAISE(ABORT, 'history write failed'); END",
+        )
+        .await
+        .unwrap();
+    let mut rx = app.state.events.subscribe();
+
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (0, 1));
+    let stored = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+
+    let mut states = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.kind == "download.state" {
+            states.push(event.data);
+        }
+    }
+    assert!(
+        states
+            .iter()
+            .any(|state| state["id"] == download.id && state["newState"] == "importFailed"),
+        "expected an importFailed download.state event, got {states:?}"
     );
 }
