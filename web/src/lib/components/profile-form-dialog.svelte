@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -8,7 +9,9 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
+	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
+	import type { CustomFormat } from '#lib/custom-formats.js';
 	import {
 		cutoffChoices,
 		defaultItems,
@@ -16,13 +19,13 @@
 		draftOf,
 		draftProblem,
 		formatScorePayload,
+		formatScoresForKind,
 		itemId,
 		itemName,
 		protocolPreferences,
 		resolveCutoff,
 		setFormatScore,
 		type Draft,
-		type ProfileFormatScore,
 		type ProfileItem,
 		type QualityProfile
 	} from '#lib/profiles.js';
@@ -31,27 +34,55 @@
 	let {
 		open = $bindable(false),
 		profile,
-		availableFormats = []
+		formats = [],
+		formatsPending = false,
+		formatsError = ''
 	}: {
 		open: boolean;
 		profile: QualityProfile | null;
-		availableFormats?: readonly ProfileFormatScore[];
+		formats?: readonly CustomFormat[];
+		formatsPending?: boolean;
+		formatsError?: string;
 	} = $props();
 
 	let draft = $state<Draft>(draftOf(null));
 	let formatFilter = $state('');
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+	let wasOpen = false;
+	let loadedProfileId: number | null | undefined;
 
 	const queryClient = useQueryClient();
 
-	// Start from the profile being edited, or from a new one.
+	// Start from the profile being edited, or a new one, when the dialog opens or the profile
+	// changes. While a new profile is open, keep its rows in step with the formats of its kind
+	// and keep scores already typed.
 	$effect(() => {
-		if (!open) return;
-		draft = draftOf(profile, availableFormats);
-		formatFilter = '';
-		failure = '';
-		fieldErrors = {};
+		if (!open) {
+			wasOpen = false;
+			return;
+		}
+		const profileId = profile?.id ?? null;
+		if (!wasOpen || loadedProfileId !== profileId) {
+			draft = draftOf(profile, profile === null ? formats : []);
+			formatFilter = '';
+			failure = '';
+			fieldErrors = {};
+			loadedProfileId = profileId;
+			wasOpen = true;
+			return;
+		}
+		if (profile !== null) return;
+		const list = formats;
+		untrack(() => {
+			const typed = new Map(
+				draft.formatScores.map((entry) => [entry.customFormatId, entry.score])
+			);
+			draft.formatScores = formatScoresForKind(list, draft.mediaKind).map((entry) => ({
+				...entry,
+				score: typed.get(entry.customFormatId) ?? entry.score
+			}));
+		});
 	});
 
 	const languageChoice = $derived(
@@ -86,8 +117,8 @@
 		draft.mediaKind = kind;
 		draft.items = kind === 'show' ? defaultTvItems() : defaultItems();
 		draft.cutoff = kind === 'show' ? 7 : resolveCutoff(draft.items, draft.cutoff);
-		// Scores name custom formats of the other kind, which the server refuses.
-		draft.formatScores = [];
+		draft.formatScores = formatScoresForKind(formats, kind);
+		formatFilter = '';
 	}
 
 	function setItems(items: ProfileItem[]) {
@@ -345,7 +376,16 @@
 						<p class="text-xs text-muted-foreground">Smallest gain to upgrade.</p>
 					</div>
 				</div>
-				{#if draft.formatScores.length === 0}
+				{#if draft.formatScores.length === 0 && formatsPending}
+					<div class="grid gap-2" role="status">
+						<span class="sr-only">Loading custom formats…</span>
+						<Skeleton class="h-9 w-full" />
+						<Skeleton class="h-9 w-full" />
+						<Skeleton class="h-9 w-full" />
+					</div>
+				{:else if draft.formatScores.length === 0 && formatsError}
+					<p role="alert" class="text-xs text-destructive">{formatsError}</p>
+				{:else if draft.formatScores.length === 0}
 					<p class="text-xs text-muted-foreground">
 						No custom formats yet. Add custom formats to assign scores to this profile.
 					</p>

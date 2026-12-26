@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test';
+import type { CustomFormat } from './custom-formats.js';
 import {
 	allowedSummary,
 	cutoffName,
@@ -9,6 +10,7 @@ import {
 	dropIndex,
 	formatScorePayload,
 	formatScoreSummary,
+	formatScoresForKind,
 	groupQualities,
 	itemDetail,
 	itemId,
@@ -168,9 +170,13 @@ describe('draftProblem', () => {
 });
 
 describe('draftOf', () => {
-	it('starts a new profile with a valid draft and zeroes available formats', () => {
-		const available: ProfileFormatScore[] = [{ customFormatId: 2, name: 'HDR', score: 500 }];
-		const draft = draftOf(null, available);
+	const formats = [
+		{ id: 2, name: 'HDR', mediaKind: 'movie' },
+		{ id: 3, name: 'x265', mediaKind: 'show' }
+	] as CustomFormat[];
+
+	it('starts a new profile with a valid draft and score rows only for movies', () => {
+		const draft = draftOf(null, formats);
 		expect(draft.name).toBe('');
 		expect(draft.mediaKind).toBe('movie');
 		expect(draft.cutoff).toBe(7);
@@ -182,6 +188,15 @@ describe('draftOf', () => {
 		expect(draft.protocolPreference).toBeNull();
 		expect(draft.formatScores).toEqual([{ customFormatId: 2, name: 'HDR', score: 0 }]);
 		expect(draftProblem({ ...draft, name: 'x' })).toBe('');
+	});
+
+	it('builds format score rows by kind with score zero', () => {
+		expect(formatScoresForKind(formats, 'movie')).toEqual([
+			{ customFormatId: 2, name: 'HDR', score: 0 }
+		]);
+		expect(formatScoresForKind(formats, 'show')).toEqual([
+			{ customFormatId: 3, name: 'x265', score: 0 }
+		]);
 	});
 
 	it('copies an existing profile including format scores', () => {
@@ -197,7 +212,7 @@ describe('draftOf', () => {
 			protocolPreference: 'only_torrent',
 			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }]
 		} as QualityProfile;
-		const draft = draftOf(profile);
+		const draft = draftOf(profile, formats);
 		expect(draft).toMatchObject({
 			name: 'HD',
 			upgradeAllowed: false,
@@ -206,7 +221,8 @@ describe('draftOf', () => {
 			cutoffFormatScore: 500,
 			minUpgradeFormatScore: 25,
 			language: 'fr',
-			protocolPreference: 'only_torrent'
+			protocolPreference: 'only_torrent',
+			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }]
 		});
 		draft.items[0].allowed = false;
 		draft.formatScores[0].score = 0;
