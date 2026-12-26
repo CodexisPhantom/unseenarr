@@ -104,7 +104,12 @@ pub async fn emit(
 ) {
     let notify =
         match db::events::emit_new(&state.db, kind, payload.clone(), actor, dedupe_key).await {
-            Ok(emitted) => emitted.inserted,
+            Ok(emitted) => {
+                if !emitted.event.actor.starts_with("agent:") {
+                    crate::ai_rules::on_event(state, &emitted.event).await;
+                }
+                emitted.inserted
+            }
             Err(error) => {
                 tracing::warn!(%error, kind, "could not store a domain event");
                 true

@@ -185,6 +185,13 @@ impl Scheduler {
     /// request expiry and the daily retention prunes for log files, audit
     /// log and history rows.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
+        let recovered_runs = db::ai_rules::recover_stale_runs(&state.db, &db::now()).await?;
+        if recovered_runs > 0 {
+            tracing::warn!(
+                recovered = recovered_runs,
+                "marked AI rule runs interrupted by a restart as failed"
+            );
+        }
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
         let download: TaskHandler = Arc::new(move || {
@@ -422,6 +429,12 @@ impl Scheduler {
             })
         });
 
+        let rules_state = state.clone();
+        let rules: TaskHandler = Arc::new(move || {
+            let state = rules_state.clone();
+            Box::pin(async move { crate::ai_rules::run(&state).await.map(|()| None) })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -482,6 +495,11 @@ impl Scheduler {
                         ),
                     },
                     deliver,
+                ),
+                Task::new(
+                    crate::ai_rules::TASK_NAME,
+                    Interval::Fixed(crate::ai_rules::INTERVAL_SECONDS),
+                    rules,
                 ),
                 Task::new(
                     crate::trash_guides::SYNC_TASK,

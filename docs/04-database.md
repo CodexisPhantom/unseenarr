@@ -347,6 +347,42 @@ no longer `pending`, and a retry answers `approval_not_pending`. Expired rows
 are marked `expired` in the transaction that reads them, and each changed row
 is audited once. Deleting the thread deletes its approvals.
 
+## AI rules
+
+Created by migration `m0055_ai_rules` (#526, ADR 0015).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `ai_rules` | `id` int PK, `name` text, `enabled` bool default true, `event_kind` text, `filters` json, `prompt_template` text, `provider_id` int null FK `ai_providers` set null, `tools` json, `auto_approve` json, `debounce_seconds` int default 0, `cooldown_seconds` int default 0, `max_runs_per_hour` int default 60, `created_by` text FK `user` cascade, `created_at`, `updated_at` | unique(`name`); index(`event_kind`, `enabled`); checks: `debounce_seconds >= 0`, `cooldown_seconds >= 0`, `max_runs_per_hour >= 1` |
+| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`) |
+
+`filters` is a JSON object of event field paths to conditions. A condition is
+a literal for equality or an object of declarative operators: `eq`, `ne`,
+`in`, `notIn`, `contains`, `startsWith`, `endsWith`, `exists`, `gt`, `gte`,
+`lt` and `lte`. Paths resolve against the event fields (`kind`, `actor`,
+`id`, `payload`, `dedupeKey`, `createdAt`) and then against the payload
+directly. The API validates the filters and the tool names; no expression is
+evaluated.
+
+An event emitted with an `agent:` actor never schedules rules. For every other
+matching enabled rule the API stores one pending run with the event's dedupe
+key, or `event:<id>` when the event has none. The unique(`rule_id`,
+`dedupe_key`) index makes a redelivered event schedule one run at most. The
+scheduler task `ai.rules` runs every 5 seconds and processes pending runs in
+id order.
+
+A rule with `debounce_seconds > 0` waits for its newest pending run's `due_at`;
+older pending runs of the same rule are marked `skipped` with reason
+`debounced` and only the newest runs. A run skipped for `cooldown` or
+`hourly_cap` has the same terminal `skipped` status with that reason; started
+runs in the last 3600 seconds count against `max_runs_per_hour`. A run runs as
+the rule's creator with live grants: a disabled creator or a lost permission
+of any configured tool marks it `skipped` with `creator_disabled` or
+`permission_lost` and makes no provider call. The worker reloads the creator's
+grants again before each provider request and tool call. A run left `running`
+by a killed process is marked `failed` on startup. Deleting a rule or its
+creator removes the rule's runs.
+
 ## Events
 
 Created by migration `m0042_domain_events` (ADR 0015).

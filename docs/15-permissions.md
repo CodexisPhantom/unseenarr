@@ -291,6 +291,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /ai/providers`, `GET /ai/providers/{id}`, `POST /ai/providers`, `PATCH /ai/providers/{id}`, `DELETE /ai/providers/{id}`, `POST /ai/providers/{id}/test` | `ai:manage` |
 | `GET /ai/threads`, `GET /ai/threads/{id}`, `POST /ai/threads`, `PATCH /ai/threads/{id}`, `DELETE /ai/threads/{id}`, `POST /ai/threads/{id}/messages`, `GET /ai/threads/{id}/stream`, `GET /ai/threads/{id}/approvals`, `POST /ai/approvals/{id}/approve`, `POST /ai/approvals/{id}/deny` | `ai:chat`; only the user who owns the thread sees or changes it (404 for another user); approving also needs the underlying tool permission in the caller's libraries at that moment |
 | `GET /ai/approvals` | `ai:manage`; every pending approval across users |
+| `GET /ai/rules`, `GET /ai/rules/{id}`, `POST /ai/rules`, `PATCH /ai/rules/{id}`, `DELETE /ai/rules/{id}`, `GET /ai/rules/{id}/runs` | `ai:manage`; rules run later as their creator and stop when that user is disabled or loses a tool permission |
 | `GET /logs`, `GET /logs/files/{name}` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |

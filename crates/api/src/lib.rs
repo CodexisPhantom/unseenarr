@@ -4,6 +4,7 @@ pub mod access;
 mod ai_approvals;
 pub mod ai_chat;
 mod ai_providers;
+pub mod ai_rules;
 mod api_keys;
 pub mod audit;
 pub mod auth;
@@ -1086,6 +1087,12 @@ pub fn routes() -> ApiRouter {
             Permission::AiManage,
             routes!(ai_approvals::list_pending_approvals),
         )
+        .require(Permission::AiManage, routes!(ai_rules::list_rules))
+        .require(Permission::AiManage, routes!(ai_rules::create_rule))
+        .require(Permission::AiManage, routes!(ai_rules::get_rule))
+        .require(Permission::AiManage, routes!(ai_rules::update_rule))
+        .require(Permission::AiManage, routes!(ai_rules::delete_rule))
+        .require(Permission::AiManage, routes!(ai_rules::list_rule_runs))
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.
