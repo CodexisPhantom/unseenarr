@@ -147,14 +147,19 @@ describe('events', () => {
 			eta: 60,
 			state: 'downloading'
 		});
+		expect(invalidateQueries).toHaveBeenCalledTimes(1);
 		expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ['queue'] });
 
+		invalidateQueries.mockClear();
 		source.emitEvent('download.state', {
 			id: 1,
 			oldState: 'downloading',
 			newState: 'importing'
 		});
-		expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ['queue'] });
+		expect(invalidateQueries).toHaveBeenCalledTimes(3);
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['queue'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['history'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['blocklist'] });
 
 		source.emitEvent('movie.updated', { id: 42 });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movies'] });
@@ -437,6 +442,44 @@ describe('events', () => {
 		expect(cached[0]?.speed).toBe(5000);
 		expect(cached[0]?.eta).toBe(20);
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['queue'] });
+	});
+
+	it('does not reload history or the blocklist on download.progress', () => {
+		const { client, invalidateQueries } = makeQueryClient();
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('download.progress', {
+			id: 1,
+			progress: 0.65,
+			speed: 5000,
+			eta: 20,
+			state: 'downloading'
+		});
+
+		expect(invalidateQueries).toHaveBeenCalledTimes(1);
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['queue'] });
+		expect(invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ['history'] });
+		expect(invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ['blocklist'] });
+	});
+
+	it('reloads the queue, history and blocklist on download.state', () => {
+		const { client, invalidateQueries } = makeQueryClient();
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('download.state', {
+			id: 1,
+			oldState: 'importing',
+			newState: 'failed'
+		});
+
+		expect(invalidateQueries).toHaveBeenCalledTimes(3);
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['queue'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['history'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['blocklist'] });
 	});
 
 	it('is a safe no-op when EventSource is unavailable', () => {
