@@ -124,33 +124,41 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const KEY: [u8; 32] = [7u8; 32];
+    fn key() -> [u8; 32] {
+        derive_key(&format!("test confirmation key {}", std::process::id()))
+    }
+
+    fn other_key() -> [u8; 32] {
+        derive_key(&format!("other confirmation key {}", std::process::id()))
+    }
 
     #[test]
     fn sealed_confirmation_round_trips_for_the_same_request() {
         let args = json!({ "id": 7 });
-        let token = seal(&KEY, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
-        assert!(open(&KEY, &token, 3, "delete_movie", &args, 1_001).is_ok());
+        let key = key();
+        let token = seal(&key, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
+        assert!(open(&key, &token, 3, "delete_movie", &args, 1_001).is_ok());
     }
 
     #[test]
     fn tampered_arguments_tool_or_key_are_refused() {
         let args = json!({ "id": 7 });
-        let token = seal(&KEY, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
+        let key = key();
+        let token = seal(&key, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
         assert_eq!(
-            open(&KEY, &token, 3, "delete_movie", &json!({ "id": 8 }), 1_001),
+            open(&key, &token, 3, "delete_movie", &json!({ "id": 8 }), 1_001),
             Err(ConfirmationError::Invalid)
         );
         assert_eq!(
-            open(&KEY, &token, 3, "delete_show", &args, 1_001),
+            open(&key, &token, 3, "delete_show", &args, 1_001),
             Err(ConfirmationError::Invalid)
         );
         assert_eq!(
-            open(&KEY, &token, 4, "delete_movie", &args, 1_001),
+            open(&key, &token, 4, "delete_movie", &args, 1_001),
             Err(ConfirmationError::Invalid)
         );
         assert_eq!(
-            open(&[8u8; 32], &token, 3, "delete_movie", &args, 1_001),
+            open(&other_key(), &token, 3, "delete_movie", &args, 1_001),
             Err(ConfirmationError::Invalid)
         );
     }
@@ -158,14 +166,15 @@ mod tests {
     #[test]
     fn expired_tokens_are_refused() {
         let args = json!({ "id": 7 });
-        let token = seal(&KEY, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
+        let key = key();
+        let token = seal(&key, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
         let expires_at_ms = 1_000 + u64::try_from(DEFAULT_TTL.as_millis()).unwrap();
         assert_eq!(
-            open(&KEY, &token, 3, "delete_movie", &args, expires_at_ms - 1),
+            open(&key, &token, 3, "delete_movie", &args, expires_at_ms - 1),
             Ok(())
         );
         assert_eq!(
-            open(&KEY, &token, 3, "delete_movie", &args, expires_at_ms),
+            open(&key, &token, 3, "delete_movie", &args, expires_at_ms),
             Err(ConfirmationError::Expired)
         );
     }
@@ -173,14 +182,15 @@ mod tests {
     #[test]
     fn malformed_and_modified_tokens_are_refused() {
         let args = json!({ "id": 7 });
-        let token = seal(&KEY, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
+        let key = key();
+        let token = seal(&key, 3, "delete_movie", &args, DEFAULT_TTL, 1_000).unwrap();
         for bad in [
             String::new(),
             "not-a-token".to_owned(),
             token.replacen("v1.", "v2.", 1),
             format!("{token}x"),
         ] {
-            assert!(open(&KEY, &bad, 3, "delete_movie", &args, 1_001).is_err());
+            assert!(open(&key, &bad, 3, "delete_movie", &args, 1_001).is_err());
         }
         let mut parts: Vec<&str> = token.split('.').collect();
         let flipped = if parts[1].starts_with('A') {
@@ -190,6 +200,6 @@ mod tests {
         };
         parts[1] = &flipped;
         let tampered = parts.join(".");
-        assert!(open(&KEY, &tampered, 3, "delete_movie", &args, 1_001).is_err());
+        assert!(open(&key, &tampered, 3, "delete_movie", &args, 1_001).is_err());
     }
 }
