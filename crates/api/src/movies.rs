@@ -6,7 +6,7 @@ use std::path::{Component, Path as FsPath, PathBuf};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use db::entities::{movie_files, movies};
+use db::entities::{movie_files, movies, root_folders};
 use db::movies::{Metadata, Movie as Stored, MovieError, NewMovie as StoredNew, Patch};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,6 +21,7 @@ use crate::access::{
 };
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::import_sources::{absolute_file_path, relative_to};
 use crate::tmdb::{client, provider_error};
 
 pub(crate) const AVAILABILITIES: [&str; 3] = ["announced", "inCinemas", "released"];
@@ -173,7 +174,8 @@ pub struct DeleteParams {
 #[serde(rename_all = "camelCase")]
 pub struct MovieFile {
     id: i32,
-    /// Relative to the movie's folder.
+    /// Relative to the movie's folder, or the absolute path of a file kept
+    /// outside the movie folder.
     relative_path: String,
     /// Bytes.
     size: i64,
@@ -361,6 +363,262 @@ fn path_inside(base: &FsPath, relative: &str) -> Option<PathBuf> {
             .into_iter()
             .all(|part| matches!(part, Component::Normal(_)));
     inside.then(|| base.join(relative))
+}
+
+/// A stored movie file resolved to its place on disk.
+pub(crate) struct ResolvedMovieFile {
+    /// The root folder that holds the file.
+    pub(crate) root_folder_id: i32,
+    pub(crate) root: String,
+    pub(crate) path: PathBuf,
+    /// The path below `root`, with `/` between parts.
+    pub(crate) root_relative: String,
+    /// The movie folder, when the stored path is relative to it.
+    pub(crate) movie_dir: Option<PathBuf>,
+}
+
+/// A stored movie subtitle resolved to its place on disk.
+pub(crate) struct ResolvedMovieSidecar {
+    pub(crate) root_folder_id: i32,
+    pub(crate) root: String,
+    pub(crate) path: PathBuf,
+}
+
+/// The movie root folder with the longest trimmed path that contains
+/// `relative`.
+fn longest_movie_root<'a>(
+    roots: &'a [root_folders::Model],
+    relative: &str,
+) -> Option<(&'a root_folders::Model, String)> {
+    let mut best: Option<(&root_folders::Model, String)> = None;
+    for folder in roots {
+        if folder.media_kind != db::profiles::MOVIE {
+            continue;
+        }
+        let Some(rest) = relative_to(&folder.path, relative) else {
+            continue;
+        };
+        let length = folder.path.trim_end_matches(['/', '\\']).len();
+        let better = best
+            .as_ref()
+            .is_none_or(|(current, _)| length > current.path.trim_end_matches(['/', '\\']).len());
+        if better {
+            best = Some((folder, rest));
+        }
+    }
+    best
+}
+
+/// Resolves an absolute stored movie file path inside a movie root folder.
+/// The path must stay below the root folder and must not pass through a
+/// symlinked directory below it.
+pub(crate) fn resolve_absolute_movie_file(
+    roots: &[root_folders::Model],
+    relative: &str,
+) -> Option<ResolvedMovieFile> {
+    if !absolute_file_path(relative) {
+        return None;
+    }
+    let (folder, rest) = longest_movie_root(roots, relative)?;
+    if has_symlink_dir_below(FsPath::new(&folder.path), &rest) {
+        return None;
+    }
+    let path = FsPath::new(&folder.path).join(&rest);
+    Some(ResolvedMovieFile {
+        root_folder_id: folder.id,
+        root: folder.path.clone(),
+        path,
+        root_relative: rest,
+        movie_dir: None,
+    })
+}
+
+fn root_relative_path(root: &str, path: &FsPath, fallback: &str) -> String {
+    path.strip_prefix(FsPath::new(root))
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .filter(|relative| !relative.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Resolves a stored movie file path. A relative path stays inside the movie
+/// folder. An absolute path must stay inside a movie root folder and must not
+/// pass through a symlinked directory below it.
+pub(crate) fn resolve_stored_movie_file(
+    roots: &[root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    relative: &str,
+) -> Option<ResolvedMovieFile> {
+    if absolute_file_path(relative) {
+        return resolve_absolute_movie_file(roots, relative);
+    }
+    let dir = dir?;
+    let path = movie_file_path(dir, relative)?;
+    let root_relative = root_relative_path(root, &path, relative);
+    Some(ResolvedMovieFile {
+        root_folder_id,
+        root: root.to_owned(),
+        path,
+        root_relative,
+        movie_dir: Some(dir.to_path_buf()),
+    })
+}
+
+/// Resolves a subtitle path of a stored movie file. An absolute subtitle path
+/// resolves like the movie file itself. A relative one stays inside the movie
+/// folder, or next to the absolute movie file under its root folder.
+pub(crate) fn resolve_movie_sidecar(
+    roots: &[root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    video_relative: &str,
+    sidecar_relative: &str,
+) -> Option<ResolvedMovieSidecar> {
+    if absolute_file_path(sidecar_relative) {
+        let resolved = resolve_absolute_movie_file(roots, sidecar_relative)?;
+        return Some(ResolvedMovieSidecar {
+            root_folder_id: resolved.root_folder_id,
+            root: resolved.root,
+            path: resolved.path,
+        });
+    }
+    let video = resolve_stored_movie_file(roots, root, root_folder_id, dir, video_relative)?;
+    let path = if let Some(movie_dir) = &video.movie_dir {
+        movie_file_path(movie_dir, sidecar_relative)?
+    } else {
+        let folder = video
+            .root_relative
+            .rsplit_once(['/', '\\'])
+            .map(|(folder, _)| folder)
+            .unwrap_or("");
+        if !folder.is_empty()
+            && (sidecar_relative.starts_with(&format!("{folder}/"))
+                || sidecar_relative.starts_with(&format!("{folder}\\")))
+        {
+            movie_file_path(FsPath::new(&video.root), sidecar_relative)?
+        } else {
+            let parent = video.path.parent()?;
+            movie_file_path(parent, sidecar_relative)?
+        }
+    };
+    Some(ResolvedMovieSidecar {
+        root_folder_id: video.root_folder_id,
+        root: video.root,
+        path,
+    })
+}
+
+pub(crate) fn file_outside_library(path: &str) -> Problem {
+    let mut problem = Problem::conflict(
+        "file_outside_library",
+        "The file is outside the library folders",
+    );
+    problem.detail = Some(format!(
+        "Nothing was deleted because the recorded path {path:?} is outside the allowed library folders."
+    ));
+    problem
+}
+
+/// A stored movie file outside the movie folder, with its subtitles prepared
+/// for discard.
+pub(crate) struct OutsideMovieFile {
+    pub(crate) root_folder_id: i32,
+    pub(crate) root: String,
+    pub(crate) path: PathBuf,
+    pub(crate) relative_path: String,
+    pub(crate) subtitles: Option<crate::subtitles::SubtitleDiscard>,
+}
+
+/// Resolves the stored files of a movie that lie outside its movie folder and
+/// prepares their subtitle discards. Files that cannot be resolved inside a
+/// movie root folder are left on disk.
+pub(crate) async fn outside_movie_files_to_discard(
+    state: &AppState,
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    movie_id: i32,
+) -> Result<Vec<OutsideMovieFile>, Problem> {
+    let files = db::movies::files_of(&state.db, movie_id)
+        .await
+        .map_err(failed)?;
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let resolve_roots = roots.clone();
+    let resolve_root = root.to_owned();
+    let dir_owned = dir.map(FsPath::to_path_buf);
+    let resolved = tokio::task::spawn_blocking(move || {
+        let mut outside = Vec::new();
+        for file in &files {
+            let Some(resolved) = resolve_stored_movie_file(
+                &resolve_roots,
+                &resolve_root,
+                root_folder_id,
+                dir_owned.as_deref(),
+                &file.relative_path,
+            ) else {
+                tracing::warn!(
+                    file = file.id,
+                    path = %file.relative_path,
+                    "movie delete: kept a file that cannot be resolved inside a movie root folder"
+                );
+                continue;
+            };
+            if resolved.movie_dir.is_some() {
+                continue;
+            }
+            if dir_owned
+                .as_deref()
+                .is_some_and(|dir| resolved.path.starts_with(dir))
+            {
+                continue;
+            }
+            outside.push((
+                file.id,
+                file.added_at.clone(),
+                file.relative_path.clone(),
+                resolved,
+            ));
+        }
+        outside
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?;
+    let mut result = Vec::with_capacity(resolved.len());
+    for (file_id, added_at, relative_path, resolved) in resolved {
+        let subtitles = crate::subtitles::SubtitleDiscard::prepare_stored(
+            &state.db,
+            &roots,
+            root,
+            root_folder_id,
+            None,
+            crate::subtitles::VideoFile {
+                target: db::subtitles::Target::MovieFile(file_id),
+                relative_path: &relative_path,
+                added_at: &added_at,
+            },
+            crate::subtitles::HistoryOwner::Movie(movie_id),
+            &[],
+            crate::subtitles::DiscardTarget::State(state),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::subtitles::DiscardSubtitlesError::Discard(error) => {
+                crate::recycle_bin::discard_failed(error)
+            }
+            error => failed(error),
+        })?;
+        result.push(OutsideMovieFile {
+            root_folder_id: resolved.root_folder_id,
+            root: resolved.root,
+            path: resolved.path,
+            relative_path,
+            subtitles: Some(subtitles),
+        });
+    }
+    Ok(result)
 }
 
 /// Removes empty parent folders of `path` up to, never including, `movie_dir`.
@@ -858,7 +1116,43 @@ pub async fn delete_movie(
         let root = root_path(&state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+        let outside = outside_movie_files_to_discard(
+            &state,
+            &root,
+            movie.root_folder_id,
+            Some(&dir),
+            movie.id,
+        )
+        .await?;
+        let root_ids: std::collections::BTreeSet<i32> =
+            outside.iter().map(|file| file.root_folder_id).collect();
+        for folder_id in root_ids {
+            if folder_id != movie.root_folder_id {
+                ensure_root_folder_access(&state, &caller, Permission::LibraryDelete, folder_id)
+                    .await?;
+            }
+        }
+        crate::recycle_bin::ensure_root_for_source(&root, &dir).await?;
+        for file in &outside {
+            crate::recycle_bin::ensure_root_for_source(&file.root, &file.path).await?;
+        }
         crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await?;
+        for file in outside {
+            let prune_path = file.path.clone();
+            crate::recycle_bin::discard_in_root(&state, &file.root, file.path, &file.relative_path)
+                .await?;
+            if let Some(subtitles) = file.subtitles
+                && let Err(error) = subtitles.execute().await
+            {
+                tracing::warn!(
+                    movie_id = id,
+                    path = %file.relative_path,
+                    %error,
+                    "could not discard an outside movie file's subtitles"
+                );
+            }
+            prune_empty_parents(&prune_path, FsPath::new(&file.root));
+        }
     }
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
     let deleted: Result<(), Problem> = async {
@@ -1069,6 +1363,7 @@ pub async fn list_files(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such movie or file", body = Problem),
+        (status = 409, description = "The file is outside the library folders (`file_outside_library`)", body = Problem),
     )
 )]
 pub async fn delete_file(
@@ -1090,14 +1385,40 @@ pub async fn delete_file(
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
     let root = root_path(&state, &movie).await?;
-    let dir = movie_dir(&root, &movie.folder_name)
-        .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
-    let path = movie_file_path(&dir, &file.relative_path)
-        .ok_or_else(|| failed(format!("unsafe file path {:?}", file.relative_path)))?;
-    crate::recycle_bin::ensure_root_for_source(&root, &path).await?;
-    let subtitles = crate::subtitles::SubtitleDiscard::prepare(
+    let dir = movie_dir(&root, &movie.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let resolve_roots = roots.clone();
+    let resolve_root = root.clone();
+    let resolve_dir = dir.clone();
+    let resolve_relative = file.relative_path.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_stored_movie_file(
+            &resolve_roots,
+            &resolve_root,
+            movie.root_folder_id,
+            resolve_dir.as_deref(),
+            &resolve_relative,
+        )
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .ok_or_else(|| file_outside_library(&file.relative_path))?;
+    if resolved.root_folder_id != movie.root_folder_id {
+        ensure_root_folder_access(
+            &state,
+            &caller,
+            Permission::LibraryDelete,
+            resolved.root_folder_id,
+        )
+        .await?;
+    }
+    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
+    let subtitles = crate::subtitles::SubtitleDiscard::prepare_stored(
         &state.db,
-        &dir,
+        &roots,
+        &root,
+        movie.root_folder_id,
+        dir.as_deref(),
         crate::subtitles::VideoFile {
             target: db::subtitles::Target::MovieFile(fid),
             relative_path: &file.relative_path,
@@ -1114,8 +1435,9 @@ pub async fn delete_file(
         }
         error => failed(error),
     })?;
-    let prune_path = path.clone();
-    crate::recycle_bin::discard_in_root(&state, &root, path, &file.relative_path).await?;
+    let prune_path = resolved.path.clone();
+    crate::recycle_bin::discard_in_root(&state, &resolved.root, resolved.path, &file.relative_path)
+        .await?;
     if let Err(error) = subtitles.execute().await {
         tracing::warn!(
             file = fid,
@@ -1124,7 +1446,11 @@ pub async fn delete_file(
             "could not discard the deleted file's subtitles"
         );
     }
-    prune_empty_parents(&prune_path, &dir);
+    let prune_base = resolved
+        .movie_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&resolved.root));
+    prune_empty_parents(&prune_path, &prune_base);
     db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;
@@ -1160,6 +1486,85 @@ mod tests {
         for bad in ["", "./x.mkv", "../x.mkv", "/etc/passwd", "a/../../b", ".."] {
             assert!(movie_file_path(dir, bad).is_none(), "{bad}");
         }
+    }
+
+    fn root_model(id: i32, path: &str, media_kind: &str) -> root_folders::Model {
+        root_folders::Model {
+            id,
+            path: path.to_owned(),
+            media_kind: media_kind.to_owned(),
+            library_id: 1,
+            created_at: "now".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_longest_movie_root_ignores_trailing_separators_and_other_kinds() {
+        let roots = vec![
+            root_model(1, "/movies/////", db::profiles::MOVIE),
+            root_model(2, "/movies/4k", db::profiles::MOVIE),
+            root_model(3, "/shows", db::profiles::SHOW),
+        ];
+        let (folder, rest) =
+            longest_movie_root(&roots, "/movies/4k/The Matrix (1999)/uhd.mkv").unwrap();
+        assert_eq!(folder.id, 2);
+        assert_eq!(rest, "The Matrix (1999)/uhd.mkv");
+        assert!(
+            longest_movie_root(&roots, "/shows/The Matrix (1999)/uhd.mkv").is_none(),
+            "a show root folder is not a movie root folder"
+        );
+    }
+
+    #[test]
+    fn windows_and_unc_movie_roots_match_case_insensitively() {
+        let roots = vec![
+            root_model(1, r"D:\Movies\", db::profiles::MOVIE),
+            root_model(2, r"d:\movies\4K\", db::profiles::MOVIE),
+            root_model(3, r"\\Server\Share\Movies", db::profiles::MOVIE),
+        ];
+        let (folder, rest) =
+            longest_movie_root(&roots, r"d:\movies\4k\The Matrix (1999)\uhd.mkv").unwrap();
+        assert_eq!(folder.id, 2);
+        assert_eq!(rest, "The Matrix (1999)/uhd.mkv");
+        let (folder, rest) =
+            longest_movie_root(&roots, r"\\server\share\movies\The Matrix (1999)\uhd.mkv").unwrap();
+        assert_eq!(folder.id, 3);
+        assert_eq!(rest, "The Matrix (1999)/uhd.mkv");
+    }
+
+    #[test]
+    fn sidecar_paths_resolve_under_the_movie_root_and_next_to_the_video() {
+        let roots = vec![root_model(1, "/movies-4k", db::profiles::MOVIE)];
+        let video = "/movies-4k/The Matrix (1999)/uhd.mkv";
+        let expected = FsPath::new("/movies-4k")
+            .join("The Matrix (1999)")
+            .join("uhd.en.srt");
+        let absolute = resolve_movie_sidecar(
+            &roots,
+            "/movies",
+            0,
+            None,
+            video,
+            "/movies-4k/The Matrix (1999)/uhd.en.srt",
+        )
+        .unwrap();
+        assert_eq!(absolute.root_folder_id, 1);
+        assert_eq!(absolute.path, expected);
+        let root_relative = resolve_movie_sidecar(
+            &roots,
+            "/movies",
+            0,
+            None,
+            video,
+            "The Matrix (1999)/uhd.en.srt",
+        )
+        .unwrap();
+        assert_eq!(root_relative.root_folder_id, 1);
+        assert_eq!(root_relative.path, expected);
+        let sibling =
+            resolve_movie_sidecar(&roots, "/movies", 0, None, video, "uhd.en.srt").unwrap();
+        assert_eq!(sibling.root_folder_id, 1);
+        assert_eq!(sibling.path, expected);
     }
 
     #[cfg(unix)]

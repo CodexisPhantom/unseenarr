@@ -101,6 +101,38 @@ pub(crate) struct SubtitleDiscard {
     bin: Option<PathBuf>,
 }
 
+enum SidecarLocation {
+    Folder(PathBuf),
+    Stored {
+        dir: Option<PathBuf>,
+        root: String,
+        root_folder_id: i32,
+        roots: Vec<db::entities::root_folders::Model>,
+    },
+}
+
+impl SidecarLocation {
+    fn resolve(&self, video_relative: &str, relative: &str) -> Option<PathBuf> {
+        match self {
+            Self::Folder(dir) => movie_file_path(dir, relative),
+            Self::Stored {
+                dir,
+                root,
+                root_folder_id,
+                roots,
+            } => crate::movies::resolve_movie_sidecar(
+                roots,
+                root,
+                *root_folder_id,
+                dir.as_deref(),
+                video_relative,
+                relative,
+            )
+            .map(|resolved| resolved.path),
+        }
+    }
+}
+
 impl SubtitleDiscard {
     /// Reads the subtitle rows and import history of `video` and checks every
     /// path and the recycle bin before the caller discards the video file.
@@ -112,6 +144,56 @@ impl SubtitleDiscard {
     pub(crate) async fn prepare(
         db: &DatabaseConnection,
         dir: &FsPath,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+    ) -> Result<Self, DiscardSubtitlesError> {
+        Self::prepare_in(
+            db,
+            SidecarLocation::Folder(dir.to_path_buf()),
+            video,
+            history,
+            keep,
+            discard,
+        )
+        .await
+    }
+
+    /// As [`Self::prepare`], for a video stored by its absolute path under a
+    /// movie root folder. Subtitle paths resolve inside the allowed movie
+    /// roots and next to the video.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_stored(
+        db: &DatabaseConnection,
+        roots: &[db::entities::root_folders::Model],
+        root: &str,
+        root_folder_id: i32,
+        dir: Option<&FsPath>,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+    ) -> Result<Self, DiscardSubtitlesError> {
+        Self::prepare_in(
+            db,
+            SidecarLocation::Stored {
+                dir: dir.map(FsPath::to_path_buf),
+                root: root.to_owned(),
+                root_folder_id,
+                roots: roots.to_vec(),
+            },
+            video,
+            history,
+            keep,
+            discard,
+        )
+        .await
+    }
+
+    async fn prepare_in(
+        db: &DatabaseConnection,
+        location: SidecarLocation,
         video: VideoFile<'_>,
         history: HistoryOwner,
         keep: &[PathBuf],
@@ -194,19 +276,26 @@ impl SubtitleDiscard {
             }
         }
 
-        let mut candidates = Vec::new();
-        for relative in relatives.into_values() {
-            let Some(path) = movie_file_path(dir, &relative) else {
-                return Err(DiscardSubtitlesError::UnsafePath(relative));
-            };
-            if other_owned.contains(&platform_path_key(&relative)) {
-                continue;
+        let video_relative = video.relative_path.to_owned();
+        let keep = keep.to_vec();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let mut candidates = Vec::new();
+            for relative in relatives.into_values() {
+                let Some(path) = location.resolve(&video_relative, &relative) else {
+                    return Err(DiscardSubtitlesError::UnsafePath(relative));
+                };
+                if other_owned.contains(&platform_path_key(&relative)) {
+                    continue;
+                }
+                if keep.iter().any(|kept| same_path(kept, &path)) {
+                    continue;
+                }
+                candidates.push((path, relative));
             }
-            if keep.iter().any(|kept| same_path(kept, &path)) {
-                continue;
-            }
-            candidates.push((path, relative));
-        }
+            Ok(candidates)
+        })
+        .await
+        .map_err(|error| DiscardSubtitlesError::Lookup(error.to_string()))??;
 
         let bin = match discard {
             DiscardTarget::State(state) => crate::recycle_bin::resolve(state)
@@ -1226,6 +1315,31 @@ fn outside_show_folder() -> Problem {
     problem
 }
 
+fn outside_movie_folder() -> Problem {
+    let mut problem = Problem::conflict(
+        "subtitles_outside_movie_folder",
+        "Subtitles are not managed for files outside the movie folder",
+    );
+    problem.detail =
+        Some("subtitles are not managed for files outside the movie folder".to_owned());
+    problem
+}
+
+/// The movie folder of `movie`, refusing a file stored outside it.
+async fn movie_file_folder(
+    state: &AppState,
+    movie: &movies::Model,
+    file: &movie_files::Model,
+) -> Result<PathBuf, Problem> {
+    let Some(dir) = movie_dir_for(state, movie).await.map_err(failed)? else {
+        return Err(failed("the movie folder is not a valid path"));
+    };
+    if movie_file_path(&dir, &file.relative_path).is_none() {
+        return Err(outside_movie_folder());
+    }
+    Ok(dir)
+}
+
 /// The file name of `file` and the match a candidate is scored against. A
 /// movie is searched by its TMDB id, so the id points always count.
 fn video_name(file: &movie_files::Model) -> &str {
@@ -1310,7 +1424,7 @@ async fn video_hash(
         (status = 200, description = "The candidates, best score first", body = Vec<SubtitleCandidate>),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such movie or file", body = Problem),
-        (status = 409, description = "The subtitle provider is not configured", body = Problem),
+        (status = 409, description = "The file is outside the movie folder (`subtitles_outside_movie_folder`), or the subtitle provider is not configured", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
         (status = 502, description = "The subtitle provider failed", body = Problem),
     )
@@ -1333,6 +1447,7 @@ pub async fn search_movie_subtitles(
     if let Some(language) = &params.language {
         checked_language(language)?;
     }
+    let _dir = movie_file_folder(&state, &movie, &file).await?;
     let kind: Option<Kind> = params.kind.map(Into::into);
     let candidates =
         search_candidates(&state, &movie, &file, params.language.as_deref(), kind).await?;
@@ -1385,7 +1500,7 @@ pub async fn search_movie_subtitles(
         (status = 201, description = "The downloaded subtitle", body = Subtitle),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such movie or file", body = Problem),
-        (status = 409, description = "The file already has this subtitle, or the subtitle provider is not configured", body = Problem),
+        (status = 409, description = "The file is outside the movie folder (`subtitles_outside_movie_folder`), the file already has this subtitle, or the subtitle provider is not configured", body = Problem),
         (status = 422, description = "Validation failed, or the candidate is not for this language and kind", body = Problem),
         (status = 429, description = "The subtitle download quota is used up until the reset time in the detail", body = Problem),
         (status = 502, description = "The subtitle provider failed", body = Problem),
@@ -1408,6 +1523,7 @@ pub async fn download_movie_subtitle(
     .await?;
     let file = load_movie_file(&state, id, fid).await?;
     checked_language(&body.language)?;
+    let dir = movie_file_folder(&state, &movie, &file).await?;
     let provider_id = body.provider_id.trim();
     if provider_id.is_empty() {
         return Err(Problem::validation("providerId", "must not be empty"));
@@ -1477,9 +1593,6 @@ pub async fn download_movie_subtitle(
         kind,
         &downloaded.extension,
     );
-    let Some(dir) = movie_dir_for(&state, &movie).await.map_err(failed)? else {
-        return Err(failed("the movie folder is not a valid path"));
-    };
     let Some(target) = movie_file_path(&dir, &relative) else {
         return Err(failed("the subtitle path is not a valid path"));
     };
@@ -1554,6 +1667,7 @@ pub async fn download_movie_subtitle(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such movie or subtitle", body = Problem),
+        (status = 409, description = "The subtitle file is outside the library folders (`file_outside_library`)", body = Problem),
     )
 )]
 pub async fn delete_movie_subtitle(
@@ -1578,16 +1692,50 @@ pub async fn delete_movie_subtitle(
     let Some(movie_file_id) = row.movie_file_id else {
         return Err(Problem::not_found());
     };
-    load_movie_file(&state, id, movie_file_id).await?;
+    let parent = load_movie_file(&state, id, movie_file_id).await?;
 
     let root = root_path(&state, &movie).await?;
-    let dir = movie_dir(&root, &movie.folder_name)
-        .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
-    let path = movie_file_path(&dir, &row.relative_path)
-        .ok_or_else(|| failed(format!("unsafe subtitle path {:?}", row.relative_path)))?;
-    crate::recycle_bin::ensure_root_for_source(&root, &path).await?;
-    if tokio::fs::try_exists(&path).await.map_err(failed)? {
-        crate::recycle_bin::discard_in_root(&state, &root, path, &row.relative_path).await?;
+    let dir = movie_dir(&root, &movie.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let root_folder_id = movie.root_folder_id;
+    let resolve_root = root.clone();
+    let resolve_dir = dir.clone();
+    let video_relative = parent.relative_path.clone();
+    let sidecar_relative = row.relative_path.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::movies::resolve_movie_sidecar(
+            &roots,
+            &resolve_root,
+            root_folder_id,
+            resolve_dir.as_deref(),
+            &video_relative,
+            &sidecar_relative,
+        )
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .ok_or_else(|| crate::movies::file_outside_library(&row.relative_path))?;
+    if resolved.root_folder_id != movie.root_folder_id {
+        ensure_root_folder_access(
+            &state,
+            &caller,
+            Permission::SubtitlesManage,
+            resolved.root_folder_id,
+        )
+        .await?;
+    }
+    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
+    if tokio::fs::try_exists(&resolved.path)
+        .await
+        .map_err(failed)?
+    {
+        crate::recycle_bin::discard_in_root(
+            &state,
+            &resolved.root,
+            resolved.path,
+            &row.relative_path,
+        )
+        .await?;
     }
     let data = json!({
         "movieId": id,

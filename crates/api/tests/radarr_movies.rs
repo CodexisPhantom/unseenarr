@@ -882,6 +882,78 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
 }
 
 #[tokio::test]
+async fn movie_resources_keep_a_stored_file_path_outside_the_movie_folder() {
+    let app = App::new(None).await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+    let root = seed_root_folder(&app, "/media/movies").await;
+    let qp = seed_profile(&app, "Outside-1080p").await;
+    let movie = movies::ActiveModel {
+        tmdb_id: Set(603),
+        imdb_id: Set(Some("tt0133093".to_owned())),
+        title: Set("The Matrix".to_owned()),
+        original_title: Set(Some("The Matrix".to_owned())),
+        sort_title: Set("matrix".to_owned()),
+        year: Set(1999),
+        overview: Set(Some("A hacker learns the truth.".to_owned())),
+        runtime: Set(Some(136)),
+        status: Set("released".to_owned()),
+        minimum_availability: Set("released".to_owned()),
+        root_folder_id: Set(root),
+        folder_name: Set("The Matrix (1999)".to_owned()),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let link = movie_profiles::ActiveModel {
+        movie_id: Set(movie.id),
+        quality_profile_id: Set(qp),
+        is_primary: Set(true),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    movie_files::ActiveModel {
+        movie_id: Set(movie.id),
+        relative_path: Set("/movies-4k/The Matrix (1999)/uhd.mkv".to_owned()),
+        size: Set(5_000),
+        quality_id: Set(Quality::Bluray1080p.id()),
+        movie_profile_id: Set(Some(link.id)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let one = app
+        .send(req(&format!("/radarr/api/v3/movie/{}", movie.id), &key))
+        .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(
+        one.body["movieFile"]["path"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+    assert_eq!(
+        one.body["movieFile"]["relativePath"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+    assert_eq!(one.body["path"], "/media/movies/The Matrix (1999)");
+
+    let list = app.send(req("/radarr/api/v3/movie", &key)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(
+        list.body[0]["movieFile"]["path"],
+        "/movies-4k/The Matrix (1999)/uhd.mkv"
+    );
+}
+
+#[tokio::test]
 async fn lookup_returns_library_movie_with_id_or_tmdb_movie_without_id() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -2335,6 +2407,120 @@ async fn delete_movie_respects_delete_files_and_permissions() {
         .await;
     assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{unauth:?}");
     assert_eq!(unauth.body, json!({ "error": "Unauthorized" }));
+}
+
+#[tokio::test]
+async fn delete_movie_with_files_discards_an_outside_file_and_checks_its_library() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let movie_path = created.body["path"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(&movie_path).unwrap();
+    std::fs::write(format!("{movie_path}/movie.mkv"), b"data").unwrap();
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_lib = lib
+        .app
+        .send(owner_post(
+            "/api/v1/libraries",
+            &lib.app.owner,
+            json!({ "name": "Outside-Compat" }),
+        ))
+        .await;
+    assert_eq!(
+        other_lib.status,
+        StatusCode::CREATED,
+        "{:?}",
+        other_lib.body
+    );
+    let other_lib_id = other_lib.body["id"].as_i64().unwrap();
+    let other_root = lib
+        .app
+        .send(owner_post(
+            "/api/v1/root-folders",
+            &lib.app.owner,
+            json!({
+                "path": other_dir.path().to_string_lossy(),
+                "libraryId": other_lib_id,
+            }),
+        ))
+        .await;
+    assert_eq!(
+        other_root.status,
+        StatusCode::CREATED,
+        "{:?}",
+        other_root.body
+    );
+    let folder = other_dir.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let outside = folder.join("uhd.mkv");
+    std::fs::write(&outside, b"video").unwrap();
+    movie_files::ActiveModel {
+        movie_id: Set(id as i32),
+        relative_path: Set(outside.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(Quality::Bluray1080p.id()),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, cookie) = scoped_member(
+        &lib.app,
+        "compat-outside@example.com",
+        &["library:delete", "library:read"],
+        &[default_lib],
+    )
+    .await;
+    let scoped_key = lib
+        .app
+        .create_key(&cookie, &["library:delete", "library:read"])
+        .await;
+    let refused = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &scoped_key,
+        ))
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{:?}", refused.body);
+    assert_eq!(refused.body, json!({ "message": "NotFound" }));
+    assert!(outside.exists(), "the other library's file stays");
+    assert!(std::path::Path::new(&movie_path).exists());
+    let still = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(still.status, StatusCode::OK, "{:?}", still.body);
+
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.body);
+    assert!(!outside.exists(), "the outside file is discarded");
+    assert!(
+        !std::path::Path::new(&movie_path).exists(),
+        "the movie folder is discarded"
+    );
+    assert!(!folder.exists(), "the empty outside folder is pruned");
 }
 
 #[tokio::test]

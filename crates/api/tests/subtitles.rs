@@ -2597,6 +2597,149 @@ async fn episode_subtitles_outside_the_show_folder_are_refused_with_a_clear_mess
 }
 
 #[tokio::test]
+async fn movie_subtitles_outside_the_movie_folder_are_refused_and_deleted_safely() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    fs::create_dir_all(&folder).unwrap();
+    let video = folder.join("uhd.mkv");
+    fs::write(&video, "video").unwrap();
+    let subtitle = folder.join("uhd.en.srt");
+    fs::write(&subtitle, "english").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let mut row: db::entities::movie_files::ActiveModel =
+        db::entities::movie_files::Entity::find_by_id(fid as i32)
+            .one(&lib.app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    row.relative_path = Set(video.to_string_lossy().to_string());
+    row.update(&lib.app.state.db).await.unwrap();
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::MovieFile(fid as i32),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: subtitle.to_string_lossy().to_string(),
+        }],
+    )
+    .await
+    .unwrap();
+    opensubtitles_settings(&lib).await;
+
+    let search = format!("/api/v1/movies/{id}/files/{fid}/subtitles/search?language=en");
+    let (status, reply) = lib.app.owner(Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitles_outside_movie_folder", "{reply}");
+    assert!(
+        reply
+            .to_string()
+            .to_lowercase()
+            .contains("outside the movie folder"),
+        "{reply}"
+    );
+
+    let download = format!("/api/v1/movies/{id}/files/{fid}/subtitles/download");
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitles_outside_movie_folder", "{reply}");
+    assert_eq!(downloads_requested(&server).await, 0);
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/subtitles"),
+        "no provider search may run for a file outside the movie folder"
+    );
+
+    let rows = db::subtitles::of_movie(&lib.app.state.db, id as i32)
+        .await
+        .unwrap();
+    let sid = rows[0].id;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/subtitles/{sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!subtitle.exists());
+    assert!(
+        db::subtitles::of_movie(&lib.app.state.db, id as i32)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_subtitle_with_an_unsafe_path_is_a_conflict() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    let outside = lib._dir.path().join("escape.srt");
+    fs::write(&outside, "outside").unwrap();
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::MovieFile(fid as i32),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: "../escape.srt".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let rows = db::subtitles::of_movie(&lib.app.state.db, id as i32)
+        .await
+        .unwrap();
+    let sid = rows[0].id;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/subtitles/{sid}"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
+    assert!(outside.exists());
+    assert_eq!(
+        db::subtitles::of_movie(&lib.app.state.db, id as i32)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
     let server = MockServer::start().await;
     let app = App::new(&server).await;

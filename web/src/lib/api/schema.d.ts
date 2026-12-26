@@ -4349,7 +4349,10 @@ export interface components {
             movieProfileId?: number | null;
             /** Format: int32 */
             qualityId: number;
-            /** @description Relative to the movie's folder. */
+            /**
+             * @description Relative to the movie's folder, or the absolute path of a file kept
+             *     outside the movie folder.
+             */
             relativePath: string;
             releaseGroup?: string | null;
             sceneName?: string | null;
@@ -11082,6 +11085,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The file is outside the library folders (`file_outside_library`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     download_movie_subtitle: {
@@ -11129,7 +11141,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The file already has this subtitle, or the subtitle provider is not configured */
+            /** @description The file is outside the movie folder (`subtitles_outside_movie_folder`), the file already has this subtitle, or the subtitle provider is not configured */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11212,7 +11224,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The subtitle provider is not configured */
+            /** @description The file is outside the movie folder (`subtitles_outside_movie_folder`), or the subtitle provider is not configured */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11671,6 +11683,15 @@ export interface operations {
             };
             /** @description No such movie or subtitle */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle file is outside the library folders (`file_outside_library`) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

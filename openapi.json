@@ -5965,6 +5965,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The file is outside the library folders (`file_outside_library`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-permission": "library:delete"
@@ -6041,7 +6051,7 @@
             }
           },
           "409": {
-            "description": "The file already has this subtitle, or the subtitle provider is not configured",
+            "description": "The file is outside the movie folder (`subtitles_outside_movie_folder`), the file already has this subtitle, or the subtitle provider is not configured",
             "content": {
               "application/json": {
                 "schema": {
@@ -6165,7 +6175,7 @@
             }
           },
           "409": {
-            "description": "The subtitle provider is not configured",
+            "description": "The file is outside the movie folder (`subtitles_outside_movie_folder`), or the subtitle provider is not configured",
             "content": {
               "application/json": {
                 "schema": {
@@ -6778,6 +6788,16 @@
           },
           "404": {
             "description": "No such movie or subtitle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The subtitle file is outside the library folders (`file_outside_library`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -16491,7 +16511,7 @@
           },
           "relativePath": {
             "type": "string",
-            "description": "Relative to the movie's folder."
+            "description": "Relative to the movie's folder, or the absolute path of a file kept\noutside the movie folder."
           },
           "releaseGroup": {
             "type": [

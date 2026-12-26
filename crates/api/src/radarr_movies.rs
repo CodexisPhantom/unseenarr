@@ -1244,6 +1244,7 @@ pub async fn delete_movie(
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
+    let mut outside_files = Vec::new();
     let target = if delete_files {
         let root = db::root_folders::find(&state.db, movie.root_folder_id)
             .await
@@ -1267,6 +1268,46 @@ pub async fn delete_movie(
                 );
                 CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(error))
             })?;
+        outside_files = crate::movies::outside_movie_files_to_discard(
+            &state,
+            &root,
+            movie.root_folder_id,
+            Some(&dir),
+            movie.id,
+        )
+        .await
+        .map_err(|problem| {
+            tracing::error!(
+                movie_id = id,
+                code = %problem.code,
+                detail = ?problem.detail,
+                "radarr compat movie delete: could not prepare the outside files"
+            );
+            CompatError::internal()
+        })?;
+        let root_ids: BTreeSet<i32> = outside_files
+            .iter()
+            .map(|file| file.root_folder_id)
+            .collect();
+        for folder_id in root_ids {
+            if folder_id != movie.root_folder_id {
+                library_of_folder(&state, &caller, Permission::LibraryDelete, folder_id).await?;
+            }
+        }
+        for file in &outside_files {
+            crate::recycle_bin::check_root_for_source(&file.root, &file.path)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        root = %file.root,
+                        %error,
+                        "radarr compat movie delete: root folder is not available"
+                    );
+                    CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(
+                        error,
+                    ))
+                })?;
+        }
         Some((root, dir))
     } else {
         None
@@ -1325,6 +1366,35 @@ pub async fn delete_movie(
                 "radarr compat movie delete: movie deleted, folder left behind"
             );
             discard_failed = true;
+        }
+        for file in outside_files {
+            let path = file.path;
+            let root = file.root;
+            let relative = file.relative_path;
+            if let Err(problem) =
+                crate::recycle_bin::discard_in_root(&state, &root, path.clone(), &relative).await
+            {
+                tracing::error!(
+                    movie_id = id,
+                    path = %path.display(),
+                    code = %problem.code,
+                    detail = ?problem.detail,
+                    "radarr compat movie delete: movie deleted, outside file left behind"
+                );
+                discard_failed = true;
+                continue;
+            }
+            if let Some(subtitles) = file.subtitles
+                && let Err(error) = subtitles.execute().await
+            {
+                tracing::warn!(
+                    movie_id = id,
+                    path = %path.display(),
+                    %error,
+                    "radarr compat movie delete: could not discard the outside file's subtitles"
+                );
+            }
+            crate::movies::prune_empty_parents(&path, std::path::Path::new(&root));
         }
     }
     let event = Event::new("movie.deleted")

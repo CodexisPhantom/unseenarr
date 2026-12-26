@@ -1463,15 +1463,64 @@ impl RescanSummary {
     }
 }
 
-/// The size of a stored file that still exists below the movie folder, even
+#[derive(Clone, Copy)]
+enum RecordedCheck {
+    Present(i64),
+    Missing,
+    Unseen,
+}
+
+/// The size of a stored file that still exists at its resolved path, even
 /// when the scan rules skip its folder. A symlink at the file itself counts
 /// when its target is a file.
-fn recorded_file_size(dir: &FsPath, relative: &str) -> Option<i64> {
-    let path = crate::movies::movie_file_path(dir, relative)?;
-    let metadata = std::fs::metadata(path).ok()?;
-    metadata
-        .is_file()
-        .then(|| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
+fn check_relative_recorded(dir: &FsPath, relative: &str) -> RecordedCheck {
+    let Some(path) = crate::movies::movie_file_path(dir, relative) else {
+        return RecordedCheck::Missing;
+    };
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            RecordedCheck::Present(i64::try_from(metadata.len()).unwrap_or(i64::MAX))
+        }
+        Ok(_) | Err(_) => RecordedCheck::Missing,
+    }
+}
+
+fn root_has_entries(root: &FsPath) -> bool {
+    let Ok(metadata) = std::fs::metadata(root) else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    match std::fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_some_and(|entry| entry.is_ok()),
+        Err(_) => false,
+    }
+}
+
+/// An absolute row only counts as gone when its registered movie root folder
+/// is readable and has entries. An offline, unmounted or unregistered root
+/// folder leaves the row alone.
+fn check_absolute_recorded(
+    roots: &[db::entities::root_folders::Model],
+    relative: &str,
+) -> RecordedCheck {
+    let Some(resolved) = crate::movies::resolve_absolute_movie_file(roots, relative) else {
+        return RecordedCheck::Unseen;
+    };
+    let size = match std::fs::metadata(&resolved.path) {
+        Ok(metadata) if metadata.is_file() => {
+            Some(i64::try_from(metadata.len()).unwrap_or(i64::MAX))
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return RecordedCheck::Unseen,
+    };
+    match size {
+        Some(size) => RecordedCheck::Present(size),
+        None if root_has_entries(FsPath::new(&resolved.root)) => RecordedCheck::Missing,
+        None => RecordedCheck::Unseen,
+    }
 }
 
 /// Reconciles one movie folder with the stored files: a stored file that is
@@ -1532,27 +1581,62 @@ async fn reconcile_movie(
             )
         })
         .collect();
+    // The scan skips extras folders and stops below a fixed depth, so a
+    // stored row is also checked at its own path before it is removed.
+    let needs_check: Vec<(i32, String)> = stored
+        .iter()
+        .filter(|file| !on_disk.contains_key(file.relative_path.as_str()))
+        .map(|file| (file.id, file.relative_path.clone()))
+        .collect();
+    let roots = if needs_check
+        .iter()
+        .any(|(_, relative)| crate::import_sources::absolute_file_path(relative))
+    {
+        db::root_folders::list(&state.db)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    let check_dir = dir.clone();
+    let checked: HashMap<i32, RecordedCheck> = tokio::task::spawn_blocking(move || {
+        needs_check
+            .into_iter()
+            .map(|(id, relative)| {
+                let outcome = if crate::import_sources::absolute_file_path(&relative) {
+                    check_absolute_recorded(&roots, &relative)
+                } else {
+                    check_relative_recorded(&check_dir, &relative)
+                };
+                (id, outcome)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     for file in &stored {
-        // The scan skips extras folders and stops below a fixed depth, so a
-        // stored row is also checked at its own path before it is removed.
-        let size = on_disk
-            .get(file.relative_path.as_str())
-            .copied()
-            .or_else(|| recorded_file_size(&dir, &file.relative_path));
-        match size {
-            None => {
-                db::movies::delete_file(&state.db, file.id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                summary.files_removed += 1;
-            }
-            Some(size) if size != file.size => {
+        let outcome = match on_disk.get(file.relative_path.as_str()).copied() {
+            Some(size) => RecordedCheck::Present(size),
+            None => checked
+                .get(&file.id)
+                .copied()
+                .unwrap_or(RecordedCheck::Unseen),
+        };
+        match outcome {
+            RecordedCheck::Unseen => {}
+            RecordedCheck::Present(size) if size != file.size => {
                 db::movies::set_file_size(&state.db, file.id, size)
                     .await
                     .map_err(|error| error.to_string())?;
                 summary.files_updated += 1;
             }
-            Some(_) => {}
+            RecordedCheck::Present(_) => {}
+            RecordedCheck::Missing => {
+                db::movies::delete_file(&state.db, file.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                summary.files_removed += 1;
+            }
         }
     }
 
