@@ -2049,19 +2049,25 @@ impl SonarrRun<'_> {
         folder: &str,
     ) -> Vec<(i32, shows::AdoptedEpisodeFile)> {
         let mut files: Vec<(i32, shows::AdoptedEpisodeFile)> = Vec::new();
+        let mut seen: HashSet<i32> = HashSet::new();
         for episode in episodes {
             let Some(file) = &episode.episode_file else {
                 continue;
             };
             let key = (episode.season_number, episode.episode_number);
-            if let Some((_, known)) = files.iter_mut().find(|(id, _)| *id == file.id) {
-                if !known.episodes.contains(&key) {
+            if !seen.insert(file.id) {
+                if let Some((_, known)) = files.iter_mut().find(|(id, _)| *id == file.id)
+                    && !known.episodes.contains(&key)
+                {
                     known.episodes.push(key);
                 }
                 continue;
             }
-            files.push((file.id, self.adopted_file(series, file, folder)));
-            files.last_mut().unwrap().1.episodes.push(key);
+            let Some(mut adopted) = self.adopted_file(series, file, folder) else {
+                continue;
+            };
+            adopted.episodes.push(key);
+            files.push((file.id, adopted));
         }
         files
     }
@@ -2071,29 +2077,28 @@ impl SonarrRun<'_> {
         series: &SeriesResource,
         file: &EpisodeFileResource,
         folder: &str,
-    ) -> shows::AdoptedEpisodeFile {
-        let relative_path = match non_empty(&file.relative_path)
-            .map(|relative| relative.replace('\\', "/"))
-            .filter(|relative| stays_inside(relative))
-        {
+    ) -> Option<shows::AdoptedEpisodeFile> {
+        let Some(mapped) = non_empty(&file.path)
+            .map(|path| self.path(&path))
+            .filter(|path| !path.is_empty())
+        else {
+            self.report.notes.push(format!(
+                "Show \"{}\": an episode file has no full path, so it was not adopted.",
+                series.title
+            ));
+            return None;
+        };
+        let relative_path = match relative_to(folder, &mapped) {
             Some(relative) => relative,
             None => {
-                let mapped = self.path(&file.path);
-                match relative_to(folder, &mapped) {
-                    Some(relative) => relative,
-                    None => {
-                        if !mapped.is_empty() {
-                            self.report.notes.push(format!(
-                                "Show \"{}\": the file stays at {mapped}, outside the show folder.",
-                                series.title
-                            ));
-                        }
-                        mapped
-                    }
-                }
+                self.report.notes.push(format!(
+                    "Show \"{}\": the file stays at {mapped}, outside the show folder.",
+                    series.title
+                ));
+                mapped
             }
         };
-        shows::AdoptedEpisodeFile {
+        Some(shows::AdoptedEpisodeFile {
             relative_path,
             size: file.size,
             quality_id: sonarr_map::episode_quality_id(file),
@@ -2106,7 +2111,7 @@ impl SonarrRun<'_> {
                 .filter_map(sonarr_map::language_code)
                 .collect(),
             episodes: Vec::new(),
-        }
+        })
     }
 
     /// Records the local id of each stored episode file in the import map.
