@@ -2,7 +2,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{movie_files, role_permissions, roles, user_role_libraries, user_roles};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1272,6 +1272,476 @@ async fn deleting_a_movie_file_in_another_library_needs_that_librarys_delete_per
 }
 
 #[tokio::test]
+async fn deleting_an_outside_movie_file_discards_subtitles_and_prunes_the_folder() {
+    for with_bin in [false, true] {
+        let server = MockServer::start().await;
+        tmdb_movie(&server).await;
+        let lib = library(&server).await;
+        let movie = add(&lib).await;
+        let movie_id = movie["id"].as_i64().unwrap() as i32;
+        let second_root = tempfile::tempdir().unwrap();
+        let folder = second_root.path().join("The Matrix (1999)");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("uhd.mkv");
+        std::fs::write(&file, b"video").unwrap();
+        let subtitle = folder.join("uhd.en.srt");
+        std::fs::write(&subtitle, b"english").unwrap();
+        let sidecar = folder.join("uhd.ass");
+        std::fs::write(&sidecar, b"styled").unwrap();
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::POST,
+                "/api/v1/root-folders",
+                Some(json!({ "path": second_root.path().to_str().unwrap() })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let bin = tempfile::tempdir().unwrap();
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let file_text = file.to_string_lossy().to_string();
+        let row = movie_files::ActiveModel {
+            movie_id: Set(movie_id),
+            relative_path: Set(file_text.clone()),
+            size: Set(5),
+            quality_id: Set(7),
+            movie_profile_id: Set(Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32)),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&lib.app.state.db)
+        .await
+        .unwrap();
+        db::subtitles::record_external(
+            &lib.app.state.db,
+            db::subtitles::Target::MovieFile(row.id),
+            &[db::subtitles::Found {
+                language: "en".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: subtitle.to_string_lossy().to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        db::history::record_imported(
+            &lib.app.state.db,
+            movie_id,
+            json!({
+                "fileId": row.id,
+                "relativePath": file_text,
+                "sidecars": ["uhd.ass"],
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+                None,
+            )
+            .await;
+
+        assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+        assert!(!file.exists(), "the outside movie file is gone");
+        assert!(!subtitle.exists(), "its subtitle row file is gone");
+        assert!(!sidecar.exists(), "its history sidecar file is gone");
+        assert!(
+            !folder.exists(),
+            "the empty movie folder under the second root is pruned"
+        );
+        assert!(second_root.path().exists(), "the root folder stays");
+        assert!(
+            db::movies::files_of(&lib.app.state.db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if with_bin {
+            assert!(
+                std::fs::read_dir(bin.path()).unwrap().next().is_some(),
+                "the discarded files are in the recycle bin"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_an_outside_movie_file_through_a_symlinked_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let escaped = outside.path().join("uhd.mkv");
+    std::fs::write(&escaped, b"video").unwrap();
+    symlink(outside.path(), folder.join("Extras")).unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let stored = folder.join("Extras").join("uhd.mkv");
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(stored.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
+    assert!(escaped.exists());
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_under_a_show_root_folder_is_refused() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let show_root = tempfile::tempdir().unwrap();
+    let folder = show_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": show_root.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
+    assert!(file.exists());
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_with_a_climbing_relative_path_is_refused() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let escaped = lib.dir.path().join("escape.mkv");
+    std::fs::write(&escaped, b"video").unwrap();
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set("../escape.mkv".into()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
+    assert!(escaped.exists());
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_absolute_movie_file_works_when_the_movie_folder_name_is_unsafe() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let mut stored: db::entities::movies::ActiveModel =
+        db::entities::movies::Entity::find_by_id(movie_id)
+            .one(&lib.app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    stored.folder_name = Set("../escape".into());
+    stored.update(&lib.app.state.db).await.unwrap();
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!file.exists());
+    assert!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_with_files_discards_outside_files_and_subtitles() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let subtitle = folder.join("uhd.en.srt");
+    std::fs::write(&subtitle, b"english").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::MovieFile(row.id),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: subtitle.to_string_lossy().to_string(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!file.exists(), "the outside movie file is discarded");
+    assert!(!subtitle.exists(), "its subtitle file is discarded");
+    assert!(!movie_folder.exists(), "the movie folder is discarded");
+    assert!(!folder.exists(), "the empty outside folder is pruned");
+    assert!(second_root.path().exists());
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_a_movie_with_files_checks_delete_permission_on_an_outside_library() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    let (status, kids) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids}");
+    let kids_id = kids["id"].as_i64().unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let folder = other_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other_root.path().to_str().unwrap(),
+                "libraryId": kids_id,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    let (user_id, cookie, _role) = lib.app.member("movies-delete@example.com", &[]).await;
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    lib.app
+        .add_scoped_role(&user_id, &["library:delete"], &[default_lib])
+        .await;
+
+    let (status, _cookie, reply) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert!(file.exists(), "the other library's file stays");
+    assert!(movie_folder.exists(), "the movie folder stays");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn deleting_a_movie_with_an_import_failed_download_is_a_409_and_lists_it() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
@@ -1591,6 +2061,111 @@ async fn a_rescan_keeps_and_updates_a_file_stored_at_its_absolute_path() {
     assert_eq!(files[0].id, row.id);
     assert_eq!(files[0].size, 5);
     assert!(file.exists());
+}
+
+#[tokio::test]
+async fn a_rescan_keeps_an_absolute_row_while_its_root_folder_is_unseen_or_unavailable() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    std::fs::create_dir_all(lib.dir.path().join("The Matrix (1999)")).unwrap();
+    let second_root = tempfile::tempdir().unwrap();
+    let folder = second_root.path().join("The Matrix (1999)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("uhd.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let second_root_id = reply["id"].as_i64().unwrap() as i32;
+    movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(file.to_string_lossy().to_string()),
+        size: Set(5),
+        quality_id: Set(7),
+        movie_profile_id: Set(Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    let rescan = || async {
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::POST,
+                "/api/v1/library/rescan",
+                Some(json!({ "rootFolderId": lib.root })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    };
+
+    // The second root's disk is offline.
+    std::fs::remove_dir_all(second_root.path()).unwrap();
+    let reply = rescan().await;
+    assert_eq!(reply["filesRemoved"], 0, "{reply}");
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The mount point is back but empty, and the file is missing.
+    std::fs::create_dir_all(second_root.path()).unwrap();
+    let reply = rescan().await;
+    assert_eq!(reply["filesRemoved"], 0, "{reply}");
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The root folder is no longer registered.
+    db::root_folders::delete(&lib.app.state.db, second_root_id)
+        .await
+        .unwrap();
+    let reply = rescan().await;
+    assert_eq!(reply["filesRemoved"], 0, "{reply}");
+    assert_eq!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Registered, readable and non-empty: a missing file is really gone.
+    db::root_folders::create_for_kind(
+        &lib.app.state.db,
+        second_root.path().to_string_lossy().to_string(),
+        db::profiles::MOVIE,
+    )
+    .await
+    .unwrap();
+    std::fs::write(second_root.path().join("neighbour.mkv"), b"keep").unwrap();
+    let reply = rescan().await;
+    assert_eq!(reply["filesRemoved"], 1, "{reply}");
+    assert!(
+        db::movies::files_of(&lib.app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
