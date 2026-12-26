@@ -61,6 +61,14 @@ function mockGet(profiles: unknown[], formats: unknown[]) {
 	}) as never);
 }
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((fulfil) => {
+		resolve = fulfil;
+	});
+	return { promise, resolve };
+}
+
 async function openNewProfile() {
 	render(ProfilesPage, {}, { wrapper: QueryWrapper });
 	await fireEvent.click(await screen.findByRole('button', { name: 'New profile' }));
@@ -82,6 +90,24 @@ describe('profiles page', () => {
 		const input = (await screen.findByLabelText('HDR')) as HTMLInputElement;
 		expect(input.value).toBe('0');
 		expect(screen.queryByLabelText('x265')).toBeNull();
+	});
+
+	it('keeps typed input when custom formats resolve after opening a new profile', async () => {
+		const formats = deferred<{ data: unknown[]; error: undefined }>();
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
+			if (path === '/api/v1/custom-formats') return await formats.promise;
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(ProfilesPage, {}, { wrapper: QueryWrapper });
+		await fireEvent.click(await screen.findByRole('button', { name: 'New profile' }));
+		const name = (await screen.findByLabelText('Name')) as HTMLInputElement;
+		await fireEvent.input(name, { target: { value: 'My Profile' } });
+
+		formats.resolve({ data: [movieFormat, showFormat], error: undefined });
+
+		expect(await screen.findByLabelText('HDR')).toBeTruthy();
+		expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('My Profile');
 	});
 
 	it('changes the format rows when a new profile switches kind', async () => {

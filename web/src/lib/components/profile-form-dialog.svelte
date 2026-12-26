@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -43,16 +44,44 @@
 	let formatFilter = $state('');
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+	let wasOpen = false;
+	let loadedProfileId: number | null | undefined;
 
 	const queryClient = useQueryClient();
 
-	// Start from the profile being edited, or from a new one.
+	// Start from the profile being edited, or from a new one, only when the dialog opens or the profile changes.
 	$effect(() => {
-		if (!open) return;
-		draft = draftOf(profile, formats);
-		formatFilter = '';
-		failure = '';
-		fieldErrors = {};
+		if (!open) {
+			wasOpen = false;
+			return;
+		}
+		const profileId = profile?.id ?? null;
+		if (!wasOpen || loadedProfileId !== profileId) {
+			draft = draftOf(profile, untrack(() => formats));
+			formatFilter = '';
+			failure = '';
+			fieldErrors = {};
+			loadedProfileId = profileId;
+		}
+		wasOpen = true;
+	});
+
+	// Update the rows for a new profile when custom formats arrive or change, keeping scores already typed.
+	$effect(() => {
+		const list = formats;
+		if (!open || profile !== null) return;
+		const rows = untrack(() => {
+			const typed = new Map(
+				draft.formatScores.map((entry) => [entry.customFormatId, entry.score])
+			);
+			return formatScoresForKind(list, draft.mediaKind).map((entry) => ({
+				...entry,
+				score: typed.get(entry.customFormatId) ?? entry.score
+			}));
+		});
+		untrack(() => {
+			draft.formatScores = rows;
+		});
 	});
 
 	const languageChoice = $derived(
