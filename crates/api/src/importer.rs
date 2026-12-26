@@ -1551,10 +1551,10 @@ pub(crate) async fn import_with(
                 {
                     continue;
                 }
-                let target = crate::movies::movie_file_path(&movie_dir, &file.relative_path)
-                    .ok_or_else(|| {
-                        ImportError::Invalid(format!("unsafe file path {:?}", file.relative_path))
-                    })?;
+                let Some(target) = crate::movies::movie_file_path(&movie_dir, &file.relative_path)
+                else {
+                    continue;
+                };
                 if target.exists() {
                     candidate = Some((file, target));
                     break;
@@ -6094,6 +6094,70 @@ mod tests {
         assert_eq!(again.target.as_deref(), Some(target.as_path()));
         let files = db::movies::files_of(&db, movie_id).await.unwrap();
         assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_moved_usenet_retry_skips_a_managed_file_outside_the_movie_folder() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let outside_file = outside.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&outside_file, b"movie").unwrap();
+        let file = db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: outside_file.to_string_lossy().to_string(),
+                size: 5,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
+                indexer_flags: None,
+            }],
+        )
+        .await
+        .unwrap()[0];
+        db::movies::set_managed_file(&db, profiles[0], Some(file))
+            .await
+            .unwrap();
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_outside".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+
+        let error = import_with(&context(&db).await, download.id)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ImportError::NotFound(_)), "{error:?}");
+        assert!(!error.to_string().contains("unsafe file path"), "{error}");
+        assert!(outside_file.exists());
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].movie_profile_id, Some(profiles[0]));
     }
 
     #[test]

@@ -143,13 +143,18 @@ A movie present in two instances is merged by `tmdbId`, and nothing is lost:
   the managed file and adopt the other as unmanaged.
 - If the two instances keep the movie in different folders, the file of the
   second one stays at its mapped full path. A file outside the movie folder
-  must be an absolute file path without `..`; otherwise it is left out. The
-  report names the movie and the file. The file can be listed, rescanned and
-  deleted where it is. Deleting it stays inside the movie root folders the
-  caller may delete in; a path outside them answers `409 file_outside_library`
-  and changes nothing. The Radarr compatible API returns the stored full path
-  as `movieFile.path` without joining it to the movie folder. Rows stored with
-  a full path before this rule are handled the same way.
+  must be an absolute file path without `..`, its root folder must have been
+  imported as a movie root folder, and the path must lie in a movie root
+  folder; otherwise it is left out. The report names the movie and the file.
+  The file can be listed, rescanned and deleted where it is. Deleting it stays
+  inside the movie root folders the caller may delete in. A root folder in
+  another library without `library:delete` answers `404`, and a path outside
+  all movie root folders answers `409 file_outside_library`; both change
+  nothing. The Radarr compatible API returns the stored full path as
+  `movieFile.path` without joining it to the movie folder. Rows stored with a
+  full path before this rule are handled the same way. Upgrading a managed file
+  stored outside the movie folder leaves the old file on disk as an unmanaged
+  file.
 - Reordering the sources changes later imports only. It does not change the
   primary profile, root folder, folder name or monitored state already stored
   for an existing movie.
@@ -166,13 +171,14 @@ The paths a source reports are not trusted:
   absolute or contains `..` is not used. Radarr records a new movie's file
   with no usable relative path by its name. On a merge, Radarr stores the
   file relative to the movie folder when its mapped full path is inside,
-  and keeps it at its mapped full path when outside. A merged Radarr file
-  with no full path is left out. Sonarr resolves every file from its full
-  path after path mapping: inside the show folder it is stored relative to
-  it, outside it is stored at its mapped full path. A mapped path outside
-  the folder that is not absolute, is a bare root or contains `..` is left
-  out, as is a Sonarr file with no full path. The report names every file
-  left out.
+  and keeps it at its mapped full path when outside, its root folder was
+  imported as a movie root folder and the path lies in a movie root folder;
+  otherwise the file is left out. A merged Radarr file with no full path is
+  left out. Sonarr resolves every file from its full path after path mapping:
+  inside the show folder it is stored relative to it, outside it is stored at
+  its mapped full path. A mapped path outside the folder that is not absolute,
+  is a bare root or contains `..` is left out, as is a Sonarr file with no
+  full path. The report names every file left out.
 
 A movie on the import exclusion list that is not already in the library is
 skipped instead of imported, in a preview and a run alike, and the report

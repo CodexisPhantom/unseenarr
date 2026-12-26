@@ -1273,10 +1273,27 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Whether the source movie's root folder was imported as a movie root.
+    fn source_movie_root_imported(&self, movie: &MovieResource) -> bool {
+        let root = self.path(&movie.root_folder_path);
+        let key = trim_separators(&root);
+        self.roots
+            .iter()
+            .any(|entry| entry.media_kind == profiles::MOVIE && entry.path == key)
+    }
+
+    /// Whether `path` lies inside a registered movie root folder.
+    fn inside_movie_root(&self, path: &str) -> bool {
+        self.roots.iter().any(|entry| {
+            entry.media_kind == profiles::MOVIE && relative_to(&entry.path, path).is_some()
+        })
+    }
+
     /// The source file resolved against the existing movie's folder. A file
-    /// outside the folder is kept at its mapped absolute path and named in
-    /// the report; a file with no full path or an invalid outside path is
-    /// left out.
+    /// outside the folder is kept at its mapped absolute path when its root
+    /// folder was imported and the path lies in a movie root folder, and is
+    /// named in the report; a file with no full path or an invalid outside
+    /// path is left out.
     fn source_movie_file(
         &mut self,
         movie: &MovieResource,
@@ -1304,6 +1321,20 @@ impl Run<'_> {
         if let Some(relative) = relative_to(&folder, &mapped) {
             new.relative_path = relative;
         } else if absolute_file_path(&mapped) {
+            if !self.source_movie_root_imported(movie) {
+                self.report.notes.push(format!(
+                    "Movie \"{}\": the file at {mapped} is outside the movie folder and its root folder was not imported, so it was not adopted.",
+                    movie.title
+                ));
+                return None;
+            }
+            if !self.inside_movie_root(&mapped) {
+                self.report.notes.push(format!(
+                    "Movie \"{}\": the file at {mapped} is outside the library movie root folders, so it was not adopted.",
+                    movie.title
+                ));
+                return None;
+            }
             self.report.notes.push(format!(
                 "Movie \"{}\": the file stays at {mapped}, outside the movie folder.",
                 movie.title
@@ -1315,8 +1346,8 @@ impl Run<'_> {
                 movie.title
             ));
             return None;
-        };
-        (!new.relative_path.is_empty()).then_some(new)
+        }
+        Some(new)
     }
 
     /// Stores the source's file as a file of the existing movie. Returns its

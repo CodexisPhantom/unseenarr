@@ -2827,6 +2827,54 @@ async fn a_radarr_merge_leaves_out_a_file_without_a_full_path() {
 }
 
 #[tokio::test]
+async fn a_radarr_merge_skips_an_outside_file_when_the_second_root_folder_was_refused() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    let (hd, uhd) = (fixture_profile(0), fixture_profile(1));
+    single(&hd, "/movies", "hd.mkv", 1_000).mount(&a, 1).await;
+    single(&uhd, "/movies-4k", "uhd.mkv", 5_000)
+        .mount(&b, 2)
+        .await;
+    let source_a = add_source(&app, "HD", &a, None).await;
+    let source_b = add_source(&app, "UHD", &b, None).await;
+    import(&app, source_a, "run").await;
+    let (_, cookie, _) = app.member("importer@example.com", &["import:run"]).await;
+
+    for action in ["preview", "run"] {
+        let (status, _, report) = app
+            .send(
+                Method::POST,
+                &format!("{SOURCES}/{source_b}/{action}"),
+                Some(&cookie),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["rootFolders"]["skipped"], 1, "{report}");
+        assert_eq!(report["movies"]["matched"], 1, "{report}");
+        assert!(
+            report["notes"].as_array().unwrap().iter().any(|note| {
+                let note = note.as_str().unwrap();
+                note.contains("/movies-4k/The Matrix (1999)/uhd.mkv")
+                    && note.contains("not adopted")
+                    && note.contains("root folder")
+            }),
+            "the report names the file whose source root folder was refused: {report}"
+        );
+    }
+
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let matrix: Vec<_> = movies.iter().filter(|m| m.model.tmdb_id == 603).collect();
+    assert_eq!(matrix.len(), 1);
+    assert_eq!(matrix[0].profiles.len(), 2, "the second profile is kept");
+    let files = db::movies::files_of(&app.state.db, matrix[0].model.id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "the outside file is not adopted: {files:?}");
+    assert_eq!(files[0].relative_path, "hd.mkv");
+}
+
+#[tokio::test]
 async fn a_radarr_preview_reports_a_merged_movie_file_outside_its_folder() {
     let (app, _tmdb) = app().await;
     let (a, b) = (MockServer::start().await, MockServer::start().await);
