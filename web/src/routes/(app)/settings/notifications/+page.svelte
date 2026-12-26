@@ -48,7 +48,11 @@
 	let testingIds = new SvelteSet<number>();
 
 	const queryClient = useQueryClient();
-	let deliveryDraft = $state({ deliveryIntervalSeconds: 15, maxAttempts: 3, retrySeconds: 60 });
+	let deliveryDraft = $state<{
+		deliveryIntervalSeconds: number | null;
+		maxAttempts: number | null;
+		retrySeconds: number | null;
+	}>({ deliveryIntervalSeconds: 15, maxAttempts: 3, retrySeconds: 60 });
 	let deliveryFailure = $state('');
 
 	$effect(() => {
@@ -95,15 +99,14 @@
 			maxAttempts?: number;
 			retrySeconds?: number;
 		} = {};
-		if (changed(deliveryDraft.deliveryIntervalSeconds, current.deliveryIntervalSeconds)) {
-			patch.deliveryIntervalSeconds = deliveryDraft.deliveryIntervalSeconds;
+		const deliveryIntervalSeconds = deliveryDraft.deliveryIntervalSeconds;
+		const maxAttempts = deliveryDraft.maxAttempts;
+		const retrySeconds = deliveryDraft.retrySeconds;
+		if (changed(deliveryIntervalSeconds, current.deliveryIntervalSeconds)) {
+			patch.deliveryIntervalSeconds = deliveryIntervalSeconds;
 		}
-		if (changed(deliveryDraft.maxAttempts, current.maxAttempts)) {
-			patch.maxAttempts = deliveryDraft.maxAttempts;
-		}
-		if (changed(deliveryDraft.retrySeconds, current.retrySeconds)) {
-			patch.retrySeconds = deliveryDraft.retrySeconds;
-		}
+		if (changed(maxAttempts, current.maxAttempts)) patch.maxAttempts = maxAttempts;
+		if (changed(retrySeconds, current.retrySeconds)) patch.retrySeconds = retrySeconds;
 		if (Object.keys(patch).length > 0) saveDelivery.mutate(patch);
 	}
 

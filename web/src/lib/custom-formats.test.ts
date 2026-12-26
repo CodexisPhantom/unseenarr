@@ -88,6 +88,25 @@ describe('custom-formats helpers', () => {
 		expect(fieldValue(withExtra, 'custom')).toBe(true);
 	});
 
+	it('rejects an empty or inverted range condition', () => {
+		const draft = draftOf(null);
+		draft.name = 'Size';
+		draft.specifications = [createDraftSpec('SizeSpecification')];
+		expect(draftProblem(draft)).toBe('');
+		const size = draft.specifications[0];
+		size.fields = setFieldValue(size.fields, 'min', null);
+		expect(draftProblem(draft)).toBe('Size needs a minimum and maximum.');
+		size.fields = setFieldValue(size.fields, 'min', 10);
+		size.fields = setFieldValue(size.fields, 'max', 10);
+		expect(draftProblem(draft)).toBe('Size maximum must be greater than the minimum.');
+
+		const year = createDraftSpec('YearSpecification');
+		year.fields = setFieldValue(year.fields, 'min', 2025);
+		year.fields = setFieldValue(year.fields, 'max', 2020);
+		draft.specifications = [year];
+		expect(draftProblem(draft)).toBe('Year maximum must be at least the minimum.');
+	});
+
 	it('formats summaries for different condition types', () => {
 		const res = createDraftSpec('ResolutionSpecification');
 		res.negate = true;

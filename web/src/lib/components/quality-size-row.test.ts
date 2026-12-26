@@ -178,6 +178,19 @@ describe('quality-size-row', () => {
 		);
 	});
 
+	it('shows the problem when only the minimum is cleared', async () => {
+		await renderRow();
+
+		const minimum = screen.getByLabelText('Minimum of WEBDL-720p') as HTMLInputElement;
+		await fireEvent.input(minimum, { target: { value: '' } });
+
+		expect(minimum.value).toBe('');
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect((await screen.findByRole('alert')).textContent).toContain('minimum');
+	});
+
 	it('changes the minimum and empties the maximum', async () => {
 		patch.mockResolvedValue({ data: { ...definition, minSize: 10, maxSize: null } } as never);
 		await renderRow();

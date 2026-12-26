@@ -141,6 +141,17 @@ describe('requestBody and createRequestBody', () => {
     expect(requestBody({ ...draft, apiKey: ' token ' }).apiKey).toBe('token');
   });
 
+  it('refuses to build a body with an invalid number', () => {
+    expect(() => requestBody({ ...draftOf(indexer), priority: null })).toThrow('Priority');
+    expect(() => requestBody({ ...draftOf(indexer), priority: 0 })).toThrow('Priority');
+    expect(() =>
+      requestBody({ ...draftOf(indexer), minimumDelaySeconds: null })
+    ).toThrow('Minimum delay');
+    expect(() =>
+      requestBody({ ...draftOf(indexer), minimumDelaySeconds: -1 })
+    ).toThrow('Minimum delay');
+  });
+
   it('sends numbers and trims text, and includes kind on create', () => {
     expect(
       requestBody({

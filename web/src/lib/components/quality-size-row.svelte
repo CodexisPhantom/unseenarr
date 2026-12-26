@@ -40,7 +40,7 @@
 
 	const body = $derived(changes(draft, definition));
 	const dirty = $derived(Object.keys(body).length > 0);
-	const problem = $derived(dirty ? draftProblem(draft) : '');
+	const problem = $derived(draftProblem(draft));
 
 	function mergeSaved(current: Draft, submitted: Draft, saved: QualityDefinition): Draft {
 		const next = draftOf(saved);

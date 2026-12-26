@@ -74,7 +74,7 @@
 		}
 	}));
 
-	let retentionDraft = $state(14);
+	let retentionDraft = $state<number | null>(14);
 	let settingsFailure = $state('');
 
 	$effect(() => {
@@ -107,7 +107,8 @@
 	function submitSettings() {
 		const current = settings.data;
 		if (!current) return;
-		if (changed(retentionDraft, current.retentionDays)) saveSettings.mutate(retentionDraft);
+		const retention = retentionDraft;
+		if (changed(retention, current.retentionDays)) saveSettings.mutate(retention);
 	}
 
 	function triggerTextDownload(filename: string, content: string) {

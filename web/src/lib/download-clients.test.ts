@@ -97,6 +97,11 @@ describe('requestBody', () => {
     const body = requestBody({ ...draftOf(sabnzbd), removeCompleted: true }, true);
     expect(body.removeCompleted).toBe(false);
   });
+
+  it('refuses to build a body with an invalid priority', () => {
+    expect(() => requestBody({ ...draftOf(null), priority: null }, true)).toThrow('Priority');
+    expect(() => requestBody({ ...draftOf(null), priority: 0 }, true)).toThrow('Priority');
+  });
 });
 
 describe('draftProblem', () => {

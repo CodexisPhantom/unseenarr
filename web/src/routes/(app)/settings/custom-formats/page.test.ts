@@ -141,4 +141,21 @@ describe('CustomFormatsPage', () => {
 			})
 		);
 	});
+
+	it('blocks a size too large to convert to bytes', async () => {
+		get.mockResolvedValue({ data: [], error: undefined } as never);
+		render(CustomFormatsPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.input(await screen.findByLabelText('Release name'), {
+			target: { value: 'The.Matrix.1999.1080p.BluRay.x264-GROUP' }
+		});
+		const size = screen.getByLabelText('Size (GiB, optional)') as HTMLInputElement;
+		await fireEvent.input(size, { target: { value: '1e308' } });
+
+		const button = screen.getByRole('button', { name: 'Test release' }) as HTMLButtonElement;
+		expect(button.disabled).toBe(true);
+		expect((await screen.findByRole('alert')).textContent).toContain('finite');
+		await fireEvent.submit(size.closest('form') as HTMLFormElement);
+		expect(post).not.toHaveBeenCalled();
+	});
 });

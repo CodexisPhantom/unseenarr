@@ -1,0 +1,79 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+import { api } from '#lib/api/client.js';
+import IndexerFormDialog from '#lib/components/indexer-form-dialog.svelte';
+import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
+
+vi.mock('#lib/api/client.js', () => ({
+	api: { POST: vi.fn(), PATCH: vi.fn() }
+}));
+
+const post = vi.mocked(api.POST);
+
+beforeEach(async () => {
+	await setup();
+});
+
+afterEach(() => {
+	cleanup();
+	vi.clearAllMocks();
+});
+
+describe('indexer-form-dialog', () => {
+	it('types, changes and empties priority and minimum delay with alerts', async () => {
+		post.mockResolvedValue({ data: {}, error: undefined } as never);
+		render(IndexerFormDialog, { props: { open: true, indexer: null } }, { wrapper: QueryWrapper });
+		await screen.findByLabelText('Name');
+
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Tracker' } });
+		await fireEvent.input(screen.getByLabelText('Torznab URL'), {
+			target: { value: 'http://prowlarr:9696/1/api' }
+		});
+		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'secret' } });
+		const priority = screen.getByLabelText('Priority') as HTMLInputElement;
+		const delay = screen.getByLabelText('Minimum delay (seconds)') as HTMLInputElement;
+		const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+		expect(priority.value).toBe('25');
+		expect(delay.value).toBe('0');
+		expect(save.disabled).toBe(false);
+
+		await fireEvent.input(priority, { target: { value: '12' } });
+		await fireEvent.input(delay, { target: { value: '30' } });
+		expect(priority.value).toBe('12');
+		expect(delay.value).toBe('30');
+		await fireEvent.input(priority, { target: { value: '15' } });
+		await fireEvent.input(delay, { target: { value: '45' } });
+		expect(priority.value).toBe('15');
+		expect(delay.value).toBe('45');
+		expect(save.disabled).toBe(false);
+
+		await fireEvent.input(priority, { target: { value: '' } });
+		expect(priority.value).toBe('');
+		expect(save.disabled).toBe(true);
+		expect((await screen.findByRole('alert')).textContent).toContain('Priority');
+
+		await fireEvent.input(priority, { target: { value: '15' } });
+		await fireEvent.input(delay, { target: { value: '' } });
+		expect(delay.value).toBe('');
+		expect(save.disabled).toBe(true);
+		expect((await screen.findByRole('alert')).textContent).toContain('Minimum delay');
+
+		await fireEvent.input(delay, { target: { value: '45' } });
+		expect(save.disabled).toBe(false);
+		await fireEvent.click(save);
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledWith(
+				'/api/v1/indexers',
+				expect.objectContaining({
+					body: expect.objectContaining({
+						name: 'Tracker',
+						priority: 15,
+						minimumDelaySeconds: 45
+					})
+				})
+			)
+		);
+	});
+});

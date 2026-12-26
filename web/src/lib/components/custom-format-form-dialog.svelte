@@ -19,6 +19,7 @@
 		draftToPayload,
 		fieldValue,
 		optionLabel,
+		rangeFieldValue,
 		setFieldValue,
 		specificationTypesForKind,
 		specTypeInfo,
@@ -76,6 +77,11 @@
 		draft.specifications = draft.specifications.map((spec) =>
 			spec.key === key ? { ...spec, fields: setFieldValue(spec.fields, fieldName, value) } : spec
 		);
+	}
+
+	function numberInputValue(input: HTMLInputElement): number | null {
+		const value = input.valueAsNumber;
+		return Number.isFinite(value) ? value : null;
 	}
 
 	const save = createMutation(() => ({
@@ -272,9 +278,9 @@
 												id="spec-min-{spec.key}"
 												type="number"
 												step={info.kind === 'range-float' ? '0.1' : '1'}
-												value={String(fieldValue(spec.fields, 'min') ?? 0)}
+												value={rangeFieldValue(spec.fields, 'min') ?? ''}
 												oninput={(event) =>
-													updateField(spec.key, 'min', Number(event.currentTarget.value))}
+													updateField(spec.key, 'min', numberInputValue(event.currentTarget))}
 											/>
 										</div>
 										<div class="grid gap-1.5">
@@ -285,9 +291,9 @@
 												id="spec-max-{spec.key}"
 												type="number"
 												step={info.kind === 'range-float' ? '0.1' : '1'}
-												value={String(fieldValue(spec.fields, 'max') ?? 0)}
+												value={rangeFieldValue(spec.fields, 'max') ?? ''}
 												oninput={(event) =>
-													updateField(spec.key, 'max', Number(event.currentTarget.value))}
+													updateField(spec.key, 'max', numberInputValue(event.currentTarget))}
 											/>
 										</div>
 									</div>

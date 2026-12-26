@@ -20,7 +20,10 @@
 		}
 	}));
 
-	let draft = $state({ auditLogRetentionDays: 0, historyRetentionDays: 0 });
+	let draft = $state<{ auditLogRetentionDays: number | null; historyRetentionDays: number | null }>({
+		auditLogRetentionDays: 0,
+		historyRetentionDays: 0
+	});
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
@@ -69,12 +72,10 @@
 		const current = settings.data;
 		if (!current) return;
 		const patch: { auditLogRetentionDays?: number; historyRetentionDays?: number } = {};
-		if (changed(draft.auditLogRetentionDays, current.auditLogRetentionDays)) {
-			patch.auditLogRetentionDays = draft.auditLogRetentionDays;
-		}
-		if (changed(draft.historyRetentionDays, current.historyRetentionDays)) {
-			patch.historyRetentionDays = draft.historyRetentionDays;
-		}
+		const audit = draft.auditLogRetentionDays;
+		const history = draft.historyRetentionDays;
+		if (changed(audit, current.auditLogRetentionDays)) patch.auditLogRetentionDays = audit;
+		if (changed(history, current.historyRetentionDays)) patch.historyRetentionDays = history;
 		if (Object.keys(patch).length > 0) save.mutate(patch);
 	}
 </script>
