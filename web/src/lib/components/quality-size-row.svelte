@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -16,10 +17,14 @@
 
 	let { definition, manage }: { definition: QualityDefinition; manage: boolean } = $props();
 
-	// Starts from the stored values, and again after each save.
-	let draft = $derived<Draft>(draftOf(definition));
+	let draft = $state<Draft>(untrack(() => draftOf(definition)));
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+
+	// Starts from the stored values, and again after each save.
+	$effect(() => {
+		Object.assign(draft, draftOf(definition));
+	});
 
 	const body = $derived(changes(draft, definition));
 	const dirty = $derived(Object.keys(body).length > 0);

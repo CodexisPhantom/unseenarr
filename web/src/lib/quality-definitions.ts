@@ -22,8 +22,8 @@ export function draftOf(definition: QualityDefinition): Draft {
 }
 
 /** A number, null for an empty field, NaN for text that is not a number. */
-function parse(value: string): number | null {
-  const trimmed = value.trim();
+function parse(value: string | number | null | undefined): number | null {
+  const trimmed = String(value ?? '').trim();
   return trimmed === '' ? null : Number(trimmed);
 }
 

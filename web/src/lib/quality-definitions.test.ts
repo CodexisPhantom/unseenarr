@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { changes, draftOf, problem, type QualityDefinition } from './quality-definitions.js';
+import {
+  changes,
+  draftOf,
+  problem,
+  type Draft,
+  type QualityDefinition
+} from './quality-definitions.js';
 
 const hd: QualityDefinition = {
   mediaKind: 'movie',
@@ -62,5 +68,20 @@ describe('changes', () => {
 
   it('sets a size that was empty', () => {
     expect(changes({ ...draftOf(open), maxSize: '120' }, open)).toEqual({ maxSize: 120 });
+  });
+
+  it('reads the numbers and null an empty number input binds', () => {
+    const draft = {
+      ...draftOf(hd),
+      minSize: 10,
+      preferredSize: null,
+      maxSize: 90
+    } as unknown as Draft;
+    expect(problem(draft)).toBe('');
+    expect(changes(draft, hd)).toEqual({
+      minSize: 10,
+      preferredSize: null,
+      maxSize: 90
+    });
   });
 });
