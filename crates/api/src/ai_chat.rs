@@ -1170,7 +1170,7 @@ async fn run_turn(
         actor_name,
     };
     let secrets: Vec<String> = provider_key.into_iter().collect();
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = mpsc::channel(64);
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let call = tokio::spawn(async move {

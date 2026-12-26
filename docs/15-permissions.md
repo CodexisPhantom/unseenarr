@@ -87,8 +87,9 @@ Rules that come with them:
 - A tool call, from chat, from a rule or from MCP, needs the permission of the
   underlying action in the caller's libraries. `ai:chat` never widens it. A
   caller does not see tools it cannot use.
-- A rule runs as the user who created it. It stops when that user is disabled
-  or loses `ai:manage` or a permission the rule's tools need. Only the creator
+- A rule runs as the user who created it. It stops when that user is disabled,
+  loses `ai:manage` or a permission the rule's tools need, or must enrol a
+  second factor under `auth.require_two_factor`. Only the creator
   may change what the rule does or re-enable it. Another `ai:manage` user may
   only disable or delete it. Creating a rule and changing its behavior need a
   session, not an API key, because a key holds only a subset of its owner's

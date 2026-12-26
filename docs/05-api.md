@@ -580,9 +580,11 @@ still disable or delete a rule. `GET /api/v1/ai/rules/{id}/runs` lists the
 latest 200 runs newest first with `id`, `ruleId`, `eventId`, `dedupeKey`,
 `status` (`pending`, `running`, `ok`, `failed`, `skipped`), `dueAt`,
 `startedAt`, `finishedAt`, optional `output`, `error`, `reason` and
-`createdAt`. A duplicate name answers 409 `name_taken`. An unknown event kind
-or tool, a destructive or unlisted `autoApprove` tool, invalid filter syntax,
-or an unknown `providerId` answers 422.
+`createdAt`. `dedupeKey` is the event dedupe key prefixed `key:`, or
+`event:<id>` when the event has none. A duplicate name answers 409
+`name_taken`. An unknown event kind or tool, a destructive or unlisted
+`autoApprove` tool, invalid filter syntax, or an unknown `providerId` answers
+422.
 
 `filters` maps event field paths to a literal equality value or an object of
 operators `eq`, `ne`, `in`, `notIn`, `contains`, `startsWith`, `endsWith`,
@@ -591,18 +593,28 @@ operators `eq`, `ne`, `in`, `notIn`, `contains`, `startsWith`, `endsWith`,
 `promptTemplate` substitutes `{{path}}` with the same lookup; a non-string
 value renders as JSON and a missing value as empty.
 
-A matching event stores a pending run with the event dedupe key or
-`event:<id>`, unique per rule and key, so a redelivered event runs once.
-Events with an `agent:` actor never trigger rules. The scheduler task
-`ai.rules` runs every 5 seconds. `debounceSeconds` coalesces a burst into its
-newest run, `cooldownSeconds` skips runs while the previous run is too recent,
-and `maxRunsPerHour` skips runs after the hourly cap; skipped runs record
-`debounced`, `cooldown` or `hourly_cap` in `reason`. A rule runs as its
-creator and stops with `creator_disabled` or `permission_lost` when that user
-is disabled or lacks `ai:manage` or a configured tool's permission. Only `mutate` tools
-listed in `autoApprove` run without approval; destructive tools never
+A matching event stores a pending run with the event dedupe key prefixed
+`key:` or `event:<id>`, unique per rule and key, so a redelivered event runs
+once. Events with an `agent:` actor never trigger rules. The scheduler task
+`ai.rules` runs every 5 seconds and runs up to 4 distinct rules concurrently,
+keeping one rule's runs in order. One run times out after 120 seconds and
+stores at most 16,000 characters of output with a truncation marker. A rule
+or creator permission change takes effect before the next provider request or
+tool call. `debounceSeconds` coalesces a burst into its newest run, with a
+maximum wait of the larger of `debounceSeconds` and 300 seconds after the
+earliest pending event. `cooldownSeconds` skips runs while the previous run
+is too recent, and `maxRunsPerHour` skips runs after the hourly cap; skipped
+runs record `debounced`, `cooldown` or `hourly_cap` in `reason`. A rule runs
+as its creator and stops with `creator_disabled`, `permission_lost` or
+`two_factor_required` when that user is disabled, loses `ai:manage` or a
+configured tool's permission, or must enrol a second factor. Only `mutate`
+tools listed in `autoApprove` run without approval; destructive tools never
 auto-approve. Rule tool calls carry an `agent:` actor, so their events do not
 trigger rules.
+
+Background work emits events with actor `system`. A rule with auto-approved
+queue actions on `import.failed` can therefore re-trigger itself through the
+next background event, bounded by `cooldownSeconds` and `maxRunsPerHour`.
 
 ## SSE
 

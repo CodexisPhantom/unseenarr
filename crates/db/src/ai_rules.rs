@@ -37,6 +37,8 @@ pub const SKIP_PERMISSION_LOST: &str = "permission_lost";
 pub const SKIP_RULE_DELETED: &str = "rule_deleted";
 /// Shutdown cancelled a run in flight.
 pub const SKIP_CANCELLED: &str = "cancelled";
+/// The creator must enrol a second factor under `auth.require_two_factor`.
+pub const SKIP_TWO_FACTOR_REQUIRED: &str = "two_factor_required";
 
 #[derive(Debug)]
 pub enum RuleError {
@@ -307,6 +309,32 @@ pub async fn mark_finished(
     Ok(result.rows_affected > 0)
 }
 
+/// Marks a pending run failed without claiming it. `started_at` stays null,
+/// so a rule with an invalid configured tool does not count toward cooldown
+/// or the hourly cap.
+pub async fn mark_failed_pending(
+    db: &DatabaseConnection,
+    id: i32,
+    error: &str,
+    finished_at: &str,
+) -> Result<bool, DbErr> {
+    let result = ai_rule_runs::Entity::update_many()
+        .col_expr(ai_rule_runs::Column::Status, Expr::value(STATUS_FAILED))
+        .col_expr(
+            ai_rule_runs::Column::Error,
+            Expr::value(Some(error.to_owned())),
+        )
+        .col_expr(
+            ai_rule_runs::Column::FinishedAt,
+            Expr::value(Some(finished_at.to_owned())),
+        )
+        .filter(ai_rule_runs::Column::Id.eq(id))
+        .filter(ai_rule_runs::Column::Status.eq(STATUS_PENDING))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected > 0)
+}
+
 /// Marks a pending run skipped with `reason`.
 pub async fn mark_skipped(
     db: &DatabaseConnection,
@@ -356,6 +384,25 @@ pub async fn count_started_since(
         .filter(ai_rule_runs::Column::StartedAt.gte(since))
         .count(db)
         .await
+}
+
+/// Marks runs still `running` at shutdown as skipped cancelled. Returns how
+/// many rows changed.
+pub async fn cancel_running_runs(db: &DatabaseConnection, now: &str) -> Result<u64, DbErr> {
+    let result = ai_rule_runs::Entity::update_many()
+        .col_expr(ai_rule_runs::Column::Status, Expr::value(STATUS_SKIPPED))
+        .col_expr(
+            ai_rule_runs::Column::Reason,
+            Expr::value(Some(SKIP_CANCELLED)),
+        )
+        .col_expr(
+            ai_rule_runs::Column::FinishedAt,
+            Expr::value(Some(now.to_owned())),
+        )
+        .filter(ai_rule_runs::Column::Status.eq(STATUS_RUNNING))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
 }
 
 /// Marks runs a killed process left at `running` as failed. Returns how

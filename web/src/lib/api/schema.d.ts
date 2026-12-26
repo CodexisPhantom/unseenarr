@@ -4552,7 +4552,7 @@ export interface components {
             debounceSeconds?: number | null;
             enabled?: boolean;
             eventKind: string;
-            filters: Record<string, never>;
+            filters?: Record<string, never> | null;
             /** Format: int64 */
             maxRunsPerHour?: number | null;
             name: string;

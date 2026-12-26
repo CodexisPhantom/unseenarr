@@ -711,6 +711,29 @@ impl Scheduler {
                 );
             }
         }
+        match tokio::time::timeout(
+            sweep_bound,
+            db::ai_rules::cancel_running_runs(&self.state.db, &db::now()),
+        )
+        .await
+        {
+            Ok(Ok(0)) => {}
+            Ok(Ok(cancelled)) => {
+                tracing::warn!(
+                    cancelled,
+                    "marked in-flight AI rule runs interrupted by shutdown as cancelled"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "cancel interrupted AI rule runs failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    grace_secs = sweep_bound.as_secs_f64(),
+                    "timed out cancelling interrupted AI rule runs"
+                );
+            }
+        }
     }
 
     /// Drops the handles of tracked tasks that already finished.

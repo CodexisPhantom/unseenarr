@@ -17030,7 +17030,6 @@
         "required": [
           "name",
           "eventKind",
-          "filters",
           "promptTemplate"
         ],
         "properties": {
@@ -17064,7 +17063,10 @@
             "type": "string"
           },
           "filters": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "maxRunsPerHour": {
             "type": [

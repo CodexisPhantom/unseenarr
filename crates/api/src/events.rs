@@ -105,7 +105,7 @@ pub async fn emit(
     let notify =
         match db::events::emit_new(&state.db, kind, payload.clone(), actor, dedupe_key).await {
             Ok(emitted) => {
-                if !emitted.event.actor.starts_with("agent:") {
+                if emitted.inserted && !emitted.event.actor.starts_with("agent:") {
                     crate::ai_rules::on_event(state, &emitted.event).await;
                 }
                 emitted.inserted

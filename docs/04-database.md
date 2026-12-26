@@ -366,22 +366,30 @@ evaluated.
 
 An event emitted with an `agent:` actor never schedules rules. For every other
 matching enabled rule the API stores one pending run with the event's dedupe
-key, or `event:<id>` when the event has none. The unique(`rule_id`,
+key prefixed `key:`, or `event:<id>` when the event has none, so an explicit
+key can never collide with a synthesized one. The unique(`rule_id`,
 `dedupe_key`) index makes a redelivered event schedule one run at most. The
-scheduler task `ai.rules` runs every 5 seconds and processes pending runs in
-id order.
+scheduler task `ai.rules` runs every 5 seconds. One tick runs up to 4
+distinct rules concurrently and keeps each rule's runs in id order. One run
+has a 120 second timeout and stores at most 16,000 characters of output with
+a truncation marker.
 
 A rule with `debounce_seconds > 0` waits for its newest pending run's `due_at`;
 older pending runs of the same rule are marked `skipped` with reason
-`debounced` and only the newest runs. A run skipped for `cooldown` or
-`hourly_cap` has the same terminal `skipped` status with that reason; started
-runs in the last 3600 seconds count against `max_runs_per_hour`. A run runs as
-the rule's creator with live grants: a disabled creator or a lost `ai:manage`
-or configured tool permission marks it `skipped` with `creator_disabled` or
-`permission_lost` and makes no provider call. The worker reloads the creator's
-grants again before each provider request and tool call. A run left `running`
-by a killed process is marked `failed` on startup. Deleting a rule or its
-creator removes the rule's runs.
+`debounced` and only the newest runs. A continuous burst waits at most the
+larger of `debounce_seconds` and 300 seconds after its earliest pending run.
+A run skipped for `cooldown` or `hourly_cap` has the same terminal `skipped`
+status with that reason; started runs in the last 3600 seconds count against
+`max_runs_per_hour`. A run runs as the rule's creator with live grants: a
+disabled creator, a lost `ai:manage` or configured tool permission, or an
+unmet `auth.require_two_factor` requirement marks it `skipped` with
+`creator_disabled`, `permission_lost` or `two_factor_required` and makes no
+provider call. A run whose rule lists an unknown tool fails without setting
+`started_at`, so it does not count toward cooldown or the hourly cap. The
+worker reloads the rule and the creator's grants again before each provider
+request and tool call. A run left `running` by a killed process is marked
+`failed` on startup; scheduler shutdown marks `running` runs skipped
+`cancelled`. Deleting a rule or its creator removes the rule's runs.
 
 ## Events
 

@@ -285,7 +285,7 @@ impl OpenAiCompatibleClient {
                 raw.extend_from_slice(&chunk);
             }
             for line in take_lines(&mut buffer) {
-                if openai_line(&line, &deltas, &mut state)? {
+                if openai_line(&line, &deltas, &mut state).await? {
                     finished = true;
                     break;
                 }
@@ -297,7 +297,7 @@ impl OpenAiCompatibleClient {
         if !finished && !buffer.is_empty() {
             let tail = String::from_utf8_lossy(&buffer).into_owned();
             let tail = tail.trim();
-            if !tail.is_empty() && openai_line(tail, &deltas, &mut state)? {
+            if !tail.is_empty() && openai_line(tail, &deltas, &mut state).await? {
                 finished = true;
             }
         }
@@ -306,7 +306,7 @@ impl OpenAiCompatibleClient {
                 return Err(missing_reply());
             }
             let value: Value = serde_json::from_slice(&raw).map_err(|_| invalid_answer())?;
-            openai_value(&value, &deltas, &mut state)?;
+            openai_value(&value, &deltas, &mut state).await?;
         } else if !finished && !state.saw_finish {
             return Err(stream_truncated());
         }
@@ -322,7 +322,7 @@ impl OpenAiCompatibleClient {
     }
 }
 
-fn openai_line(
+async fn openai_line(
     line: &str,
     deltas: &DeltaSender,
     state: &mut StreamState,
@@ -339,11 +339,11 @@ fn openai_line(
         return Ok(true);
     }
     let value: serde_json::Value = serde_json::from_str(data).map_err(|_| invalid_answer())?;
-    openai_value(&value, deltas, state)?;
+    openai_value(&value, deltas, state).await?;
     Ok(false)
 }
 
-fn openai_value(
+async fn openai_value(
     value: &Value,
     deltas: &DeltaSender,
     state: &mut StreamState,
@@ -374,7 +374,7 @@ fn openai_value(
             state.saw_content = true;
             if !content.is_empty() {
                 state.content.push_str(content);
-                let _ = deltas.send(content.to_owned());
+                let _ = deltas.send(content.to_owned()).await;
             }
         }
         if let Some(calls) = source.get("tool_calls").and_then(Value::as_array) {
@@ -690,7 +690,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client(&server, None, "gpt-test")
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -710,7 +710,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
             .mount(&server)
             .await;
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         assert_eq!(
             client(&server, None, "gpt-test")
                 .chat_stream(&[ChatMessage::user("hello")], sender)
@@ -747,7 +747,7 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client(&server, None, "gpt-test")
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -769,7 +769,7 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         assert_eq!(
             client(&server, None, "gpt-test")
                 .chat_stream(&[ChatMessage::user("hello")], sender)
@@ -790,7 +790,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         assert_eq!(
             client(&server, None, "gpt-test")
                 .chat_stream(&[ChatMessage::user("hello")], sender)
@@ -809,7 +809,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client(&server, None, "gpt-test")
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -827,7 +827,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         assert_eq!(
             client(&server, None, "gpt-test")
                 .chat_stream(&[ChatMessage::user("hello")], sender)
@@ -852,7 +852,7 @@ mod tests {
         .await;
         let client =
             OpenAiCompatibleClient::new(OutboundClient::new().unwrap(), &base, None, "gpt-test");
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         client
             .chat_stream(&[ChatMessage::user("hello")], sender)
             .await
@@ -924,7 +924,7 @@ mod tests {
 
         let tool = tools::catalog().get("get_movie").unwrap().clone();
         let messages = vec![Message::User("which movie is 7?".to_owned())];
-        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, Some("secret-key"), "gpt-test")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -991,7 +991,7 @@ mod tests {
                 content: "quoted result".into(),
             },
         ];
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "gpt-test")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -1076,7 +1076,7 @@ mod tests {
 
         let tool = tools::catalog().get("get_movie").unwrap().clone();
         let messages = vec![Message::User("movies?".to_owned())];
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "gpt-test")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -1127,7 +1127,7 @@ mod tests {
 
         let tool = tools::catalog().get("get_movie").unwrap().clone();
         let messages = vec![Message::User("movies?".to_owned())];
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "gpt-test")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -1192,7 +1192,7 @@ mod tests {
 
         let tool = tools::catalog().get("get_movie").unwrap().clone();
         let messages = vec![Message::User("movies?".to_owned())];
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "gpt-test")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await
@@ -1257,7 +1257,7 @@ mod tests {
 
         let tool = tools::catalog().get("get_movie").unwrap().clone();
         let messages = vec![Message::User("movies?".to_owned())];
-        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _deltas) = tokio::sync::mpsc::channel(64);
         let reply = client(&server, None, "gpt-test")
             .chat_stream_with_tools(&messages, &[tool], sender)
             .await

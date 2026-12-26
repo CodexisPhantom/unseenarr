@@ -1,19 +1,28 @@
 //! Integration tests for event-triggered AI rules (issue #526).
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use api::scheduler::{Interval, Scheduler, Task, TaskHandler};
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set,
+};
 use chrono::Utc;
-use db::entities::{movies, role_permissions, roles, root_folders, user_roles};
+use db::entities::{
+    ai_rule_runs, ai_rules, movies, role_permissions, roles, root_folders, user_roles,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::{Barrier, Notify};
 use tower::ServiceExt;
 
 const HOST: &str = "unseenarr.test";
@@ -222,6 +231,16 @@ impl App {
         body.as_array().unwrap().clone()
     }
 
+    async fn edit_rule_row(&self, id: i64, change: impl FnOnce(&mut ai_rules::ActiveModel)) {
+        let row = db::ai_rules::find(&self.state.db, id as i32)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: ai_rules::ActiveModel = row.into();
+        change(&mut active);
+        active.update(&self.state.db).await.unwrap();
+    }
+
     async fn seed_movie(&self) -> i32 {
         let root = root_folders::ActiveModel {
             path: Set("/movies-ai-rules".into()),
@@ -254,6 +273,9 @@ impl App {
         movie.id
     }
 }
+
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type OnRequest = Arc<dyn Fn(usize) -> BoxFuture + Send + Sync>;
 
 struct ProviderServer {
     url: String,
@@ -298,7 +320,22 @@ fn tool_reply(id: &str, name: &str, arguments: &str) -> Vec<String> {
     ]
 }
 
+fn on_request<F, Fut>(f: F) -> OnRequest
+where
+    F: Fn(usize) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    Arc::new(move |request| Box::pin(f(request)))
+}
+
 async fn provider_server(responses: Vec<Vec<String>>) -> ProviderServer {
+    provider_server_with_hook(responses, None).await
+}
+
+async fn provider_server_with_hook(
+    responses: Vec<Vec<String>>,
+    hook: Option<OnRequest>,
+) -> ProviderServer {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -311,9 +348,17 @@ async fn provider_server(responses: Vec<Vec<String>>) -> ProviderServer {
         post(move |body: Bytes| {
             let requests = Arc::clone(&handler_requests);
             let queue = Arc::clone(&queue);
+            let hook = hook.clone();
             async move {
                 let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                requests.lock().unwrap().push(value);
+                let index = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(value);
+                    requests.len() - 1
+                };
+                if let Some(hook) = hook {
+                    hook(index).await;
+                }
                 let chunks = queue
                     .lock()
                     .unwrap()
@@ -335,6 +380,21 @@ async fn provider_server(responses: Vec<Vec<String>>) -> ProviderServer {
         requests,
         handle,
     }
+}
+
+async fn audit_rows(app: &App, action: &str) -> Vec<db::entities::audit_log::Model> {
+    db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some(action.to_owned()),
+            ..Default::default()
+        },
+        1,
+        100,
+    )
+    .await
+    .unwrap()
+    .0
 }
 
 fn now_plus(seconds: i64) -> chrono::DateTime<Utc> {
@@ -389,7 +449,7 @@ async fn redelivered_event_fires_a_rule_once() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0]["status"], "ok");
     assert_eq!(runs[0]["output"], "Rule reply.");
-    assert_eq!(runs[0]["dedupeKey"], "download:11");
+    assert_eq!(runs[0]["dedupeKey"], "key:download:11");
 
     // Another pass finds nothing pending and makes no call.
     let summary = api::ai_rules::process_pending_at(&app.state, now_plus(2))
@@ -1035,6 +1095,749 @@ async fn api_key_callers_cannot_create_or_change_rule_behavior() {
         .owner(Method::GET, &format!("{RULES}/{second_id}"), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn execute_run_errors_finish_runs_failed_and_continue() {
+    let app = App::new().await;
+    let provider = provider_server(vec![]).await;
+    app.add_provider(&provider.url).await;
+    let first = app
+        .add_rule(
+            None,
+            json!({
+                "name": "First rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let second = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Second rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let first_id = first["id"].as_i64().unwrap();
+    let second_id = second["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("error:1"),
+    )
+    .await;
+    app.state
+        .db
+        .execute_unprepared("DROP TABLE events")
+        .await
+        .unwrap();
+
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 2);
+    assert_eq!(summary.failed, 2);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    for id in [first_id, second_id] {
+        let runs = app.runs(id).await;
+        assert_eq!(runs[0]["status"], "failed", "{runs:?}");
+        assert!(runs[0]["startedAt"].is_string());
+        assert!(runs[0]["finishedAt"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn stale_running_rule_run_is_recovered_at_startup() {
+    let app = App::new().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Stale rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let run = db::ai_rules::create_run(
+        &app.state.db,
+        rule_id as i32,
+        None,
+        "event:1",
+        "2026-01-01T00:00:00.000Z",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        db::ai_rules::mark_running(&app.state.db, run.id, "2026-01-01T00:00:01.000Z")
+            .await
+            .unwrap()
+    );
+
+    let _scheduler = Scheduler::new(app.state.clone()).await.unwrap();
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "failed", "{runs:?}");
+    assert!(
+        runs[0]["error"].as_str().unwrap().contains("restart"),
+        "{runs:?}"
+    );
+}
+
+#[tokio::test]
+async fn destructive_tool_never_runs_when_auto_approve_is_stored() {
+    let app = App::new().await;
+    let provider = provider_server(vec![
+        tool_reply("call_1", "remove_queue_item", r#"{"id":1}"#),
+        text_reply("Refused."),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Destructive rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Remove queue item",
+                "tools": ["remove_queue_item"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    app.edit_rule_row(rule_id, |active| {
+        active.auto_approve = Set(json!(["remove_queue_item"]));
+    })
+    .await;
+
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("destructive:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "ok");
+    assert_eq!(runs[0]["output"], "Refused.");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(
+        denied[0].data.as_ref().unwrap()["tool"],
+        "remove_queue_item"
+    );
+    assert_eq!(denied[0].data.as_ref().unwrap()["outcome"], "denied");
+}
+
+#[tokio::test]
+async fn a_mid_run_disable_stops_the_rule() {
+    let app = App::new().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Mid-run disable",
+                "eventKind": "movie.added",
+                "promptTemplate": "List movies",
+                "tools": ["list_movies"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let state = app.state.clone();
+    let provider = provider_server_with_hook(
+        vec![tool_reply("call_1", "list_movies", "{}")],
+        Some(on_request(move |request| {
+            let state = state.clone();
+            async move {
+                if request == 0 {
+                    let row = db::ai_rules::find(&state.db, rule_id as i32)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut active: ai_rules::ActiveModel = row.into();
+                    active.enabled = Set(false);
+                    active.update(&state.db).await.unwrap();
+                }
+            }
+        })),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("mid-disable:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
+    assert_eq!(runs[0]["reason"], "permission_lost");
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].data.as_ref().unwrap()["tool"], "list_movies");
+}
+
+#[tokio::test]
+async fn a_mid_run_tool_removal_updates_the_offer_and_refuses_the_call() {
+    let app = App::new().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Mid-run tool edit",
+                "eventKind": "movie.added",
+                "promptTemplate": "List movies",
+                "tools": ["list_movies"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let state = app.state.clone();
+    let provider = provider_server_with_hook(
+        vec![
+            tool_reply("call_1", "list_movies", "{}"),
+            text_reply("Done."),
+        ],
+        Some(on_request(move |request| {
+            let state = state.clone();
+            async move {
+                if request == 0 {
+                    let row = db::ai_rules::find(&state.db, rule_id as i32)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut active: ai_rules::ActiveModel = row.into();
+                    active.tools = Set(json!([]));
+                    active.update(&state.db).await.unwrap();
+                }
+            }
+        })),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("mid-edit:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1);
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let offered = requests[1]
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(offered, 0, "{}", requests[1]);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "ok");
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].data.as_ref().unwrap()["tool"], "list_movies");
+}
+
+#[tokio::test]
+async fn a_mid_run_auto_approval_removal_blocks_the_mutation() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Mid-run approval edit",
+                "eventKind": "movie.added",
+                "promptTemplate": "Update {{title}}",
+                "tools": ["set_monitored"],
+                "autoApprove": ["set_monitored"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let state = app.state.clone();
+    let provider = provider_server_with_hook(
+        vec![
+            tool_reply(
+                "call_1",
+                "set_monitored",
+                &json!({ "target": "movie", "id": movie_id, "monitored": false }).to_string(),
+            ),
+            text_reply("Blocked."),
+        ],
+        Some(on_request(move |request| {
+            let state = state.clone();
+            async move {
+                if request == 0 {
+                    let row = db::ai_rules::find(&state.db, rule_id as i32)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut active: ai_rules::ActiveModel = row.into();
+                    active.auto_approve = Set(json!([]));
+                    active.update(&state.db).await.unwrap();
+                }
+            }
+        })),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": movie_id, "title": "The Matrix" }),
+        "system",
+        Some("mid-approval:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1);
+    let stored = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.model.monitored,
+        "the mutation ran after autoApprove was removed"
+    );
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].data.as_ref().unwrap()["tool"], "set_monitored");
+}
+
+#[tokio::test]
+async fn a_mid_run_permission_loss_stops_the_rule() {
+    let app = App::new().await;
+    let (_, cookie, role_id) = app
+        .member("mid-loss@example.com", &["ai:manage", "library:read"])
+        .await;
+    let rule = app
+        .add_rule(
+            Some(&cookie),
+            json!({
+                "name": "Mid-run permission loss",
+                "eventKind": "movie.added",
+                "promptTemplate": "List movies",
+                "tools": ["list_movies"],
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let state = app.state.clone();
+    let provider = provider_server_with_hook(
+        vec![tool_reply("call_1", "list_movies", "{}")],
+        Some(on_request(move |request| {
+            let state = state.clone();
+            async move {
+                if request == 0 {
+                    role_permissions::Entity::delete_many()
+                        .filter(role_permissions::Column::RoleId.eq(role_id))
+                        .filter(role_permissions::Column::Permission.eq("library:read"))
+                        .exec(&state.db)
+                        .await
+                        .unwrap();
+                }
+            }
+        })),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("mid-loss:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
+    assert_eq!(runs[0]["reason"], "permission_lost");
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+}
+
+#[tokio::test]
+async fn a_two_factor_requirement_skips_the_rule() {
+    let app = App::new().await;
+    let provider = provider_server(vec![]).await;
+    app.add_provider(&provider.url).await;
+    let (_, cookie, _) = app.member("two-factor@example.com", &["ai:manage"]).await;
+    let rule = app
+        .add_rule(
+            Some(&cookie),
+            json!({
+                "name": "Two-factor rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    db::settings::set_string(&app.state.db, "auth.require_two_factor", "all")
+        .await
+        .unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("two-factor:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let runs = db::ai_rules::list_runs_for_rule(&app.state.db, rule_id as i32, 10)
+        .await
+        .unwrap();
+    assert_eq!(runs[0].status, "skipped");
+    assert_eq!(runs[0].reason.as_deref(), Some("two_factor_required"));
+}
+
+#[tokio::test]
+async fn scheduler_shutdown_cancels_an_in_flight_rule_run() {
+    let app = App::new().await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Shutdown rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let hook_started = Arc::clone(&started);
+    let hook_release = Arc::clone(&release);
+    let provider = provider_server_with_hook(
+        vec![],
+        Some(on_request(move |_request| {
+            let started = Arc::clone(&hook_started);
+            let release = Arc::clone(&hook_release);
+            async move {
+                started.notify_one();
+                release.notified().await;
+            }
+        })),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("shutdown:1"),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let state = app.state.clone();
+    let handler: TaskHandler = Arc::new(move || {
+        let state = state.clone();
+        Box::pin(async move { api::ai_rules::run(&state).await.map(|()| None) })
+    });
+    let task = Task::new(api::ai_rules::TASK_NAME, Interval::Fixed(3600), handler);
+    let scheduler = Scheduler::with_tasks(app.state.clone(), vec![task])
+        .await
+        .unwrap();
+    scheduler.spawn();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("rule run did not start");
+    assert_eq!(app.runs(rule_id).await[0]["status"], "running");
+    scheduler.shutdown().await;
+    release.notify_waiters();
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
+    assert_eq!(runs[0]["reason"], "cancelled");
+}
+
+#[tokio::test]
+async fn concurrent_redelivery_schedules_one_run() {
+    let app = App::new().await;
+    let provider = provider_server(vec![]).await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Redelivery rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    tokio::join!(
+        api::events::emit(
+            &app.state,
+            "movie.added",
+            json!({ "movieId": 1, "title": "Dune" }),
+            "system",
+            Some("race:1"),
+        ),
+        api::events::emit(
+            &app.state,
+            "movie.added",
+            json!({ "movieId": 1, "title": "Dune" }),
+            "system",
+            Some("race:1"),
+        ),
+    );
+    assert_eq!(db::events::list(&app.state.db).await.unwrap().len(), 1);
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "ok");
+    assert_eq!(runs[0]["dedupeKey"], "key:race:1");
+}
+
+#[tokio::test]
+async fn debounce_max_wait_forces_the_oldest_burst() {
+    let app = App::new().await;
+    let provider = provider_server(vec![text_reply("Forced.")]).await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Max wait rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "debounceSeconds": 60,
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "First" }),
+        "system",
+        Some("wait:0"),
+    )
+    .await;
+    let first_run_id = app.runs(rule_id).await[0]["id"].as_i64().unwrap();
+    let row = ai_rule_runs::Entity::find_by_id(first_run_id as i32)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: ai_rule_runs::ActiveModel = row.into();
+    active.created_at = Set("2000-01-01T00:00:00.000Z".into());
+    active.update(&app.state.db).await.unwrap();
+
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Second" }),
+        "system",
+        Some("wait:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1);
+    assert_eq!(summary.succeeded, 1);
+    let body = serde_json::to_string(&provider.requests.lock().unwrap()[0]).unwrap();
+    assert!(body.contains("Added Second"), "{body}");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let skipped = runs.iter().filter(|run| run["status"] == "skipped").count();
+    assert_eq!(skipped, 1, "{runs:?}");
+    assert_eq!(
+        runs.iter().filter(|run| run["status"] == "ok").count(),
+        1,
+        "{runs:?}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_tool_failures_do_not_count_toward_limits() {
+    let app = App::new().await;
+    let provider = provider_server(vec![]).await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Invalid tool rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+                "tools": ["list_movies"],
+                "cooldownSeconds": 3600,
+                "maxRunsPerHour": 1,
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "First" }),
+        "system",
+        Some("invalid:0"),
+    )
+    .await;
+    app.edit_rule_row(rule_id, |active| {
+        active.tools = Set(json!(["no_such_tool"]));
+    })
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0);
+    assert_eq!(summary.failed, 1);
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "failed", "{runs:?}");
+    assert!(runs[0]["startedAt"].is_null(), "{runs:?}");
+
+    app.edit_rule_row(rule_id, |active| {
+        active.tools = Set(json!(["list_movies"]));
+    })
+    .await;
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Second" }),
+        "system",
+        Some("invalid:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(2))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1);
+    assert_eq!(summary.succeeded, 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rule_output_is_truncated_in_storage() {
+    let app = App::new().await;
+    let long = "x".repeat(20_000);
+    let provider = provider_server(vec![text_reply(&long)]).await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Long output rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("long:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1);
+    let runs = app.runs(rule_id).await;
+    let output = runs[0]["output"].as_str().unwrap();
+    assert_eq!(output.chars().count(), 16_000);
+    assert!(
+        output.ends_with(
+            "
+... (truncated)"
+        ),
+        "{output}"
+    );
+}
+
+#[tokio::test]
+async fn distinct_rules_run_concurrently() {
+    let app = App::new().await;
+    let barrier = Arc::new(Barrier::new(2));
+    let provider = provider_server_with_hook(
+        vec![],
+        Some(on_request(move |_request| {
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+            }
+        })),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    for name in ["Concurrent one", "Concurrent two"] {
+        app.add_rule(
+            None,
+            json!({
+                "name": name,
+                "eventKind": "movie.added",
+                "promptTemplate": "Added {{title}}",
+            }),
+        )
+        .await;
+    }
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("concurrent:1"),
+    )
+    .await;
+    let summary = tokio::time::timeout(
+        Duration::from_secs(5),
+        api::ai_rules::process_pending_at(&app.state, now_plus(1)),
+    )
+    .await
+    .expect("rules did not run concurrently")
+    .unwrap();
+    assert_eq!(summary.succeeded, 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

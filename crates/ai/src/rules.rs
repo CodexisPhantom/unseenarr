@@ -1,7 +1,7 @@
 //! Declarative rule filters over persisted event fields and prompt templates
 //! (ADR 0015, issue #526). Filter values are data, never expressions.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 const OPERATORS: [&str; 12] = [
     "eq",
@@ -27,19 +27,6 @@ pub struct RuleEvent<'a> {
     pub payload: &'a Value,
     pub dedupe_key: Option<&'a str>,
     pub created_at: &'a str,
-}
-
-impl RuleEvent<'_> {
-    fn context(&self) -> Value {
-        json!({
-            "id": self.id,
-            "kind": self.kind,
-            "actor": self.actor,
-            "payload": self.payload,
-            "dedupeKey": self.dedupe_key,
-            "createdAt": self.created_at,
-        })
-    }
 }
 
 /// Checks that `filters` is a JSON object of field paths to conditions.
@@ -97,6 +84,20 @@ fn validate_condition(path: &str, condition: &Value) -> Result<(), String> {
     Ok(())
 }
 
+enum Resolved<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl Resolved<'_> {
+    fn value(&self) -> &Value {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
 /// Whether `event` satisfies every filter condition. An empty or missing
 /// filter object matches every event.
 pub fn matches_filters(filters: &Value, event: &RuleEvent<'_>) -> bool {
@@ -106,15 +107,28 @@ pub fn matches_filters(filters: &Value, event: &RuleEvent<'_>) -> bool {
     if map.is_empty() {
         return true;
     }
-    let context = event.context();
     map.iter().all(|(path, condition)| {
-        let value = resolve(&context, event.payload, path);
-        matches_condition(value, condition)
+        let value = resolve(event, path);
+        matches_condition(value.as_ref().map(Resolved::value), condition)
     })
 }
 
-fn resolve<'a>(context: &'a Value, payload: &'a Value, path: &str) -> Option<&'a Value> {
-    resolve_in(context, path).or_else(|| resolve_in(payload, path))
+fn resolve<'a>(event: &RuleEvent<'a>, path: &str) -> Option<Resolved<'a>> {
+    match path {
+        "id" => Some(Resolved::Owned(Value::from(event.id))),
+        "kind" => Some(Resolved::Owned(Value::String(event.kind.to_owned()))),
+        "actor" => Some(Resolved::Owned(Value::String(event.actor.to_owned()))),
+        "dedupeKey" => Some(Resolved::Owned(match event.dedupe_key {
+            Some(key) => Value::String(key.to_owned()),
+            None => Value::Null,
+        })),
+        "createdAt" => Some(Resolved::Owned(Value::String(event.created_at.to_owned()))),
+        "payload" => Some(Resolved::Borrowed(event.payload)),
+        _ if let Some(rest) = path.strip_prefix("payload.") => {
+            resolve_in(event.payload, rest).map(Resolved::Borrowed)
+        }
+        _ => resolve_in(event.payload, path).map(Resolved::Borrowed),
+    }
 }
 
 fn resolve_in<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
@@ -179,10 +193,35 @@ fn compare(actual: Option<&Value>, operand: &Value, operator: &str) -> bool {
 
 fn ordering(actual: &Value, operand: &Value) -> Option<std::cmp::Ordering> {
     match (actual, operand) {
-        (Value::Number(left), Value::Number(right)) => left.as_f64()?.partial_cmp(&right.as_f64()?),
+        (Value::Number(left), Value::Number(right)) => compare_numbers(left, right),
         (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
         _ => None,
     }
+}
+
+fn compare_numbers(
+    left: &serde_json::Number,
+    right: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
+        return Some(left.cmp(&right));
+    }
+    if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
+        return Some(left.cmp(&right));
+    }
+    if let (Some(left), Some(right)) = (left.as_u64(), right.as_i64()) {
+        if right < 0 {
+            return Some(std::cmp::Ordering::Greater);
+        }
+        return Some(left.cmp(&(right as u64)));
+    }
+    if let (Some(left), Some(right)) = (left.as_i64(), right.as_u64()) {
+        if left < 0 {
+            return Some(std::cmp::Ordering::Less);
+        }
+        return Some((left as u64).cmp(&right));
+    }
+    left.as_f64()?.partial_cmp(&right.as_f64()?)
 }
 
 /// Replaces `{{path}}` placeholders in `template` with event fields. Paths
@@ -190,7 +229,6 @@ fn ordering(actual: &Value, operand: &Value) -> Option<std::cmp::Ordering> {
 /// `createdAt`) and then against `payload` directly. A missing or null field
 /// renders as empty; a non-string value renders as JSON.
 pub fn render_prompt(template: &str, event: &RuleEvent<'_>) -> String {
-    let context = event.context();
     let mut rendered = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -201,10 +239,12 @@ pub fn render_prompt(template: &str, event: &RuleEvent<'_>) -> String {
             return rendered;
         };
         let path = after[..end].trim();
-        match resolve(&context, event.payload, path) {
-            Some(Value::Null) | None => {}
-            Some(Value::String(text)) => rendered.push_str(text),
-            Some(value) => rendered.push_str(&value.to_string()),
+        if let Some(value) = resolve(event, path) {
+            match value.value() {
+                Value::Null => {}
+                Value::String(text) => rendered.push_str(text),
+                other => rendered.push_str(&other.to_string()),
+            }
         }
         rest = &after[end + 2..];
     }
@@ -302,6 +342,31 @@ mod tests {
         ));
         assert!(!matches_filters(
             &json!({ "missing": { "eq": null } }),
+            &event
+        ));
+    }
+
+    #[test]
+    fn integer_comparisons_keep_precision_above_two_to_the_53() {
+        let event = event(json!({
+            "big": 9007199254740993i64,
+            "same": 9007199254740992i64,
+            "huge": 18446744073709551615u64,
+        }));
+        assert!(matches_filters(
+            &json!({ "big": { "gt": 9007199254740992i64 } }),
+            &event
+        ));
+        assert!(!matches_filters(
+            &json!({ "same": { "gt": 9007199254740992i64 } }),
+            &event
+        ));
+        assert!(matches_filters(
+            &json!({ "huge": { "gt": 9007199254740993i64 } }),
+            &event
+        ));
+        assert!(!matches_filters(
+            &json!({ "big": { "lte": 9007199254740992i64 } }),
             &event
         ));
     }

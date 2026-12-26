@@ -259,7 +259,7 @@ async fn stream_reply(
     separate: bool,
     cancel: &CancellationToken,
 ) -> Result<ToolReply, LoopError> {
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(64);
     let output = deltas;
     let forward = tokio::spawn(async move {
         let mut needs_separator = separate;
@@ -268,10 +268,10 @@ async fn stream_reply(
                 continue;
             }
             if needs_separator {
-                let _ = output.send(ITERATION_SEPARATOR.to_owned());
+                let _ = output.send(ITERATION_SEPARATOR.to_owned()).await;
                 needs_separator = false;
             }
-            let _ = output.send(delta);
+            let _ = output.send(delta).await;
         }
     });
     let result = tokio::select! {
@@ -506,7 +506,7 @@ mod tests {
             if let Ok(reply) = &reply
                 && !reply.content.is_empty()
             {
-                let _ = deltas.send(reply.content.clone());
+                let _ = deltas.send(reply.content.clone()).await;
             }
             reply
         }
@@ -685,7 +685,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("what movies do I have?".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         run_tool_loop(
@@ -749,7 +749,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, mut receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         run_tool_loop(
@@ -784,7 +784,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         run_tool_loop(
@@ -866,7 +866,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("loop".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         let error = run_tool_loop(
@@ -904,7 +904,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         // Even though `get_movie` is not offered to the model, a hallucinated
@@ -954,7 +954,7 @@ mod tests {
         ]);
         let session = FakeSession::new(vec![tool("get_movie")]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         run_tool_loop(
             &provider,
             &failing,
@@ -997,7 +997,7 @@ mod tests {
         non_read.risk = Risk::Mutate;
         let session = FakeSession::new(vec![tool("list_movies"), non_read]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         run_tool_loop(
@@ -1044,7 +1044,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(Vec::new());
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
         assert_eq!(
             run_tool_loop(
@@ -1071,7 +1071,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert_eq!(
@@ -1126,7 +1126,7 @@ mod tests {
             vec![tool("get_health")],
         ]);
         let mut messages = vec![Message::User("hi".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
 
         run_tool_loop(
             &provider,
@@ -1158,7 +1158,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("grab_release")]);
         let mut messages = vec![Message::User("grab it".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         run_tool_loop(
@@ -1205,7 +1205,7 @@ mod tests {
         let executor = FakeExecutor::default();
         let session = FakeSession::new(vec![tool("list_movies")]);
         let mut messages = vec![Message::User("grab it".to_owned())];
-        let (deltas, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (deltas, _receiver) = tokio::sync::mpsc::channel(64);
         let cancel = CancellationToken::new();
 
         run_tool_loop(

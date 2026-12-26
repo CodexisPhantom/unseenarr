@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use ai::rules::{RuleEvent, matches_filters, render_prompt, validate_filters};
 use ai::{LoopError, Message, ToolCall, ToolOutcome, TurnOptions, TurnSession, run_tool_loop};
@@ -17,7 +19,8 @@ use db::ai_rules::{RuleError, Values};
 use db::entities::{ai_rule_runs, ai_rules, events};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tools::{ToolDef, ToolError, ToolExecutor, catalog};
 use unseenarr_core::permission::{EffectivePermissions, Permission};
 use utoipa::ToSchema;
@@ -31,6 +34,20 @@ use crate::error::Problem;
 pub const TASK_NAME: &str = "ai.rules";
 /// How often the scheduler checks for due rule runs, in seconds.
 pub const INTERVAL_SECONDS: u64 = 5;
+/// Longest a continuous event burst may keep postponing a debounced rule.
+const MAX_DEBOUNCE_WAIT_SECONDS: i64 = 300;
+/// How many distinct rules run at once in one worker tick.
+const MAX_CONCURRENT_RULES: usize = 4;
+/// Longest one provider turn may run before it is marked failed.
+const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest stored run output, truncation marker included.
+const MAX_RUN_OUTPUT_CHARS: usize = 16_000;
+/// Appended to run output that reached [`MAX_RUN_OUTPUT_CHARS`].
+const OUTPUT_TRUNCATION_MARKER: &str = "\n... (truncated)";
+/// Explicit event dedupe keys are stored with this prefix.
+const EXPLICIT_DEDUPE_PREFIX: &str = "key:";
+/// Events without a dedupe key use their id with this prefix.
+const SYNTHETIC_DEDUPE_PREFIX: &str = "event:";
 /// Maximum debounce delay accepted by the API, in seconds.
 const MAX_DEBOUNCE_SECONDS: i64 = 86_400;
 /// Maximum cooldown accepted by the API, in seconds.
@@ -103,9 +120,8 @@ pub struct NewAiRule {
     #[serde(default = "default_true")]
     enabled: bool,
     event_kind: String,
-    #[schema(value_type = Object)]
+    #[schema(value_type = Option<Object>)]
     filters: Option<Value>,
-    #[serde(alias = "prompt")]
     prompt_template: String,
     provider_id: Option<i32>,
     tools: Option<Vec<String>>,
@@ -131,7 +147,6 @@ pub struct AiRulePatch {
     event_kind: Option<String>,
     #[schema(value_type = Option<Object>)]
     filters: Option<Value>,
-    #[serde(alias = "prompt")]
     prompt_template: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i32>)]
@@ -355,7 +370,7 @@ async fn checked_values(state: &AppState, input: RuleInput) -> Result<Values, Pr
                 &format!("unknown tool `{name}`"),
             ));
         };
-        if !tools.contains(&name) {
+        if !seen_tools.contains(&name) {
             return Err(Problem::validation(
                 "autoApprove",
                 &format!("`{name}` must also be listed in tools"),
@@ -632,10 +647,10 @@ pub async fn on_event(state: &AppState, event: &events::Model) {
         dedupe_key: event.dedupe_key.as_deref(),
         created_at: &event.created_at,
     };
-    let dedupe_key = event
-        .dedupe_key
-        .clone()
-        .unwrap_or_else(|| format!("event:{}", event.id));
+    let dedupe_key = match event.dedupe_key.as_deref() {
+        Some(key) => format!("{EXPLICIT_DEDUPE_PREFIX}{key}"),
+        None => format!("{SYNTHETIC_DEDUPE_PREFIX}{}", event.id),
+    };
     for rule in rules {
         if let Err(message) = validate_filters(&rule.filters) {
             tracing::warn!(rule = rule.id, %message, "stored AI rule has invalid filters");
@@ -669,7 +684,9 @@ pub struct ProcessSummary {
 enum AccessFailure {
     Disabled,
     PermissionLost,
+    TwoFactorRequired,
     Invalid(String),
+    Internal,
     Db(DbErr),
 }
 
@@ -678,17 +695,22 @@ impl fmt::Display for AccessFailure {
         match self {
             Self::Disabled => f.write_str("the rule creator is disabled"),
             Self::PermissionLost => f.write_str("the rule creator lost a required permission"),
+            Self::TwoFactorRequired => f.write_str("the rule creator must enrol a second factor"),
             Self::Invalid(message) => f.write_str(message),
+            Self::Internal => f.write_str("the rule creator access check failed"),
             Self::Db(error) => error.fmt(f),
         }
     }
 }
 
-async fn rule_caller(
-    state: &AppState,
-    rule: &ai_rules::Model,
-    with_agent: bool,
-) -> Result<(Caller, String), AccessFailure> {
+async fn actor_name_of(state: &AppState, rule: &ai_rules::Model) -> String {
+    match db::users::find(&state.db, &rule.created_by).await {
+        Ok(Some(detail)) => detail.user.name,
+        _ => rule.created_by.clone(),
+    }
+}
+
+async fn rule_caller(state: &AppState, rule: &ai_rules::Model) -> Result<Caller, AccessFailure> {
     let grants = db::access::grants_of_user(&state.db, &rule.created_by)
         .await
         .map_err(|error| {
@@ -712,21 +734,20 @@ async fn rule_caller(
             return Err(AccessFailure::PermissionLost);
         }
     }
-    let name = match db::users::find(&state.db, &rule.created_by).await {
-        Ok(Some(detail)) => detail.user.name,
-        Ok(None) => return Err(AccessFailure::Disabled),
+    let caller = Caller::new(rule.created_by.clone(), permissions, None, None)
+        .with_agent(format!("rule:{}", rule.id));
+    match crate::auth_settings::required(state, &caller).await {
+        Ok(false) => {}
+        Ok(true) => return Err(AccessFailure::TwoFactorRequired),
         Err(error) => {
-            tracing::error!(%error, user = %rule.created_by, "failed to load AI rule creator");
-            return Err(AccessFailure::Db(error));
+            tracing::error!(
+                code = %error.code,
+                "failed to check the AI rule two-factor requirement"
+            );
+            return Err(AccessFailure::Internal);
         }
-    };
-    let caller = Caller::new(rule.created_by.clone(), permissions, None, None);
-    let caller = if with_agent {
-        caller.with_agent(format!("rule:{}", rule.id))
-    } else {
-        caller
-    };
-    Ok((caller, name))
+    }
+    Ok(caller)
 }
 
 async fn provider_for_rule(
@@ -751,8 +772,6 @@ struct RuleToolExecutor {
     inner: crate::tools::ApiToolExecutor,
     rule_id: i32,
     run_id: i32,
-    tools: Vec<String>,
-    auto_approve: Vec<String>,
     actor_name: String,
 }
 
@@ -760,10 +779,7 @@ struct RuleToolExecutor {
 impl ToolExecutor for RuleToolExecutor {
     type Caller = Caller;
 
-    async fn execute(&self, name: &str, args: Value, caller: &Caller) -> Result<Value, ToolError> {
-        if !self.tools.iter().any(|tool| tool == name) {
-            return Err(ToolError::Forbidden);
-        }
+    async fn execute(&self, name: &str, args: Value, _caller: &Caller) -> Result<Value, ToolError> {
         let rule = db::ai_rules::find(&self.state.db, self.rule_id)
             .await
             .map_err(|error| {
@@ -774,11 +790,26 @@ impl ToolExecutor for RuleToolExecutor {
         if !rule.enabled {
             return Err(ToolError::Forbidden);
         }
-        let (fresh, _) = rule_caller(&self.state, &rule, true)
+        if !db::ai_rules::tools_of(&rule)
+            .iter()
+            .any(|tool| tool == name)
+        {
+            return Err(ToolError::Forbidden);
+        }
+        let Some(tool) = catalog().get(name) else {
+            return Err(ToolError::UnknownTool(name.to_owned()));
+        };
+        if tool.risk.requires_approval()
+            && (!tool.risk.may_auto_approve()
+                || !db::ai_rules::auto_approve_of(&rule)
+                    .iter()
+                    .any(|approved| approved == name))
+        {
+            return Err(ToolError::Forbidden);
+        }
+        let fresh = rule_caller(&self.state, &rule)
             .await
             .map_err(|_| ToolError::Forbidden)?;
-        let fresh = fresh.with_agent(format!("rule:{}", self.rule_id));
-        let _ = caller;
         self.inner.execute(name, args, &fresh).await
     }
 }
@@ -794,9 +825,8 @@ impl TurnSession for RuleToolExecutor {
         if !rule.enabled {
             return None;
         }
-        let (caller, _) = rule_caller(&self.state, &rule, true).await.ok()?;
-        let tools = self
-            .tools
+        let caller = rule_caller(&self.state, &rule).await.ok()?;
+        let tools = db::ai_rules::tools_of(&rule)
             .iter()
             .map(|name| catalog().get(name).cloned())
             .collect::<Option<Vec<_>>>()?;
@@ -812,10 +842,22 @@ impl TurnSession for RuleToolExecutor {
     }
 
     async fn auto_approve(&self, _caller: &Caller, call: &ToolCall) -> bool {
+        let Ok(Some(rule)) = db::ai_rules::find(&self.state.db, self.rule_id).await else {
+            return false;
+        };
+        if !rule.enabled {
+            return false;
+        }
         let Some(tool) = catalog().get(&call.name) else {
             return false;
         };
-        tool.risk.may_auto_approve() && self.auto_approve.iter().any(|name| name == &call.name)
+        tool.risk.may_auto_approve()
+            && db::ai_rules::tools_of(&rule)
+                .iter()
+                .any(|name| name == &call.name)
+            && db::ai_rules::auto_approve_of(&rule)
+                .iter()
+                .any(|name| name == &call.name)
     }
 
     async fn audit(&self, caller: &Caller, call: &ToolCall, outcome: ToolOutcome) {
@@ -931,13 +973,13 @@ async fn execute_run(
     rule: &ai_rules::Model,
     run: &ai_rule_runs::Model,
     caller: Caller,
-    actor_name: String,
+    actor_name: &str,
 ) -> Result<&'static str, String> {
     let provider_model = match provider_for_rule(state, rule).await? {
         Some(provider) => provider,
         None => {
             let message = "No enabled AI provider is available.";
-            finish_run(state, rule, run, &actor_name, RunResult::failed(message)).await;
+            finish_run(state, rule, run, actor_name, RunResult::failed(message)).await;
             return Ok("failed");
         }
     };
@@ -949,7 +991,7 @@ async fn execute_run(
                 .detail
                 .clone()
                 .unwrap_or_else(|| problem.title.clone());
-            finish_run(state, rule, run, &actor_name, RunResult::failed(&message)).await;
+            finish_run(state, rule, run, actor_name, RunResult::failed(&message)).await;
             return Ok("failed");
         }
     };
@@ -958,7 +1000,7 @@ async fn execute_run(
             state,
             rule,
             run,
-            &actor_name,
+            actor_name,
             RunResult::failed("The trigger event no longer exists."),
         )
         .await;
@@ -971,7 +1013,7 @@ async fn execute_run(
                 state,
                 rule,
                 run,
-                &actor_name,
+                actor_name,
                 RunResult::failed("The trigger event no longer exists."),
             )
             .await;
@@ -998,11 +1040,33 @@ async fn execute_run(
         inner: crate::tools::ApiToolExecutor::new(state.clone()),
         rule_id: rule.id,
         run_id: run.id,
-        tools: db::ai_rules::tools_of(rule),
-        auto_approve: db::ai_rules::auto_approve_of(rule),
-        actor_name: actor_name.clone(),
+        actor_name: actor_name.to_owned(),
     };
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = mpsc::channel::<String>(64);
+    let collector = tokio::spawn(async move {
+        let limit = MAX_RUN_OUTPUT_CHARS - OUTPUT_TRUNCATION_MARKER.chars().count();
+        let mut output = String::new();
+        let mut count = 0usize;
+        let mut truncated = false;
+        while let Some(delta) = receiver.recv().await {
+            if truncated {
+                continue;
+            }
+            for character in delta.chars() {
+                if count < limit {
+                    output.push(character);
+                    count += 1;
+                } else {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if truncated {
+            output.push_str(OUTPUT_TRUNCATION_MARKER);
+        }
+        output
+    });
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let cancel = state.shutdown.clone();
@@ -1019,13 +1083,16 @@ async fn execute_run(
         },
     )
     .await;
-    let mut output = String::new();
-    while let Ok(delta) = receiver.try_recv() {
-        output.push_str(&delta);
-    }
+    let output = match collector.await {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::error!(%error, run = run.id, "AI rule output collector failed");
+            String::new()
+        }
+    };
     match result {
         Ok(()) => {
-            finish_run(state, rule, run, &actor_name, RunResult::ok(&output)).await;
+            finish_run(state, rule, run, actor_name, RunResult::ok(&output)).await;
             Ok("ok")
         }
         Err(LoopError::Cancelled) => {
@@ -1033,7 +1100,7 @@ async fn execute_run(
                 state,
                 rule,
                 run,
-                &actor_name,
+                actor_name,
                 RunResult::skipped(db::ai_rules::SKIP_CANCELLED),
             )
             .await;
@@ -1044,7 +1111,7 @@ async fn execute_run(
                 state,
                 rule,
                 run,
-                &actor_name,
+                actor_name,
                 RunResult::skipped(db::ai_rules::SKIP_PERMISSION_LOST),
             )
             .await;
@@ -1052,7 +1119,7 @@ async fn execute_run(
         }
         Err(error) => {
             let message = error.to_string();
-            finish_run(state, rule, run, &actor_name, RunResult::failed(&message)).await;
+            finish_run(state, rule, run, actor_name, RunResult::failed(&message)).await;
             Ok("failed")
         }
     }
@@ -1094,7 +1161,6 @@ pub async fn process_pending_at(
     state: &AppState,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ProcessSummary, String> {
-    let now_text = format_time(now);
     let db_error = |context: &'static str| {
         move |error: DbErr| {
             tracing::error!(%error, "{context}");
@@ -1108,174 +1174,262 @@ pub async fn process_pending_at(
     for run in pending {
         by_rule.entry(run.rule_id).or_default().push(run);
     }
-    let mut summary = ProcessSummary::default();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_RULES));
+    let mut tasks = JoinSet::new();
     for (rule_id, runs) in by_rule {
-        let Some(rule) = db::ai_rules::find(&state.db, rule_id)
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(db_error("failed to load AI rule"))?
-        else {
-            for run in runs {
-                match db::ai_rules::mark_skipped(
-                    &state.db,
-                    run.id,
-                    db::ai_rules::SKIP_RULE_DELETED,
-                    &now_text,
-                )
-                .await
-                {
-                    Ok(true) => summary.skipped += 1,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::error!(%error, run = run.id, "failed to mark AI rule run skipped")
-                    }
+            .map_err(|error| error.to_string())?;
+        let state = state.clone();
+        let task_now = now;
+        tasks.spawn(async move {
+            let _permit = permit;
+            process_rule(&state, rule_id, runs, task_now).await
+        });
+    }
+    let mut summary = ProcessSummary::default();
+    let mut first_error = None;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(part)) => {
+                summary.ran += part.ran;
+                summary.succeeded += part.succeeded;
+                summary.failed += part.failed;
+                summary.skipped += part.skipped;
+            }
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
             }
-            continue;
-        };
-        if !rule.enabled {
-            let actor_name = rule.created_by.clone();
-            for run in &runs {
-                mark_skipped_counted(
-                    state,
-                    &rule,
-                    run,
-                    &actor_name,
-                    db::ai_rules::SKIP_RULE_DISABLED,
-                    &now_text,
-                    &mut summary,
-                )
-                .await;
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("AI rule worker task failed: {error}"));
+                }
             }
-            continue;
         }
-        let candidates: Vec<ai_rule_runs::Model> = if rule.debounce_seconds > 0 {
-            let Some(newest) = runs.last() else {
-                continue;
-            };
-            if newest.due_at > now_text {
-                continue;
+    }
+    if let Some(error) = first_error {
+        Err(error)
+    } else {
+        Ok(summary)
+    }
+}
+
+async fn process_rule(
+    state: &AppState,
+    rule_id: i32,
+    runs: Vec<ai_rule_runs::Model>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ProcessSummary, String> {
+    let now_text = format_time(now);
+    let db_error = |context: &'static str| {
+        move |error: DbErr| {
+            tracing::error!(%error, "{context}");
+            error.to_string()
+        }
+    };
+    let mut summary = ProcessSummary::default();
+    let Some(rule) = db::ai_rules::find(&state.db, rule_id)
+        .await
+        .map_err(db_error("failed to load AI rule"))?
+    else {
+        for run in runs {
+            match db::ai_rules::mark_skipped(
+                &state.db,
+                run.id,
+                db::ai_rules::SKIP_RULE_DELETED,
+                &now_text,
+            )
+            .await
+            {
+                Ok(true) => summary.skipped += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(%error, run = run.id, "failed to mark AI rule run skipped")
+                }
             }
-            for old in &runs[..runs.len() - 1] {
-                let actor_name = match rule_caller(state, &rule, false).await {
-                    Ok((_, name)) => name,
-                    Err(_) => rule.created_by.clone(),
-                };
-                mark_skipped_counted(
-                    state,
-                    &rule,
-                    old,
-                    &actor_name,
-                    db::ai_rules::SKIP_DEBOUNCED,
-                    &now_text,
-                    &mut summary,
-                )
-                .await;
-            }
-            vec![newest.clone()]
-        } else {
-            runs.into_iter()
-                .filter(|run| run.due_at <= now_text)
-                .collect()
+        }
+        return Ok(summary);
+    };
+    let actor_name = actor_name_of(state, &rule).await;
+    if !rule.enabled {
+        for run in &runs {
+            mark_skipped_counted(
+                state,
+                &rule,
+                run,
+                &actor_name,
+                db::ai_rules::SKIP_RULE_DISABLED,
+                &now_text,
+                &mut summary,
+            )
+            .await;
+        }
+        return Ok(summary);
+    }
+    let candidates: Vec<ai_rule_runs::Model> = if rule.debounce_seconds > 0 {
+        let Some(newest) = runs.last() else {
+            return Ok(summary);
         };
-        for run in candidates {
-            let (caller, actor_name) = match rule_caller(state, &rule, true).await {
-                Ok(found) => found,
-                Err(AccessFailure::Disabled) => {
-                    mark_skipped_counted(
-                        state,
-                        &rule,
-                        &run,
-                        &rule.created_by,
-                        db::ai_rules::SKIP_CREATOR_DISABLED,
-                        &now_text,
-                        &mut summary,
-                    )
-                    .await;
-                    continue;
-                }
-                Err(AccessFailure::PermissionLost) => {
-                    mark_skipped_counted(
-                        state,
-                        &rule,
-                        &run,
-                        &rule.created_by,
-                        db::ai_rules::SKIP_PERMISSION_LOST,
-                        &now_text,
-                        &mut summary,
-                    )
-                    .await;
-                    continue;
-                }
-                Err(AccessFailure::Invalid(message)) => {
-                    let claimed = db::ai_rules::mark_running(&state.db, run.id, &now_text)
-                        .await
-                        .map_err(db_error("failed to claim AI rule run"))?;
-                    if claimed {
-                        summary.ran += 1;
-                        finish_run(
-                            state,
-                            &rule,
-                            &run,
-                            &rule.created_by,
-                            RunResult::failed(&message),
-                        )
-                        .await;
-                        summary.failed += 1;
-                    }
-                    continue;
-                }
-                Err(AccessFailure::Db(error)) => return Err(error.to_string()),
-            };
-            if rule.cooldown_seconds > 0 {
-                let since =
-                    format_time(now - chrono::Duration::seconds(i64::from(rule.cooldown_seconds)));
-                let cooling = db::ai_rules::has_started_after(&state.db, rule.id, &since)
-                    .await
-                    .map_err(db_error("failed to check AI rule cooldown"))?;
-                if cooling {
-                    mark_skipped_counted(
-                        state,
-                        &rule,
-                        &run,
-                        &actor_name,
-                        db::ai_rules::SKIP_COOLDOWN,
-                        &now_text,
-                        &mut summary,
-                    )
-                    .await;
-                    continue;
-                }
-            }
-            let hour_ago = format_time(now - chrono::Duration::hours(1));
-            let count = db::ai_rules::count_started_since(&state.db, rule.id, &hour_ago)
-                .await
-                .map_err(db_error("failed to count AI rule runs"))?;
-            if count >= u64::try_from(rule.max_runs_per_hour).unwrap_or(0) {
+        let wait_limit = i64::from(rule.debounce_seconds).max(MAX_DEBOUNCE_WAIT_SECONDS);
+        let cutoff = format_time(now - chrono::Duration::seconds(wait_limit));
+        let max_wait_elapsed = runs
+            .first()
+            .is_some_and(|oldest| oldest.created_at <= cutoff);
+        if newest.due_at > now_text && !max_wait_elapsed {
+            return Ok(summary);
+        }
+        for old in &runs[..runs.len() - 1] {
+            mark_skipped_counted(
+                state,
+                &rule,
+                old,
+                &actor_name,
+                db::ai_rules::SKIP_DEBOUNCED,
+                &now_text,
+                &mut summary,
+            )
+            .await;
+        }
+        vec![newest.clone()]
+    } else {
+        runs.into_iter()
+            .filter(|run| run.due_at <= now_text)
+            .collect()
+    };
+    for run in candidates {
+        let caller = match rule_caller(state, &rule).await {
+            Ok(caller) => caller,
+            Err(AccessFailure::Disabled) => {
                 mark_skipped_counted(
                     state,
                     &rule,
                     &run,
                     &actor_name,
-                    db::ai_rules::SKIP_HOURLY_CAP,
+                    db::ai_rules::SKIP_CREATOR_DISABLED,
                     &now_text,
                     &mut summary,
                 )
                 .await;
                 continue;
             }
-            let claimed = db::ai_rules::mark_running(&state.db, run.id, &now_text)
-                .await
-                .map_err(db_error("failed to claim AI rule run"))?;
-            if !claimed {
+            Err(AccessFailure::PermissionLost) => {
+                mark_skipped_counted(
+                    state,
+                    &rule,
+                    &run,
+                    &actor_name,
+                    db::ai_rules::SKIP_PERMISSION_LOST,
+                    &now_text,
+                    &mut summary,
+                )
+                .await;
                 continue;
             }
-            summary.ran += 1;
-            match execute_run(state, &rule, &run, caller, actor_name).await? {
-                "ok" => summary.succeeded += 1,
-                "failed" => summary.failed += 1,
-                "skipped" => summary.skipped += 1,
-                _ => {}
+            Err(AccessFailure::TwoFactorRequired) => {
+                mark_skipped_counted(
+                    state,
+                    &rule,
+                    &run,
+                    &actor_name,
+                    db::ai_rules::SKIP_TWO_FACTOR_REQUIRED,
+                    &now_text,
+                    &mut summary,
+                )
+                .await;
+                continue;
             }
+            Err(AccessFailure::Invalid(message)) => {
+                match db::ai_rules::mark_failed_pending(&state.db, run.id, &message, &now_text)
+                    .await
+                {
+                    Ok(true) => {
+                        summary.failed += 1;
+                        audit_rule_run(state, &rule, &run, &actor_name, "failed", None).await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::error!(%error, run = run.id, "failed to store AI rule validation failure");
+                    }
+                }
+                continue;
+            }
+            Err(AccessFailure::Internal) => {
+                return Err("failed to check the AI rule creator access".to_owned());
+            }
+            Err(AccessFailure::Db(error)) => return Err(error.to_string()),
+        };
+        if rule.cooldown_seconds > 0 {
+            let since =
+                format_time(now - chrono::Duration::seconds(i64::from(rule.cooldown_seconds)));
+            let cooling = db::ai_rules::has_started_after(&state.db, rule.id, &since)
+                .await
+                .map_err(db_error("failed to check AI rule cooldown"))?;
+            if cooling {
+                mark_skipped_counted(
+                    state,
+                    &rule,
+                    &run,
+                    &actor_name,
+                    db::ai_rules::SKIP_COOLDOWN,
+                    &now_text,
+                    &mut summary,
+                )
+                .await;
+                continue;
+            }
+        }
+        let hour_ago = format_time(now - chrono::Duration::hours(1));
+        let count = db::ai_rules::count_started_since(&state.db, rule.id, &hour_ago)
+            .await
+            .map_err(db_error("failed to count AI rule runs"))?;
+        if count >= u64::try_from(rule.max_runs_per_hour).unwrap_or(0) {
+            mark_skipped_counted(
+                state,
+                &rule,
+                &run,
+                &actor_name,
+                db::ai_rules::SKIP_HOURLY_CAP,
+                &now_text,
+                &mut summary,
+            )
+            .await;
+            continue;
+        }
+        let claimed = db::ai_rules::mark_running(&state.db, run.id, &now_text)
+            .await
+            .map_err(db_error("failed to claim AI rule run"))?;
+        if !claimed {
+            continue;
+        }
+        summary.ran += 1;
+        let outcome = match tokio::time::timeout(
+            RUN_TIMEOUT,
+            execute_run(state, &rule, &run, caller, &actor_name),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                tracing::error!(%error, rule = rule.id, run = run.id, "AI rule run failed");
+                finish_run(state, &rule, &run, &actor_name, RunResult::failed(&error)).await;
+                "failed"
+            }
+            Err(_) => {
+                let message = format!("The run exceeded {} seconds.", RUN_TIMEOUT.as_secs());
+                tracing::warn!(rule = rule.id, run = run.id, %message, "AI rule run timed out");
+                finish_run(state, &rule, &run, &actor_name, RunResult::failed(&message)).await;
+                "failed"
+            }
+        };
+        match outcome {
+            "ok" => summary.succeeded += 1,
+            "failed" => summary.failed += 1,
+            "skipped" => summary.skipped += 1,
+            _ => {}
         }
     }
     Ok(summary)
