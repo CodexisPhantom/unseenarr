@@ -434,8 +434,10 @@ enum PreparedTarget {
 struct PreparedImport {
     relative: String,
     source: PathBuf,
+    identity: importer::SourceIdentity,
     size: i64,
     release_title: String,
+    incoming_version: u8,
     target: PreparedTarget,
 }
 
@@ -708,6 +710,125 @@ pub(crate) async fn queue_quality_check(
     .await
 }
 
+/// Rechecks the target against the current rows while the caller holds the
+/// title lock, before the import places or replaces anything.
+async fn recheck_prepared_quality(
+    state: &AppState,
+    item: &PreparedImport,
+) -> Result<(), Problem> {
+    match &item.target {
+        PreparedTarget::Movie {
+            movie_id,
+            profile_id,
+            quality_id,
+            ..
+        } => {
+            let quality =
+                Quality::from_id(*quality_id).unwrap_or(Quality::Unknown);
+            let movie = db::movies::find(&state.db, *movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            prepare_quality_check(
+                state,
+                *profile_id,
+                QualityTarget::Movie(&movie),
+                &[],
+                quality,
+                item.incoming_version,
+            )
+            .await
+        }
+        PreparedTarget::Show {
+            show_id,
+            profile_id,
+            quality_id,
+            episode_ids,
+            ..
+        } => {
+            let quality =
+                Quality::from_id(*quality_id).unwrap_or(Quality::Unknown);
+            if db::shows::find(&state.db, *show_id)
+                .await
+                .map_err(failed)?
+                .is_none()
+            {
+                return Err(Problem::not_found());
+            }
+            prepare_quality_check(
+                state,
+                *profile_id,
+                QualityTarget::Show(*show_id),
+                episode_ids,
+                quality,
+                item.incoming_version,
+            )
+            .await
+        }
+    }
+}
+
+fn ensure_no_symlink_below(folder: &FsPath, relative: &FsPath) -> Result<(), Problem> {
+    let mut current = folder.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Problem::validation(
+                    "path",
+                    "must not pass through a symbolic link",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Problem::validation("path", "does not exist"));
+            }
+            Err(_) => return Err(Problem::validation("path", "cannot be read")),
+        }
+    }
+    Ok(())
+}
+
+/// Checks the source again under the title lock before the importer runs.
+async fn revalidate_source(folder: &FsPath, item: &PreparedImport) -> Result<(), Problem> {
+    let folder = folder.to_path_buf();
+    let relative = item.relative.clone();
+    let source = item.source.clone();
+    let identity = item.identity.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), Problem> {
+        let canonical_folder = std::fs::canonicalize(&folder)
+            .map_err(|_| Problem::validation("path", "cannot be read"))?;
+        if !source.starts_with(&canonical_folder) {
+            return Err(Problem::validation(
+                "path",
+                "resolves outside the import folder",
+            ));
+        }
+        let joined = canonical_folder.join(&relative);
+        match std::fs::canonicalize(&joined) {
+            Ok(canonical) if canonical == source => {}
+            Ok(_) => {
+                return Err(Problem::validation(
+                    "path",
+                    "changed during the import",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Problem::validation("path", "does not exist"));
+            }
+            Err(_) => return Err(Problem::validation("path", "cannot be read")),
+        }
+        identity
+            .verify(&source)
+            .map_err(|error| Problem::validation("path", &error.to_string()))
+    })
+    .await
+    .map_err(failed)?
+}
+
 async fn prepare_file(
     state: &AppState,
     caller: &Caller,
@@ -715,9 +836,29 @@ async fn prepare_file(
     file: &ManualImportFile,
     assigned_episodes: &mut HashMap<(i32, i32), String>,
 ) -> Result<PreparedImport, Problem> {
-    let (relative, source) = resolve_relative_file(folder, &file.path)?;
-    let metadata = std::fs::metadata(&source).map_err(|_| failed("read import source"))?;
-    let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+    let raw = file.path.clone();
+    let requested = safe_relative(&raw)?;
+    let folder_for_read = folder.to_path_buf();
+    let (relative, source, size, identity) = tokio::task::spawn_blocking(
+        move || -> Result<(String, PathBuf, i64, importer::SourceIdentity), Problem> {
+            ensure_no_symlink_below(&folder_for_read, &requested)?;
+            let (relative, source) = resolve_relative_file(&folder_for_read, &raw)?;
+            let metadata = std::fs::symlink_metadata(&source)
+                .map_err(|_| Problem::validation("path", "cannot be read"))?;
+            if metadata.file_type().is_symlink() {
+                return Err(Problem::validation("path", "is a symbolic link"));
+            }
+            if !metadata.is_file() {
+                return Err(Problem::validation("path", "is not a file"));
+            }
+            let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+            let identity = importer::SourceIdentity::capture(&source)
+                .map_err(|error| Problem::validation("path", &error.to_string()))?;
+            Ok((relative, source, size, identity))
+        },
+    )
+    .await
+    .map_err(failed)??;
     let name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -739,6 +880,11 @@ async fn prepare_file(
             "must be a TV quality for a show file",
         ));
     }
+    let incoming_version = if file.target_kind == db::profiles::SHOW {
+        tv_release::parse(&name).version
+    } else {
+        unseenarr_core::release::parse(&name).version
+    };
     if file.target_kind == db::profiles::MOVIE {
         if file.show_id.is_some() || !file.episode_ids.is_empty() {
             return Err(Problem::validation(
@@ -783,14 +929,16 @@ async fn prepare_file(
             QualityTarget::Movie(&movie),
             &[],
             quality,
-            unseenarr_core::release::parse(&name).version,
+            incoming_version,
         )
         .await?;
         Ok(PreparedImport {
             relative,
             source,
+            identity,
             size,
             release_title: name,
+            incoming_version,
             target: PreparedTarget::Movie {
                 movie_id,
                 library_id,
@@ -873,14 +1021,16 @@ async fn prepare_file(
             QualityTarget::Show(show_id),
             &episode_ids,
             quality,
-            tv_release::parse(&name).version,
+            incoming_version,
         )
         .await?;
         Ok(PreparedImport {
             relative,
             source,
+            identity,
             size,
             release_title: name,
+            incoming_version,
             target: PreparedTarget::Show {
                 show_id,
                 library_id,
@@ -998,6 +1148,29 @@ pub async fn import_manual(
     let mut imported = Vec::new();
     let mut failures = Vec::new();
     for item in prepared {
+        let title_key = match &item.target {
+            PreparedTarget::Movie { movie_id, .. } => crate::grab::movie_title_lock_key(*movie_id),
+            PreparedTarget::Show { show_id, .. } => crate::grab::show_title_lock_key(*show_id),
+        };
+        let _title_guard = state.grabs.acquire(&title_key).await;
+        if let Err(problem) = revalidate_source(&folder, &item).await {
+            let message = problem.detail.unwrap_or(problem.title);
+            failures.push(ManualImportFailure {
+                path: item.relative,
+                code: importer::FailureReason::of(&message).code().to_owned(),
+                message,
+            });
+            continue;
+        }
+        if let Err(problem) = recheck_prepared_quality(&state, &item).await {
+            let message = problem.detail.unwrap_or(problem.title);
+            failures.push(ManualImportFailure {
+                path: item.relative,
+                code: importer::FailureReason::of(&message).code().to_owned(),
+                message,
+            });
+            continue;
+        }
         let outcome = match &item.target {
             PreparedTarget::Movie {
                 movie_id,
@@ -1014,7 +1187,7 @@ pub async fn import_manual(
                     &item.source,
                     item.size,
                 );
-                match importer::import_manual_movie(&context, &download).await {
+                match importer::import_manual_movie(&context, &download, &item.identity).await {
                     Ok(outcome) => {
                         state.publish_movie_changed_in_library(*movie_id, *library_id);
                         let file_ids = outcome.file_id.into_iter().collect();
@@ -1055,7 +1228,9 @@ pub async fn import_manual(
                     source: item.source.to_string_lossy().into_owned(),
                     episode_ids: episode_ids.clone(),
                 }];
-                match importer::import_manual_tv(&context, &download, &mappings).await {
+                match importer::import_manual_tv(&context, &download, &mappings, &item.identity)
+                    .await
+                {
                     Ok(outcome) => {
                         state.publish_show_changed_in_library(*show_id, *library_id);
                         imported.push(ManualImported {
@@ -1392,58 +1567,331 @@ pub(crate) async fn validate_queue_files(
             "The download holds no video file",
         ));
     }
-    let mut seen_paths = HashSet::new();
-    let mut seen_episodes = HashSet::new();
-    let mut mappings = Vec::new();
-    for file in files {
-        let relative = safe_relative(&file.path)?;
-        let joined = source.canonical_root.join(&relative);
-        let canonical = std::fs::canonicalize(&joined).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                Problem::validation("files", "must name an existing file")
-            }
-            _ => Problem::validation("files", "cannot be read"),
-        })?;
-        if !canonical.starts_with(&source.canonical_root) {
-            return Err(Problem::validation(
-                "files",
-                "must stay inside the download's folder",
-            ));
-        }
-        if !allowed.contains_key(&canonical) {
-            return Err(Problem::validation(
-                "files",
-                "must name a video file of the download",
-            ));
-        }
-        if !seen_paths.insert(canonical.clone()) {
-            return Err(Problem::validation(
-                "files",
-                "lists the same file more than once",
-            ));
-        }
-        let mut episode_ids = Vec::new();
-        for id in &file.episode_ids {
-            if !seen_episodes.insert(*id) {
+    let canonical_root = source.canonical_root;
+    let files = files.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut seen_paths = HashSet::new();
+        let mut seen_episodes = HashSet::new();
+        let mut mappings = Vec::new();
+        for file in files {
+            let relative = safe_relative(&file.path)?;
+            let joined = canonical_root.join(&relative);
+            let canonical = std::fs::canonicalize(&joined).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Problem::validation("files", "must name an existing file")
+                }
+                _ => Problem::validation("files", "cannot be read"),
+            })?;
+            if !canonical.starts_with(&canonical_root) {
                 return Err(Problem::validation(
-                    "episodeIds",
-                    &format!("episode {id} is assigned to more than one file"),
+                    "files",
+                    "must stay inside the download's folder",
                 ));
             }
-            if !episode_ids.contains(id) {
-                episode_ids.push(*id);
+            if !allowed.contains_key(&canonical) {
+                return Err(Problem::validation(
+                    "files",
+                    "must name a video file of the download",
+                ));
             }
+            if !seen_paths.insert(canonical.clone()) {
+                return Err(Problem::validation(
+                    "files",
+                    "lists the same file more than once",
+                ));
+            }
+            let mut episode_ids = Vec::new();
+            for id in &file.episode_ids {
+                if !seen_episodes.insert(*id) {
+                    return Err(Problem::validation(
+                        "episodeIds",
+                        &format!("episode {id} is assigned to more than one file"),
+                    ));
+                }
+                if !episode_ids.contains(id) {
+                    episode_ids.push(*id);
+                }
+            }
+            if episode_ids.is_empty() {
+                return Err(Problem::validation(
+                    "episodeIds",
+                    "must list at least one episode for each file",
+                ));
+            }
+            mappings.push(TvManualMapping {
+                source: canonical.to_string_lossy().into_owned(),
+                episode_ids,
+            });
         }
-        if episode_ids.is_empty() {
-            return Err(Problem::validation(
-                "episodeIds",
-                "must list at least one episode for each file",
-            ));
-        }
-        mappings.push(TvManualMapping {
-            source: canonical.to_string_lossy().into_owned(),
-            episode_ids,
-        });
+        Ok(mappings)
+    })
+    .await
+    .map_err(failed)?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::extract::State as AxumState;
+    use db::movies::{Metadata, NewFile, NewMovie};
+    use unseenarr_core::permission::EffectivePermissions;
+
+    use super::*;
+
+    fn caller() -> Caller {
+        Caller::new(
+            "tester",
+            EffectivePermissions::new(false, ["import:run", "library:read"]),
+            None,
+            None,
+        )
     }
-    Ok(mappings)
+
+    async fn seed_movie(state: &AppState, root_path: &str) -> (i32, i32) {
+        let root = db::root_folders::create_for_kind(
+            &state.db,
+            root_path.to_owned(),
+            db::profiles::MOVIE,
+        )
+        .await
+        .unwrap();
+        let profile = db::profiles::list_for_kind(&state.db, db::profiles::MOVIE)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.name == "Any")
+            .expect("the seeded Any movie profile");
+        let movie = db::movies::create(
+            &state.db,
+            NewMovie {
+                metadata: Metadata {
+                    tmdb_id: 603,
+                    imdb_id: None,
+                    title: "The Matrix".into(),
+                    original_title: None,
+                    original_language: None,
+                    sort_title: "matrix".into(),
+                    year: 1999,
+                    overview: None,
+                    runtime: None,
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                    genres: Vec::new(),
+                },
+                collection_id: None,
+                root_folder_id: root.id,
+                folder_name: "The Matrix (1999)".into(),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &[profile.id],
+            &[],
+        )
+        .await
+        .unwrap();
+        (movie.model.id, movie.profiles[0].id)
+    }
+
+    fn request(folder: &FsPath, path: &str, movie_id: i32, quality_id: i32) -> ManualImportRequest {
+        ManualImportRequest {
+            path: folder.to_string_lossy().into_owned(),
+            files: vec![ManualImportFile {
+                path: path.to_owned(),
+                target_kind: db::profiles::MOVIE.to_owned(),
+                movie_id: Some(movie_id),
+                show_id: None,
+                profile_id: None,
+                episode_ids: Vec::new(),
+                quality_id: Some(quality_id),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_import_rechecks_quality_under_the_title_lock() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let (movie_id, profile_id) =
+            seed_movie(&state, &library.path().to_string_lossy()).await;
+        let incoming = library.path().join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::write(incoming.join("lower.mkv"), b"low video").unwrap();
+
+        let guard = state
+            .grabs
+            .acquire(&crate::grab::movie_title_lock_key(movie_id))
+            .await;
+        let task_state = state.clone();
+        let request = request(&incoming, "lower.mkv", movie_id, 4);
+        let mut task = tokio::spawn(async move {
+            import_manual(
+                Require::<ImportRun>::for_test(caller()),
+                AxumState(task_state),
+                ClientIp::default(),
+                Json(request),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(800), &mut task)
+                .await
+                .is_err(),
+            "a manual import waits for the title lock"
+        );
+
+        // Another import records a better file while the manual import waits.
+        let added = db::movies::adopt_files(
+            &state.db,
+            movie_id,
+            &[NewFile {
+                relative_path: "existing.1080p.mkv".into(),
+                size: 1,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
+                indexer_flags: None,
+            }],
+        )
+        .await
+        .unwrap();
+        db::movies::set_managed_file(&state.db, profile_id, Some(added[0]))
+            .await
+            .unwrap();
+        drop(guard);
+
+        let result = task.await.unwrap().unwrap().0;
+        assert!(result.imported.is_empty(), "nothing must be imported");
+        assert_eq!(result.failed.len(), 1);
+        assert!(
+            result.failed[0].message.contains("lower than"),
+            "{}",
+            result.failed[0].message
+        );
+        let files = db::movies::files_of(&state.db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].quality_id, 7);
+        assert!(
+            !library
+                .path()
+                .join("The Matrix (1999)/lower.mkv")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_import_refuses_a_source_swapped_while_it_waits_for_the_title_lock() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let (movie_id, _profile_id) =
+            seed_movie(&state, &library.path().to_string_lossy()).await;
+        let incoming = library.path().join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        let source = incoming.join("movie.mkv");
+        std::fs::write(&source, b"first").unwrap();
+
+        let guard = state
+            .grabs
+            .acquire(&crate::grab::movie_title_lock_key(movie_id))
+            .await;
+        let task_state = state.clone();
+        let request = request(&incoming, "movie.mkv", movie_id, 4);
+        let mut task = tokio::spawn(async move {
+            import_manual(
+                Require::<ImportRun>::for_test(caller()),
+                AxumState(task_state),
+                ClientIp::default(),
+                Json(request),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(800), &mut task)
+                .await
+                .is_err(),
+            "a manual import waits for the title lock"
+        );
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, b"a different file entirely").unwrap();
+        drop(guard);
+
+        let result = task.await.unwrap().unwrap().0;
+        assert!(result.imported.is_empty(), "nothing must be imported");
+        assert_eq!(result.failed.len(), 1);
+        assert!(
+            result.failed[0].message.contains("changed"),
+            "{}",
+            result.failed[0].message
+        );
+        assert!(
+            db::movies::files_of(&state.db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_import_refuses_a_source_swapped_to_a_symlink() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let (movie_id, _profile_id) =
+            seed_movie(&state, &library.path().to_string_lossy()).await;
+        let incoming = library.path().join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        let source = incoming.join("movie.mkv");
+        std::fs::write(&source, b"first").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.mkv");
+        std::fs::write(&target, b"outside bytes").unwrap();
+
+        let guard = state
+            .grabs
+            .acquire(&crate::grab::movie_title_lock_key(movie_id))
+            .await;
+        let task_state = state.clone();
+        let request = request(&incoming, "movie.mkv", movie_id, 4);
+        let mut task = tokio::spawn(async move {
+            import_manual(
+                Require::<ImportRun>::for_test(caller()),
+                AxumState(task_state),
+                ClientIp::default(),
+                Json(request),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(800), &mut task)
+                .await
+                .is_err(),
+            "a manual import waits for the title lock"
+        );
+        std::fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        drop(guard);
+
+        let result = task.await.unwrap().unwrap().0;
+        assert!(result.imported.is_empty(), "nothing must be imported");
+        assert_eq!(result.failed.len(), 1);
+        assert!(
+            result.failed[0].message.contains("symbolic link"),
+            "{}",
+            result.failed[0].message
+        );
+        assert!(
+            db::movies::files_of(&state.db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

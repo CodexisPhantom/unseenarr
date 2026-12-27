@@ -421,10 +421,14 @@ apply the stored naming templates to existing files. The body is
 response is `{ dryRun, changes }`, where each change has `kind` (`folder`,
 `video`, `subtitle` or `sidecar`), `oldPath` and `newPath`, both absolute.
 A preview writes nothing. Subtitles and other side files next to a video
-move with it, and stored subtitle paths follow. A destination that exists
-is refused with 409 `path_exists`; a folder another title uses is refused
-with 409 `folder_taken`. A failure partway leaves every stored path equal
-to the disk. Changing a naming template never renames files by itself.
+move with it, and stored subtitle paths follow; another video file that shares
+only the stem is left alone. A destination that exists is refused with 409
+`path_exists`; a folder another title uses or is nested with, including the
+title's current folder, is refused with 409 `folder_taken`. A failure partway
+leaves every stored path equal to the disk. Changing a naming template never
+renames files by itself. Rename, move, import, manual import, file delete and
+the disk rescan share the per-title lock, so they do not interleave on the
+same title.
 
 `POST /movies/{id}/move` and `POST /shows/{id}/move` (`library:edit` in the
 source and the target library) move the title folder to another root folder
@@ -433,7 +437,8 @@ for a preview or `{ "rootFolderId": <id>, "dryRun": false }` to apply. A
 root folder of the other kind is 422 on `rootFolderId`; a target in a
 library outside the caller's scope is 404. The response has the same shape
 as rename. An existing target folder is refused with 409 `path_exists` and a
-shared folder name with 409 `folder_taken`. `GET /root-folders/move-targets`
+shared or nested folder name, at the source or the target, with 409
+`folder_taken`. `GET /root-folders/move-targets`
 (`library:edit`, query `mediaKind=movie` or `show`) lists the root folders of
 that kind in libraries where the caller holds `library:edit`.
 

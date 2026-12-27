@@ -2635,13 +2635,20 @@ pub async fn refresh(
 }
 
 /// Stores the root folder and folder name of a show after its folder moved.
+/// Re-checks the target folder name inside the write transaction and answers
+/// [`ShowError::FolderTaken`] when another title took it meanwhile.
 pub async fn set_location(
     db: &DatabaseConnection,
     id: i32,
     root_folder_id: i32,
     folder_name: &str,
-) -> Result<(), DbErr> {
-    shows::Entity::update_many()
+) -> Result<(), ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    if folder_taken(&txn, root_folder_id, folder_name, Some(id)).await? {
+        txn.rollback().await?;
+        return Err(ShowError::FolderTaken);
+    }
+    let updated = shows::Entity::update_many()
         .col_expr(shows::Column::RootFolderId, Expr::value(root_folder_id))
         .col_expr(
             shows::Column::FolderName,
@@ -2649,8 +2656,13 @@ pub async fn set_location(
         )
         .col_expr(shows::Column::UpdatedAt, Expr::value(crate::now()))
         .filter(shows::Column::Id.eq(id))
-        .exec(db)
+        .exec(&txn)
         .await?;
+    if updated.rows_affected == 0 {
+        txn.rollback().await?;
+        return Err(ShowError::NotFound);
+    }
+    txn.commit().await?;
     Ok(())
 }
 

@@ -1253,13 +1253,20 @@ pub async fn set_file_size(db: &DatabaseConnection, file_id: i32, size: i64) -> 
 }
 
 /// Stores the root folder and folder name of a movie after its folder moved.
+/// Re-checks the target folder name inside the write transaction and answers
+/// [`MovieError::FolderTaken`] when another title took it meanwhile.
 pub async fn set_location(
     db: &DatabaseConnection,
     id: i32,
     root_folder_id: i32,
     folder_name: &str,
-) -> Result<(), DbErr> {
-    movies::Entity::update_many()
+) -> Result<(), MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    if folder_taken(&txn, root_folder_id, folder_name, Some(id)).await? {
+        txn.rollback().await?;
+        return Err(MovieError::FolderTaken);
+    }
+    let updated = movies::Entity::update_many()
         .col_expr(movies::Column::RootFolderId, Expr::value(root_folder_id))
         .col_expr(
             movies::Column::FolderName,
@@ -1267,8 +1274,13 @@ pub async fn set_location(
         )
         .col_expr(movies::Column::UpdatedAt, Expr::value(crate::now()))
         .filter(movies::Column::Id.eq(id))
-        .exec(db)
+        .exec(&txn)
         .await?;
+    if updated.rows_affected == 0 {
+        txn.rollback().await?;
+        return Err(MovieError::NotFound);
+    }
+    txn.commit().await?;
     Ok(())
 }
 

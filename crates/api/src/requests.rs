@@ -1085,21 +1085,27 @@ async fn add_movie(
         }
         None => None,
     };
-    match db::movies::create(
-        &state.db,
-        db::movies::NewMovie {
-            metadata,
-            root_folder_id,
-            folder_name,
-            monitored: true,
-            minimum_availability: "released".to_owned(),
-            collection_id,
-        },
-        &[profile_id],
-        &[],
-    )
-    .await
-    {
+    let created = {
+        let _folder_guard = state
+            .grabs
+            .acquire_folder(root_folder_id, &folder_name)
+            .await;
+        db::movies::create(
+            &state.db,
+            db::movies::NewMovie {
+                metadata,
+                root_folder_id,
+                folder_name,
+                monitored: true,
+                minimum_availability: "released".to_owned(),
+                collection_id,
+            },
+            &[profile_id],
+            &[],
+        )
+        .await
+    };
+    match created {
         Ok(created) => {
             let event = Event::new("movie.created")
                 .target("movie", created.model.id)

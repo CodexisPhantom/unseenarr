@@ -242,6 +242,9 @@ fn map_sidecar_relative(old_video: &str, new_video: &str, sidecar: &str) -> Opti
 }
 
 fn sidecar_suffix(old_name: &str, file_name: &str) -> Option<String> {
+    if unseenarr_core::library::is_movie_video(file_name) {
+        return None;
+    }
     let (old_stem, _) = stem_and_extension(old_name);
     let head = file_name.get(..old_stem.len())?;
     if !head.eq_ignore_ascii_case(old_stem) {
@@ -251,18 +254,45 @@ fn sidecar_suffix(old_name: &str, file_name: &str) -> Option<String> {
     (suffix.starts_with('.') && suffix.len() > 1).then(|| suffix.to_owned())
 }
 
+/// Whether `a` and `b` name the same directory entry for a case-only
+/// rename. Only the parents are resolved; the final component is compared by
+/// name, ignoring case, so a hardlink or a symlink to the target is a
+/// different entry and never treated as already in place.
 fn same_entry(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        same_file::is_same_file(a, b).unwrap_or(false)
+    let (Some(a_parent), Some(b_parent)) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    let (Some(a_name), Some(b_name)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    let a_name = a_name.to_string_lossy();
+    let b_name = b_name.to_string_lossy();
+    if !a_name.eq_ignore_ascii_case(&b_name) {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        match (a.canonicalize(), b.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
+    let (Ok(a_parent), Ok(b_parent)) = (a_parent.canonicalize(), b_parent.canonicalize()) else {
+        return false;
+    };
+    if a_parent != b_parent {
+        return false;
+    }
+    let entries = match std::fs::read_dir(&a_parent) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    let mut matching = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().eq_ignore_ascii_case(&a_name) {
+            matching += 1;
+            if matching > 1 {
+                // Two entries differing only in case are distinct on a
+                // case-sensitive filesystem.
+                return false;
+            }
         }
     }
+    matching == 1
 }
 
 fn check_old_dir(path: &Path) -> Result<bool, Problem> {
@@ -554,40 +584,49 @@ async fn attach_sidecars(
         let (new_folder, new_name) = split_relative(&new_relative);
         let (new_stem, _) = stem_and_extension(new_name);
         let folder_path = old_dir.join(old_folder);
-        let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(&folder_path) {
-            Ok(entries) => entries
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| io_problem("could not read the video folder", error))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(io_problem("could not read the video folder", error)),
-        };
-        let mut found: Vec<SidecarPlan> = Vec::new();
-        for entry in entries {
-            let file_type = entry
-                .file_type()
-                .map_err(|error| io_problem("could not read a sidecar", error))?;
-            if !file_type.is_file() {
-                continue;
-            }
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
+        let entries = blocking(move || -> Result<Vec<String>, Problem> {
+            let entries = match std::fs::read_dir(&folder_path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => {
+                    return Err(io_problem("could not read the video folder", error));
+                }
             };
-            if crate::importer::is_temp_file_name(file_name) {
+            let mut names = Vec::new();
+            for entry in entries {
+                let entry = entry
+                    .map_err(|error| io_problem("could not read the video folder", error))?;
+                let file_type = entry
+                    .file_type()
+                    .map_err(|error| io_problem("could not read a sidecar", error))?;
+                if !file_type.is_file() {
+                    continue;
+                }
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.push(name);
+                }
+            }
+            Ok(names)
+        })
+        .await??;
+        let mut found: Vec<SidecarPlan> = Vec::new();
+        for file_name in entries {
+            if crate::importer::is_temp_file_name(&file_name) {
                 continue;
             }
-            let candidate = join_relative(old_folder, file_name);
+            let candidate = join_relative(old_folder, &file_name);
             let key = path_key(&candidate);
             if stored_keys.contains(&key) || claimed.contains(&key) {
                 continue;
             }
-            let Some(suffix) = sidecar_suffix(old_name, file_name) else {
+            let Some(suffix) = sidecar_suffix(old_name, &file_name) else {
                 continue;
             };
             claimed.insert(key);
             let new_side = format!("{new_stem}{suffix}");
             let new_side_relative = join_relative(new_folder, &new_side);
-            let subtitle = unseenarr_core::subtitle::parse_sidecar(old_name, file_name).is_some();
+            let subtitle =
+                unseenarr_core::subtitle::parse_sidecar(old_name, &file_name).is_some();
             found.push(SidecarPlan {
                 old_relative: candidate,
                 new_relative: new_side_relative,
@@ -598,18 +637,22 @@ async fn attach_sidecars(
         let rows = db::subtitles::of_file(db, target.target(videos[index].file_id))
             .await
             .map_err(failed)?;
+        let rows_dir = old_dir.to_path_buf();
+        let rows = blocking(move || {
+            rows.into_iter()
+                .filter(|row| {
+                    movie_file_path(&rows_dir, &row.relative_path)
+                        .is_some_and(|old_path| old_path.is_file())
+                })
+                .collect::<Vec<_>>()
+        })
+        .await?;
         for row in rows {
             let Some(mapped) =
                 map_sidecar_relative(&old_relative, &new_relative, &row.relative_path)
             else {
                 continue;
             };
-            let Some(old_path) = movie_file_path(old_dir, &row.relative_path) else {
-                continue;
-            };
-            if !old_path.is_file() {
-                continue;
-            }
             let key = path_key(&row.relative_path);
             if let Some(existing) = found
                 .iter_mut()
@@ -914,14 +957,40 @@ async fn build_title_plan(
             format!("{old_folder:?} would leave its root folder"),
         )
     })?;
-    let old_dir_exists = check_old_dir(&old_dir)?;
+    let check_dir = old_dir.clone();
+    let old_dir_exists = blocking(move || check_old_dir(&check_dir)).await??;
     let folder_changed = old_root.id != new_root.id || old_folder != new_folder;
     let new_dir = if folder_changed {
-        let new_dir = check_folder_target(
-            new_root,
-            new_folder,
-            old_dir_exists.then_some(old_dir.as_path()),
-        )?;
+        let old_shared = if kind == TitleKind::Movie {
+            db::movies::folder_taken(db, old_root.id, old_folder, Some(title_id))
+                .await
+                .map_err(failed)?
+        } else {
+            db::shows::folder_taken(db, old_root.id, old_folder, Some(title_id))
+                .await
+                .map_err(failed)?
+        };
+        if old_shared {
+            return Err(conflict(
+                "folder_taken",
+                "The title's folder is shared with or nested with another title",
+                format!(
+                    "{} is shared with another title or nested with one; moving it would affect that title",
+                    old_dir.display()
+                ),
+            ));
+        }
+        let target_root = new_root.clone();
+        let target_folder = new_folder.to_owned();
+        let old_target = old_dir_exists.then(|| old_dir.clone());
+        let new_dir = blocking(move || {
+            check_folder_target(
+                &target_root,
+                &target_folder,
+                old_target.as_deref(),
+            )
+        })
+        .await??;
         if kind == TitleKind::Movie {
             let taken = db::movies::folder_taken(db, new_root.id, new_folder, Some(title_id))
                 .await
@@ -944,7 +1013,10 @@ async fn build_title_plan(
                 format!("{} lies inside {}", new_dir.display(), old_dir.display()),
             ));
         }
-        check_parent_parts(Path::new(&new_root.path), new_folder)?;
+        let parent_root = new_root.path.clone();
+        let parent_folder = new_folder.to_owned();
+        blocking(move || check_parent_parts(Path::new(&parent_root), &parent_folder))
+            .await??;
         new_dir
     } else {
         old_dir.clone()
@@ -968,28 +1040,44 @@ async fn build_title_plan(
                     format!("{} does not exist", old_dir.display()),
                 ));
             }
-            for file in files {
-                if crate::import_sources::absolute_file_path(&file.relative_path) {
-                    continue;
-                }
-                if movie_file_path(&old_dir, &file.relative_path).is_none() {
+            for file in &files {
+                if !crate::import_sources::absolute_file_path(&file.relative_path)
+                    && movie_file_path(&old_dir, &file.relative_path).is_none()
+                {
                     return Err(conflict(
                         "unsafe_path",
                         "A stored movie file path is not safe",
                         format!("{:?} would leave the movie folder", file.relative_path),
                     ));
                 }
-                let old_path = old_dir.join(&file.relative_path);
-                if old_dir_exists
-                    && !std::fs::symlink_metadata(&old_path)
-                        .map(|meta| !meta.is_dir())
-                        .unwrap_or(false)
-                {
+            }
+            if old_dir_exists {
+                let check_dir = old_dir.clone();
+                let relatives: Vec<String> = files
+                    .iter()
+                    .filter(|file| !crate::import_sources::absolute_file_path(&file.relative_path))
+                    .map(|file| file.relative_path.clone())
+                    .collect();
+                let missing = blocking(move || {
+                    relatives.into_iter().find(|relative| {
+                        let old_path = check_dir.join(relative);
+                        !std::fs::symlink_metadata(&old_path)
+                            .map(|meta| !meta.is_dir())
+                            .unwrap_or(false)
+                    })
+                })
+                .await?;
+                if let Some(relative) = missing {
                     return Err(conflict(
                         "path_missing",
                         "A stored movie file is missing",
-                        format!("{} does not exist", old_path.display()),
+                        format!("{} does not exist", old_dir.join(relative).display()),
                     ));
+                }
+            }
+            for file in files {
+                if crate::import_sources::absolute_file_path(&file.relative_path) {
+                    continue;
                 }
                 let new_relative = match config {
                     Some(config) => {
@@ -1027,6 +1115,41 @@ async fn build_title_plan(
                     format!("{} does not exist", old_dir.display()),
                 ));
             }
+            for file in &files {
+                if !crate::import_sources::absolute_file_path(&file.relative_path)
+                    && movie_file_path(&old_dir, &file.relative_path).is_none()
+                {
+                    return Err(conflict(
+                        "unsafe_path",
+                        "A stored episode file path is not safe",
+                        format!("{:?} would leave the show folder", file.relative_path),
+                    ));
+                }
+            }
+            if old_dir_exists {
+                let check_dir = old_dir.clone();
+                let relatives: Vec<String> = files
+                    .iter()
+                    .filter(|file| !crate::import_sources::absolute_file_path(&file.relative_path))
+                    .map(|file| file.relative_path.clone())
+                    .collect();
+                let missing = blocking(move || {
+                    relatives.into_iter().find(|relative| {
+                        let old_path = check_dir.join(relative);
+                        !std::fs::symlink_metadata(&old_path)
+                            .map(|meta| !meta.is_dir())
+                            .unwrap_or(false)
+                    })
+                })
+                .await?;
+                if let Some(relative) = missing {
+                    return Err(conflict(
+                        "path_missing",
+                        "A stored episode file is missing",
+                        format!("{} does not exist", old_dir.join(relative).display()),
+                    ));
+                }
+            }
             let episode_rows = db::shows::episodes_of(db, show.id).await.map_err(failed)?;
             let rank: HashMap<i32, usize> = episode_rows
                 .iter()
@@ -1050,25 +1173,6 @@ async fn build_title_plan(
             for file in files {
                 if crate::import_sources::absolute_file_path(&file.relative_path) {
                     continue;
-                }
-                if movie_file_path(&old_dir, &file.relative_path).is_none() {
-                    return Err(conflict(
-                        "unsafe_path",
-                        "A stored episode file path is not safe",
-                        format!("{:?} would leave the show folder", file.relative_path),
-                    ));
-                }
-                let old_path = old_dir.join(&file.relative_path);
-                if old_dir_exists
-                    && !std::fs::symlink_metadata(&old_path)
-                        .map(|meta| !meta.is_dir())
-                        .unwrap_or(false)
-                {
-                    return Err(conflict(
-                        "path_missing",
-                        "A stored episode file is missing",
-                        format!("{} does not exist", old_path.display()),
-                    ));
                 }
                 let new_relative = match config {
                     Some(config) => {
@@ -1125,7 +1229,9 @@ async fn build_title_plan(
             TitleKind::Show => SubtitleTarget::Show,
         };
         attach_sidecars(db, target, &old_dir, &mut videos).await?;
-        validate_plan_targets(&old_dir, &videos)?;
+        let check_dir = old_dir.clone();
+        let check_videos = videos.clone();
+        blocking(move || validate_plan_targets(&check_dir, &check_videos)).await??;
     }
     let changes = build_changes(folder_changed, &old_dir, &new_dir, &videos);
     Ok(TitlePlan {
@@ -1149,7 +1255,9 @@ fn unique_sibling(path: &Path) -> PathBuf {
     let pid = std::process::id();
     loop {
         let number = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".unseenarr-move-{pid}-{number}.unseenarr.tmp"));
+        // The marker must not match the cleanup pattern for temporary
+        // files, or a rescan could delete the only copy before rollback.
+        let candidate = parent.join(format!(".unseenarr-move-{pid}-{number}.unseenarr.part"));
         if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
@@ -1225,31 +1333,49 @@ enum MoveCommit {
 }
 
 impl MoveCommit {
-    fn finish(self) {
+    fn finish(self) -> Result<(), String> {
+        let mut failures = Vec::new();
         match self {
             Self::Renamed { .. } => {}
             Self::CopiedFile { tombstone, .. } => {
                 if let Err(error) = crate::importer::remove_file_clearing_readonly(&tombstone)
                     && error.kind() != io::ErrorKind::NotFound
                 {
-                    tracing::warn!(path = %tombstone.display(), %error, "could not remove the moved file's old link");
+                    failures.push(format!(
+                        "could not remove the moved file's old link {}: {error}",
+                        tombstone.display()
+                    ));
                 }
             }
             Self::CopiedDir { tombstone, .. } => {
-                if let Err(error) = std::fs::remove_dir_all(&tombstone)
+                if let Err(error) =
+                    crate::importer::remove_dir_all_clearing_readonly(&tombstone)
                     && error.kind() != io::ErrorKind::NotFound
                 {
-                    tracing::warn!(path = %tombstone.display(), %error, "could not remove the moved folder's old copy");
+                    failures.push(format!(
+                        "could not remove the moved folder's old copy {}: {error}",
+                        tombstone.display()
+                    ));
                 }
             }
         }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
 
-    fn rollback(self) {
+    fn rollback(self) -> Result<(), String> {
+        let mut failures = Vec::new();
         match self {
             Self::Renamed { old, new } => {
                 if let Err(error) = std::fs::rename(&new, &old) {
-                    tracing::warn!(from = %new.display(), to = %old.display(), %error, "could not undo a moved path");
+                    failures.push(format!(
+                        "could not undo the move of {} to {}: {error}",
+                        new.display(),
+                        old.display()
+                    ));
                 }
             }
             Self::CopiedFile {
@@ -1260,10 +1386,17 @@ impl MoveCommit {
                 if let Err(error) = crate::importer::remove_file_clearing_readonly(&new)
                     && error.kind() != io::ErrorKind::NotFound
                 {
-                    tracing::warn!(path = %new.display(), %error, "could not remove the copied file after a database failure");
+                    failures.push(format!(
+                        "could not remove the copied file {}: {error}",
+                        new.display()
+                    ));
                 }
                 if let Err(error) = std::fs::rename(&tombstone, &old) {
-                    tracing::warn!(from = %tombstone.display(), to = %old.display(), %error, "could not restore the old file after a database failure");
+                    failures.push(format!(
+                        "could not restore {} to {}: {error}",
+                        tombstone.display(),
+                        old.display()
+                    ));
                 }
             }
             Self::CopiedDir {
@@ -1271,17 +1404,42 @@ impl MoveCommit {
                 tombstone,
                 new,
             } => {
-                if let Err(error) = std::fs::remove_dir_all(&new)
+                if let Err(error) = crate::importer::remove_dir_all_clearing_readonly(&new)
                     && error.kind() != io::ErrorKind::NotFound
                 {
-                    tracing::warn!(path = %new.display(), %error, "could not remove the copied folder after a database failure");
+                    failures.push(format!(
+                        "could not remove the copied folder {}: {error}",
+                        new.display()
+                    ));
                 }
                 if let Err(error) = std::fs::rename(&tombstone, &old) {
-                    tracing::warn!(from = %tombstone.display(), to = %old.display(), %error, "could not restore the old folder after a database failure");
+                    failures.push(format!(
+                        "could not restore {} to {}: {error}",
+                        tombstone.display(),
+                        old.display()
+                    ));
                 }
             }
         }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
+}
+
+fn with_cleanup_error(mut problem: Problem, cleanup: io::Result<()>, path: &Path) -> Problem {
+    if let Err(error) = cleanup {
+        let previous = problem.detail.take().unwrap_or_default();
+        let extra = format!("also could not remove {}: {error}", path.display());
+        problem.detail = Some(if previous.is_empty() {
+            extra
+        } else {
+            format!("{previous}; {extra}")
+        });
+    }
+    problem
 }
 
 fn create_target_parent(target: &Path) -> Result<(), Problem> {
@@ -1338,18 +1496,30 @@ fn begin_move_dir(old: &Path, new: &Path) -> Result<Option<MoveCommit>, Problem>
     }
     if cross {
         let temp = unique_sibling(new);
-        if let Err(error) = crate::recycle_bin::copy_tree(old, &temp) {
-            let _ = std::fs::remove_dir_all(&temp);
-            return Err(io_problem("could not copy the folder", error));
+        if let Err(error) = crate::recycle_bin::copy_tree_for_move(old, &temp) {
+            let cleanup = crate::importer::remove_dir_all_clearing_readonly(&temp);
+            return Err(with_cleanup_error(
+                io_problem("could not copy the folder", error),
+                cleanup,
+                &temp,
+            ));
         }
         if let Err(error) = std::fs::rename(&temp, new) {
-            let _ = std::fs::remove_dir_all(&temp);
-            return Err(io_problem("could not place the copied folder", error));
+            let cleanup = crate::importer::remove_dir_all_clearing_readonly(&temp);
+            return Err(with_cleanup_error(
+                io_problem("could not place the copied folder", error),
+                cleanup,
+                &temp,
+            ));
         }
         let tombstone = unique_sibling(old);
         if let Err(error) = std::fs::rename(old, &tombstone) {
-            let _ = std::fs::remove_dir_all(new);
-            return Err(io_problem("could not remove the moved folder", error));
+            let cleanup = crate::importer::remove_dir_all_clearing_readonly(new);
+            return Err(with_cleanup_error(
+                io_problem("could not remove the moved folder", error),
+                cleanup,
+                new,
+            ));
         }
         return Ok(Some(MoveCommit::CopiedDir {
             old: old.to_path_buf(),
@@ -1404,8 +1574,12 @@ fn begin_move_file(old: &Path, new: &Path) -> Result<MoveCommit, Problem> {
             .map_err(|error| io_problem("could not copy the file", error))?;
         let tombstone = unique_sibling(old);
         if let Err(error) = std::fs::rename(old, &tombstone) {
-            let _ = crate::importer::remove_file_clearing_readonly(new);
-            return Err(io_problem("could not remove the moved file", error));
+            let cleanup = crate::importer::remove_file_clearing_readonly(new);
+            return Err(with_cleanup_error(
+                io_problem("could not remove the moved file", error),
+                cleanup,
+                new,
+            ));
         }
         return Ok(MoveCommit::CopiedFile {
             old: old.to_path_buf(),
@@ -1425,17 +1599,71 @@ async fn blocking<T: Send + 'static>(
 }
 
 async fn commit_move(commit: MoveCommit) -> Result<(), Problem> {
-    blocking(move || {
-        commit.finish();
-    })
-    .await
+    let failures = blocking(move || commit.finish()).await?;
+    match failures {
+        Ok(()) => Ok(()),
+        Err(detail) => Err(io_problem("the move finished but cleanup failed", detail)),
+    }
 }
 
 async fn rollback_move(commit: MoveCommit) -> Result<(), Problem> {
-    blocking(move || {
-        commit.rollback();
-    })
-    .await
+    let failures = blocking(move || commit.rollback()).await?;
+    match failures {
+        Ok(()) => Ok(()),
+        Err(detail) => Err(io_problem("could not undo the move", detail)),
+    }
+}
+
+fn rollback_failure(mut problem: Problem, rollback: Result<(), Problem>) -> Problem {
+    if let Err(rollback) = rollback {
+        tracing::error!(
+            detail = ?rollback.detail,
+            "the move rollback failed after another error"
+        );
+        let previous = problem.detail.take().unwrap_or_default();
+        let message = rollback
+            .detail
+            .unwrap_or_else(|| "the move could not be rolled back".to_owned());
+        problem.detail = Some(if previous.is_empty() {
+            message
+        } else {
+            format!("{previous}; rollback failed: {message}")
+        });
+    }
+    problem
+}
+
+async fn set_location(
+    db: &DatabaseConnection,
+    kind: TitleKind,
+    title_id: i32,
+    plan: &TitlePlan,
+) -> Result<(), Problem> {
+    match kind {
+        TitleKind::Movie => match db::movies::set_location(
+            db,
+            title_id,
+            plan.new_root_id,
+            &plan.new_folder,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(db::movies::MovieError::FolderTaken) => Err(folder_taken()),
+            Err(db::movies::MovieError::NotFound) => Err(Problem::not_found()),
+            Err(db::movies::MovieError::Db(error)) => Err(failed(error)),
+            Err(error) => Err(failed(format!("{error:?}"))),
+        },
+        TitleKind::Show => match db::shows::set_location(db, title_id, plan.new_root_id, &plan.new_folder)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(db::shows::ShowError::FolderTaken) => Err(folder_taken()),
+            Err(db::shows::ShowError::NotFound) => Err(Problem::not_found()),
+            Err(db::shows::ShowError::Db(error)) => Err(failed(error)),
+            Err(error) => Err(failed(format!("{error:?}"))),
+        },
+    }
 }
 
 async fn update_subtitle_rows(
@@ -1475,29 +1703,13 @@ async fn apply_plan(
                     format!("{} does not exist", plan.old_dir.display()),
                 ));
             };
-            let updated = match kind {
-                TitleKind::Movie => {
-                    db::movies::set_location(db, title_id, plan.new_root_id, &plan.new_folder).await
-                }
-                TitleKind::Show => {
-                    db::shows::set_location(db, title_id, plan.new_root_id, &plan.new_folder).await
-                }
-            };
-            if let Err(error) = updated {
-                rollback_move(commit).await?;
-                return Err(failed(error));
+            if let Err(error) = set_location(db, kind, title_id, plan).await {
+                let rollback = rollback_move(commit).await;
+                return Err(rollback_failure(error, rollback));
             }
             commit_move(commit).await?;
         } else {
-            match kind {
-                TitleKind::Movie => {
-                    db::movies::set_location(db, title_id, plan.new_root_id, &plan.new_folder).await
-                }
-                TitleKind::Show => {
-                    db::shows::set_location(db, title_id, plan.new_root_id, &plan.new_folder).await
-                }
-            }
-            .map_err(failed)?;
+            set_location(db, kind, title_id, plan).await?;
         }
     }
     let base = plan.new_dir.clone();
@@ -1515,8 +1727,8 @@ async fn apply_plan(
                 }
             };
             if let Err(error) = updated {
-                rollback_move(commit).await?;
-                return Err(failed(error));
+                let rollback = rollback_move(commit).await;
+                return Err(rollback_failure(failed(error), rollback));
             }
             commit_move(commit).await?;
         }
@@ -1528,8 +1740,8 @@ async fn apply_plan(
             let new_path = base.join(&sidecar.new_relative);
             let commit = blocking(move || begin_move_file(&old_path, &new_path)).await??;
             if let Err(problem) = update_subtitle_rows(db, sidecar).await {
-                rollback_move(commit).await?;
-                return Err(problem);
+                let rollback = rollback_move(commit).await;
+                return Err(rollback_failure(problem, rollback));
             }
             commit_move(commit).await?;
         }
@@ -1676,6 +1888,10 @@ pub async fn rename_movie(
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<RenameRequest>,
 ) -> Result<Json<FileChanges>, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
     let movie = load_movie(&state.db, id).await?;
     let library_id = ensure_root_folder_access(
         &state,
@@ -1684,14 +1900,17 @@ pub async fn rename_movie(
         movie.model.root_folder_id,
     )
     .await?;
-    let _guard = state
-        .grabs
-        .acquire(&crate::grab::movie_title_lock_key(id))
-        .await;
     let root = root_folder(&state.db, movie.model.root_folder_id).await?;
     let config = crate::naming_settings::config(&state).await?;
     let facts = movie_facts(&state.db, &movie.model).await?;
     let new_folder = movie_folder_name_for(&config, &facts);
+    let _folder_guard = state
+        .grabs
+        .acquire_folders(&[
+            (root.id, movie.model.folder_name.clone()),
+            (root.id, new_folder.clone()),
+        ])
+        .await;
     let plan = build_title_plan(
         &state.db,
         TitleKind::Movie,
@@ -1749,6 +1968,10 @@ pub async fn move_movie(
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<MoveRequest>,
 ) -> Result<Json<FileChanges>, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
     let movie = load_movie(&state.db, id).await?;
     let source_library_id = ensure_root_folder_access(
         &state,
@@ -1765,12 +1988,15 @@ pub async fn move_movie(
         return Err(Problem::not_found());
     }
     check_kind(&target, db::profiles::MOVIE, "rootFolderId")?;
-    let _guard = state
-        .grabs
-        .acquire(&crate::grab::movie_title_lock_key(id))
-        .await;
     let source = root_folder(&state.db, movie.model.root_folder_id).await?;
     let facts = movie_facts(&state.db, &movie.model).await?;
+    let _folder_guard = state
+        .grabs
+        .acquire_folders(&[
+            (source.id, movie.model.folder_name.clone()),
+            (target.id, movie.model.folder_name.clone()),
+        ])
+        .await;
     let plan = build_title_plan(
         &state.db,
         TitleKind::Movie,
@@ -1827,6 +2053,10 @@ pub async fn rename_show(
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<RenameRequest>,
 ) -> Result<Json<FileChanges>, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
     let show = load_show(&state.db, id).await?;
     let library_id = ensure_root_folder_access(
         &state,
@@ -1835,14 +2065,17 @@ pub async fn rename_show(
         show.root_folder_id,
     )
     .await?;
-    let _guard = state
-        .grabs
-        .acquire(&crate::grab::show_title_lock_key(id))
-        .await;
     let root = root_folder(&state.db, show.root_folder_id).await?;
     let config = crate::naming_settings::config(&state).await?;
     let series = show_series_facts(&show);
     let new_folder = show_folder_name_for(&config, &series);
+    let _folder_guard = state
+        .grabs
+        .acquire_folders(&[
+            (root.id, show.folder_name.clone()),
+            (root.id, new_folder.clone()),
+        ])
+        .await;
     let plan = build_title_plan(
         &state.db,
         TitleKind::Show,
@@ -1900,6 +2133,10 @@ pub async fn move_show(
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<MoveRequest>,
 ) -> Result<Json<FileChanges>, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
     let show = load_show(&state.db, id).await?;
     let source_library_id = ensure_root_folder_access(
         &state,
@@ -1916,11 +2153,14 @@ pub async fn move_show(
         return Err(Problem::not_found());
     }
     check_kind(&target, db::profiles::SHOW, "rootFolderId")?;
-    let _guard = state
-        .grabs
-        .acquire(&crate::grab::show_title_lock_key(id))
-        .await;
     let source = root_folder(&state.db, show.root_folder_id).await?;
+    let _folder_guard = state
+        .grabs
+        .acquire_folders(&[
+            (source.id, show.folder_name.clone()),
+            (target.id, show.folder_name.clone()),
+        ])
+        .await;
     let plan = build_title_plan(
         &state.db,
         TitleKind::Show,
@@ -2263,5 +2503,151 @@ mod tests {
                 .relative_path,
             "second.en.srt"
         );
+    }
+    #[test]
+    fn sidecar_suffix_ignores_other_video_files() {
+        assert_eq!(
+            sidecar_suffix("Old.mkv", "Old.en.srt"),
+            Some(".en.srt".into())
+        );
+        assert_eq!(sidecar_suffix("Old.mkv", "Old.nfo"), Some(".nfo".into()));
+        assert_eq!(sidecar_suffix("Old.mkv", "Old.mkv"), None);
+        assert_eq!(sidecar_suffix("Old.mkv", "Old.Extended.mkv"), None);
+        assert_eq!(sidecar_suffix("Old.mkv", "Old.other.mp4"), None);
+    }
+
+    #[test]
+    fn same_entry_rejects_hardlinks_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("movie.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let hardlink = dir.path().join("copy.mkv");
+        fs::hard_link(&source, &hardlink).unwrap();
+        assert!(same_entry(&source, &source));
+        assert!(!same_entry(&source, &hardlink));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.mkv");
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+            assert!(!same_entry(&source, &link));
+        }
+    }
+
+    #[test]
+    fn move_tombstones_are_not_temporary_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = unique_sibling(&dir.path().join("movie.mkv"));
+        let name = candidate.file_name().unwrap().to_str().unwrap();
+        assert!(!crate::importer::is_temp_file_name(name), "{name}");
+    }
+
+    #[test]
+    fn a_failed_rollback_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let commit = MoveCommit::Renamed {
+            old: dir.path().join("old.mkv"),
+            new: dir.path().join("missing.mkv"),
+        };
+        let failure = commit.rollback().unwrap_err();
+        assert!(failure.contains("could not undo"), "{failure}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_copy_refuses_a_relative_symlink_leaving_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("movie.mkv"), b"movie").unwrap();
+        std::os::unix::fs::symlink("../outside.mkv", source.join("link")).unwrap();
+        let target = dir.path().join("target");
+        let error = crate::recycle_bin::copy_tree_for_move(&source, &target).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn rename_refuses_a_folder_shared_with_a_nested_title() {
+        let (db, _db_dir) = temp_db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = root(&db, dir.path()).await;
+        let outer = movie(&db, root.id, "Outer").await;
+        movies::ActiveModel {
+            tmdb_id: Set(604),
+            title: Set("Inner".into()),
+            sort_title: Set("inner".into()),
+            year: Set(2020),
+            status: Set("released".into()),
+            root_folder_id: Set(root.id),
+            folder_name: Set("Outer/Inner".into()),
+            monitored: Set(true),
+            minimum_availability: Set("released".into()),
+            added_at: Set(NOW.into()),
+            updated_at: Set(NOW.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let facts = movie_facts(&db, &outer).await.unwrap();
+        let config = NamingConfig {
+            movie_folder: "Renamed".into(),
+            ..Default::default()
+        };
+        let error = build_title_plan(
+            &db,
+            TitleKind::Movie,
+            outer.id,
+            &root,
+            &root,
+            "Outer",
+            "Renamed",
+            Some((&outer, &facts)),
+            None,
+            Some(&config),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "folder_taken", "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_when_another_title_takes_the_target_folder() {
+        let (db, _db_dir) = temp_db().await;
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source = root(&db, source_dir.path()).await;
+        let target = root(&db, target_dir.path()).await;
+        let movie = movie(&db, source.id, "The Matrix (1999)").await;
+        let folder = source_dir.path().join("The Matrix (1999)");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("The Matrix.mkv"), b"movie").unwrap();
+        file(&db, movie.id, "The Matrix.mkv", 7).await;
+        let plan = move_plan(&db, &movie, &source, &target).await;
+        movies::ActiveModel {
+            tmdb_id: Set(604),
+            title: Set("Other".into()),
+            sort_title: Set("other".into()),
+            year: Set(2020),
+            status: Set("released".into()),
+            root_folder_id: Set(target.id),
+            folder_name: Set("The Matrix (1999)".into()),
+            monitored: Set(true),
+            minimum_availability: Set("released".into()),
+            added_at: Set(NOW.into()),
+            updated_at: Set(NOW.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let error = apply_plan(&db, TitleKind::Movie, movie.id, &plan)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "folder_taken", "{error:?}");
+        assert!(folder.join("The Matrix.mkv").exists());
+        assert!(!target_dir.path().join("The Matrix (1999)").exists());
+        let stored = db::movies::find(&db, movie.id).await.unwrap().unwrap();
+        assert_eq!(stored.model.root_folder_id, source.id);
     }
 }

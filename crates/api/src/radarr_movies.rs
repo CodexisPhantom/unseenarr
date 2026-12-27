@@ -819,33 +819,36 @@ pub async fn create_movie(
         ),
         None => None,
     };
-    let created = db::movies::create(
-        &state.db,
-        db::movies::NewMovie {
-            metadata,
-            root_folder_id: folder.id,
-            folder_name,
-            monitored: add.monitored,
-            minimum_availability: add.minimum_availability.as_str().to_owned(),
-            collection_id,
-        },
-        &[add.quality_profile_id],
-        &add.tags,
-    )
-    .await
-    .map_err(|error| match error {
-        db::movies::MovieError::TmdbTaken => duplicate_tmdb(add.tmdb_id),
-        db::movies::MovieError::Excluded => excluded_tmdb(add.tmdb_id),
-        db::movies::MovieError::FolderTaken => CompatError::validation(
-            "folderName",
-            "Another movie or show in this root folder has the same folder name or a nested folder",
-        ),
-        db::movies::MovieError::Db(error) => db_failed(error),
-        _ => {
-            tracing::error!("radarr compat movie add: unexpected create error");
-            CompatError::internal()
-        }
-    })?;
+    let created = {
+        let _folder_guard = state.grabs.acquire_folder(folder.id, &folder_name).await;
+        db::movies::create(
+            &state.db,
+            db::movies::NewMovie {
+                metadata,
+                root_folder_id: folder.id,
+                folder_name,
+                monitored: add.monitored,
+                minimum_availability: add.minimum_availability.as_str().to_owned(),
+                collection_id,
+            },
+            &[add.quality_profile_id],
+            &add.tags,
+        )
+        .await
+        .map_err(|error| match error {
+            db::movies::MovieError::TmdbTaken => duplicate_tmdb(add.tmdb_id),
+            db::movies::MovieError::Excluded => excluded_tmdb(add.tmdb_id),
+            db::movies::MovieError::FolderTaken => CompatError::validation(
+                "folderName",
+                "Another movie or show in this root folder has the same folder name or a nested folder",
+            ),
+            db::movies::MovieError::Db(error) => db_failed(error),
+            _ => {
+                tracing::error!("radarr compat movie add: unexpected create error");
+                CompatError::internal()
+            }
+        })?
+    };
 
     let actor = Actor::of(&state, &caller).await;
     let event = Event::new("movie.created")
@@ -1236,6 +1239,10 @@ pub async fn delete_movie(
     if id <= 0 {
         return Err(CompatError::not_found());
     }
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
     let movie = db::movies::find(&state.db, id)
         .await
         .map_err(db_failed)?
@@ -1248,10 +1255,6 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
-    let _title_guard = state
-        .grabs
-        .acquire(&crate::grab::movie_title_lock_key(id))
-        .await;
     let active = db::downloads::list_active_for_movie(&state.db, id)
         .await
         .map_err(db_failed)?;

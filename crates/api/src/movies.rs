@@ -890,21 +890,24 @@ pub async fn create_movie(
         ),
         None => None,
     };
-    let created = db::movies::create(
-        &state.db,
-        StoredNew {
-            metadata,
-            root_folder_id: root.id,
-            folder_name,
-            monitored: body.monitored,
-            minimum_availability: body.minimum_availability,
-            collection_id,
-        },
-        &body.quality_profile_ids,
-        &body.tags,
-    )
-    .await
-    .map_err(movie_error)?;
+    let created = {
+        let _folder_guard = state.grabs.acquire_folder(root.id, &folder_name).await;
+        db::movies::create(
+            &state.db,
+            StoredNew {
+                metadata,
+                root_folder_id: root.id,
+                folder_name,
+                monitored: body.monitored,
+                minimum_availability: body.minimum_availability,
+                collection_id,
+            },
+            &body.quality_profile_ids,
+            &body.tags,
+        )
+        .await
+        .map_err(movie_error)?
+    };
     let actor = Actor::of(&state, &caller).await;
     let event = Event::new("movie.created")
         .target("movie", created.model.id)
@@ -1236,6 +1239,10 @@ pub async fn delete_movie(
     Path(id): Path<i32>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
     let movie = load(&state, id).await?.model;
     let library_id = ensure_root_folder_access(
         &state,
@@ -1244,10 +1251,6 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
-    let _title_guard = state
-        .grabs
-        .acquire(&crate::grab::movie_title_lock_key(id))
-        .await;
     let active = db::downloads::list_active_for_movie(&state.db, id)
         .await
         .map_err(failed)?;
@@ -1255,6 +1258,16 @@ pub async fn delete_movie(
         return Err(crate::downloads::active_downloads_problem("movie", &active));
     }
     let delete_files = params.delete_files.unwrap_or(false);
+    let _folder_guard = if delete_files {
+        Some(
+            state
+                .grabs
+                .acquire_folder(movie.root_folder_id, &movie.folder_name)
+                .await,
+        )
+    } else {
+        None
+    };
     let mut partial: Option<PartialDelete> = None;
     if delete_files {
         let root = root_path(&state, &movie).await?;
@@ -1820,6 +1833,10 @@ pub async fn delete_file(
     ip: ClientIp,
     Path((id, fid)): Path<(i32, i32)>,
 ) -> Result<StatusCode, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
     let movie = load(&state, id).await?.model;
     let library_id = ensure_root_folder_access(
         &state,

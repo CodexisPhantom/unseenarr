@@ -1107,6 +1107,10 @@ pub async fn delete_show(
     Path(id): Path<i32>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
     let show = load(&state, id).await?;
     let library_id = ensure_root_folder_access(
         &state,
@@ -1115,10 +1119,6 @@ pub async fn delete_show(
         show.root_folder_id,
     )
     .await?;
-    let _title_guard = state
-        .grabs
-        .acquire(&crate::grab::show_title_lock_key(id))
-        .await;
     let active = db::downloads::list_active_for_show(&state.db, id)
         .await
         .map_err(failed)?;
@@ -1527,6 +1527,10 @@ pub async fn delete_episode_file(
     ip: ClientIp,
     Path((id, fid)): Path<(i32, i32)>,
 ) -> Result<StatusCode, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
     let show = load(&state, id).await?;
     let library_id = ensure_root_folder_access(
         &state,

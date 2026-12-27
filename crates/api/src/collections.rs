@@ -317,20 +317,26 @@ pub(crate) async fn add_missing(
         };
         let folder_name =
             crate::naming_settings::movie_folder(state, &metadata, Some(&row.title)).await?;
-        let created = db::movies::create(
-            &state.db,
-            NewMovie {
-                metadata,
-                root_folder_id,
-                folder_name,
-                monitored: true,
-                minimum_availability: row.minimum_availability.clone(),
-                collection_id: Some(row.id),
-            },
-            &[profile_id],
-            &[],
-        )
-        .await;
+        let created = {
+            let _folder_guard = state
+                .grabs
+                .acquire_folder(root_folder_id, &folder_name)
+                .await;
+            db::movies::create(
+                &state.db,
+                NewMovie {
+                    metadata,
+                    root_folder_id,
+                    folder_name,
+                    monitored: true,
+                    minimum_availability: row.minimum_availability.clone(),
+                    collection_id: Some(row.id),
+                },
+                &[profile_id],
+                &[],
+            )
+            .await
+        };
         match created {
             Ok(movie) => {
                 let event = Event::new("movie.created")

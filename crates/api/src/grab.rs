@@ -8,7 +8,7 @@
 //! show's covered episodes are still wanted (no file, or below its cutoff)
 //! against the current database before anything is sent to a client.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -164,15 +164,36 @@ impl ProfileLocks {
         root_folder_id: i32,
         folder_name: &str,
     ) -> FolderLockGuard {
-        let keys = folder_lock_keys(root_folder_id, folder_name);
-        let last = keys.len() - 1;
-        let mut guards = Vec::with_capacity(keys.len());
-        for (index, key) in keys.into_iter().enumerate() {
+        self.acquire_folders(&[(root_folder_id, folder_name.to_owned())])
+            .await
+    }
+
+    /// Locks several folders in one call. Every folder's ancestors are
+    /// locked for reading and the folder itself for writing; a key that is
+    /// both an ancestor and a target is locked for writing. All keys are
+    /// taken in one sorted order so two moves that touch the same folders
+    /// cannot deadlock.
+    pub(crate) async fn acquire_folders(
+        &self,
+        folders: &[(i32, String)],
+    ) -> FolderLockGuard {
+        let mut modes: BTreeMap<String, bool> = BTreeMap::new();
+        for (root_folder_id, folder_name) in folders {
+            let keys = folder_lock_keys(*root_folder_id, folder_name);
+            let last = keys.len().saturating_sub(1);
+            for (index, key) in keys.into_iter().enumerate() {
+                let write = index == last;
+                let mode = modes.entry(key).or_insert(false);
+                *mode = *mode || write;
+            }
+        }
+        let mut guards = Vec::with_capacity(modes.len());
+        for (key, write) in modes {
             let lock = {
                 let mut locks = self.folder_locks.lock().expect("folder locks");
                 Arc::clone(locks.entry(key).or_default())
             };
-            if index == last {
+            if write {
                 guards.push(FolderLockGuardKind::Write {
                     _guard: lock.write_owned().await,
                 });
