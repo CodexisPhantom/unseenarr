@@ -702,10 +702,11 @@ async fn a_rescan_forgets_a_file_deleted_from_disk() {
 
     // The profile has no file any more, so the movie is wanted again; the
     // unmanaged 720p file stays stored.
-    let (_, movie) = lib
+    let (status, movie) = lib
         .app
         .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
         .await;
+    assert_eq!(status, StatusCode::OK, "{movie}");
     assert_eq!(movie["profiles"][0]["fileId"], Value::Null);
     let files = movie_files(&lib, movie_id).await;
     assert_eq!(files.len(), 1);

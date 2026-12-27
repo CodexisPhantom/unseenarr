@@ -740,9 +740,10 @@ pub struct AdoptedFiles {
 
 /// Stores `files` as [`adopt_files`] does and makes each inserted file the
 /// managed file of a movie profile that has none, primary profile first, in
-/// one transaction. `files` are taken largest first, as a rescan orders
-/// them; each inserted file fills the next empty profile and any extra stays
-/// unmanaged. A failure rolls back both the files and the attachments.
+/// one transaction. The caller passes `files` largest first, as a rescan
+/// orders them; each inserted file fills the next empty profile and any
+/// extra stays unmanaged. A failure rolls back both the files and the
+/// attachments.
 pub async fn adopt_files_and_attach(
     db: &DatabaseConnection,
     movie_id: i32,

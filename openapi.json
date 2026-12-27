@@ -4913,7 +4913,7 @@
         "tags": [
           "library"
         ],
-        "summary": "Reconciles the stored files of the movies of one root folder with what\nis on disk now: files deleted by hand stop counting as present, a file\nreplaced at the same path gets its new size, new video files are stored\n(the largest ones become the file of a profile that has none, the rest\nare unmanaged) and subtitle sidecars are synced. Nothing in the library\nis moved, renamed or deleted; stale temporary files are removed. A movie\nfolder that cannot be read is skipped and left as stored.",
+        "summary": "Reconciles the stored files of the movies of one root folder with what\nis on disk now: files deleted by hand stop counting as present, a file\nreplaced at the same path gets its new size, a stored path whose on-disk\nname changed only in case is updated, new video files are stored (the\nlargest ones become the file of a profile that has none, the rest are\nunmanaged) and subtitle sidecars are synced. Nothing in the library is\nmoved, renamed or deleted; stale temporary files are removed. A movie\nfolder that cannot be read is skipped and left as stored.",
         "operationId": "rescan",
         "requestBody": {
           "content": {
@@ -7097,8 +7097,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -19825,7 +19825,7 @@
           "filesUpdated": {
             "type": "integer",
             "format": "int32",
-            "description": "Stored files whose size on disk changed.",
+            "description": "Stored files whose size on disk changed or whose stored path was\nupdated for a case-only rename.",
             "minimum": 0
           },
           "moviesScanned": {

@@ -1439,7 +1439,8 @@ pub struct RescanSummary {
     pub movies_skipped: u32,
     /// Stored files whose file is gone from disk.
     pub files_removed: u32,
-    /// Stored files whose size on disk changed.
+    /// Stored files whose size on disk changed or whose stored path was
+    /// updated for a case-only rename.
     pub files_updated: u32,
     /// Video files found on disk that the movie did not have stored.
     pub files_added: u32,
@@ -1527,15 +1528,41 @@ fn check_absolute_recorded(
 #[cfg(unix)]
 fn same_file_on_disk(first: &FsPath, second: &FsPath) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(first), std::fs::metadata(second)) {
-        (Ok(first), Ok(second)) => first.dev() == second.dev() && first.ino() == second.ino(),
+    match (
+        std::fs::symlink_metadata(first),
+        std::fs::symlink_metadata(second),
+    ) {
+        (Ok(first_meta), Ok(second_meta))
+            if !first_meta.file_type().is_symlink() && !second_meta.file_type().is_symlink() =>
+        {
+            first_meta.dev() == second_meta.dev() && first_meta.ino() == second_meta.ino()
+        }
         _ => false,
     }
 }
 
 #[cfg(windows)]
 fn same_file_on_disk(first: &FsPath, second: &FsPath) -> bool {
-    same_file::is_same_file(first, second).unwrap_or(false)
+    match (
+        std::fs::symlink_metadata(first),
+        std::fs::symlink_metadata(second),
+    ) {
+        (Ok(first_meta), Ok(second_meta))
+            if !first_meta.file_type().is_symlink() && !second_meta.file_type().is_symlink() =>
+        {
+            same_file::is_same_file(first, second).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Lowercases each character and folds Greek final sigma into sigma, so names
+/// that differ only in case compare equal on every filesystem.
+fn fold_case(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|character| if character == 'ς' { 'σ' } else { character })
+        .collect()
 }
 
 /// The on-disk file that `stored` names when only the case differs and the
@@ -1550,11 +1577,11 @@ fn case_only_rename(
     claimed: &HashSet<String>,
     same_file: impl Fn(&FsPath, &FsPath) -> bool,
 ) -> Option<(String, i64)> {
-    let folded = stored.to_lowercase();
+    let folded = fold_case(stored);
     let old = crate::movies::movie_file_path(dir, stored)?;
     disk.iter().find_map(|(path, size)| {
         if path == stored
-            || path.to_lowercase() != folded
+            || fold_case(path) != folded
             || stored_paths.contains(path)
             || claimed.contains(path)
         {
@@ -1624,9 +1651,14 @@ async fn reconcile_movie(
             )
         })
         .collect();
-    let on_disk: HashMap<String, i64> = disk_paths
+    let on_disk: HashMap<&str, i64> = disk
         .iter()
-        .map(|(path, size)| (path.clone(), *size))
+        .map(|file| {
+            (
+                file.relative_path.as_str(),
+                i64::try_from(file.size).unwrap_or(i64::MAX),
+            )
+        })
         .collect();
     // The scan skips extras folders and stops below a fixed depth, so a
     // stored row is also checked at its own path before it is removed. A
@@ -1781,10 +1813,11 @@ pub(crate) async fn run(
 
 /// Reconciles the stored files of the movies of one root folder with what
 /// is on disk now: files deleted by hand stop counting as present, a file
-/// replaced at the same path gets its new size, new video files are stored
-/// (the largest ones become the file of a profile that has none, the rest
-/// are unmanaged) and subtitle sidecars are synced. Nothing in the library
-/// is moved, renamed or deleted; stale temporary files are removed. A movie
+/// replaced at the same path gets its new size, a stored path whose on-disk
+/// name changed only in case is updated, new video files are stored (the
+/// largest ones become the file of a profile that has none, the rest are
+/// unmanaged) and subtitle sidecars are synced. Nothing in the library is
+/// moved, renamed or deleted; stale temporary files are removed. A movie
 /// folder that cannot be read is skipped and left as stored.
 #[utoipa::path(
     post,
@@ -1828,6 +1861,13 @@ mod tests {
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn fold_case_treats_greek_sigma_forms_as_equal() {
+        assert_eq!(fold_case("Σ"), fold_case("ς"));
+        assert_eq!(fold_case("ΟΣ"), fold_case("ος"));
+        assert_eq!(fold_case("ΟΣΟΣ"), fold_case("οσος"));
     }
 
     #[test]

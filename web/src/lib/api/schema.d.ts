@@ -1116,10 +1116,11 @@ export interface paths {
         /**
          * Reconciles the stored files of the movies of one root folder with what
          *     is on disk now: files deleted by hand stop counting as present, a file
-         *     replaced at the same path gets its new size, new video files are stored
-         *     (the largest ones become the file of a profile that has none, the rest
-         *     are unmanaged) and subtitle sidecars are synced. Nothing in the library
-         *     is moved, renamed or deleted; stale temporary files are removed. A movie
+         *     replaced at the same path gets its new size, a stored path whose on-disk
+         *     name changed only in case is updated, new video files are stored (the
+         *     largest ones become the file of a profile that has none, the rest are
+         *     unmanaged) and subtitle sidecars are synced. Nothing in the library is
+         *     moved, renamed or deleted; stale temporary files are removed. A movie
          *     folder that cannot be read is skipped and left as stored.
          */
         post: operations["rescan"];
@@ -5601,7 +5602,8 @@ export interface components {
             filesRemoved: number;
             /**
              * Format: int32
-             * @description Stored files whose size on disk changed.
+             * @description Stored files whose size on disk changed or whose stored path was
+             *     updated for a case-only rename.
              */
             filesUpdated: number;
             /**
