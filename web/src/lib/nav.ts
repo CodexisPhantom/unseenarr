@@ -55,7 +55,7 @@ export function entryFor(relativePath: string): NavEntry | undefined {
 /** Sidebar sections, in display order. Each entry belongs to exactly one. */
 export const navGroups: readonly { title: string; paths: readonly string[] }[] = [
 	{ title: 'Media', paths: ['library', 'shows', 'collections', 'add', 'import'] },
-	{ title: 'Requests and activity', paths: ['assistant', 'my-requests', 'requests', 'activity'] },
+	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'my-requests', 'requests', 'activity'] },
 	{
 		title: 'Configuration',
 		paths: [
