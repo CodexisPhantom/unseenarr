@@ -3785,7 +3785,7 @@ async fn post_series_refuses_a_folder_name_used_in_the_root_folder() {
     assert_eq!(errors[0]["propertyName"], "folderName");
     assert_eq!(
         errors[0]["errorMessage"],
-        "Another show in this root folder has the same folder name"
+        "Another show or movie in this root folder has the same folder name or a nested folder"
     );
     assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
 }

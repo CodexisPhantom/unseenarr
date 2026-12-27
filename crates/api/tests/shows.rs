@@ -788,6 +788,37 @@ async fn search_on_add_searches_monitored_aired_episodes_and_respects_the_run_li
 }
 
 #[tokio::test]
+async fn search_on_add_does_not_start_after_shutdown() {
+    let _serial = SEARCH_ON_ADD.lock().await;
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let indexer = MockServer::start().await;
+    mount_empty_tv_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    lib.app.state.shutdown.cancel();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "monitored": true,
+                "monitorOption": "all",
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!search_reached_indexer(&indexer).await);
+}
+
+#[tokio::test]
 async fn search_on_add_needs_search_run_in_the_show_library() {
     let _serial = SEARCH_ON_ADD.lock().await;
     for (email, scoped_elsewhere) in [
@@ -2174,7 +2205,7 @@ async fn adding_a_second_show_with_the_same_folder_is_a_409() {
     assert_eq!(reply["code"], "folder_taken");
     assert_eq!(
         reply["title"],
-        "Another show in this root folder has the same folder name"
+        "Another show or movie in this root folder has the same folder name or a nested folder"
     );
     assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
 }

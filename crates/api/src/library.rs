@@ -1863,6 +1863,22 @@ mod tests {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn same_file_on_disk_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.mkv");
+        std::fs::write(&real, b"video").unwrap();
+        let link = dir.path().join("link.mkv");
+        symlink(&real, &link).unwrap();
+        assert!(same_file_on_disk(&real, &real));
+        assert!(!same_file_on_disk(&real, &link));
+        assert!(!same_file_on_disk(&link, &real));
+        assert!(!same_file_on_disk(&link, &link));
+    }
+
     #[test]
     fn fold_case_treats_greek_sigma_forms_as_equal() {
         assert_eq!(fold_case("Σ"), fold_case("ς"));

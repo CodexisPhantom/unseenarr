@@ -1728,7 +1728,7 @@ async fn adopting_a_show_folder_ignores_case_when_another_show_uses_it() {
     assert_eq!(failed[0]["code"], "folder_taken");
     assert_eq!(
         failed[0]["message"],
-        "Another show in this root folder has the same folder name"
+        "Another show or movie in this root folder has the same or a nested folder name"
     );
     let stored = db::shows::list(&lib.app.state.db).await.unwrap();
     assert_eq!(stored.len(), 1);
