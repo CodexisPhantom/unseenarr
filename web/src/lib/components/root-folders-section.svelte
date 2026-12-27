@@ -47,6 +47,7 @@
 	let fieldErrors = $state<Record<string, string>>({});
 	let rescanning = $state<number | null>(null);
 	let rescanResults = $state<Record<number, RescanSummary>>({});
+	let rescanErrors = $state<Record<number, string>>({});
 
 	const canRescan = (folder: RootFolder) =>
 		folder.mediaKind === 'movie' && session.canInLibrary('import:run', folder.libraryId);
@@ -141,16 +142,15 @@
 			return { folder, summary: data };
 		},
 		onMutate: (folder) => {
-			failure = '';
 			rescanning = folder.id;
 			delete rescanResults[folder.id];
+			delete rescanErrors[folder.id];
 		},
 		onSuccess: ({ folder, summary }) => {
 			rescanResults[folder.id] = summary;
 		},
-		onError: (error) => {
-			fieldErrors = {};
-			failure = error.message || 'The rescan failed.';
+		onError: (error, folder) => {
+			rescanErrors[folder.id] = applyError(error).formError;
 		},
 		onSettled: (_data, _error, folder) => {
 			if (rescanning === folder.id) rescanning = null;
@@ -206,6 +206,10 @@
 								<p role="status" class="mt-1 whitespace-normal font-sans text-muted-foreground">
 									Rescanning files on disk…
 								</p>
+							{:else if rescanErrors[folder.id]}
+								<p role="alert" class="mt-1 whitespace-normal font-sans text-destructive">
+									{folder.path}: {rescanErrors[folder.id]}
+								</p>
 							{:else if rescanResults[folder.id]}
 								<p role="status" class="mt-1 whitespace-normal font-sans text-muted-foreground">
 									{rescanSummaryText(rescanResults[folder.id])}
@@ -250,6 +254,9 @@
 											variant="outline"
 											size="sm"
 											disabled={rescanning !== null}
+											aria-label={rescanning === folder.id
+												? `Rescanning… ${folder.path}`
+												: `Rescan ${folder.path}`}
 											onclick={() => rescan.mutate(folder)}
 										>
 											{rescanning === folder.id ? 'Rescanning…' : 'Rescan'}
