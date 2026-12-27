@@ -10,13 +10,15 @@
 
 	let { open = $bindable(false), show }: { open: boolean; show: Show } = $props();
 
-	let deleteFiles = $state(false);
-	let failure = $state('');
-
-	$effect(() => {
-		if (!open) return;
-		deleteFiles = false;
-		failure = '';
+	let deleteFiles = $derived.by(() => {
+		void open;
+		void show.id;
+		return false;
+	});
+	let failure = $derived.by(() => {
+		void open;
+		void show.id;
+		return '';
 	});
 
 	const queryClient = useQueryClient();
@@ -38,29 +40,33 @@
 </script>
 
 <AlertDialog.Root bind:open>
-	<AlertDialog.Content>
+	<AlertDialog.Content
+		onEscapeKeydown={(event) => {
+			if (remove.isPending) event.preventDefault();
+		}}
+	>
 		<AlertDialog.Header>
 			<AlertDialog.Title>Delete {show.title}?</AlertDialog.Title>
 			<AlertDialog.Description>
-				Unseenarr forgets the show. The folder <code>{show.folderName}</code> stays on disk unless you
-				tick the box below. This cannot be undone.
+				Unseenarr forgets the show. The folder <code class="break-all">{show.folderName}</code> stays
+				on disk unless you tick the box below. Removing the show from Unseenarr cannot be undone.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 		<Label class="gap-2 font-normal">
-			<Checkbox bind:checked={deleteFiles} />
+			<Checkbox bind:checked={deleteFiles} disabled={remove.isPending} />
 			Also delete the show folder and its files from disk
 		</Label>
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
 		{/if}
 		<AlertDialog.Footer>
-			<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+			<AlertDialog.Cancel disabled={remove.isPending}>Cancel</AlertDialog.Cancel>
 			<AlertDialog.Action
 				disabled={remove.isPending}
 				onclick={(event) => {
 					// Stay open until the request answers, so a failure is visible.
 					event.preventDefault();
-					remove.mutate();
+					if (!remove.isPending) remove.mutate();
 				}}
 			>
 				Delete

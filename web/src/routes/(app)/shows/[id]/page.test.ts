@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { cleanup, fireEvent, render, screen, setup, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { goto } from '$app/navigation';
@@ -126,9 +127,9 @@ describe('ShowPage', () => {
 				: { data: [], error: undefined }) as never);
 	}
 
-	async function openDelete() {
+	async function openDelete(client = new QueryClient()) {
 		answerGets();
-		render(ShowPage, {}, { wrapper: QueryWrapper });
+		render(ShowPage, {}, { wrapper: QueryWrapper, wrapperProps: { client } });
 		await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
 		return screen.findByRole('alertdialog');
 	}
@@ -153,7 +154,74 @@ describe('ShowPage', () => {
 		const dialog = await openDelete();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 		expect(await within(dialog).findByText('The show has active downloads.')).toBeTruthy();
+		expect(screen.getByRole('alertdialog')).toBe(dialog);
 		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('shows the error title when there is no detail', async () => {
+		del.mockResolvedValue({ data: undefined, error: { title: 'Forbidden' } } as never);
+		const dialog = await openDelete();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		expect(await within(dialog).findByText('Forbidden')).toBeTruthy();
+	});
+
+	it('removes the show query and invalidates shows after a delete', async () => {
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		const client = new QueryClient();
+		client.setQueryData(['show', 7], show);
+		client.setQueryData(['shows'], [show]);
+		const dialog = await openDelete(client);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/shows'));
+		expect(client.getQueryData(['show', 7])).toBeUndefined();
+		expect(client.getQueryState(['shows'])?.isInvalidated).toBe(true);
+	});
+
+	it('closes without a request when Cancel is clicked', async () => {
+		const dialog = await openDelete();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+		expect(del).not.toHaveBeenCalled();
+	});
+
+	it('resets the checkbox and error when reopened', async () => {
+		del.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'Still in use.' }
+		} as never);
+		const dialog = await openDelete();
+		await fireEvent.click(within(dialog).getByRole('checkbox'));
+		expect(within(dialog).getByRole('checkbox').getAttribute('aria-checked')).toBe('true');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		expect(await within(dialog).findByText('Still in use.')).toBeTruthy();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+		const reopened = await screen.findByRole('alertdialog');
+		expect(within(reopened).getByRole('checkbox').getAttribute('aria-checked')).toBe('false');
+		expect(within(reopened).queryByText('Still in use.')).toBeNull();
+	});
+
+	it('stays open and blocks dismissal while the delete is pending', async () => {
+		let answer!: (value: unknown) => void;
+		del.mockReturnValue(new Promise((resolve) => (answer = resolve)) as never);
+		const dialog = await openDelete();
+		const action = within(dialog).getByRole('button', { name: 'Delete' });
+		const cancel = within(dialog).getByRole('button', { name: 'Cancel' });
+		const checkbox = within(dialog).getByRole('checkbox');
+		await fireEvent.click(action);
+		await vi.waitFor(() => expect(action.hasAttribute('disabled')).toBe(true));
+		expect(del).toHaveBeenCalledTimes(1);
+		expect(cancel.hasAttribute('disabled')).toBe(true);
+		expect(checkbox.hasAttribute('disabled')).toBe(true);
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(dialog.getAttribute('data-state')).toBe('open');
+		expect(screen.getByRole('alertdialog')).toBe(dialog);
+		await fireEvent.click(action);
+		await fireEvent.click(cancel);
+		expect(del).toHaveBeenCalledTimes(1);
+		answer({ data: undefined, error: undefined });
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/shows'));
 	});
 
 	it('hides Delete without library:delete', async () => {
