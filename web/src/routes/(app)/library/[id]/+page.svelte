@@ -8,6 +8,7 @@
 	import MovieEditDialog from '#lib/components/movie-edit-dialog.svelte';
 	import MovieSearchDialog from '#lib/components/movie-search-dialog.svelte';
 	import MovieSubtitles from '#lib/components/movie-subtitles.svelte';
+	import TitleFilesDialog from '#lib/components/title-files-dialog.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -118,7 +119,14 @@
 	let editOpen = $state(false);
 	let deleteOpen = $state(false);
 	let searchOpen = $state(false);
+	let filesOpen = $state(false);
+	let filesMode = $state<'rename' | 'move'>('rename');
 	let failure = $state('');
+
+	function openFiles(mode: 'rename' | 'move') {
+		filesMode = mode;
+		filesOpen = true;
+	}
 
 	function collectionTitle(collectionId: number): string {
 		return (
@@ -189,6 +197,8 @@
 							<Button size="sm" onclick={() => (searchOpen = true)}>Search</Button>
 						{/if}
 						{#if edit}
+							<Button variant="outline" size="sm" onclick={() => openFiles('rename')}>Rename</Button>
+							<Button variant="outline" size="sm" onclick={() => openFiles('move')}>Move</Button>
 							<Button variant="outline" size="sm" onclick={() => (editOpen = true)}>Edit</Button>
 						{/if}
 						{#if remove}
@@ -338,6 +348,14 @@
 			/>
 		{/if}
 		{#if edit}
+			<TitleFilesDialog
+				bind:open={filesOpen}
+				mode={filesMode}
+				kind="movie"
+				id={id}
+				title={m.title}
+				rootFolderId={m.rootFolderId}
+			/>
 			<MovieEditDialog
 				bind:open={editOpen}
 				movie={m}
