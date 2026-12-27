@@ -70,7 +70,10 @@
 
 	// Start from the primary profile and the server's ranking each time the dialog opens.
 	$effect(() => {
-		if (!open) return;
+		if (!open) {
+			profileId = null;
+			return;
+		}
 		void target;
 		profileId = defaultProfileId;
 		qualityId = null;
@@ -263,7 +266,7 @@
 									<div class="mt-1 flex flex-wrap gap-1">
 										<Badge variant="destructive">Rejected</Badge>
 									</div>
-									<p class="mt-1 whitespace-pre-line text-xs text-muted-foreground">
+									<p class="mt-1 whitespace-pre-line text-xs text-destructive">
 										{rejectionText(release)}
 									</p>
 								{/if}
