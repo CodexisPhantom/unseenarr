@@ -1255,12 +1255,8 @@ pub async fn list_episode_files(
         .into_iter()
         .map(|file| {
             let mut episode_ids = by_file.remove(&file.id).unwrap_or_default();
-            episode_ids.sort_by_key(|episode_id| {
-                order
-                    .get(episode_id)
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
+            episode_ids
+                .sort_by_key(|episode_id| order.get(episode_id).copied().unwrap_or(usize::MAX));
             EpisodeFile::from_parts(file, episode_ids)
         })
         .collect();
@@ -1314,7 +1310,7 @@ pub async fn update_episode_file(
     if file.quality_id == body.quality_id {
         return Ok(Json(EpisodeFile::from_parts(file, episode_ids)));
     }
-    let updated = db::shows::set_file_quality(&state.db, fid, body.quality_id)
+    let updated = db::shows::set_file_quality(&state.db, id, fid, body.quality_id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;

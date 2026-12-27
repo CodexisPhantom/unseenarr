@@ -1456,7 +1456,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Deletes a file of a movie from disk and from the library. */
+        /**
+         * Deletes a file of a movie from disk and from the library. Its subtitle
+         *     files are discarded and a `deleted` history row is recorded.
+         */
         delete: operations["delete_file"];
         options?: never;
         head?: never;
@@ -4018,7 +4021,7 @@ export interface components {
              * @description Set for an episode event: the episode the row names.
              */
             episodeId?: number | null;
-            /** @description `grabbed`, `imported`, `failed` or `blocklisted`. */
+            /** @description `grabbed`, `imported`, `failed`, `blocklisted` or `deleted`. */
             event: string;
             /** Format: int32 */
             id: number;
@@ -9142,7 +9145,7 @@ export interface operations {
                 showId?: number;
                 /** @description Only rows of this episode. */
                 episodeId?: number;
-                /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`. */
+                /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`, `deleted`. */
                 event?: string;
                 /** @description Starts at 1. */
                 page?: number;

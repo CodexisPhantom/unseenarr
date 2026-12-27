@@ -1447,7 +1447,8 @@ pub async fn list_files(
     Ok(Json(files.into_iter().map(MovieFile::from).collect()))
 }
 
-/// Deletes a file of a movie from disk and from the library.
+/// Deletes a file of a movie from disk and from the library. Its subtitle
+/// files are discarded and a `deleted` history row is recorded.
 #[utoipa::path(
     delete,
     path = "/api/v1/movies/{id}/files/{fid}",

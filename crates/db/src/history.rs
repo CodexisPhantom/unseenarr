@@ -109,16 +109,7 @@ pub async fn record_file_deleted_show(
     episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record_target(
-        db,
-        None,
-        Some(show_id),
-        episode_id,
-        "show",
-        "deleted",
-        data,
-    )
-    .await
+    record_target(db, None, Some(show_id), episode_id, "show", "deleted", data).await
 }
 
 /// The imported entries of a movie, oldest first.

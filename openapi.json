@@ -3277,7 +3277,7 @@
           {
             "name": "event",
             "in": "query",
-            "description": "For example `grabbed`, `imported`, `failed`, `blocklisted`.",
+            "description": "For example `grabbed`, `imported`, `failed`, `blocklisted`, `deleted`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -6017,7 +6017,7 @@
         "tags": [
           "movies"
         ],
-        "summary": "Deletes a file of a movie from disk and from the library.",
+        "summary": "Deletes a file of a movie from disk and from the library. Its subtitle\nfiles are discarded and a `deleted` history row is recorded.",
         "operationId": "delete_file",
         "parameters": [
           {
@@ -6971,8 +6971,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -15695,7 +15695,7 @@
           },
           "event": {
             "type": "string",
-            "description": "`grabbed`, `imported`, `failed` or `blocklisted`."
+            "description": "`grabbed`, `imported`, `failed`, `blocklisted` or `deleted`."
           },
           "id": {
             "type": "integer",

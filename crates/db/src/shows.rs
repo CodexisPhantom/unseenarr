@@ -1187,13 +1187,15 @@ pub async fn find_file(
         .await
 }
 
-/// Sets the quality stored on an episode file. Returns `None` when missing.
+/// Sets the quality stored on an episode file of a show. Returns `None`
+/// when the show has no such file.
 pub async fn set_file_quality(
     db: &DatabaseConnection,
+    show_id: i32,
     file_id: i32,
     quality_id: i32,
 ) -> Result<Option<episode_files::Model>, DbErr> {
-    let Some(current) = episode_files::Entity::find_by_id(file_id).one(db).await? else {
+    let Some(current) = find_file(db, show_id, file_id).await? else {
         return Ok(None);
     };
     let mut file: episode_files::ActiveModel = current.into();

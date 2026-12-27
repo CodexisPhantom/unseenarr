@@ -148,11 +148,13 @@ must be a TV quality; a movie-only or unknown id is refused with 422.
 
 `DELETE /shows/{id}/files/{fid}` (`library:delete`) deletes the file once,
 even when it covers several episodes. Its subtitle files are discarded with
-it. Both operations use the recycle bin when one is set and refuse a file
-outside the library folders with 409 `file_outside_library`. Each delete
-writes a history row with event `deleted`, the file id, its path and the
-covered episode ids. The Sonarr-compatible episode resource then reports
+it. The delete uses the recycle bin when one is set and refuses a file
+outside the library folders with 409 `file_outside_library`. It writes a
+history row with event `deleted`, the file id, its path and the covered
+episode ids. The Sonarr-compatible episode resource then reports
 `hasFile: false`, and the compat history reports `episodeFileDeleted`.
+Deleting a movie file writes the same `deleted` row, and the compatible
+history reports `movieFileDeleted`.
 
 ## Deleting movies and shows
 
