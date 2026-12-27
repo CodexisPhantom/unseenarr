@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import MonitoredSwitch from '#lib/components/monitored-switch.svelte';
 	import MovieDeleteDialog from '#lib/components/movie-delete-dialog.svelte';
 	import MovieEditDialog from '#lib/components/movie-edit-dialog.svelte';
@@ -12,13 +13,17 @@
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import {
 		availabilityNames,
 		formatDate,
 		formatRuntime,
 		posterUrl,
-		profileState
+		profileState,
+		unattachedMovieProfiles,
+		type Movie,
+		type MovieFile
 	} from '#lib/library.js';
 	import { qualityName } from '#lib/profiles.js';
 	import {
@@ -32,6 +37,7 @@
 	const id = $derived(Number(page.params.id));
 	const read = $derived(session.can('library:read'));
 	const edit = $derived(session.can('library:edit'));
+	const add = $derived(session.can('library:add'));
 	const remove = $derived(session.can('library:delete'));
 	const search = $derived(session.can('search:run'));
 	const canReadQueue = $derived(session.can('queue:read'));
@@ -116,16 +122,103 @@
 		onError: (error) => (failure = error.message)
 	}));
 
+	const addProfile = createMutation(() => ({
+		mutationFn: async (qualityProfileId: number) => {
+			const { data, error } = await api.POST('/api/v1/movies/{id}/profiles', {
+				params: { path: { id } },
+				body: { qualityProfileId }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The profile could not be added.');
+			return data;
+		},
+		onMutate: () => (failure = ''),
+		onSuccess: (data) => {
+			newProfileId = null;
+			queryClient.setQueryData<Movie>(['movie', id], data);
+			void queryClient.invalidateQueries({ queryKey: ['movies'] });
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
+	const removeProfile = createMutation(() => ({
+		mutationFn: async (pid: number) => {
+			const { error } = await api.DELETE('/api/v1/movies/{id}/profiles/{pid}', {
+				params: { path: { id, pid } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onMutate: () => (failure = ''),
+		onSuccess: () => {
+			void queryClient.invalidateQueries({ queryKey: ['movie', id] });
+			void queryClient.invalidateQueries({ queryKey: ['movie', id, 'files'] });
+			void queryClient.invalidateQueries({ queryKey: ['movies'] });
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
+	const deleteFile = createMutation(() => ({
+		mutationFn: async (fid: number) => {
+			const { error } = await api.DELETE('/api/v1/movies/{id}/files/{fid}', {
+				params: { path: { id, fid } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => {
+			removingFile = null;
+			fileFailure = '';
+			void queryClient.invalidateQueries({ queryKey: ['movie', id, 'files'] });
+			void queryClient.invalidateQueries({ queryKey: ['movie', id] });
+			void queryClient.invalidateQueries({ queryKey: ['movie', id, 'subtitles'] });
+			void queryClient.invalidateQueries({ queryKey: ['movies'] });
+		},
+		onError: (error) => (fileFailure = error.message)
+	}));
+
+	const searchNow = createMutation(() => ({
+		mutationFn: async () => {
+			const { data, error } = await api.POST('/api/v1/movies/{id}/search', {
+				params: { path: { id } }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The search could not be started.');
+			return data;
+		},
+		onMutate: () => {
+			failure = '';
+			searchStatus = '';
+		},
+		onSuccess: (data) => {
+			searchStatus = `Searched ${data.searched} ${data.searched === 1 ? 'profile' : 'profiles'} and grabbed ${data.grabbed} ${data.grabbed === 1 ? 'release' : 'releases'}.`;
+			void queryClient.invalidateQueries({ queryKey: ['queue'] });
+			void queryClient.invalidateQueries({ queryKey: ['movie', id] });
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
 	let editOpen = $state(false);
 	let deleteOpen = $state(false);
 	let searchOpen = $state(false);
 	let filesOpen = $state(false);
 	let filesMode = $state<'rename' | 'move'>('rename');
 	let failure = $state('');
+	let newProfileId = $state<number | null>(null);
+	let removingProfile = $state<{ id: number; name: string } | null>(null);
+	let removingFile = $state<MovieFile | null>(null);
+	let fileFailure = $state('');
+	let searchStatus = $state('');
 
 	function openFiles(mode: 'rename' | 'move') {
 		filesMode = mode;
 		filesOpen = true;
+	}
+
+	function openRemoveProfile(profile: { id: number; qualityProfileId: number }) {
+		failure = '';
+		removingProfile = { id: profile.id, name: profileName(profile.qualityProfileId) };
+	}
+
+	function openRemoveFile(file: MovieFile) {
+		fileFailure = '';
+		removingFile = file;
 	}
 
 	function collectionTitle(collectionId: number): string {
@@ -195,6 +288,14 @@
 					<div class="flex gap-2">
 						{#if search}
 							<Button size="sm" onclick={() => (searchOpen = true)}>Search</Button>
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={searchNow.isPending}
+								onclick={() => searchNow.mutate()}
+							>
+								{searchNow.isPending ? 'Searching…' : 'Search now'}
+							</Button>
 						{/if}
 						{#if edit}
 							<Button variant="outline" size="sm" onclick={() => openFiles('rename')}>Rename</Button>
@@ -211,6 +312,9 @@
 				{/if}
 				{#if failure}
 					<p role="alert" class="mt-2 text-sm text-destructive">{failure}</p>
+				{/if}
+				{#if searchStatus}
+					<p role="status" class="mt-2 text-sm text-muted-foreground">{searchStatus}</p>
 				{/if}
 
 				<dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-sm">
@@ -261,7 +365,7 @@
 					<Table.Head>File</Table.Head>
 					<Table.Head>Quality</Table.Head>
 					<Table.Head class="text-end">Size</Table.Head>
-					{#if edit && m.profiles.length > 1}<Table.Head class="text-end">Actions</Table.Head>{/if}
+					{#if (edit && m.profiles.length > 1) || remove}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
@@ -287,24 +391,75 @@
 						<Table.Cell class="break-all">{file?.relativePath ?? '—'}</Table.Cell>
 						<Table.Cell>{file ? qualityName(file.qualityId) : '—'}</Table.Cell>
 						<Table.Cell class="text-end">{file ? formatBytes(file.size) : '—'}</Table.Cell>
-						{#if edit && m.profiles.length > 1}
+						{#if (edit && m.profiles.length > 1) || remove}
 							<Table.Cell class="text-end">
-								{#if !profile.isPrimary}
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={makePrimary.isPending}
-										onclick={() => makePrimary.mutate(profile.id)}
-									>
-										Make primary
-									</Button>
-								{/if}
+								<div class="flex flex-wrap justify-end gap-2">
+									{#if edit && !profile.isPrimary}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={makePrimary.isPending}
+											onclick={() => makePrimary.mutate(profile.id)}
+										>
+											Make primary
+										</Button>
+									{/if}
+									{#if remove && file}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={deleteFile.isPending}
+											onclick={() => openRemoveFile(file)}
+										>
+											Delete file
+										</Button>
+									{/if}
+									{#if remove}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={removeProfile.isPending || m.profiles.length === 1}
+											onclick={() => openRemoveProfile(profile)}
+										>
+											Remove
+										</Button>
+									{/if}
+								</div>
 							</Table.Cell>
 						{/if}
 					</Table.Row>
 				{/each}
 			</Table.Body>
 		</Table.Root>
+		{#if add && profiles.data && unattachedMovieProfiles(profiles.data, m).length > 0}
+			{@const offered = unattachedMovieProfiles(profiles.data, m)}
+			<div class="mt-3 flex flex-wrap items-end gap-2">
+				<div class="grid gap-2">
+					<Select.Root
+						type="single"
+						value={newProfileId === null ? '' : String(newProfileId)}
+						onValueChange={(value) => (newProfileId = Number(value))}
+					>
+						<Select.Trigger class="w-52" aria-label="Quality profile to add">
+							{offered.find((p) => p.id === newProfileId)?.name ?? 'Choose a profile'}
+						</Select.Trigger>
+						<Select.Content>
+							{#each offered as profile (profile.id)}
+								<Select.Item value={String(profile.id)} label={profile.name} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+				</div>
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={newProfileId === null || addProfile.isPending}
+					onclick={() => newProfileId !== null && addProfile.mutate(newProfileId)}
+				>
+					Add profile
+				</Button>
+			</div>
+		{/if}
 
 		{#if files.isError}
 			<p class="mt-2 text-sm text-destructive">{files.error.message}</p>
@@ -321,6 +476,7 @@
 						<Table.Head>File</Table.Head>
 						<Table.Head>Quality</Table.Head>
 						<Table.Head class="text-end">Size</Table.Head>
+						{#if remove}<Table.Head class="text-end">Actions</Table.Head>{/if}
 					</Table.Row>
 				</Table.Header>
 				<Table.Body>
@@ -329,6 +485,18 @@
 							<Table.Cell class="break-all">{file.relativePath}</Table.Cell>
 							<Table.Cell>{qualityName(file.qualityId)}</Table.Cell>
 							<Table.Cell class="text-end">{formatBytes(file.size)}</Table.Cell>
+							{#if remove}
+								<Table.Cell class="text-end">
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={deleteFile.isPending}
+										onclick={() => openRemoveFile(file)}
+									>
+										Delete file
+									</Button>
+								</Table.Cell>
+							{/if}
 						</Table.Row>
 					{/each}
 				</Table.Body>
@@ -370,4 +538,66 @@
 			<MovieDeleteDialog bind:open={deleteOpen} movie={m} />
 		{/if}
 	{/if}
+
+	<AlertDialog.Root
+		open={removingProfile !== null}
+		onOpenChange={(open) => !open && (removingProfile = null)}
+	>
+		<AlertDialog.Content>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Remove {removingProfile?.name} from this movie?</AlertDialog.Title>
+				<AlertDialog.Description>
+					The movie stops searching with this profile. Any file for it stays in the library as an
+					unmanaged file.
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action
+					onclick={() => {
+						if (removingProfile) removeProfile.mutate(removingProfile.id);
+						removingProfile = null;
+					}}
+				>
+					Remove
+				</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
+
+	<AlertDialog.Root
+		open={removingFile !== null}
+		onOpenChange={(open) => !open && (removingFile = null)}
+	>
+		<AlertDialog.Content
+			onEscapeKeydown={(event) => {
+				if (deleteFile.isPending) event.preventDefault();
+			}}
+		>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Delete this movie file?</AlertDialog.Title>
+				<AlertDialog.Description>
+					The file <code class="break-all">{removingFile?.relativePath ?? ''}</code> is discarded:
+					moved to the recycle bin when one is set, erased when one is not. Its subtitles
+					are deleted with it. This cannot be undone.
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			{#if fileFailure}
+				<p role="alert" class="text-sm text-destructive">{fileFailure}</p>
+			{/if}
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel disabled={deleteFile.isPending}>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action
+					disabled={deleteFile.isPending || !removingFile}
+					onclick={(event) => {
+						// Stay open until the request answers, so a failure is visible.
+						event.preventDefault();
+						if (removingFile && !deleteFile.isPending) deleteFile.mutate(removingFile.id);
+					}}
+				>
+					Delete
+				</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
 {/if}

@@ -6,6 +6,7 @@ import {
   noFilters,
   posterUrl,
   profileState,
+  unattachedMovieProfiles,
   visibleMovies,
   type Movie,
 } from "./library.js";
@@ -128,6 +129,24 @@ describe("a library of 2000 movies", () => {
     expect(
       visibleMovies(many, { ...noFilters, text: "movie 1999" }, "title", "asc").map((m) => m.id),
     ).toEqual([2000]);
+  });
+});
+
+describe("unattachedMovieProfiles", () => {
+  it("offers movie-kind profiles the movie does not have yet", () => {
+    const target = movie({
+      profiles: [{ id: 9, qualityProfileId: 2, isPrimary: true }],
+    });
+    const offered = unattachedMovieProfiles(
+      [
+        { id: 1, mediaKind: "movie" },
+        { id: 2, mediaKind: "movie" },
+        { id: 3, mediaKind: "show" },
+        { id: 4, mediaKind: "movie" },
+      ],
+      target,
+    );
+    expect(offered.map((profile) => profile.id)).toEqual([1, 4]);
   });
 });
 
