@@ -5,22 +5,47 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tools::{
-    AddMovieInput, DeleteFileInput, DeleteMovieInput, DeleteShowInput, GetCustomFormatInput,
-    GetHealthInput, GetIndexerInput, GetMovieInput, GetQualityProfileInput, GetShowInput,
-    GrabReleaseInput, ListCustomFormatsInput, ListHistoryInput, ListIndexersInput,
-    ListLanguageProfilesInput, ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput,
-    ListQualityDefinitionsInput, ListQualityProfilesInput, ListQueueInput, ListRequestsInput,
-    ListShowSubtitlesInput, ListShowsInput, MatchQueueItemInput, MonitoredTarget,
-    RemoveQueueItemInput, RequestMediaInput, RequestTargetKind, RetryQueueItemInput,
-    SetMonitoredInput, ToolDef, ToolError, ToolExecutor, catalog,
+    AddMovieInput, ApplyTrashGuidesInput, CreateCustomFormatInput, CreateLanguageProfileInput,
+    CreateQualityProfileInput, CreateTagInput, DeleteFileInput, DeleteMovieInput, DeleteShowInput,
+    EmptyInput, GetCustomFormatInput, GetHealthInput, GetIndexerInput, GetMovieInput,
+    GetQualityProfileInput, GetSettingsInput, GetShowInput, GrabReleaseInput, IdInput,
+    ListCustomFormatsInput, ListHistoryInput, ListIndexersInput, ListLanguageProfilesInput,
+    ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput, ListQualityDefinitionsInput,
+    ListQualityProfilesInput, ListQueueInput, ListRequestsInput, ListShowSubtitlesInput,
+    ListShowsInput, ListTrashGuidesInput, MatchQueueItemInput, MonitoredTarget,
+    RemoveQueueItemInput, RequestMediaInput, RequestTargetKind, RetryQueueItemInput, RunTaskInput,
+    SetMonitoredInput, SettingsSection, TestCustomFormatsInput, ToolDef, ToolError, ToolExecutor,
+    UpdateCustomFormatInput, UpdateDownloadClientInput, UpdateIndexerInput,
+    UpdateLanguageProfileInput, UpdateNotificationInput, UpdateQualityDefinitionInput,
+    UpdateQualityProfileInput, UpdateSettingsInput, UpdateSubtitleSettingsInput, UpdateTagInput,
+    catalog,
 };
 use tower::ServiceExt;
 use unseenarr_core::http::MAX_RESPONSE_BYTES;
 
 use crate::AppState;
 use crate::access::Caller;
+
+const SETTINGS_SECTIONS: [SettingsSection; 16] = [
+    SettingsSection::Search,
+    SettingsSection::Downloads,
+    SettingsSection::Import,
+    SettingsSection::Naming,
+    SettingsSection::Scoring,
+    SettingsSection::Tasks,
+    SettingsSection::Requests,
+    SettingsSection::RecycleBin,
+    SettingsSection::Retention,
+    SettingsSection::Logs,
+    SettingsSection::Backup,
+    SettingsSection::NotificationsDelivery,
+    SettingsSection::Auth,
+    SettingsSection::Ai,
+    SettingsSection::Tmdb,
+    SettingsSection::Tvdb,
+];
 
 /// Every `/api/v1` route that backs `tool`, with `{id}` where the executor
 /// fills in an argument. A tool with a target kind has one route per kind;
@@ -60,6 +85,50 @@ pub fn backing_routes(tool: &str) -> Vec<(Method, &'static str)> {
         "delete_movie" => vec![(Method::DELETE, "/api/v1/movies/{id}")],
         "delete_show" => vec![(Method::DELETE, "/api/v1/shows/{id}")],
         "delete_file" => vec![(Method::DELETE, "/api/v1/movies/{id}/files/{fid}")],
+        "get_settings" => SETTINGS_SECTIONS
+            .iter()
+            .map(|section| (Method::GET, section.path()))
+            .collect(),
+        "update_settings" => SETTINGS_SECTIONS
+            .iter()
+            .map(|section| (Method::PUT, section.path()))
+            .collect(),
+        "get_subtitle_settings" => vec![(Method::GET, "/api/v1/settings/subtitles")],
+        "update_subtitle_settings" => vec![(Method::PUT, "/api/v1/settings/subtitles")],
+        "create_quality_profile" => vec![(Method::POST, "/api/v1/quality-profiles")],
+        "update_quality_profile" => vec![(Method::PATCH, "/api/v1/quality-profiles/{id}")],
+        "delete_quality_profile" => vec![(Method::DELETE, "/api/v1/quality-profiles/{id}")],
+        "create_custom_format" => vec![(Method::POST, "/api/v1/custom-formats")],
+        "update_custom_format" => vec![(Method::PATCH, "/api/v1/custom-formats/{id}")],
+        "delete_custom_format" => vec![(Method::DELETE, "/api/v1/custom-formats/{id}")],
+        "test_custom_formats" => vec![(Method::POST, "/api/v1/custom-formats/test")],
+        "update_quality_definition" => vec![(
+            Method::PATCH,
+            "/api/v1/quality-definitions/{mediaKind}/{qualityId}",
+        )],
+        "create_language_profile" => vec![(Method::POST, "/api/v1/language-profiles")],
+        "update_language_profile" => vec![(Method::PUT, "/api/v1/language-profiles/{id}")],
+        "delete_language_profile" => vec![(Method::DELETE, "/api/v1/language-profiles/{id}")],
+        "list_tags" => vec![(Method::GET, "/api/v1/tags")],
+        "create_tag" => vec![(Method::POST, "/api/v1/tags")],
+        "update_tag" => vec![(Method::PATCH, "/api/v1/tags/{id}")],
+        "delete_tag" => vec![(Method::DELETE, "/api/v1/tags/{id}")],
+        "list_trash_guides" => vec![(Method::GET, "/api/v1/trash-guides")],
+        "preview_trash_guides" | "apply_trash_guides" => {
+            vec![(Method::POST, "/api/v1/trash-guides/apply")]
+        }
+        "sync_trash_guides" => vec![(Method::POST, "/api/v1/trash-guides/sync")],
+        "update_indexer" => vec![(Method::PATCH, "/api/v1/indexers/{id}")],
+        "delete_indexer" => vec![(Method::DELETE, "/api/v1/indexers/{id}")],
+        "list_download_clients" => vec![(Method::GET, "/api/v1/download-clients")],
+        "update_download_client" => vec![(Method::PATCH, "/api/v1/download-clients/{id}")],
+        "delete_download_client" => vec![(Method::DELETE, "/api/v1/download-clients/{id}")],
+        "list_notifications" => vec![(Method::GET, "/api/v1/settings/notifications")],
+        "update_notification" => vec![(Method::PATCH, "/api/v1/settings/notifications/{id}")],
+        "delete_notification" => vec![(Method::DELETE, "/api/v1/settings/notifications/{id}")],
+        "list_root_folders" => vec![(Method::GET, "/api/v1/root-folders")],
+        "list_tasks" => vec![(Method::GET, "/api/v1/tasks")],
+        "run_task" => vec![(Method::POST, "/api/v1/tasks/{name}/run")],
         _ => Vec::new(),
     }
 }
@@ -142,6 +211,7 @@ impl ToolExecutor for ApiToolExecutor {
         }
         let (method, template) =
             backing_route(name).ok_or_else(|| ToolError::UnknownTool(name.to_owned()))?;
+        let original_args = args.clone();
         let (path, accept_degraded, body) = match name {
             "list_movies" => {
                 let _: ListMoviesInput = parse_args(args)?;
@@ -359,10 +429,171 @@ impl ToolExecutor for ApiToolExecutor {
                     .replace("{fid}", &input.file_id.to_string());
                 (path, false, None)
             }
+            "get_settings" => {
+                let input: GetSettingsInput = parse_args(args)?;
+                (input.section.path().to_owned(), false, None)
+            }
+            "update_settings" => {
+                let input: UpdateSettingsInput = parse_args(args)?;
+                let (section, body) = input.selected()?;
+                (section.path().to_owned(), false, Some(body))
+            }
+            "get_subtitle_settings" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "update_subtitle_settings" => {
+                let input: UpdateSubtitleSettingsInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "create_quality_profile" => {
+                let input: CreateQualityProfileInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "update_quality_profile" => {
+                let input: UpdateQualityProfileInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_quality_profile" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "create_custom_format" => {
+                let input: CreateCustomFormatInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "update_custom_format" => {
+                let input: UpdateCustomFormatInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_custom_format" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "test_custom_formats" => {
+                let input: TestCustomFormatsInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "update_quality_definition" => {
+                let input: UpdateQualityDefinitionInput = parse_args(args)?;
+                let media_kind = input.media_kind.as_deref().unwrap_or("movie");
+                let path = template
+                    .replace("{mediaKind}", media_kind)
+                    .replace("{qualityId}", &input.quality_id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "create_language_profile" => {
+                let input: CreateLanguageProfileInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "update_language_profile" => {
+                let input: UpdateLanguageProfileInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_language_profile" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "list_tags" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "create_tag" => {
+                let input: CreateTagInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "update_tag" => {
+                let input: UpdateTagInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_tag" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "list_trash_guides" => {
+                let input: ListTrashGuidesInput = parse_args(args)?;
+                let _ = trash_limit(&input)?;
+                (template.to_owned(), false, None)
+            }
+            "preview_trash_guides" => {
+                let input: ApplyTrashGuidesInput = parse_args(args)?;
+                (
+                    template.to_owned(),
+                    false,
+                    Some(trash_apply_body(&input, true)?),
+                )
+            }
+            "apply_trash_guides" => {
+                let input: ApplyTrashGuidesInput = parse_args(args)?;
+                (
+                    template.to_owned(),
+                    false,
+                    Some(trash_apply_body(&input, false)?),
+                )
+            }
+            "sync_trash_guides" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "update_indexer" => {
+                let input: UpdateIndexerInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_indexer" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "list_download_clients" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "update_download_client" => {
+                let input: UpdateDownloadClientInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_download_client" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "list_notifications" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "update_notification" => {
+                let input: UpdateNotificationInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
+            "delete_notification" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "list_root_folders" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "list_tasks" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "run_task" => {
+                let input: RunTaskInput = parse_args(args)?;
+                validate_task_name(&input.name)?;
+                let path = template.replace("{name}", &encode_path_segment(&input.name));
+                (path, false, None)
+            }
             _ => return Err(ToolError::UnknownTool(name.to_owned())),
         };
-        self.request(method, &path, caller, accept_degraded, body)
-            .await
+        let value = self
+            .request(method, &path, caller, accept_degraded, body)
+            .await?;
+        shape_result(name, value, &original_args)
     }
 }
 
@@ -419,8 +650,238 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
         "delete_movie" => parse_stored::<DeleteMovieInput>(args).map(|_| ()),
         "delete_show" => parse_stored::<DeleteShowInput>(args).map(|_| ()),
         "delete_file" => parse_stored::<DeleteFileInput>(args).map(|_| ()),
+        "update_settings" => {
+            let input = parse_stored::<UpdateSettingsInput>(args)?;
+            input.selected().map(|_| ())
+        }
+        "update_subtitle_settings" => parse_stored::<UpdateSubtitleSettingsInput>(args).map(|_| ()),
+        "create_quality_profile" => parse_stored::<CreateQualityProfileInput>(args).map(|_| ()),
+        "update_quality_profile" => parse_stored::<UpdateQualityProfileInput>(args).map(|_| ()),
+        "delete_quality_profile" => parse_stored::<IdInput>(args).map(|_| ()),
+        "create_custom_format" => parse_stored::<CreateCustomFormatInput>(args).map(|_| ()),
+        "update_custom_format" => parse_stored::<UpdateCustomFormatInput>(args).map(|_| ()),
+        "delete_custom_format" => parse_stored::<IdInput>(args).map(|_| ()),
+        "update_quality_definition" => {
+            parse_stored::<UpdateQualityDefinitionInput>(args).map(|_| ())
+        }
+        "create_language_profile" => parse_stored::<CreateLanguageProfileInput>(args).map(|_| ()),
+        "update_language_profile" => parse_stored::<UpdateLanguageProfileInput>(args).map(|_| ()),
+        "delete_language_profile" => parse_stored::<IdInput>(args).map(|_| ()),
+        "create_tag" => parse_stored::<CreateTagInput>(args).map(|_| ()),
+        "update_tag" => parse_stored::<UpdateTagInput>(args).map(|_| ()),
+        "delete_tag" => parse_stored::<IdInput>(args).map(|_| ()),
+        "apply_trash_guides" => parse_stored::<ApplyTrashGuidesInput>(args).map(|_| ()),
+        "sync_trash_guides" => parse_stored::<EmptyInput>(args).map(|_| ()),
+        "update_indexer" => parse_stored::<UpdateIndexerInput>(args).map(|_| ()),
+        "delete_indexer" => parse_stored::<IdInput>(args).map(|_| ()),
+        "update_download_client" => parse_stored::<UpdateDownloadClientInput>(args).map(|_| ()),
+        "delete_download_client" => parse_stored::<IdInput>(args).map(|_| ()),
+        "update_notification" => parse_stored::<UpdateNotificationInput>(args).map(|_| ()),
+        "delete_notification" => parse_stored::<IdInput>(args).map(|_| ()),
+        "run_task" => {
+            let input = parse_stored::<RunTaskInput>(args)?;
+            validate_task_name(&input.name)
+        }
         _ => Err(ToolError::UnknownTool(name.to_owned())),
     }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, ToolError> {
+    serde_json::to_value(value).map_err(|error| ToolError::Failed(error.to_string()))
+}
+
+fn validate_task_name(name: &str) -> Result<(), ToolError> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('?')
+        || name.contains('#')
+        || name.contains('%')
+        || name.contains("..")
+    {
+        return Err(ToolError::InvalidArguments(
+            "task name must not be empty or contain `/`, `?`, `#`, `%` or `..`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_path_segment(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn trash_limit(input: &ListTrashGuidesInput) -> Result<u64, ToolError> {
+    let limit = input.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ToolError::InvalidArguments(
+            "limit must be between 1 and 100".to_owned(),
+        ));
+    }
+    Ok(limit)
+}
+
+fn trash_apply_body(input: &ApplyTrashGuidesInput, dry_run: bool) -> Result<Value, ToolError> {
+    let mut body = to_json(input)?;
+    let Some(map) = body.as_object_mut() else {
+        return Err(ToolError::Failed(
+            "the trash apply body is not an object".to_owned(),
+        ));
+    };
+    map.insert("dryRun".to_owned(), Value::Bool(dry_run));
+    Ok(body)
+}
+
+fn shape_result(name: &str, mut value: Value, args: &Value) -> Result<Value, ToolError> {
+    match name {
+        "list_trash_guides" => {
+            let input: ListTrashGuidesInput = parse_args(args.clone())?;
+            trash_list(&value, &input).ok_or_else(|| {
+                ToolError::Failed("the trash guide response has no items".to_owned())
+            })
+        }
+        "get_settings"
+        | "update_settings"
+        | "get_subtitle_settings"
+        | "update_subtitle_settings" => {
+            strip_keys(
+                &mut value,
+                &[
+                    "path",
+                    "filesystemWarning",
+                    "apiKey",
+                    "username",
+                    "password",
+                    "url",
+                ],
+            );
+            Ok(value)
+        }
+        "list_indexers" | "get_indexer" | "update_indexer" => {
+            strip_keys(&mut value, &["url", "apiKey"]);
+            Ok(value)
+        }
+        "list_download_clients" | "update_download_client" => {
+            strip_keys(
+                &mut value,
+                &[
+                    "url",
+                    "username",
+                    "password",
+                    "apiKey",
+                    "remotePath",
+                    "localPath",
+                ],
+            );
+            Ok(value)
+        }
+        "list_notifications" | "update_notification" => {
+            strip_keys(&mut value, &["url"]);
+            Ok(value)
+        }
+        "list_root_folders" => Ok(compact_root_folders(value)),
+        "list_tasks" | "run_task" => {
+            strip_keys(&mut value, &["lastError"]);
+            Ok(value)
+        }
+        _ => Ok(value),
+    }
+}
+
+fn strip_keys(value: &mut Value, keys: &[&str]) {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                map.remove(*key);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_keys(item, keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compact_root_folders(value: Value) -> Value {
+    let Value::Array(folders) = value else {
+        return value;
+    };
+    Value::Array(
+        folders
+            .into_iter()
+            .map(|folder| {
+                let name = folder
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .and_then(|path| std::path::Path::new(path).file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                json!({
+                    "id": folder.get("id").cloned().unwrap_or(Value::Null),
+                    "mediaKind": folder.get("mediaKind").cloned().unwrap_or(Value::Null),
+                    "libraryId": folder.get("libraryId").cloned().unwrap_or(Value::Null),
+                    "name": name,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn trash_field_matches(item: &Value, field: &str, wanted: &Option<String>) -> bool {
+    match wanted {
+        None => true,
+        Some(wanted) => item
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == wanted),
+    }
+}
+
+fn trash_list(value: &Value, input: &ListTrashGuidesInput) -> Option<Value> {
+    let limit = trash_limit(input).ok()?;
+    let items = value.get("items").and_then(Value::as_array)?;
+    let query = input.query.as_ref().map(|query| query.to_lowercase());
+    let mut total = 0usize;
+    let mut kept = Vec::new();
+    for item in items {
+        if !trash_field_matches(item, "kind", &input.kind)
+            || !trash_field_matches(item, "mediaKind", &input.media_kind)
+            || !trash_field_matches(item, "state", &input.state)
+        {
+            continue;
+        }
+        if let Some(query) = &query {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if !name.contains(query) {
+                continue;
+            }
+        }
+        total += 1;
+        if kept.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+            continue;
+        }
+        kept.push(json!({
+            "trashId": item.get("trashId").cloned().unwrap_or(Value::Null),
+            "name": item.get("name").cloned().unwrap_or(Value::Null),
+            "kind": item.get("kind").cloned().unwrap_or(Value::Null),
+            "mediaKind": item.get("mediaKind").cloned().unwrap_or(Value::Null),
+            "state": item.get("state").cloned().unwrap_or(Value::Null),
+            "keepInSync": item.get("keepInSync").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    Some(json!({ "items": kept, "total": total }))
 }
 
 fn parse_stored<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {

@@ -3,8 +3,9 @@
 Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
 (listed under Consequences). Built so far: #519 (tool catalog), #520 (MCP
 endpoint), #521 (providers), #522 (chat), #523 (tool loop), #524 (approval flow),
-#525 (events), #526 (rules), #527 (MCP read tools, resources and prompts) and
-#528 (MCP write and destructive tools with confirmation).
+#525 (events), #526 (rules), #527 (MCP read tools, resources and prompts),
+#528 (MCP write and destructive tools with confirmation) and #662
+(configuration, profile and TRaSH guide tools).
 
 ## Context
 
@@ -37,8 +38,20 @@ names and provider text are written by strangers.
   tool's permission equals the route's permission.
 - A caller sees only the tools its permissions allow. A tool it lacks is not
   listed, and a call to it is refused on the server.
-- Not exposed through either feature: users, roles, API keys, settings
-  writes, backups, download client or indexer secrets.
+- Not exposed through either feature: users, roles, API keys, ownership,
+  backups, proxy settings, AI providers, AI rules, libraries, root folder
+  writes, and secrets, connection URLs, usernames or host paths.
+- Change (2026-12-26, #662): the assistant and MCP expose tools for selected
+  settings sections, quality profiles, custom formats, quality sizes,
+  language profiles, tags, TRaSH guides, indexers, download clients,
+  notification targets, root folders, tasks and the subtitle settings. No
+  tool accepts or returns a secret, connection URL, username or host path;
+  people enter those in the web interface. Settings writes, indexer, download
+  client and notification writes, and every delete are destructive or
+  security relevant: they wait for a person, never auto-approve and MCP
+  clients must confirm them. Quality profile, custom format, quality size,
+  language profile, tag and TRaSH apply writes are mutate. This changes the
+  earlier exclusion of settings writes.
 
 ### AI agent
 

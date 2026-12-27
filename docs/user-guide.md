@@ -692,6 +692,18 @@ permissions and library scope. Pending calls expire after 24 hours, a denied or
 expired call never runs, and destructive tools never auto-approve. A tool
 result is quoted data for the model; release names, file names and metadata
 are treated as untrusted and cannot widen the offered tools or approve a call.
+The assistant can read and change selected settings sections, quality
+profiles, custom formats, quality sizes, language profiles, tags, TRaSH
+guides, indexers, download clients, notification targets, tasks and subtitle
+settings. Users, roles, API keys, ownership, backups, proxy settings, AI
+providers, AI rules, libraries and root folder writes stay out. No tool asks
+for or returns a secret, connection URL, username or host path; enter those
+in the web interface. Root folders show only the id, media kind, library id
+and last path component. Settings writes, indexer, download client and
+notification writes, and every delete are destructive or security relevant:
+a person approves each call and rules cannot auto-approve it. Quality
+profiles, custom formats, quality sizes, language profiles, tags and TRaSH
+apply are mutate, so they can be listed in `autoApprove`.
 
 Rules fire on persisted domain events (`movie.added`, `movie.requested`,
 `release.grabbed`, `download.completed`, `download.failed`,
@@ -758,11 +770,13 @@ sub-path is configured. `mcp.enabled` is on by default; set
 MCP lists the read and write tools the key's permissions allow, resources
 (`unseenarr://movies`, `unseenarr://movie/{id}`, `unseenarr://queue` and
 similar) and prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
-Read and write tools run with the key's permissions. Destructive tools are
-listed only for clients that support elicitation, and each destructive call
-asks the client to confirm the exact tool and arguments; a `confirm` argument
-in tool input is refused. Each tool call and resource read is audited with the
-key id.
+Read and write tools run with the key's permissions. Destructive or security
+relevant tools, including settings, indexer, download client and notification
+writes and every delete, are listed only for clients that support
+elicitation, and each destructive call asks the client to confirm the exact
+tool and arguments; a `confirm` argument in tool input is refused. No tool
+takes or returns a secret, connection URL, username or host path. Each tool
+call and resource read is audited with the key id.
 
 ## Reverse proxy, sub-paths and trusted proxies
 

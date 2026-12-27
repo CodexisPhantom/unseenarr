@@ -1,9 +1,11 @@
 //! Tool catalog and its in-process API executor (ADR 0015).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use api::access::{Access, Caller};
-use api::tools::{ApiToolExecutor, backing_routes, catalog_for};
+use api::scheduler::{Interval, Scheduler, Task};
+use api::tools::{ApiToolExecutor, backing_routes, catalog_for, validate_arguments};
 use api::{AppState, routes};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{
@@ -12,8 +14,9 @@ use db::entities::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tools::{ToolError, ToolExecutor};
+use tools::{ToolError, ToolExecutor, effective_arguments};
 use unseenarr_core::permission::{EffectivePermissions, LibraryScope, Permission};
+use unseenarr_core::quality::Quality;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1143,4 +1146,1156 @@ async fn destructive_tools_run_through_their_backing_routes() {
         .unwrap();
     assert_eq!(deleted_movie, Value::Null);
     assert!(db::movies::find(&db, movie_id).await.unwrap().is_none());
+}
+
+const NEW_TOOL_NAMES: [&str; 34] = [
+    "get_settings",
+    "update_settings",
+    "get_subtitle_settings",
+    "update_subtitle_settings",
+    "create_quality_profile",
+    "update_quality_profile",
+    "delete_quality_profile",
+    "create_custom_format",
+    "update_custom_format",
+    "delete_custom_format",
+    "test_custom_formats",
+    "update_quality_definition",
+    "create_language_profile",
+    "update_language_profile",
+    "delete_language_profile",
+    "list_tags",
+    "create_tag",
+    "update_tag",
+    "delete_tag",
+    "list_trash_guides",
+    "preview_trash_guides",
+    "apply_trash_guides",
+    "sync_trash_guides",
+    "update_indexer",
+    "delete_indexer",
+    "list_download_clients",
+    "update_download_client",
+    "delete_download_client",
+    "list_notifications",
+    "update_notification",
+    "delete_notification",
+    "list_root_folders",
+    "list_tasks",
+    "run_task",
+];
+
+#[tokio::test]
+async fn new_tools_need_their_permission() {
+    let (state, _dir) = state().await;
+    let executor = ApiToolExecutor::new(state);
+    let denied = caller(&["queue:read"]);
+    let names: Vec<&str> = catalog_for(&denied).iter().map(|tool| tool.name).collect();
+    for name in NEW_TOOL_NAMES {
+        assert!(!names.contains(&name), "denied caller saw {name}");
+        assert_eq!(
+            executor.execute(name, json!({}), &denied).await,
+            Err(ToolError::Forbidden),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_and_subtitle_settings_tools_run_and_refuse_credentials() {
+    let (state, _dir) = state().await;
+    let executor = ApiToolExecutor::new(state.clone());
+    let reader = caller(&["settings:read"]);
+    let manager = caller(&["settings:manage"]);
+
+    let sections = [
+        (
+            "search",
+            json!({ "minimumSeeders": 7 }),
+            "minimumSeeders",
+            json!(7),
+        ),
+        (
+            "downloads",
+            json!({ "stalledTimeoutMinutes": 65 }),
+            "stalledTimeoutMinutes",
+            json!(65),
+        ),
+        (
+            "import",
+            json!({ "useHardlinks": false }),
+            "useHardlinks",
+            json!(false),
+        ),
+        (
+            "naming",
+            json!({ "renameMovies": false }),
+            "renameMovies",
+            json!(false),
+        ),
+        (
+            "scoring",
+            json!({ "retentionDays": 15 }),
+            "retentionDays",
+            json!(15),
+        ),
+        ("tasks", json!({ "paused": true }), "paused", json!(true)),
+        (
+            "requests",
+            json!({ "expiryDays": 12 }),
+            "expiryDays",
+            json!(12),
+        ),
+        (
+            "recycleBin",
+            json!({ "retentionDays": 9 }),
+            "retentionDays",
+            json!(9),
+        ),
+        (
+            "retention",
+            json!({ "auditLogRetentionDays": 31 }),
+            "auditLogRetentionDays",
+            json!(31),
+        ),
+        (
+            "logs",
+            json!({ "retentionDays": 4 }),
+            "retentionDays",
+            json!(4),
+        ),
+        (
+            "backup",
+            json!({ "intervalHours": 12 }),
+            "intervalHours",
+            json!(12),
+        ),
+        (
+            "notificationsDelivery",
+            json!({ "maxAttempts": 6 }),
+            "maxAttempts",
+            json!(6),
+        ),
+        (
+            "auth",
+            json!({ "sessionDays": 14 }),
+            "sessionDays",
+            json!(14),
+        ),
+        (
+            "ai",
+            json!({ "dailyTokenCap": 5000 }),
+            "dailyTokenCap",
+            json!(5000),
+        ),
+        (
+            "tmdb",
+            json!({ "language": "en-GB" }),
+            "language",
+            json!("en-GB"),
+        ),
+        (
+            "tvdb",
+            json!({ "providerOrder": ["tmdb", "tvdb"] }),
+            "providerOrder",
+            json!(["tmdb", "tvdb"]),
+        ),
+    ];
+    for (section, fields, key, expected) in sections {
+        let updated = executor
+            .execute("update_settings", json!({ (section): fields }), &manager)
+            .await
+            .unwrap_or_else(|error| panic!("{section}: {error}"));
+        assert_eq!(updated[key], expected, "{section} update");
+        assert!(updated.get("path").is_none(), "{section} leaked path");
+        assert!(
+            updated.get("filesystemWarning").is_none(),
+            "{section} leaked filesystem warning"
+        );
+        assert!(updated.get("apiKey").is_none(), "{section} leaked apiKey");
+        let got = executor
+            .execute("get_settings", json!({ "section": section }), &reader)
+            .await
+            .unwrap_or_else(|error| panic!("{section} get: {error}"));
+        assert_eq!(got[key], expected, "{section} get");
+        assert!(got.get("path").is_none(), "{section} leaked path");
+        assert!(
+            got.get("filesystemWarning").is_none(),
+            "{section} leaked filesystem warning"
+        );
+        assert!(got.get("apiKey").is_none(), "{section} leaked apiKey");
+    }
+
+    assert_eq!(
+        executor
+            .execute("get_settings", json!({ "section": "search" }), &manager)
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "update_settings",
+                json!({ "search": { "minimumSeeders": 1 } }),
+                &reader
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+
+    for args in [
+        json!({ "unknown": { "x": 1 } }),
+        json!({
+            "search": { "minimumSeeders": 1 },
+            "downloads": { "stalledTimeoutMinutes": 1 }
+        }),
+        json!({ "search": {} }),
+        json!({ "tmdb": { "apiKey": "secret" } }),
+        json!({ "search": { "url": "http://example.test" } }),
+        json!({ "recycleBin": { "path": "/tmp/recycle" } }),
+    ] {
+        assert!(
+            matches!(
+                validate_arguments("update_settings", &args),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{args}"
+        );
+        assert!(
+            matches!(
+                executor
+                    .execute("update_settings", args.clone(), &manager)
+                    .await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{args}"
+        );
+    }
+    assert!(
+        db::ai_approvals::list_pending(&state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let library_reader = caller(&["library:read"]);
+    let subtitles_manager = caller(&["subtitles:manage"]);
+    let before = executor
+        .execute("get_subtitle_settings", json!({}), &library_reader)
+        .await
+        .unwrap();
+    assert!(before["minimumScore"].is_number());
+    assert!(before.get("apiKey").is_none());
+    assert!(before.get("username").is_none());
+    assert!(before.get("password").is_none());
+
+    let profile = db::subtitles::create_profile(
+        &state.db,
+        db::subtitles::Values {
+            name: "English".into(),
+            items: json!([{ "language": "en", "kind": "normal" }]),
+            cutoff: None,
+        },
+    )
+    .await
+    .unwrap();
+    let set = executor
+        .execute(
+            "update_subtitle_settings",
+            json!({ "defaultProfileId": profile.id, "minimumScore": 70 }),
+            &subtitles_manager,
+        )
+        .await
+        .unwrap();
+    assert_eq!(set["defaultProfileId"], profile.id);
+    assert_eq!(set["minimumScore"], 70);
+    let cleared = executor
+        .execute(
+            "update_subtitle_settings",
+            json!({ "defaultProfileId": null, "excludeMachineTranslated": true }),
+            &subtitles_manager,
+        )
+        .await
+        .unwrap();
+    assert!(cleared["defaultProfileId"].is_null());
+    assert_eq!(cleared["excludeMachineTranslated"], true);
+
+    for args in [
+        json!({ "apiKey": "secret" }),
+        json!({ "username": "user" }),
+        json!({ "password": "secret" }),
+    ] {
+        assert!(
+            matches!(
+                validate_arguments("update_subtitle_settings", &args),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{args}"
+        );
+        assert!(
+            matches!(
+                executor
+                    .execute("update_subtitle_settings", args.clone(), &subtitles_manager)
+                    .await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{args}"
+        );
+    }
+    assert_eq!(
+        executor
+            .execute("get_subtitle_settings", json!({}), &caller(&["queue:read"]))
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "update_subtitle_settings",
+                json!({ "minimumScore": 50 }),
+                &library_reader
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn profile_format_quality_language_and_tag_tools_run() {
+    let (state, _dir) = state().await;
+    let executor = ApiToolExecutor::new(state.clone());
+    let profiles = caller(&["profiles:manage"]);
+    let profiles_read = caller(&["profiles:read"]);
+    let subtitles = caller(&["subtitles:manage"]);
+    let library_reader = caller(&["library:read"]);
+    let editor = caller(&["library:edit"]);
+
+    let quality = Quality::WebDl1080p.id();
+    let created = executor
+        .execute(
+            "create_quality_profile",
+            json!({
+                "name": "Tool Profile",
+                "mediaKind": "movie",
+                "cutoff": quality,
+                "items": [{ "type": "quality", "qualityId": quality, "allowed": true }]
+            }),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["name"], "Tool Profile");
+    let profile_id = created["id"].as_i64().unwrap();
+    let updated = executor
+        .execute(
+            "update_quality_profile",
+            json!({ "id": profile_id, "name": "Tool Profile 2", "protocolPreference": null }),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["name"], "Tool Profile 2");
+    assert!(updated["protocolPreference"].is_null());
+    assert_eq!(
+        executor
+            .execute(
+                "delete_quality_profile",
+                json!({ "id": profile_id }),
+                &profiles
+            )
+            .await,
+        Ok(Value::Null)
+    );
+    assert!(
+        db::profiles::find(&state.db, profile_id as i32)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let format = executor
+        .execute(
+            "create_custom_format",
+            json!({
+                "name": "Tool HDR",
+                "specifications": [{
+                    "name": "x265",
+                    "implementation": "ReleaseTitleSpecification",
+                    "required": true,
+                    "fields": [{ "name": "value", "value": "x265" }]
+                }]
+            }),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(format["name"], "Tool HDR");
+    let format_id = format["id"].as_i64().unwrap();
+    let renamed = executor
+        .execute(
+            "update_custom_format",
+            json!({ "id": format_id, "name": "Tool HDR 2" }),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed["name"], "Tool HDR 2");
+    let tested = executor
+        .execute(
+            "test_custom_formats",
+            json!({ "releaseName": "Movie.2020.1080p.x265", "sizeBytes": 1000 }),
+            &profiles_read,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tested["matchedFormats"][0]["id"], format_id);
+    assert_eq!(
+        executor
+            .execute(
+                "delete_custom_format",
+                json!({ "id": format_id }),
+                &profiles
+            )
+            .await,
+        Ok(Value::Null)
+    );
+    assert!(
+        db::custom_formats::find(&state.db, format_id as i32)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let definition = executor
+        .execute(
+            "update_quality_definition",
+            json!({
+                "mediaKind": "movie",
+                "qualityId": quality,
+                "minSize": 20.0,
+                "preferredSize": 60.0,
+                "maxSize": 120.0
+            }),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(definition["minSize"], 20.0);
+    assert_eq!(definition["preferredSize"], 60.0);
+    assert_eq!(definition["maxSize"], 120.0);
+    let cleared = executor
+        .execute(
+            "update_quality_definition",
+            json!({ "qualityId": quality, "preferredSize": null }),
+            &profiles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared["mediaKind"], "movie");
+    assert!(cleared["preferredSize"].is_null());
+    assert_eq!(cleared["minSize"], 20.0);
+
+    let language = executor
+        .execute(
+            "create_language_profile",
+            json!({
+                "name": "Tool English",
+                "items": [{ "language": "en", "kind": "normal" }],
+                "cutoff": 0
+            }),
+            &subtitles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(language["name"], "Tool English");
+    let language_id = language["id"].as_i64().unwrap();
+    let replaced = executor
+        .execute(
+            "update_language_profile",
+            json!({
+                "id": language_id,
+                "name": "Tool English 2",
+                "items": [{ "language": "en", "kind": "normal" }]
+            }),
+            &subtitles,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced["name"], "Tool English 2");
+    assert!(replaced["cutoff"].is_null());
+    assert_eq!(
+        executor
+            .execute(
+                "delete_language_profile",
+                json!({ "id": language_id }),
+                &subtitles
+            )
+            .await,
+        Ok(Value::Null)
+    );
+    assert!(
+        db::subtitles::find_profile(&state.db, language_id as i32)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let tags = executor
+        .execute("list_tags", json!({}), &library_reader)
+        .await
+        .unwrap();
+    assert!(tags.is_array());
+    let tag = executor
+        .execute("create_tag", json!({ "label": "Tool-Tag" }), &editor)
+        .await
+        .unwrap();
+    assert_eq!(tag["label"], "tool-tag");
+    let tag_id = tag["id"].as_i64().unwrap();
+    let renamed_tag = executor
+        .execute(
+            "update_tag",
+            json!({ "id": tag_id, "label": "Renamed-Tag" }),
+            &editor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed_tag["label"], "renamed-tag");
+    assert_eq!(
+        executor
+            .execute("delete_tag", json!({ "id": tag_id }), &editor)
+            .await,
+        Ok(Value::Null)
+    );
+
+    for name in [
+        "create_quality_profile",
+        "update_quality_profile",
+        "delete_quality_profile",
+        "create_custom_format",
+        "update_custom_format",
+        "delete_custom_format",
+    ] {
+        assert_eq!(
+            executor.execute(name, json!({}), &library_reader).await,
+            Err(ToolError::Forbidden),
+            "{name}"
+        );
+    }
+    for name in [
+        "create_language_profile",
+        "update_language_profile",
+        "delete_language_profile",
+    ] {
+        assert_eq!(
+            executor.execute(name, json!({}), &library_reader).await,
+            Err(ToolError::Forbidden),
+            "{name}"
+        );
+    }
+    for name in ["create_tag", "update_tag", "delete_tag"] {
+        assert_eq!(
+            executor.execute(name, json!({}), &library_reader).await,
+            Err(ToolError::Forbidden),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn trash_guide_tools_list_filter_preview_apply_and_sync() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/commits/master"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+    let (state, _dir) = state().await;
+    let state = state.with_trash_source(unseenarr_core::trash::Source {
+        commits: format!("{}/commits/master", server.uri()),
+        archive: format!("{}/zip", server.uri()),
+    });
+    let hdr: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/trash_guides/docs/json/radarr/cf/hdr.json"
+    ))
+    .unwrap();
+    let hdr_show: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/trash_guides/docs/json/sonarr/cf/hdr.json"
+    ))
+    .unwrap();
+    let tier: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/trash_guides/docs/json/radarr/cf/web-tier-01.json"
+    ))
+    .unwrap();
+    let hdr_id = hdr["trash_id"].as_str().unwrap().to_owned();
+    let tier_id = tier["trash_id"].as_str().unwrap().to_owned();
+    db::trash_guides::sync(
+        &state.db,
+        vec![
+            db::trash_guides::Values {
+                kind: unseenarr_core::trash::Kind::CustomFormat,
+                media_kind: "movie".into(),
+                trash_id: hdr_id.clone(),
+                name: hdr["name"].as_str().unwrap().to_owned(),
+                description: None,
+                trash_url: None,
+                data: hdr.clone(),
+                guide_commit: "commit".into(),
+            },
+            db::trash_guides::Values {
+                kind: unseenarr_core::trash::Kind::CustomFormat,
+                media_kind: "movie".into(),
+                trash_id: tier_id.clone(),
+                name: tier["name"].as_str().unwrap().to_owned(),
+                description: None,
+                trash_url: None,
+                data: tier.clone(),
+                guide_commit: "commit".into(),
+            },
+            db::trash_guides::Values {
+                kind: unseenarr_core::trash::Kind::CustomFormat,
+                media_kind: "show".into(),
+                trash_id: hdr_show["trash_id"].as_str().unwrap().to_owned(),
+                name: hdr_show["name"].as_str().unwrap().to_owned(),
+                description: None,
+                trash_url: None,
+                data: hdr_show.clone(),
+                guide_commit: "commit".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let executor = ApiToolExecutor::new(state.clone());
+    let reader = caller(&["profiles:read"]);
+    let manager = caller(&["profiles:manage"]);
+    let tasks = caller(&["system:tasks"]);
+
+    let all = executor
+        .execute("list_trash_guides", json!({}), &reader)
+        .await
+        .unwrap();
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    let item = all["items"][0].as_object().unwrap();
+    let mut keys: Vec<&str> = item.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "keepInSync",
+            "kind",
+            "mediaKind",
+            "name",
+            "state",
+            "trashId"
+        ]
+    );
+
+    let matching = executor
+        .execute(
+            "list_trash_guides",
+            json!({ "mediaKind": "movie", "query": "hdr", "kind": "custom_format", "state": "not_applied" }),
+            &reader,
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching["total"], 1);
+    assert_eq!(matching["items"][0]["trashId"], hdr_id);
+
+    let limited = executor
+        .execute("list_trash_guides", json!({ "limit": 1 }), &reader)
+        .await
+        .unwrap();
+    assert_eq!(limited["total"], 3);
+    assert_eq!(limited["items"].as_array().unwrap().len(), 1);
+    for bad in [json!({ "limit": 0 }), json!({ "limit": 101 })] {
+        assert!(
+            matches!(
+                executor
+                    .execute("list_trash_guides", bad.clone(), &reader)
+                    .await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad}"
+        );
+    }
+
+    let apply_args = json!({
+        "items": [{ "kind": "custom_format", "trashId": hdr_id }]
+    });
+    let preview = executor
+        .execute("preview_trash_guides", apply_args.clone(), &manager)
+        .await
+        .unwrap();
+    assert_eq!(preview["dryRun"], true);
+    assert_eq!(preview["changes"][0]["action"], "create");
+    assert!(
+        db::custom_formats::list(&state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let applied = executor
+        .execute("apply_trash_guides", apply_args, &manager)
+        .await
+        .unwrap();
+    assert_eq!(applied["dryRun"], false);
+    assert_eq!(applied["changes"][0]["action"], "create");
+    let formats = db::custom_formats::list(&state.db).await.unwrap();
+    assert_eq!(formats.len(), 1);
+    assert_eq!(formats[0].name, "HDR");
+    assert_eq!(formats[0].trash_id.as_deref(), Some(hdr_id.as_str()));
+    assert!(
+        matches!(
+            validate_arguments(
+                "apply_trash_guides",
+                &json!({ "items": [], "dryRun": true })
+            ),
+            Err(ToolError::InvalidArguments(_))
+        ),
+        "dryRun must not be accepted from the model"
+    );
+
+    let synced = executor
+        .execute("sync_trash_guides", json!({}), &tasks)
+        .await
+        .unwrap();
+    assert_eq!(synced["changed"], false);
+    assert_eq!(synced["added"], 0);
+    assert_eq!(synced["updated"], 0);
+    assert_eq!(synced["removed"], 0);
+
+    assert_eq!(
+        executor
+            .execute("preview_trash_guides", json!({ "items": [] }), &reader)
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute("list_trash_guides", json!({}), &caller(&["library:read"]))
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute("sync_trash_guides", json!({}), &manager)
+            .await,
+        Err(ToolError::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn indexer_client_and_notification_tools_omit_secrets_urls_and_paths() {
+    let (state, _dir) = state().await;
+    let secret = |text: &str| db::secret::encrypt(&state.secrets, &db::secret::Secret::new(text));
+    let indexer = db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: "Tool Indexer".into(),
+            kind: "torznab".into(),
+            url: "http://indexer.secret/api".into(),
+            api_key: secret("indexer-key"),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            enabled: true,
+            minimum_delay_seconds: 0,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let client = db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "Tool Client".into(),
+            kind: "qbittorrent".into(),
+            url: "http://client.secret:8080".into(),
+            username: Some("secret-user".into()),
+            password: Some(secret("secret-password")),
+            api_key: Some(secret("client-api-key")),
+            category: "radarr".into(),
+            remote_path: Some("/remote/secret".into()),
+            local_path: Some("/local/secret".into()),
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let target = db::notifications::create(
+        &state.db,
+        db::notifications::Values {
+            name: "Tool Hook".into(),
+            kind: "webhook".into(),
+            url: secret("https://hook.secret/token"),
+            events: vec!["grabbed".into()],
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let executor = ApiToolExecutor::new(state.clone());
+    let indexer_reader = caller(&["indexers:read"]);
+    let indexers = executor
+        .execute("list_indexers", json!({}), &indexer_reader)
+        .await
+        .unwrap();
+    assert!(indexers[0].get("url").is_none());
+    assert!(!indexers.to_string().contains("indexer.secret"));
+    let one_indexer = executor
+        .execute(
+            "get_indexer",
+            json!({ "id": indexer.model.id }),
+            &indexer_reader,
+        )
+        .await
+        .unwrap();
+    assert!(one_indexer.get("url").is_none());
+    let indexers_manager = caller(&["indexers:manage"]);
+    let updated_indexer = executor
+        .execute(
+            "update_indexer",
+            json!({ "id": indexer.model.id, "name": "Tool Indexer 2", "priority": 10 }),
+            &indexers_manager,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_indexer["name"], "Tool Indexer 2");
+    assert_eq!(updated_indexer["priority"], 10);
+    assert!(updated_indexer.get("url").is_none());
+    assert!(!updated_indexer.to_string().contains("indexer.secret"));
+    assert!(updated_indexer.get("apiKey").is_none());
+    assert!(!updated_indexer.to_string().contains("indexer-key"));
+    assert_eq!(
+        executor
+            .execute(
+                "delete_indexer",
+                json!({ "id": indexer.model.id }),
+                &indexers_manager
+            )
+            .await,
+        Ok(Value::Null)
+    );
+    assert!(
+        db::indexers::find(&state.db, indexer.model.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let clients_reader = caller(&["clients:read"]);
+    let clients_manager = caller(&["clients:manage"]);
+    let clients = executor
+        .execute("list_download_clients", json!({}), &clients_reader)
+        .await
+        .unwrap();
+    assert_eq!(clients[0]["id"], client.model.id);
+    for key in [
+        "url",
+        "username",
+        "remotePath",
+        "localPath",
+        "password",
+        "apiKey",
+    ] {
+        assert!(clients[0].get(key).is_none(), "client leaked {key}");
+    }
+    let clients_text = clients.to_string();
+    for leaked in [
+        "client.secret",
+        "secret-user",
+        "/remote/secret",
+        "/local/secret",
+    ] {
+        assert!(!clients_text.contains(leaked), "clients leaked {leaked}");
+    }
+    let updated_client = executor
+        .execute(
+            "update_download_client",
+            json!({ "id": client.model.id, "name": "Tool Client 2", "category": "tv" }),
+            &clients_manager,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_client["name"], "Tool Client 2");
+    assert_eq!(updated_client["category"], "tv");
+    for key in [
+        "url",
+        "username",
+        "remotePath",
+        "localPath",
+        "password",
+        "apiKey",
+    ] {
+        assert!(updated_client.get(key).is_none(), "client leaked {key}");
+    }
+    assert!(!updated_client.to_string().contains("client.secret"));
+    assert_eq!(
+        executor
+            .execute(
+                "delete_download_client",
+                json!({ "id": client.model.id }),
+                &clients_manager
+            )
+            .await,
+        Ok(Value::Null)
+    );
+    assert!(
+        db::download_clients::find(&state.db, client.model.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let settings_reader = caller(&["settings:read"]);
+    let settings_manager = caller(&["settings:manage"]);
+    let notifications = executor
+        .execute("list_notifications", json!({}), &settings_reader)
+        .await
+        .unwrap();
+    assert_eq!(notifications[0]["id"], target.id);
+    assert!(notifications[0].get("url").is_none());
+    assert!(!notifications.to_string().contains("hook.secret"));
+    let updated_notification = executor
+        .execute(
+            "update_notification",
+            json!({ "id": target.id, "name": "Tool Hook 2", "enabled": false }),
+            &settings_manager,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_notification["name"], "Tool Hook 2");
+    assert_eq!(updated_notification["enabled"], false);
+    assert!(updated_notification.get("url").is_none());
+    assert_eq!(
+        executor
+            .execute(
+                "delete_notification",
+                json!({ "id": target.id }),
+                &settings_manager
+            )
+            .await,
+        Ok(Value::Null)
+    );
+    assert!(
+        db::notifications::find(&state.db, target.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    for (tool, args) in [
+        ("update_indexer", json!({ "id": 1, "url": "http://x" })),
+        ("update_indexer", json!({ "id": 1, "apiKey": "k" })),
+        ("update_indexer", json!({ "id": 1, "username": "u" })),
+        (
+            "update_download_client",
+            json!({ "id": 1, "url": "http://x" }),
+        ),
+        (
+            "update_download_client",
+            json!({ "id": 1, "username": "u" }),
+        ),
+        (
+            "update_download_client",
+            json!({ "id": 1, "password": "p" }),
+        ),
+        ("update_download_client", json!({ "id": 1, "apiKey": "k" })),
+        (
+            "update_download_client",
+            json!({ "id": 1, "localPath": "/x" }),
+        ),
+        (
+            "update_download_client",
+            json!({ "id": 1, "remotePath": "/x" }),
+        ),
+        (
+            "update_notification",
+            json!({ "id": 1, "url": "https://x" }),
+        ),
+    ] {
+        assert!(
+            matches!(
+                validate_arguments(tool, &args),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{tool}: {args}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn root_folder_task_and_run_task_tools_work_and_omit_host_paths() {
+    let (state, dir) = state().await;
+    let root_path = dir.path().join("root-label");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let root_id = seed_movie_root(&state, &root_path.to_string_lossy()).await;
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let task = Task::new(
+        "test.tool task",
+        Interval::Fixed(3600),
+        Arc::new(|| Box::pin(async { Ok(None) })),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler);
+    let executor = ApiToolExecutor::new(state);
+    let folders_reader = caller(&["settings:read"]);
+    let folders = executor
+        .execute("list_root_folders", json!({}), &folders_reader)
+        .await
+        .unwrap();
+    let folder = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|folder| folder["id"] == root_id)
+        .expect("root folder listed");
+    assert_eq!(folder["name"], "root-label");
+    assert_eq!(folder["mediaKind"], "movie");
+    assert_eq!(folder["libraryId"], library_id);
+    let folder_keys: Vec<&str> = folder
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(folder_keys.len(), 4, "{folder}");
+    assert!(folder.get("path").is_none());
+    assert!(
+        !folders
+            .to_string()
+            .contains(&root_path.to_string_lossy().to_string())
+    );
+
+    let tasks = caller(&["system:tasks"]);
+    let listed = executor
+        .execute("list_tasks", json!({}), &tasks)
+        .await
+        .unwrap();
+    let task_row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["name"] == "test.tool task")
+        .expect("task listed");
+    assert!(task_row.get("lastError").is_none(), "{task_row}");
+    let ran = executor
+        .execute("run_task", json!({ "name": "test.tool task" }), &tasks)
+        .await
+        .unwrap();
+    assert_eq!(ran["name"], "test.tool task");
+    assert!(ran.get("lastError").is_none(), "{ran}");
+
+    for bad in ["", "../x", "a/b", "a?b", "a#b", "a%b"] {
+        let args = json!({ "name": bad });
+        assert!(
+            matches!(
+                validate_arguments("run_task", &args),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad:?}"
+        );
+        assert!(
+            matches!(
+                executor.execute("run_task", args, &tasks).await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        executor
+            .execute("list_tasks", json!({}), &caller(&["settings:read"]))
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "run_task",
+                json!({ "name": "test.tool task" }),
+                &folders_reader
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute("list_root_folders", json!({}), &caller(&["system:tasks"]))
+            .await,
+        Err(ToolError::Forbidden)
+    );
+}
+
+#[test]
+fn every_approval_tool_has_argument_validation_and_effective_arguments() {
+    let minimal = |name: &str| match name {
+        "add_movie" => json!({ "tmdbId": 603, "rootFolderId": 1, "qualityProfileIds": [1] }),
+        "set_monitored" => json!({ "target": "movie", "id": 1, "monitored": true }),
+        "request_media" => json!({ "targetKind": "movie", "tmdbId": 603, "rootFolderId": 1 }),
+        "grab_release" => json!({ "id": "release" }),
+        "retry_queue_item" => json!({ "id": 1 }),
+        "match_queue_item" => json!({ "id": 1, "movieId": 1 }),
+        "remove_queue_item" => json!({ "id": 1 }),
+        "delete_movie" | "delete_show" => json!({ "id": 1 }),
+        "delete_file" => json!({ "movieId": 1, "fileId": 1 }),
+        "update_settings" => json!({ "search": { "minimumSeeders": 1 } }),
+        "update_subtitle_settings" => json!({ "minimumScore": 10 }),
+        "create_quality_profile" => json!({
+            "name": "Profile",
+            "cutoff": 7,
+            "items": [{ "type": "quality", "qualityId": 7, "allowed": true }]
+        }),
+        "update_quality_profile" => json!({ "id": 1 }),
+        "delete_quality_profile" => json!({ "id": 1 }),
+        "create_custom_format" => json!({ "name": "Format" }),
+        "update_custom_format" => json!({ "id": 1 }),
+        "delete_custom_format" => json!({ "id": 1 }),
+        "update_quality_definition" => json!({ "qualityId": 7 }),
+        "create_language_profile" => json!({ "name": "English", "items": [] }),
+        "update_language_profile" => json!({ "id": 1, "name": "English", "items": [] }),
+        "delete_language_profile" => json!({ "id": 1 }),
+        "create_tag" => json!({ "label": "tag" }),
+        "update_tag" => json!({ "id": 1, "label": "tag" }),
+        "delete_tag" => json!({ "id": 1 }),
+        "apply_trash_guides" => json!({ "items": [] }),
+        "sync_trash_guides" => json!({}),
+        "update_indexer" => json!({ "id": 1 }),
+        "delete_indexer" => json!({ "id": 1 }),
+        "update_download_client" => json!({ "id": 1 }),
+        "delete_download_client" => json!({ "id": 1 }),
+        "update_notification" => json!({ "id": 1 }),
+        "delete_notification" => json!({ "id": 1 }),
+        "run_task" => json!({ "name": "test.task" }),
+        other => panic!("no minimal arguments for approval tool `{other}`"),
+    };
+    for tool in tools::catalog().tools() {
+        if !tool.risk.requires_approval() {
+            continue;
+        }
+        let args = minimal(tool.name);
+        assert!(
+            validate_arguments(tool.name, &args).is_ok(),
+            "{} rejected valid arguments: {:?}",
+            tool.name,
+            validate_arguments(tool.name, &args)
+        );
+        assert!(
+            effective_arguments(tool.name, &args).is_some(),
+            "{} has no effective arguments entry",
+            tool.name
+        );
+    }
 }
