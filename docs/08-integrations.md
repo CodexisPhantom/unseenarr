@@ -114,6 +114,14 @@ request the indexer's caps cannot serve) never count. Editing the
 indexer's URL, kind or API key clears the back-off, and the indexer test
 endpoint runs even while backed off and records its outcome like a search.
 
+The three search switches from issue #722 select what an indexer is used
+for: `enable_rss` for RSS sync, `enable_automatic_search` for missing
+search, search on add, the retry after a failed download and compat
+search commands, and `enable_interactive_search` for manual movie and TV
+release lists. The overall `enabled` switch gates all three. A flow skips
+an indexer with its switch off without sending a request, and the skip is
+not an error or a back-off.
+
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
 descriptions, HTTP error body snippets and transport errors have the
@@ -564,7 +572,8 @@ clients are qBittorrent only and arrive disabled without a password or API key.
 The API reports `hasApiKey: false` on each imported indexer and `hasPassword:
 false` on each imported client, and the report notes that the user must enter
 the secret and enable the entry before use. An import never tests the masked
-credential.
+credential. Imported indexers keep the source's `enableRss`,
+`enableAutomaticSearch` and `enableInteractiveSearch` values.
 
 ## Sonarr (M8)
 
@@ -579,8 +588,10 @@ credential.
 
 Read-only against Sonarr. Imports root folders, show quality profiles, tags,
 series with episodes and episode files, indexers and download clients. Custom
-formats and quality definitions are not imported. The page is `/import/sonarr`;
-the mapping is in [14-compatibility.md](14-compatibility.md), section C.
+formats and quality definitions are not imported. Imported indexers keep the
+source's `enableRss`, `enableAutomaticSearch` and `enableInteractiveSearch`
+values. The page is `/import/sonarr`; the mapping is in
+[14-compatibility.md](14-compatibility.md), section C.
 
 ## Prowlarr as import source (M11)
 
@@ -596,7 +607,8 @@ Every Prowlarr indexer becomes one indexer here: a torrent indexer
 becomes Torznab, a usenet indexer becomes Newznab. Both point at
 Prowlarr's per-indexer feed, `<prowlarr>/<indexerId>/api`, and carry the
 import source's Prowlarr API key as their key. Imported indexers arrive
-enabled.
+enabled and keep the source's `enableRss`, `enableAutomaticSearch` and
+`enableInteractiveSearch` values.
 
 The original definition is not rebuilt: Prowlarr masks each indexer's own
 key, and a Cardigann definition signs in with a user name and password

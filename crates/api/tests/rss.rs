@@ -150,6 +150,10 @@ impl Fixture {
     }
 
     async fn add_named_indexer(&self, name: &str, server: &MockServer) {
+        self.add_named_indexer_with_rss(name, server, true).await;
+    }
+
+    async fn add_named_indexer_with_rss(&self, name: &str, server: &MockServer, enable_rss: bool) {
         db::indexers::create(
             &self.state.db,
             db::indexers::Values {
@@ -163,6 +167,9 @@ impl Fixture {
                 use_proxy: false,
                 minimum_delay_seconds: 0,
                 enabled: true,
+                enable_rss,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
                 tags: Vec::new(),
             },
         )
@@ -911,6 +918,9 @@ impl Fixture {
                 use_proxy: false,
                 minimum_delay_seconds: 0,
                 enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
                 tags: Vec::new(),
             },
         )
@@ -1127,4 +1137,34 @@ async fn a_rate_limited_rss_indexer_is_skipped_until_the_backoff_passes() {
     let indexed = db::indexers::list(&fixture.state.db).await.unwrap();
     assert_eq!(indexed[0].model.consecutive_failures, 1);
     assert_eq!(indexed[0].model.backoff_until, until);
+}
+
+#[tokio::test]
+async fn an_indexer_with_rss_off_gets_no_rss_request() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture
+        .add_named_indexer_with_rss("RSS off", &torznab, false)
+        .await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+
+    assert!(
+        torznab
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "an indexer with RSS off must receive no request"
+    );
+    assert_eq!(fixture.download_count().await, 0);
+    torznab.verify().await;
 }

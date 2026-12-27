@@ -1635,6 +1635,9 @@ async fn mount_tv_indexer_and_client(
             use_proxy: false,
             minimum_delay_seconds: 0,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             tags: Vec::new(),
         },
     )
@@ -2101,6 +2104,9 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
             use_proxy: false,
             minimum_delay_seconds: 0,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             tags: Vec::new(),
         },
     )

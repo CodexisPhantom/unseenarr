@@ -10,20 +10,16 @@ use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::http::check_url_text;
-use unseenarr_core::newznab::{NewznabClient, NewznabError};
-use unseenarr_core::torznab::{TorznabClient, TorznabError};
+use unseenarr_core::indexer::{self, IndexerError as CoreIndexerError};
 use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::access::{IndexersManage, IndexersRead, Require};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
-use crate::indexer_backoff::{IndexerFailure, pace, record_failure, record_success};
-use crate::proxy::indexer_client;
+use crate::indexer_backoff::{IndexerFailure, record_failure, record_success};
+use crate::indexer_factory::{BuildError, IndexerFactory};
 
-/// Supported indexer protocols.
-const TORZNAB: &str = "torznab";
-const NEWZNAB: &str = "newznab";
 const DEFAULT_PRIORITY: i32 = 25;
 
 #[derive(Serialize, ToSchema)]
@@ -55,6 +51,14 @@ pub struct Indexer {
     /// Until when the indexer is backed off and skipped, when set.
     backoff_until: Option<String>,
     enabled: bool,
+    /// Use this indexer for RSS sync (issue #722).
+    enable_rss: bool,
+    /// Use this indexer for automatic searches: missing search, search on
+    /// add and failed-download retry (issue #722).
+    enable_automatic_search: bool,
+    /// Use this indexer for interactive searches started by a user
+    /// (issue #722).
+    enable_interactive_search: bool,
     /// An indexer without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
     tags: Vec<i32>,
@@ -62,7 +66,7 @@ pub struct Indexer {
 }
 
 fn default_kind() -> String {
-    TORZNAB.to_owned()
+    indexer::TORZNAB.to_owned()
 }
 
 fn default_priority() -> i32 {
@@ -97,6 +101,12 @@ pub struct NewIndexer {
     minimum_delay_seconds: i32,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default = "default_true")]
+    enable_rss: bool,
+    #[serde(default = "default_true")]
+    enable_automatic_search: bool,
+    #[serde(default = "default_true")]
+    enable_interactive_search: bool,
     #[serde(default)]
     tags: Vec<i32>,
 }
@@ -114,6 +124,9 @@ pub struct IndexerPatch {
     use_proxy: Option<bool>,
     minimum_delay_seconds: Option<i32>,
     enabled: Option<bool>,
+    enable_rss: Option<bool>,
+    enable_automatic_search: Option<bool>,
+    enable_interactive_search: Option<bool>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
 }
@@ -150,6 +163,9 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
         enabled: model.enabled,
+        enable_rss: model.enable_rss,
+        enable_automatic_search: model.enable_automatic_search,
+        enable_interactive_search: model.enable_interactive_search,
         tags: stored.tags,
         created_at: model.created_at,
     })
@@ -162,17 +178,26 @@ async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
         .ok_or_else(Problem::not_found)
 }
 
+fn supported_kinds() -> String {
+    let kinds: Vec<String> = indexer::SUPPORTED_KINDS
+        .iter()
+        .map(|kind| format!("`{kind}`"))
+        .collect();
+    match kinds.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("must be {} or {last}", rest.join(", ")),
+        Some((last, _)) => format!("must be {last}"),
+        None => "is not supported".to_owned(),
+    }
+}
+
 /// The rules for a whole indexer; `api_key` is already encrypted.
 fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     let name = new.name.trim().to_owned();
     if name.is_empty() {
         return Err(Problem::validation("name", "must not be empty"));
     }
-    if !matches!(new.kind.as_str(), TORZNAB | NEWZNAB) {
-        return Err(Problem::validation(
-            "kind",
-            "must be `torznab` or `newznab`",
-        ));
+    if !indexer::is_supported_kind(&new.kind) {
+        return Err(Problem::validation("kind", &supported_kinds()));
     }
     let url = new.url.trim().to_owned();
     if let Err(error) = check_url_text(&url) {
@@ -207,6 +232,9 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         use_proxy: new.use_proxy,
         minimum_delay_seconds: new.minimum_delay_seconds,
         enabled: new.enabled,
+        enable_rss: new.enable_rss,
+        enable_automatic_search: new.enable_automatic_search,
+        enable_interactive_search: new.enable_interactive_search,
         tags: new.tags,
     })
 }
@@ -346,6 +374,13 @@ pub async fn update_indexer(
                 .minimum_delay_seconds
                 .unwrap_or(current.model.minimum_delay_seconds),
             enabled: body.enabled.unwrap_or(current.model.enabled),
+            enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
+            enable_automatic_search: body
+                .enable_automatic_search
+                .unwrap_or(current.model.enable_automatic_search),
+            enable_interactive_search: body
+                .enable_interactive_search
+                .unwrap_or(current.model.enable_interactive_search),
             tags: body.tags.unwrap_or_else(|| current.tags.clone()),
         };
         let updated = db::indexers::update_in(&txn, id, checked(merged, api_key)?)
@@ -381,6 +416,17 @@ pub async fn update_indexer(
             after.minimum_delay_seconds,
         )
         .field("enabled", before.enabled, after.enabled)
+        .field("enableRss", before.enable_rss, after.enable_rss)
+        .field(
+            "enableAutomaticSearch",
+            before.enable_automatic_search,
+            after.enable_automatic_search,
+        )
+        .field(
+            "enableInteractiveSearch",
+            before.enable_interactive_search,
+            after.enable_interactive_search,
+        )
         .field("tags", &before.tags, &after.tags);
     if key_changed {
         changes = changes.secret("apiKey");
@@ -453,40 +499,23 @@ fn test_problem(code: &'static str, title: &'static str, error: impl std::fmt::D
     problem
 }
 
-fn test_error(error: TorznabError) -> Problem {
+fn test_error(error: CoreIndexerError) -> Problem {
     let (code, title) = match &error {
-        TorznabError::ApiKey => (
+        CoreIndexerError::ApiKey => (
             "indexer_api_key_rejected",
             "The indexer refused the API key",
         ),
-        TorznabError::RateLimited { .. } => (
+        CoreIndexerError::RateLimited { .. } => (
             "indexer_rate_limited",
             "The indexer is rate limiting this server",
         ),
-        TorznabError::Url(_)
-        | TorznabError::Indexer { .. }
-        | TorznabError::HttpStatus { .. }
-        | TorznabError::Unsupported(_)
-        | TorznabError::Unavailable(_) => ("indexer_unavailable", "The indexer is not available"),
-    };
-    test_problem(code, title, error)
-}
-
-fn newznab_test_error(error: NewznabError) -> Problem {
-    let (code, title) = match &error {
-        NewznabError::ApiKey => (
-            "indexer_api_key_rejected",
-            "The indexer refused the API key",
-        ),
-        NewznabError::RateLimited { .. } => (
-            "indexer_rate_limited",
-            "The indexer is rate limiting this server",
-        ),
-        NewznabError::Url(_)
-        | NewznabError::Indexer { .. }
-        | NewznabError::HttpStatus { .. }
-        | NewznabError::Unsupported(_)
-        | NewznabError::Unavailable(_) => ("indexer_unavailable", "The indexer is not available"),
+        CoreIndexerError::Url(_)
+        | CoreIndexerError::Indexer { .. }
+        | CoreIndexerError::HttpStatus { .. }
+        | CoreIndexerError::Unsupported(_)
+        | CoreIndexerError::Unavailable(_) => {
+            ("indexer_unavailable", "The indexer is not available")
+        }
     };
     test_problem(code, title, error)
 }
@@ -521,76 +550,40 @@ pub async fn test_indexer(
             "The stored API key cannot be read; enter it again",
         )
     })?;
-    let http = indexer_client(&state, model.use_proxy).await?;
     let indexer_id = model.id;
-    let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
-    let result = match model.kind.as_str() {
-        NEWZNAB => {
-            let caps = match NewznabClient::new(http, &model.url, key.expose())
-                .with_min_delay(min_delay, pacer.clone())
-                .test()
-                .await
-            {
-                Ok(caps) => caps,
-                Err(error) => {
-                    let failure = IndexerFailure::from_newznab(&error);
-                    record_failure(&state, indexer_id, &failure).await;
-                    return Err(newznab_test_error(error));
-                }
-            };
-            record_success(&state, indexer_id).await;
-            let movie = caps.movie_search.as_ref();
-            let tv = caps.tv_search.as_ref();
-            IndexerTestResult {
-                movie_search: movie.is_some(),
-                tv_search: tv.is_some(),
-                text_search: caps.search.is_some(),
-                imdb_id: movie.is_some_and(|mode| mode.supports("imdbid")),
-                tmdb_id: movie.is_some_and(|mode| mode.supports("tmdbid")),
-                tvdb_id: tv.is_some_and(|mode| mode.supports("tvdbid")),
-                categories: caps
-                    .categories
-                    .into_iter()
-                    .map(|c| IndexerTestCategory {
-                        id: c.id,
-                        name: c.name,
-                    })
-                    .collect(),
-            }
-        }
-        _ => {
-            let caps = match TorznabClient::new(http, &model.url, key.expose())
-                .with_min_delay(min_delay, pacer)
-                .test()
-                .await
-            {
-                Ok(caps) => caps,
-                Err(error) => {
-                    let failure = IndexerFailure::from_torznab(&error);
-                    record_failure(&state, indexer_id, &failure).await;
-                    return Err(test_error(error));
-                }
-            };
-            record_success(&state, indexer_id).await;
-            let movie = caps.movie_search.as_ref();
-            let tv = caps.tv_search.as_ref();
-            IndexerTestResult {
-                movie_search: movie.is_some(),
-                tv_search: tv.is_some(),
-                text_search: caps.search.is_some(),
-                imdb_id: movie.is_some_and(|mode| mode.supports("imdbid")),
-                tmdb_id: movie.is_some_and(|mode| mode.supports("tmdbid")),
-                tvdb_id: tv.is_some_and(|mode| mode.supports("tvdbid")),
-                categories: caps
-                    .categories
-                    .into_iter()
-                    .map(|c| IndexerTestCategory {
-                        id: c.id,
-                        name: c.name,
-                    })
-                    .collect(),
-            }
+    let factory = IndexerFactory::new(&state, [model.use_proxy]).await;
+    let client = match factory.build(&state, &model, key.expose()) {
+        Ok(client) => client,
+        Err(BuildError::Proxy(problem)) => return Err(problem),
+        Err(error) => {
+            return Err(test_error(CoreIndexerError::Unsupported(error.message())));
         }
     };
-    Ok(Json(result))
+    let caps = match client.test().await {
+        Ok(caps) => caps,
+        Err(error) => {
+            let failure = IndexerFailure::from_indexer(&error);
+            record_failure(&state, indexer_id, &failure).await;
+            return Err(test_error(error));
+        }
+    };
+    record_success(&state, indexer_id).await;
+    let movie = caps.movie_search.as_ref();
+    let tv = caps.tv_search.as_ref();
+    Ok(Json(IndexerTestResult {
+        movie_search: movie.is_some(),
+        tv_search: tv.is_some(),
+        text_search: caps.search.is_some(),
+        imdb_id: movie.is_some_and(|mode| mode.supports("imdbid")),
+        tmdb_id: movie.is_some_and(|mode| mode.supports("tmdbid")),
+        tvdb_id: tv.is_some_and(|mode| mode.supports("tvdbid")),
+        categories: caps
+            .categories
+            .into_iter()
+            .map(|c| IndexerTestCategory {
+                id: c.id,
+                name: c.name,
+            })
+            .collect(),
+    }))
 }

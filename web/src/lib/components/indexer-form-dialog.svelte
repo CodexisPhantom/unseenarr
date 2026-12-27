@@ -71,7 +71,20 @@
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'tags', 'priority', 'minimumDelaySeconds']
+				fields: [
+					'name',
+					'kind',
+					'url',
+					'apiKey',
+					'categories',
+					'tvCategories',
+					'tags',
+					'priority',
+					'minimumDelaySeconds',
+					'enableRss',
+					'enableAutomaticSearch',
+					'enableInteractiveSearch'
+				]
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -234,9 +247,65 @@
 					</p>
 				</fieldset>
 			{/if}
-			<div class="flex items-center justify-between gap-4">
-				<Label for="indexer-enabled">Enabled</Label>
-				<Switch id="indexer-enabled" bind:checked={draft.enabled} />
+			<div class="grid gap-3">
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enabled">Enabled</Label>
+						<p id="indexer-enabled-description" class="text-xs text-muted-foreground">
+							Turn off to stop all requests to this indexer.
+						</p>
+					</div>
+					<Switch
+						id="indexer-enabled"
+						aria-describedby="indexer-enabled-description"
+						bind:checked={draft.enabled}
+					/>
+				</div>
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-rss">RSS sync</Label>
+						<p id="indexer-enable-rss-description" class="text-xs text-muted-foreground">
+							Fetch releases during RSS sync.
+						</p>
+					</div>
+					<Switch
+						id="indexer-enable-rss"
+						aria-describedby="indexer-enable-rss-description"
+						bind:checked={draft.enableRss}
+					/>
+				</div>
+				<FieldError message={fieldErrors.enableRss} />
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-automatic">Automatic search</Label>
+						<p
+							id="indexer-enable-automatic-description"
+							class="text-xs text-muted-foreground"
+						>
+							Search missing titles, new adds and failed downloads.
+						</p>
+					</div>
+					<Switch
+						id="indexer-enable-automatic"
+						aria-describedby="indexer-enable-automatic-description"
+						bind:checked={draft.enableAutomaticSearch}
+					/>
+				</div>
+				<FieldError message={fieldErrors.enableAutomaticSearch} />
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-interactive">Interactive search</Label>
+						<p id="indexer-enable-interactive-description" class="text-xs text-muted-foreground">
+							Show releases in manual search.
+						</p>
+					</div>
+					<Switch
+						id="indexer-enable-interactive"
+						aria-describedby="indexer-enable-interactive-description"
+						bind:checked={draft.enableInteractiveSearch}
+					/>
+				</div>
+				<FieldError message={fieldErrors.enableInteractiveSearch} />
 			</div>
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>

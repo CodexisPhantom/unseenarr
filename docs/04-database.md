@@ -143,7 +143,7 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `use_proxy` bool default true, `minimum_delay_seconds` int default 0, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `use_proxy` bool default true, `minimum_delay_seconds` int default 0, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
@@ -216,6 +216,16 @@ search and RSS skip the indexer while it is in the future, a success
 resets both, and `minimum_delay_seconds` spaces requests to the indexer
 and floors every wait. See
 [08-integrations.md](08-integrations.md), "Back-off after failures".
+
+Migration `m0058_indexer_search_switches` (issue #722) adds three switches
+that select what an indexer is used for: `enable_rss` for the RSS sync,
+`enable_automatic_search` for missing search, search on add, the retry
+after a failed download and compat search commands, and
+`enable_interactive_search` for the release list a user opens by hand.
+`enabled` gates all three. Existing indexers get all three on. A flow skips
+an indexer with its switch off without a request or a failure record.
+Sonarr, Radarr and Prowlarr imports copy `enableRss`,
+`enableAutomaticSearch` and `enableInteractiveSearch`.
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least

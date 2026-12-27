@@ -15842,6 +15842,9 @@
           "minimumDelaySeconds",
           "consecutiveFailures",
           "enabled",
+          "enableRss",
+          "enableAutomaticSearch",
+          "enableInteractiveSearch",
           "tags",
           "createdAt"
         ],
@@ -15872,6 +15875,18 @@
           },
           "createdAt": {
             "type": "string"
+          },
+          "enableAutomaticSearch": {
+            "type": "boolean",
+            "description": "Use this indexer for automatic searches: missing search, search on\nadd and failed-download retry (issue #722)."
+          },
+          "enableInteractiveSearch": {
+            "type": "boolean",
+            "description": "Use this indexer for interactive searches started by a user\n(issue #722)."
+          },
+          "enableRss": {
+            "type": "boolean",
+            "description": "Use this indexer for RSS sync (issue #722)."
           },
           "enabled": {
             "type": "boolean"
@@ -15945,6 +15960,24 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          "enableAutomaticSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableInteractiveSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableRss": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "enabled": {
             "type": [
@@ -17814,6 +17847,15 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          "enableAutomaticSearch": {
+            "type": "boolean"
+          },
+          "enableInteractiveSearch": {
+            "type": "boolean"
+          },
+          "enableRss": {
+            "type": "boolean"
           },
           "enabled": {
             "type": "boolean"

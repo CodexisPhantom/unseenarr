@@ -79,7 +79,9 @@ Imported Radarr and Sonarr indexers arrive disabled with an empty API key, and
 their imported qBittorrent clients arrive disabled without a password or API
 key. The API reports `hasApiKey: false` or `hasPassword: false`, and the report
 notes that the user must enter the secret and enable the entry before use. An
-import never tests the masked source credential.
+import never tests the masked source credential. Radarr, Sonarr and Prowlarr
+imports copy `enableRss`, `enableAutomaticSearch` and
+`enableInteractiveSearch` from the source indexer.
 
 The page is `/import/sonarr`, with the same shape as the Radarr page: saved
 sources with preview and re-run, the ↑/↓ order, a per-source list of

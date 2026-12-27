@@ -259,9 +259,13 @@ async fn add_prowlarr_source(app: &App, name: &str, server: &MockServer) -> i32 
 }
 
 async fn mount_prowlarr(server: &MockServer, runs: u64) {
+    mount_prowlarr_body(server, runs, PROWLARR_INDEXERS.to_owned()).await;
+}
+
+async fn mount_prowlarr_body(server: &MockServer, runs: u64, body: String) {
     Mock::given(method("GET"))
         .and(path("/api/v1/indexer"))
-        .respond_with(json_body(PROWLARR_INDEXERS, 200))
+        .respond_with(json_body(&body, 200))
         .expect(runs)
         .mount(server)
         .await;
@@ -372,7 +376,12 @@ async fn a_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let radarr = MockServer::start().await;
     let mut clients: Vec<Value> = serde_json::from_str(DOWNLOAD_CLIENTS).unwrap();
     clients[0]["tags"] = json!([2]);
+    let mut indexers: Vec<Value> = serde_json::from_str(INDEXERS).unwrap();
+    indexers[0]["enableRss"] = json!(false);
+    indexers[0]["enableAutomaticSearch"] = json!(true);
+    indexers[0]["enableInteractiveSearch"] = json!(true);
     Fake::new()
+        .with("indexer", json!(indexers))
         .with("downloadclient", json!(clients))
         .mount(&radarr, 2)
         .await;
@@ -399,6 +408,9 @@ async fn a_run_imports_an_instance_and_a_second_run_creates_nothing() {
         !indexers[0].model.enabled,
         "imported indexers arrive disabled"
     );
+    assert!(!indexers[0].model.enable_rss);
+    assert!(indexers[0].model.enable_automatic_search);
+    assert!(indexers[0].model.enable_interactive_search);
     assert!(indexers[0].model.api_key.is_empty(), "{first}");
     let clients = db::download_clients::list(&app.state.db).await.unwrap();
     assert_eq!(clients.len(), 1, "{first}");
@@ -996,13 +1008,20 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
             use_proxy: false,
             minimum_delay_seconds: 0,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             tags: vec![],
         },
     )
     .await
     .unwrap();
     let server = MockServer::start().await;
-    mount_prowlarr(&server, 2).await;
+    let mut prowlarr: Vec<Value> = serde_json::from_str(PROWLARR_INDEXERS).unwrap();
+    prowlarr[0]["enableRss"] = json!(true);
+    prowlarr[0]["enableAutomaticSearch"] = json!(true);
+    prowlarr[0]["enableInteractiveSearch"] = json!(false);
+    mount_prowlarr_body(&server, 2, json!(prowlarr).to_string()).await;
     let id = add_prowlarr_source(&app, "Prowlarr", &server).await;
 
     let report = import(&app, id, "run").await;
@@ -1023,6 +1042,9 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
     assert_eq!(renamed.model.tv_categories, json!([5000]));
     assert_eq!(renamed.model.priority, 25);
     assert!(renamed.model.enabled);
+    assert!(renamed.model.enable_rss);
+    assert!(renamed.model.enable_automatic_search);
+    assert!(!renamed.model.enable_interactive_search);
     assert!(!renamed.model.use_proxy);
     assert!(renamed.tags.is_empty());
     assert_eq!(
@@ -1749,7 +1771,12 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     series_body[0]["seriesType"] = json!("anime");
     let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
     episodes[0]["episodeFile"]["indexerFlags"] = json!(1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256);
+    let mut indexers: Vec<Value> = serde_json::from_str(SONARR_INDEXERS).unwrap();
+    indexers[0]["enableRss"] = json!(true);
+    indexers[0]["enableAutomaticSearch"] = json!(false);
+    indexers[0]["enableInteractiveSearch"] = json!(true);
     FakeSonarr::new()
+        .with("indexer", json!(indexers))
         .with("series", series_body)
         .with_episodes(json!(episodes))
         .mount(&sonarr, 2)
@@ -1778,6 +1805,9 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
         .expect("the imported Sonarr indexer");
     assert_eq!(imported.model.categories, json!([2000, 2040]));
     assert_eq!(imported.model.tv_categories, json!([5000, 5040]));
+    assert!(imported.model.enable_rss);
+    assert!(!imported.model.enable_automatic_search);
+    assert!(imported.model.enable_interactive_search);
     let shows = db::shows::list(&app.state.db).await.unwrap();
     assert_eq!(shows.len(), 1, "{first}");
     assert_eq!(shows[0].tvdb_id, Some(280619));

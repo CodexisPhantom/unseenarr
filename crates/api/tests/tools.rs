@@ -530,6 +530,9 @@ async fn remaining_read_tools_return_data_and_respect_permissions() {
             priority: 25,
             use_proxy: false,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             minimum_delay_seconds: 0,
             tags: Vec::new(),
         },
@@ -1928,6 +1931,9 @@ async fn indexer_client_and_notification_tools_omit_secrets_urls_and_paths() {
             priority: 25,
             use_proxy: false,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             minimum_delay_seconds: 0,
             tags: Vec::new(),
         },
@@ -2167,6 +2173,59 @@ async fn indexer_client_and_notification_tools_omit_secrets_urls_and_paths() {
             "executor {tool}: {args}"
         );
     }
+}
+
+#[tokio::test]
+async fn update_indexer_accepts_the_search_switches() {
+    let (state, _dir) = state().await;
+    let indexer = db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: "Switch Indexer".into(),
+            kind: "torznab".into(),
+            url: "http://indexer.test/api".into(),
+            api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
+            minimum_delay_seconds: 0,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let executor = ApiToolExecutor::new(state.clone());
+    let manager = caller(&["indexers:manage"]);
+    let args = json!({
+        "id": indexer.model.id,
+        "enableRss": false,
+        "enableAutomaticSearch": false,
+        "enableInteractiveSearch": true,
+    });
+    assert!(
+        validate_arguments("update_indexer", &args).is_ok(),
+        "{:?}",
+        validate_arguments("update_indexer", &args)
+    );
+    let updated = executor
+        .execute("update_indexer", args, &manager)
+        .await
+        .unwrap();
+    assert_eq!(updated["enableRss"], false);
+    assert_eq!(updated["enableAutomaticSearch"], false);
+    assert_eq!(updated["enableInteractiveSearch"], true);
+    let stored = db::indexers::find(&state.db, indexer.model.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.model.enable_rss);
+    assert!(!stored.model.enable_automatic_search);
+    assert!(stored.model.enable_interactive_search);
 }
 
 #[tokio::test]

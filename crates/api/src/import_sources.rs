@@ -1480,6 +1480,9 @@ impl Run<'_> {
                         use_proxy: false,
                         minimum_delay_seconds: 0,
                         enabled: false,
+                        enable_rss: item.enable_rss,
+                        enable_automatic_search: item.enable_automatic_search,
+                        enable_interactive_search: item.enable_interactive_search,
                         tags: self.local_tags(&item.tags),
                     },
                 )
@@ -1574,6 +1577,9 @@ impl Run<'_> {
                                 use_proxy: false,
                                 minimum_delay_seconds: 0,
                                 enabled: true,
+                                enable_rss: item.enable_rss,
+                                enable_automatic_search: item.enable_automatic_search,
+                                enable_interactive_search: item.enable_interactive_search,
                                 tags: Vec::new(),
                             },
                         )
@@ -2732,6 +2738,9 @@ impl SonarrRun<'_> {
                         use_proxy: false,
                         minimum_delay_seconds: 0,
                         enabled: false,
+                        enable_rss: item.enable_rss,
+                        enable_automatic_search: item.enable_automatic_search,
+                        enable_interactive_search: item.enable_interactive_search,
                         tags: self.local_tags(&item.tags),
                     },
                 )

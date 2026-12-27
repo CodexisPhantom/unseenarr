@@ -29,6 +29,9 @@ const indexer: Indexer = {
 	consecutiveFailures: 0,
 	backoffUntil: null,
 	enabled: true,
+	enableRss: true,
+	enableAutomaticSearch: true,
+	enableInteractiveSearch: true,
 	tags: [],
 	createdAt: '2026-11-25T00:00:00.000Z'
 };
@@ -66,6 +69,9 @@ describe('IndexersPage', () => {
 		post.mockRejectedValue(new Error('Network unavailable'));
 		render(IndexersPage, {}, { wrapper: QueryWrapper });
 		await screen.findByText('Tracker');
+		expect(screen.getByText('RSS')).toBeTruthy();
+		expect(screen.getByText('Automatic')).toBeTruthy();
+		expect(screen.getByText('Interactive')).toBeTruthy();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Test' }));
 

@@ -39,6 +39,12 @@ export interface Draft {
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: number | null;
   enabled: boolean;
+  /** Fetch releases from this indexer during RSS sync. */
+  enableRss: boolean;
+  /** Search this indexer for missing titles, new adds and failed downloads. */
+  enableAutomaticSearch: boolean;
+  /** Show this indexer's releases in manual search. */
+  enableInteractiveSearch: boolean;
 }
 
 /** The form values for a new indexer, or for the indexer being edited. */
@@ -53,7 +59,10 @@ export function draftOf(indexer: Indexer | null): Draft {
     tags: [...(indexer?.tags ?? [])],
     priority: indexer?.priority ?? 25,
     minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
-    enabled: indexer?.enabled ?? true
+    enabled: indexer?.enabled ?? true,
+    enableRss: indexer?.enableRss ?? true,
+    enableAutomaticSearch: indexer?.enableAutomaticSearch ?? true,
+    enableInteractiveSearch: indexer?.enableInteractiveSearch ?? true
   };
 }
 
@@ -117,7 +126,10 @@ export function requestBody(draft: Draft) {
     tags: draft.tags,
     priority,
     minimumDelaySeconds,
-    enabled: draft.enabled
+    enabled: draft.enabled,
+    enableRss: draft.enableRss,
+    enableAutomaticSearch: draft.enableAutomaticSearch,
+    enableInteractiveSearch: draft.enableInteractiveSearch
   };
 }
 
