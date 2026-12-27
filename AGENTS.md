@@ -17,7 +17,9 @@ Load every skill that matches the files you touch, and only those.
 - New or changed behaviour has tests. Docs-only changes: links and examples checked.
 
 ### Fast builds
-- Iterate on one crate: `cargo check -p <crate>`, `cargo nextest run -p <crate> <test name>`. Run the full workspace commands above once, before the PR.
+- Iterate on one crate: `cargo +nightly check -p <crate>`, `cargo +nightly nextest run -p <crate> <test name>`. Run the full workspace commands above once, before the PR.
+- `cargo +nightly` compiles with 8 frontend threads, set in `.cargo/config.toml`. It works in every worktree. Use it for `check`, `build` and `nextest` while you iterate.
+- Run `cargo fmt` and `cargo clippy` without `+nightly`. Plain `cargo` uses the pinned compiler, the same as CI, and nightly clippy has lints that fail on `main`.
 - Pass `--locked` so Cargo never re-resolves `Cargo.lock`. CI does the same.
 - Do not set `RUSTFLAGS`. It replaces the `rustflags` in `.cargo/config.toml`, and the Windows linker setting lives there. Windows links with `rust-lld`; Linux x86_64 uses it by default.
 - Every file in `crates/api/tests` is a module of one test binary, `tests/it.rs`, so the tests link `api` once. A new file needs a `mod` line in `tests/it.rs`; a test fails when it is missing. Add a test to the existing file for its feature before you add a file.
