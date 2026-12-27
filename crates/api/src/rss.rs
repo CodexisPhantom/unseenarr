@@ -210,7 +210,6 @@ async fn fetch_feed(
     indexer: &db::indexers::Indexer,
 ) -> Result<(Vec<Payload>, Option<u32>), IndexerFailure> {
     let model = &indexer.model;
-    let factory = IndexerFactory::new(state, [model.use_proxy]).await;
     if let Err(error) = IndexerFactory::check_kind(&model.kind) {
         return Err(IndexerFailure::not_retryable(error.message()));
     }
@@ -229,6 +228,7 @@ async fn fetch_feed(
             categories.push(id);
         }
     }
+    let factory = IndexerFactory::new(state, [model.use_proxy]).await;
     let client = factory
         .build(state, model, api_key.expose())
         .map_err(|error| IndexerFailure::not_retryable(error.message()))?;

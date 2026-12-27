@@ -178,6 +178,18 @@ async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
         .ok_or_else(Problem::not_found)
 }
 
+fn supported_kinds() -> String {
+    let kinds: Vec<String> = indexer::SUPPORTED_KINDS
+        .iter()
+        .map(|kind| format!("`{kind}`"))
+        .collect();
+    match kinds.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("must be {} or {last}", rest.join(", ")),
+        Some((last, _)) => format!("must be {last}"),
+        None => "is not supported".to_owned(),
+    }
+}
+
 /// The rules for a whole indexer; `api_key` is already encrypted.
 fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     let name = new.name.trim().to_owned();
@@ -185,10 +197,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         return Err(Problem::validation("name", "must not be empty"));
     }
     if !indexer::is_supported_kind(&new.kind) {
-        return Err(Problem::validation(
-            "kind",
-            "must be `torznab` or `newznab`",
-        ));
+        return Err(Problem::validation("kind", &supported_kinds()));
     }
     let url = new.url.trim().to_owned();
     if let Err(error) = check_url_text(&url) {

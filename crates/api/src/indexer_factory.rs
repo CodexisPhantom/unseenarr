@@ -14,6 +14,7 @@ use crate::proxy::indexer_client;
 pub(crate) enum BuildError {
     Unsupported(String),
     Proxy(Problem),
+    NotPrepared,
 }
 
 impl BuildError {
@@ -25,6 +26,9 @@ impl BuildError {
                 .detail
                 .clone()
                 .unwrap_or_else(|| problem.title.clone()),
+            Self::NotPrepared => {
+                "the indexer client was not prepared for this traffic mode".to_owned()
+            }
         }
     }
 }
@@ -76,12 +80,11 @@ impl IndexerFactory {
         model: &db::entities::indexers::Model,
         api_key: &str,
     ) -> Result<Box<dyn Indexer>, BuildError> {
-        Self::check_kind(&model.kind)?;
-        let client = if model.use_proxy {
-            self.proxied.as_ref().expect("built for proxied indexers")
-        } else {
-            self.direct.as_ref().expect("built for direct indexers")
-        };
+        let client = match model.use_proxy {
+            true => self.proxied.as_ref(),
+            false => self.direct.as_ref(),
+        }
+        .ok_or(BuildError::NotPrepared)?;
         let http = match client {
             Ok(http) => http.clone(),
             Err(problem) => return Err(BuildError::Proxy(problem.clone())),
