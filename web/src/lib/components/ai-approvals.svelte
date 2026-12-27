@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
-	import { approvalArguments, approvalExpiry } from '#lib/ai.js';
+	import { approvalArguments, approvalExpiry, type AiApproval } from '#lib/ai.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -28,7 +28,7 @@
 
 	const decide = createMutation(() => ({
 		mutationFn: async (input: {
-			approval: { id: number; tool: string };
+			approval: AiApproval;
 			decision: 'approve' | 'deny';
 		}) => {
 			const { data, error } =
@@ -56,17 +56,26 @@
 		onError: async (error) => {
 			deciding = null;
 			failure = error.message;
-			announcement = error.message;
 			await queryClient.invalidateQueries({ queryKey: ['ai-pending-approvals'] });
 		}
 	}));
 
-	function decideApproval(
-		approval: { id: number; tool: string },
-		decision: 'approve' | 'deny'
-	) {
+	function canDecide(approval: AiApproval): boolean {
+		return session.can('ai:chat') && approval.userId === session.me?.user.id;
+	}
+
+	function readOnlyReason(approval: AiApproval): string {
+		if (!session.can('ai:chat')) return 'Approving or denying needs the ai:chat permission.';
+		if (approval.userId !== session.me?.user.id) {
+			return 'Only the thread owner can approve or deny this request.';
+		}
+		return '';
+	}
+
+	function decideApproval(approval: AiApproval, decision: 'approve' | 'deny') {
 		if (decide.isPending) return;
 		failure = '';
+		announcement = '';
 		deciding = { id: approval.id, action: decision };
 		decide.mutate({ approval, decision });
 	}
@@ -109,11 +118,15 @@
 	{:else}
 		<ul class="mt-6 grid gap-3">
 			{#each approvals.data as approval (approval.id)}
+				{@const decidable = canDecide(approval)}
 				<li class="rounded-xl border bg-card p-4">
 					<header class="flex flex-wrap items-center justify-between gap-2">
 						<div class="flex flex-wrap items-center gap-2">
 							<h2 class="text-sm font-medium">{approval.tool}</h2>
 							<Badge variant="secondary">Waiting</Badge>
+							{#if !decidable}
+								<Badge variant="outline">Read only</Badge>
+							{/if}
 						</div>
 						<p class="text-xs text-muted-foreground">{approvalExpiry(approval.expiresAt)}</p>
 					</header>
@@ -135,27 +148,33 @@
 							>
 						</div>
 					{/if}
-					<div class="mt-3 flex flex-wrap justify-end gap-2">
-						<Button
-							variant="outline"
-							size="sm"
-							disabled={decide.isPending}
-							aria-label={`Deny ${approval.tool} ${approval.id}`}
-							onclick={() => decideApproval(approval, 'deny')}
-						>
-							{deciding?.id === approval.id && deciding.action === 'deny' ? 'Denying…' : 'Deny'}
-						</Button>
-						<Button
-							size="sm"
-							disabled={decide.isPending}
-							aria-label={`Approve ${approval.tool} ${approval.id}`}
-							onclick={() => decideApproval(approval, 'approve')}
-						>
-							{deciding?.id === approval.id && deciding.action === 'approve'
-								? 'Approving…'
-								: 'Approve'}
-						</Button>
-					</div>
+					{#if decidable}
+						<div class="mt-3 flex flex-wrap justify-end gap-2">
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={decide.isPending}
+								aria-label={`Deny ${approval.tool} ${approval.id}`}
+								onclick={() => decideApproval(approval, 'deny')}
+							>
+								{deciding?.id === approval.id && deciding.action === 'deny'
+									? 'Denying…'
+									: 'Deny'}
+							</Button>
+							<Button
+								size="sm"
+								disabled={decide.isPending}
+								aria-label={`Approve ${approval.tool} ${approval.id}`}
+								onclick={() => decideApproval(approval, 'approve')}
+							>
+								{deciding?.id === approval.id && deciding.action === 'approve'
+									? 'Approving…'
+									: 'Approve'}
+							</Button>
+						</div>
+					{:else}
+						<p class="mt-3 text-xs text-muted-foreground">{readOnlyReason(approval)}</p>
+					{/if}
 				</li>
 			{/each}
 		</ul>
