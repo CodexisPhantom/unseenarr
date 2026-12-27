@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
-use wiremock::matchers::{method, query_param, query_param_is_missing};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
@@ -650,6 +650,42 @@ fn xml(body: &str) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .insert_header("content-type", "application/xml")
         .set_body_string(body)
+}
+
+#[tokio::test]
+async fn download_fetches_the_nzb_and_maps_an_error_element_on_200() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release.nzb"))
+        .and(query_param_is_missing("apikey"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(b"nzb-bytes".to_vec(), "application/x-nzb"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let bytes = client(&server, "secret")
+        .download(&format!("{}/release.nzb", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"nzb-bytes");
+
+    let error_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release.nzb"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="100" description="bad key secret" />"#),
+        )
+        .mount(&error_server)
+        .await;
+    assert_eq!(
+        client(&error_server, "secret")
+            .download(&format!("{}/release.nzb", error_server.uri()))
+            .await
+            .unwrap_err(),
+        NewznabError::ApiKey
+    );
 }
 
 #[tokio::test]

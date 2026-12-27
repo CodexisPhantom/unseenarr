@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use wiremock::matchers::{method, query_param, query_param_is_missing};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
@@ -161,6 +161,27 @@ fn the_feed_uses_the_movie_mode_else_the_plain_search() {
         &[("t", "search")],
     );
     assert!(feed_params(&Caps::default(), &[]).is_err());
+}
+
+#[test]
+fn text_params_follow_caps() {
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    expect(
+        text_params(&caps, " The Matrix 1999 ", &[2000, 2040]).unwrap(),
+        &[
+            ("t", "search"),
+            ("q", "The Matrix 1999"),
+            ("cat", "2000,2040"),
+        ],
+    );
+    assert!(matches!(
+        text_params(&caps, "   ", &[]),
+        Err(TorznabError::Unsupported(_))
+    ));
+    assert!(matches!(
+        text_params(&Caps::default(), "Matrix", &[]),
+        Err(TorznabError::Unsupported(_))
+    ));
 }
 
 #[test]
@@ -748,6 +769,26 @@ async fn a_tv_search_sends_tvsearch_with_the_show_ids() {
         .await
         .unwrap();
     assert_eq!(releases.len(), 2);
+}
+
+#[tokio::test]
+async fn download_fetches_the_release_address_without_the_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .and(query_param_is_missing("apikey"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"torrent-bytes".to_vec(), "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let bytes = client(&server, "secret")
+        .download(&format!("{}/release.torrent", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"torrent-bytes");
 }
 
 #[tokio::test]

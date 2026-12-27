@@ -242,7 +242,10 @@ impl IndexerRelease {
     /// Posting date on Usenet (`usenetdate` falling back to `pubDate`) for
     /// NZBs, or `pubDate` for torrents.
     pub fn posted_at(&self) -> Option<DateTime<Utc>> {
-        self.usenet_date.or(self.published)
+        match self.protocol {
+            Protocol::Usenet => self.usenet_date.or(self.published),
+            Protocol::Torrent => self.published,
+        }
     }
 
     /// Leechers of a torrent, when both peer and seeder counts are known.
@@ -345,9 +348,12 @@ pub trait Indexer: Send + Sync {
     async fn test(&self) -> Result<Caps, IndexerError>;
 }
 
+/// The stored kinds with an implementation.
+pub const SUPPORTED_KINDS: &[&str] = &[TORZNAB, NEWZNAB];
+
 /// Whether a stored kind has an implementation.
 pub fn is_supported_kind(kind: &str) -> bool {
-    matches!(kind, TORZNAB | NEWZNAB)
+    SUPPORTED_KINDS.contains(&kind)
 }
 
 /// Builds the implementation for a stored kind. This is the only place that
@@ -547,6 +553,7 @@ impl Indexer for NewznabIndexer {
 }
 
 /// Why one HTTP request failed, before the protocol maps it to an error.
+#[derive(Debug)]
 pub(crate) enum HttpFailure {
     Url(UrlError),
     ApiKey,
@@ -622,6 +629,30 @@ impl IndexerHttp {
             .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))
     }
 
+    fn error_element(
+        &self,
+        body: &str,
+        status: StatusCode,
+        retry_after: Option<Duration>,
+    ) -> Option<HttpFailure> {
+        let document = Document::parse(body).ok()?;
+        let root = document.root_element();
+        if root.tag_name().name() != "error" {
+            return None;
+        }
+        let code = root
+            .attribute("code")
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(900);
+        let description = self.scrub(root.attribute("description").unwrap_or_default().to_owned());
+        Some(HttpFailure::ErrorElement {
+            code,
+            description,
+            status,
+            retry_after,
+        })
+    }
+
     pub(crate) async fn get(
         &self,
         params: &[(&'static str, String)],
@@ -640,22 +671,8 @@ impl IndexerHttp {
             .await
             .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
         // Indexers put the error element on 200 and on 4xx/5xx alike.
-        if let Ok(document) = Document::parse(&body)
-            && document.root_element().tag_name().name() == "error"
-        {
-            let root = document.root_element();
-            let code = root
-                .attribute("code")
-                .and_then(|code| code.parse().ok())
-                .unwrap_or(900);
-            let description =
-                self.scrub(root.attribute("description").unwrap_or_default().to_owned());
-            return Err(HttpFailure::ErrorElement {
-                code,
-                description,
-                status,
-                retry_after,
-            });
+        if let Some(failure) = self.error_element(&body, status, retry_after) {
+            return Err(failure);
         }
         match status {
             StatusCode::TOO_MANY_REQUESTS => Err(HttpFailure::RateLimited { retry_after }),
@@ -680,13 +697,23 @@ impl IndexerHttp {
         match status {
             StatusCode::TOO_MANY_REQUESTS => Err(HttpFailure::RateLimited { retry_after }),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(HttpFailure::ApiKey),
-            status if status.is_success() => response
-                .bytes()
-                .await
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| HttpFailure::Unavailable(self.unavailable(error))),
+            status if status.is_success() => {
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
+                if let Ok(text) = std::str::from_utf8(&body)
+                    && let Some(failure) = self.error_element(text, status, retry_after)
+                {
+                    return Err(failure);
+                }
+                Ok(body.to_vec())
+            }
             status => {
-                let body = response.text().await.unwrap_or_default();
+                let body = response
+                    .text()
+                    .await
+                    .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
                 Err(HttpFailure::HttpStatus {
                     status: status.as_u16(),
                     description: self.scrub(snippet(&body)),
