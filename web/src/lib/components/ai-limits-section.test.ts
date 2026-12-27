@@ -96,6 +96,70 @@ describe('AiLimitsSection', () => {
 		expect(screen.getByText('Set by an environment variable')).toBeTruthy();
 	});
 
+	it('blocks Save and shows an error while a number input is empty', async () => {
+		await renderWith();
+		await fireEvent.input(screen.getByLabelText('Daily token cap'), {
+			target: { value: '500000' }
+		});
+		await fireEvent.input(screen.getByLabelText('Provider timeout, in seconds'), {
+			target: { value: '' }
+		});
+
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect(await screen.findByText('Enter a number.')).toBeTruthy();
+		await fireEvent.submit(formOf());
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('keeps edits made while a save is in flight', async () => {
+		await renderWith();
+		const daily = screen.getByLabelText('Daily token cap') as HTMLInputElement;
+		const timeout = screen.getByLabelText('Provider timeout, in seconds') as HTMLInputElement;
+		let resolvePut!: (value: unknown) => void;
+		put.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolvePut = resolve;
+				}) as never
+		);
+
+		await fireEvent.input(daily, { target: { value: '500000' } });
+		await fireEvent.submit(formOf());
+		await vi.waitFor(() => expect(put).toHaveBeenCalled());
+
+		await fireEvent.input(timeout, { target: { value: '30' } });
+		resolvePut({ data: { ...settings, dailyTokenCap: 500000 }, error: undefined });
+		await vi.waitFor(() => expect(daily.value).toBe('500000'));
+		expect(timeout.value).toBe('30');
+	});
+
+	it('shows an alert and refetches when the environment overrides a setting', async () => {
+		await renderWith();
+		put.mockResolvedValue({
+			data: undefined,
+			error: {
+				type: 'https://unseenarr.invalid/problems/setting_overridden',
+				title: 'The environment sets this setting',
+				status: 409,
+				code: 'setting_overridden',
+				detail: 'Change UNSEENARR_SETTING_AI_DAILY_TOKEN_CAP in the environment instead.'
+			}
+		} as never);
+
+		await fireEvent.input(screen.getByLabelText('Daily token cap'), {
+			target: { value: '500000' }
+		});
+		await fireEvent.submit(formOf());
+
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toBe(
+			'Change UNSEENARR_SETTING_AI_DAILY_TOKEN_CAP in the environment instead.'
+		);
+		await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+	});
+
 	it('shows a server field error next to the input', async () => {
 		await renderWith();
 		put.mockResolvedValue({

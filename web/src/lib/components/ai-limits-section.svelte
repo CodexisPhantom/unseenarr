@@ -54,22 +54,35 @@
 	const body = $derived(settings.data ? aiChanges(draft, settings.data) : {});
 	const dirty = $derived(Object.keys(body).length > 0);
 
+	function mergeSaved(current: AiDraft, submitted: AiDraft, saved: AiSettings): AiDraft {
+		const next = aiDraftOf(saved);
+		for (const field of AI_NUMBER_FIELDS) {
+			if (current[field] !== submitted[field]) next[field] = current[field];
+		}
+		return next;
+	}
+
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
-		mutationFn: async (patch: {
-			dailyTokenCap?: number;
-			providerTimeoutSeconds?: number;
-			maxToolIterations?: number;
-			maxToolCallsPerTurn?: number;
-			maxTokensPerTurn?: number;
+		mutationFn: async (input: {
+			patch: {
+				dailyTokenCap?: number;
+				providerTimeoutSeconds?: number;
+				maxToolIterations?: number;
+				maxToolCallsPerTurn?: number;
+				maxTokensPerTurn?: number;
+			};
+			submitted: AiDraft;
 		}) => {
-			const { data, error } = await api.PUT('/api/v1/settings/ai', { body: patch });
+			const { data, error } = await api.PUT('/api/v1/settings/ai', {
+				body: input.patch
+			});
 			if (error) throw problemError(error);
-			return data;
+			return { saved: data, submitted: input.submitted };
 		},
-		onSuccess: (saved) => {
+		onSuccess: ({ saved, submitted }) => {
 			if (saved) {
-				draft = aiDraftOf(saved);
+				draft = mergeSaved(draft, submitted, saved);
 				loaded = saved;
 			}
 			failure = '';
@@ -102,7 +115,7 @@
 			onsubmit={(event) => {
 				event.preventDefault();
 				if (!dirty || hasEmptyNumber || save.isPending) return;
-				save.mutate(body);
+				save.mutate({ patch: body, submitted: { ...draft } });
 			}}
 		>
 			<Field.FieldGroup class="gap-4">
