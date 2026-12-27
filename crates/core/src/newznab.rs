@@ -13,109 +13,17 @@ use std::fmt;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use reqwest::{Method, StatusCode};
 use roxmltree::{Document, Node};
 
-use crate::http::{OutboundClient, RequestPacer, UrlError};
+use crate::http::{OutboundClient, RequestPacer};
+use crate::indexer::IndexerHttp;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum NewznabError {
-    /// The URL failed the outbound check.
-    Url(UrlError),
-    /// The indexer answered, and refused the API key (error codes 100 to 109,
-    /// or HTTP 401 and 403).
-    ApiKey,
-    /// The indexer answered with an `<error>` element.
-    Indexer {
-        code: u32,
-        description: String,
-        retry_after: Option<Duration>,
-    },
-    /// HTTP 429, or Newznab error 429 / 500 / 501 (request or download limit).
-    /// The caller backs off for `retry_after`, when the indexer said how long.
-    RateLimited { retry_after: Option<Duration> },
-    /// A non-success HTTP response without a more specific protocol error.
-    HttpStatus {
-        status: u16,
-        description: String,
-        retry_after: Option<Duration>,
-    },
-    /// The indexer's advertised capabilities cannot serve this request
-    /// (no search mode for it, or a missing required query field). This is
-    /// a configuration gap, not a failure of the indexer.
-    Unsupported(String),
-    /// No answer, or an answer that is not Newznab.
-    Unavailable(String),
-}
+pub use crate::indexer::{
+    Caps, Category, IndexerError as NewznabError, MovieQuery, SearchMode, TvQuery,
+};
 
-impl fmt::Display for NewznabError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Url(error) => write!(f, "{error}"),
-            Self::ApiKey => f.write_str("the indexer refused the API key"),
-            Self::Indexer {
-                code, description, ..
-            } => write!(f, "the indexer answered error {code}: {description}"),
-            Self::RateLimited {
-                retry_after: Some(wait),
-            } => write!(
-                f,
-                "the indexer is rate limiting; retry in {} s",
-                wait.as_secs()
-            ),
-            Self::RateLimited { retry_after: None } => f.write_str("the indexer is rate limiting"),
-            Self::HttpStatus {
-                status,
-                description,
-                ..
-            } => write!(f, "the indexer answered HTTP {status}: {description}"),
-            Self::Unsupported(reason) => f.write_str(reason),
-            Self::Unavailable(reason) => write!(f, "the indexer is not available: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for NewznabError {}
-
-impl From<UrlError> for NewznabError {
-    fn from(error: UrlError) -> Self {
-        Self::Url(error)
-    }
-}
-
-/// One search mode of `caps` and the parameters it accepts.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SearchMode {
-    pub params: Vec<String>,
-}
-
-impl SearchMode {
-    pub fn supports(&self, param: &str) -> bool {
-        self.params.iter().any(|p| p == param)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Category {
-    pub id: u32,
-    pub name: String,
-}
-
-/// What a Newznab indexer says it can do.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Caps {
-    /// `None` when the mode is missing or `available="no"`.
-    pub search: Option<SearchMode>,
-    pub movie_search: Option<SearchMode>,
-    pub tv_search: Option<SearchMode>,
-    /// Maximum and default result limits from `<limits max= default=/>`.
-    pub limits_max: Option<u32>,
-    pub limits_default: Option<u32>,
-    /// Advertised Usenet retention in days from `<retention days=/>`.
-    pub retention_days: Option<u32>,
-    /// Categories and sub-categories in one list.
-    pub categories: Vec<Category>,
-}
+#[cfg(test)]
+use crate::http::UrlError;
 
 /// One NZB result item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,69 +71,23 @@ impl NzbRelease {
     }
 }
 
-/// What to look for in a movie search.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct MovieQuery {
-    pub tmdb_id: Option<i32>,
-    /// With or without the `tt` prefix.
-    pub imdb_id: Option<String>,
-    pub title: String,
-    pub year: Option<i32>,
-    /// Newznab category ids; empty searches every category.
-    pub categories: Vec<i32>,
-}
-
-/// What to look for in a TV search: one episode (`season` and `episode`), or
-/// a whole season (`season` alone, for a season pack).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct TvQuery {
-    pub tvdb_id: Option<i32>,
-    pub tmdb_id: Option<i32>,
-    /// With or without the `tt` prefix.
-    pub imdb_id: Option<String>,
-    pub title: String,
-    pub season: Option<u16>,
-    pub episode: Option<u16>,
-    /// Newznab category ids; empty searches every category.
-    pub categories: Vec<i32>,
-}
-
 pub struct NewznabClient {
-    http: OutboundClient,
-    base_url: String,
-    api_key: String,
-    min_delay: Duration,
-    pacer: RequestPacer,
+    http: IndexerHttp,
 }
 
 // No derive: the key must not reach a log line.
 impl fmt::Debug for NewznabClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NewznabClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.http.base_url())
             .finish_non_exhaustive()
     }
 }
 
 type Params = Vec<(&'static str, String)>;
 
-fn unavailable(error: reqwest::Error) -> NewznabError {
-    // `without_url`: the URL carries the API key.
-    NewznabError::Unavailable(error.without_url().to_string())
-}
-
 fn not_newznab() -> NewznabError {
     NewznabError::Unavailable("the address does not answer like a Newznab indexer".to_owned())
-}
-
-/// The first words of a body, to tell an indexer message from a proxy page.
-fn snippet(body: &str) -> String {
-    body.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(80)
-        .collect()
 }
 
 /// The error of an `<error code= description=/>` document.
@@ -237,15 +99,12 @@ fn error_element(root: Node, retry_after: Option<Duration>) -> Option<NewznabErr
         .attribute("code")
         .and_then(|code| code.parse().ok())
         .unwrap_or(900);
-    Some(match code {
-        100..110 => NewznabError::ApiKey,
-        429 | 500 | 501 => NewznabError::RateLimited { retry_after },
-        _ => NewznabError::Indexer {
-            code,
-            description: root.attribute("description").unwrap_or_default().to_owned(),
-            retry_after,
-        },
-    })
+    Some(NewznabError::from_error_element(
+        code,
+        root.attribute("description").unwrap_or_default().to_owned(),
+        retry_after,
+        true,
+    ))
 }
 
 fn parse_document(xml: &str) -> Result<Document<'_>, NewznabError> {
@@ -658,11 +517,7 @@ impl NewznabClient {
     /// `https://api.nzbgeek.info/api`.
     pub fn new(http: OutboundClient, base_url: &str, api_key: &str) -> Self {
         Self {
-            http,
-            base_url: base_url.to_owned(),
-            api_key: api_key.to_owned(),
-            min_delay: Duration::ZERO,
-            pacer: RequestPacer::default(),
+            http: IndexerHttp::new(http, base_url, api_key),
         }
     }
 
@@ -670,88 +525,19 @@ impl NewznabClient {
     /// `pacer` shares the last request time with the other clients for the
     /// same indexer (issue #336), so caps, search and RSS calls are spaced.
     pub fn with_min_delay(mut self, delay: Duration, pacer: RequestPacer) -> Self {
-        self.min_delay = delay;
-        self.pacer = pacer;
+        self.http = self.http.with_min_delay(delay, pacer);
         self
     }
 
-    /// Replaces the configured key wherever the indexer echoed it back. The key
-    /// travels in the query string and indexer text is untrusted, so error text
-    /// could otherwise leak the key to a caller or a log line.
-    fn scrub_key(&self, error: NewznabError) -> NewznabError {
-        if self.api_key.is_empty() {
-            return error;
-        }
-        let redact = |text: String| text.replace(self.api_key.as_str(), "[redacted]");
-        match error {
-            NewznabError::Indexer {
-                code,
-                description,
-                retry_after,
-            } => NewznabError::Indexer {
-                code,
-                description: redact(description),
-                retry_after,
-            },
-            NewznabError::HttpStatus {
-                status,
-                description,
-                retry_after,
-            } => NewznabError::HttpStatus {
-                status,
-                description: redact(description),
-                retry_after,
-            },
-            NewznabError::Unavailable(reason) => NewznabError::Unavailable(redact(reason)),
-            other => other,
-        }
-    }
-
     async fn get(&self, params: &[(&'static str, String)]) -> Result<String, NewznabError> {
-        let request = self
-            .http
-            .request(Method::GET, &self.base_url)?
-            .query(&[("apikey", self.api_key.as_str())])
-            .query(params);
-        self.pacer.wait(self.min_delay).await;
-        let response = request
-            .send()
+        self.http
+            .get(params)
             .await
-            .map_err(|error| self.scrub_key(unavailable(error)))?;
-        let status = response.status();
-        let retry_after = crate::http::retry_after(response.headers());
-        let body = response
-            .text()
-            .await
-            .map_err(|error| self.scrub_key(unavailable(error)))?;
-        // Indexers put the error element on 200 and on 4xx/5xx alike.
-        if let Ok(document) = Document::parse(&body)
-            && let Some(error) = error_element(document.root_element(), retry_after)
-        {
-            if status.is_server_error() && !matches!(&error, NewznabError::RateLimited { .. }) {
-                return Err(self.scrub_key(NewznabError::HttpStatus {
-                    status: status.as_u16(),
-                    description: error.to_string(),
-                    retry_after,
-                }));
-            }
-            return Err(self.scrub_key(error));
-        }
-        match status {
-            StatusCode::TOO_MANY_REQUESTS => Err(NewznabError::RateLimited { retry_after }),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(NewznabError::ApiKey),
-            status if status.is_success() => Ok(body),
-            status => Err(self.scrub_key(NewznabError::HttpStatus {
-                status: status.as_u16(),
-                description: snippet(&body),
-                retry_after,
-            })),
-        }
+            .map_err(|failure| NewznabError::from_http(failure, true))
     }
 
     pub async fn caps(&self) -> Result<Caps, NewznabError> {
         parse_caps(&self.get(&[("t", "caps".to_owned())]).await?)
-            .map_err(|error| self.scrub_key(error))
     }
 
     pub async fn search_movie(
@@ -760,7 +546,6 @@ impl NewznabClient {
         query: &MovieQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
         parse_feed(&self.get(&movie_params(caps, query)?).await?)
-            .map_err(|error| self.scrub_key(error))
     }
 
     pub async fn search_tv(
@@ -769,7 +554,6 @@ impl NewznabClient {
         query: &TvQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
         parse_feed(&self.get(&tv_params(caps, query)?).await?)
-            .map_err(|error| self.scrub_key(error))
     }
 
     pub async fn search_text(
@@ -779,7 +563,6 @@ impl NewznabClient {
         category_ids: &[i32],
     ) -> Result<Vec<NzbRelease>, NewznabError> {
         parse_feed(&self.get(&text_params(caps, query, category_ids)?).await?)
-            .map_err(|error| self.scrub_key(error))
     }
 
     /// The newest releases, for RSS sync.
@@ -789,7 +572,15 @@ impl NewznabClient {
         category_ids: &[i32],
     ) -> Result<Vec<NzbRelease>, NewznabError> {
         parse_feed(&self.get(&rss_params(caps, category_ids)?).await?)
-            .map_err(|error| self.scrub_key(error))
+    }
+
+    /// Fetches the file at a release download address through this client's
+    /// proxy and pacer.
+    pub async fn download(&self, url: &str) -> Result<Vec<u8>, NewznabError> {
+        self.http
+            .get_file(url)
+            .await
+            .map_err(|failure| NewznabError::from_http(failure, true))
     }
 
     /// Reads `caps` and then asks for the RSS feed with `limit=1`, because
@@ -799,7 +590,7 @@ impl NewznabClient {
         let caps = self.caps().await?;
         let mut params = rss_params(&caps, &[])?;
         params.push(("limit", "1".to_owned()));
-        parse_feed(&self.get(&params).await?).map_err(|error| self.scrub_key(error))?;
+        parse_feed(&self.get(&params).await?)?;
         Ok(caps)
     }
 }
