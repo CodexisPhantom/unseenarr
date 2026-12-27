@@ -499,7 +499,14 @@ pub async fn search_movie(
     .await?;
 
     let actor = crate::events::actor_of(&caller);
-    let result = search_movie_profile(state, movie, params.profile_id, &actor).await?;
+    let result = search_movie_profile(
+        state,
+        movie,
+        params.profile_id,
+        db::indexers::SearchKind::Interactive,
+        &actor,
+    )
+    .await?;
     Ok(Json(result))
 }
 
@@ -512,6 +519,7 @@ pub(crate) async fn search_movie_profile(
     state: AppState,
     movie: db::movies::Movie,
     profile_id: Option<i32>,
+    search_kind: db::indexers::SearchKind,
     actor: &str,
 ) -> Result<MovieReleases, Problem> {
     let scoring_input = scoring_input(&state, &movie, profile_id).await?;
@@ -520,7 +528,7 @@ pub(crate) async fn search_movie_profile(
         .await
         .map_err(failed)?
         .into_iter()
-        .filter(|indexer| indexer.model.enabled)
+        .filter(|indexer| search_kind.allowed(&indexer.model))
         .collect();
 
     let factory =

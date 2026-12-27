@@ -4068,6 +4068,18 @@ export interface components {
              */
             consecutiveFailures: number;
             createdAt: string;
+            /**
+             * @description Use this indexer for automatic searches: missing search, search on
+             *     add and failed-download retry (issue #722).
+             */
+            enableAutomaticSearch: boolean;
+            /**
+             * @description Use this indexer for interactive searches started by a user
+             *     (issue #722).
+             */
+            enableInteractiveSearch: boolean;
+            /** @description Use this indexer for RSS sync (issue #722). */
+            enableRss: boolean;
             enabled: boolean;
             /** @description The key itself is never returned. */
             hasApiKey: boolean;
@@ -4105,6 +4117,9 @@ export interface components {
             /** @description Absent keeps the stored key. */
             apiKey?: string | null;
             categories?: number[] | null;
+            enableAutomaticSearch?: boolean | null;
+            enableInteractiveSearch?: boolean | null;
+            enableRss?: boolean | null;
             enabled?: boolean | null;
             /** Format: int32 */
             minimumDelaySeconds?: number | null;
@@ -4732,6 +4747,9 @@ export interface components {
             /** @description Stored encrypted and never returned. */
             apiKey: string;
             categories?: number[];
+            enableAutomaticSearch?: boolean;
+            enableInteractiveSearch?: boolean;
+            enableRss?: boolean;
             enabled?: boolean;
             /** @description `torznab` or `newznab`. Defaults to `torznab`. */
             kind?: string;

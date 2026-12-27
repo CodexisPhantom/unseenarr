@@ -71,7 +71,20 @@
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'tags', 'priority', 'minimumDelaySeconds']
+				fields: [
+					'name',
+					'kind',
+					'url',
+					'apiKey',
+					'categories',
+					'tvCategories',
+					'tags',
+					'priority',
+					'minimumDelaySeconds',
+					'enableRss',
+					'enableAutomaticSearch',
+					'enableInteractiveSearch'
+				]
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -234,9 +247,37 @@
 					</p>
 				</fieldset>
 			{/if}
-			<div class="flex items-center justify-between gap-4">
-				<Label for="indexer-enabled">Enabled</Label>
-				<Switch id="indexer-enabled" bind:checked={draft.enabled} />
+			<div class="grid gap-3">
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enabled">Enabled</Label>
+						<p class="text-xs text-muted-foreground">Turn off to stop all requests to this indexer.</p>
+					</div>
+					<Switch id="indexer-enabled" bind:checked={draft.enabled} />
+				</div>
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-rss">RSS sync</Label>
+						<p class="text-xs text-muted-foreground">Fetch releases during RSS sync.</p>
+					</div>
+					<Switch id="indexer-enable-rss" bind:checked={draft.enableRss} />
+				</div>
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-automatic">Automatic search</Label>
+						<p class="text-xs text-muted-foreground">
+							Search missing titles, new adds and failed downloads.
+						</p>
+					</div>
+					<Switch id="indexer-enable-automatic" bind:checked={draft.enableAutomaticSearch} />
+				</div>
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-interactive">Interactive search</Label>
+						<p class="text-xs text-muted-foreground">Show releases in manual search.</p>
+					</div>
+					<Switch id="indexer-enable-interactive" bind:checked={draft.enableInteractiveSearch} />
+				</div>
 			</div>
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>

@@ -51,6 +51,14 @@ pub struct Indexer {
     /// Until when the indexer is backed off and skipped, when set.
     backoff_until: Option<String>,
     enabled: bool,
+    /// Use this indexer for RSS sync (issue #722).
+    enable_rss: bool,
+    /// Use this indexer for automatic searches: missing search, search on
+    /// add and failed-download retry (issue #722).
+    enable_automatic_search: bool,
+    /// Use this indexer for interactive searches started by a user
+    /// (issue #722).
+    enable_interactive_search: bool,
     /// An indexer without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
     tags: Vec<i32>,
@@ -93,6 +101,12 @@ pub struct NewIndexer {
     minimum_delay_seconds: i32,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default = "default_true")]
+    enable_rss: bool,
+    #[serde(default = "default_true")]
+    enable_automatic_search: bool,
+    #[serde(default = "default_true")]
+    enable_interactive_search: bool,
     #[serde(default)]
     tags: Vec<i32>,
 }
@@ -110,6 +124,9 @@ pub struct IndexerPatch {
     use_proxy: Option<bool>,
     minimum_delay_seconds: Option<i32>,
     enabled: Option<bool>,
+    enable_rss: Option<bool>,
+    enable_automatic_search: Option<bool>,
+    enable_interactive_search: Option<bool>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
 }
@@ -146,6 +163,9 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
         enabled: model.enabled,
+        enable_rss: model.enable_rss,
+        enable_automatic_search: model.enable_automatic_search,
+        enable_interactive_search: model.enable_interactive_search,
         tags: stored.tags,
         created_at: model.created_at,
     })
@@ -203,6 +223,9 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         use_proxy: new.use_proxy,
         minimum_delay_seconds: new.minimum_delay_seconds,
         enabled: new.enabled,
+        enable_rss: new.enable_rss,
+        enable_automatic_search: new.enable_automatic_search,
+        enable_interactive_search: new.enable_interactive_search,
         tags: new.tags,
     })
 }
@@ -342,6 +365,13 @@ pub async fn update_indexer(
                 .minimum_delay_seconds
                 .unwrap_or(current.model.minimum_delay_seconds),
             enabled: body.enabled.unwrap_or(current.model.enabled),
+            enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
+            enable_automatic_search: body
+                .enable_automatic_search
+                .unwrap_or(current.model.enable_automatic_search),
+            enable_interactive_search: body
+                .enable_interactive_search
+                .unwrap_or(current.model.enable_interactive_search),
             tags: body.tags.unwrap_or_else(|| current.tags.clone()),
         };
         let updated = db::indexers::update_in(&txn, id, checked(merged, api_key)?)
@@ -377,6 +407,17 @@ pub async fn update_indexer(
             after.minimum_delay_seconds,
         )
         .field("enabled", before.enabled, after.enabled)
+        .field("enableRss", before.enable_rss, after.enable_rss)
+        .field(
+            "enableAutomaticSearch",
+            before.enable_automatic_search,
+            after.enable_automatic_search,
+        )
+        .field(
+            "enableInteractiveSearch",
+            before.enable_interactive_search,
+            after.enable_interactive_search,
+        )
         .field("tags", &before.tags, &after.tags);
     if key_changed {
         changes = changes.secret("apiKey");

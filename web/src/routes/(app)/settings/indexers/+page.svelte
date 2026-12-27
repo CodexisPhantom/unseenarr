@@ -114,6 +114,7 @@
 					<Table.Head>TV categories</Table.Head>
 					<Table.Head>Tags</Table.Head>
 					<Table.Head>Priority</Table.Head>
+					<Table.Head>Uses</Table.Head>
 					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
 			</Table.Header>
@@ -157,6 +158,16 @@
 								.join(', ')}
 						</Table.Cell>
 						<Table.Cell>{indexer.priority}</Table.Cell>
+						<Table.Cell>
+							<div class="flex flex-wrap gap-1">
+								{#if indexer.enableRss}<Badge variant="outline">RSS</Badge>{/if}
+								{#if indexer.enableAutomaticSearch}<Badge variant="outline">Automatic</Badge>{/if}
+								{#if indexer.enableInteractiveSearch}<Badge variant="outline">Interactive</Badge>{/if}
+								{#if !indexer.enableRss && !indexer.enableAutomaticSearch && !indexer.enableInteractiveSearch}
+									<span class="text-xs text-muted-foreground">None</span>
+								{/if}
+							</div>
+						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">
 								<Button

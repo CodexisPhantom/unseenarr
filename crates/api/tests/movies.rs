@@ -3133,3 +3133,52 @@ async fn every_route_needs_its_library_permission() {
         assert_eq!(reply["requiredPermission"], permission, "{method} {uri}");
     }
 }
+
+#[tokio::test]
+async fn search_on_add_uses_the_automatic_search_switch() {
+    let tmdb = MockServer::start().await;
+    tmdb_movie(&tmdb).await;
+    let lib = library(&tmdb).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Auto off",
+                "url": indexer.uri(),
+                "apiKey": "indexer-key",
+                "categories": [2000],
+                "enableAutomaticSearch": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            MOVIES,
+            Some(json!({
+                "tmdbId": 603,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [lib.hd],
+                "monitored": true,
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        indexer
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "search on add counts as automatic search and must skip an indexer with it off"
+    );
+}

@@ -227,6 +227,10 @@ impl App {
     }
 
     async fn add_indexer(&self, server_uri: &str) {
+        self.add_indexer_with_automatic(server_uri, true).await;
+    }
+
+    async fn add_indexer_with_automatic(&self, server_uri: &str, enable_automatic_search: bool) {
         db::indexers::create(
             &self.state.db,
             db::indexers::Values {
@@ -240,6 +244,9 @@ impl App {
                 use_proxy: false,
                 minimum_delay_seconds: 0,
                 enabled: true,
+                enable_rss: true,
+                enable_automatic_search,
+                enable_interactive_search: true,
                 tags: Vec::new(),
             },
         )
@@ -1849,6 +1856,73 @@ async fn remove_completed_skips_a_torrent_regrabbed_before_the_delete() {
             .unwrap()
             .len(),
         1
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_failed_download_does_not_search_an_indexer_with_automatic_search_off() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.2, "error")).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    for parameter in ["caps", "movie"] {
+        Mock::given(method("GET"))
+            .and(query_param("t", parameter))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    let (movie_id, _) = app.seed_movie().await;
+    let mut movie_row: db::entities::movies::ActiveModel =
+        db::entities::movies::Entity::find_by_id(movie_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    movie_row.digital_release = Set(Some("2020-01-01".into()));
+    movie_row.update(&app.state.db).await.unwrap();
+    app.set_bluray_cutoff().await;
+    app.manage_file(3).await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    app.add_indexer_with_automatic(&server.uri(), false).await;
+    let failed_id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+
+    assert_eq!(app.state_of(failed_id).await.0, "failed");
+    let rows = db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no replacement search runs");
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        !requests.iter().any(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=movie") || query.contains("t=caps"))
+        }),
+        "the failed-download retry counts as automatic search and must skip the indexer"
     );
     server.verify().await;
 }

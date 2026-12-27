@@ -162,6 +162,9 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["consecutiveFailures"], 0);
     assert!(reply["backoffUntil"].is_null(), "{reply}");
     assert_eq!(reply["enabled"], true);
+    assert_eq!(reply["enableRss"], true);
+    assert_eq!(reply["enableAutomaticSearch"], true);
+    assert_eq!(reply["enableInteractiveSearch"], true);
     assert_eq!(reply["hasApiKey"], true);
     assert_eq!(reply["apiKeyMustBeReentered"], false);
     assert_eq!(reply["tags"], json!([]));
@@ -174,7 +177,10 @@ async fn create_get_list_update_and_delete() {
                 "priority": 10,
                 "categories": [2000, 2040],
                 "minimumDelaySeconds": 300,
-                "enabled": false
+                "enabled": false,
+                "enableRss": false,
+                "enableAutomaticSearch": false,
+                "enableInteractiveSearch": false
             })),
         )
         .await;
@@ -183,6 +189,9 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["minimumDelaySeconds"], 300);
     assert_eq!(reply["categories"], json!([2000, 2040]));
     assert_eq!(reply["enabled"], false);
+    assert_eq!(reply["enableRss"], false);
+    assert_eq!(reply["enableAutomaticSearch"], false);
+    assert_eq!(reply["enableInteractiveSearch"], false);
 
     create(&app, "Beta").await;
     let (_, reply) = app.owner(Method::GET, PATH, None).await;

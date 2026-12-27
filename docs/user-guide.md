@@ -201,9 +201,12 @@ Under Settings, Indexers, add an indexer:
 
 Set the movie categories, such as 2000, and the TV categories, such as
 5000. Empty TV categories use the movie categories for shows. Tags limit
-the indexer to movies and shows that share a tag. Save, then Test. The test
-reads the indexer's capabilities and one result feed. A failed test means
-the URL, the key, or the feed kind is wrong.
+the indexer to movies and shows that share a tag. Each indexer has separate
+RSS sync, automatic search and interactive search switches; turn one off to
+keep that indexer out of that flow. The overall Enabled switch stops all
+use. Save, then Test. The test reads the indexer's capabilities and one
+result feed. A failed test means the URL, the key, or the feed kind is
+wrong.
 
 Indexer traffic can go through one proxy. Set it under Settings, Proxy
 for indexers. The proxy applies to indexer traffic only, never to TMDB,
