@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { api } from '#lib/api/client.js';
 	import {
+		canEditRule,
 		runStatusLabel,
 		runStatusVariant,
 		runTime,
@@ -10,6 +11,7 @@
 	} from '#lib/automations.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
+	import { session } from '#lib/session.svelte.js';
 
 	let {
 		open = $bindable(false),
@@ -28,6 +30,10 @@
 			return data;
 		}
 	}));
+
+	const canOpenThread = $derived(
+		rule !== null && canEditRule(rule, session.me?.user.id) && session.can('ai:chat')
+	);
 </script>
 
 <Dialog.Root bind:open>
@@ -56,7 +62,7 @@
 									{runTime(run)}
 								</time>
 							</div>
-							{#if run.threadId != null}
+							{#if run.threadId != null && canOpenThread}
 								<a
 									class="text-xs font-medium underline underline-offset-4"
 									href={`${resolve('assistant')}?thread=${run.threadId}`}

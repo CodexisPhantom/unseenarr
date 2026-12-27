@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { api } from '#lib/api/client.js';
 import AutomationRunsDialog from '#lib/components/automation-runs-dialog.svelte';
 import type { AiRule, AiRuleRun } from '#lib/automations.js';
+import { session, type Permission } from '#lib/session.svelte.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 
 vi.mock('$app/paths', () => ({
@@ -50,7 +51,26 @@ const baseRun: Omit<AiRuleRun, 'id' | 'status'> = {
 	createdAt: iso
 };
 
-afterEach(cleanup);
+function signIn(id: string, permissions: Permission[]) {
+	session.me = {
+		user: {
+			id,
+			name: id,
+			email: `${id}@example.com`,
+			twoFactorEnabled: false,
+			twoFactorRequired: false
+		},
+		roles: [],
+		isOwner: false,
+		permissions,
+		scopedPermissions: []
+	};
+}
+
+afterEach(() => {
+	cleanup();
+	session.me = null;
+});
 beforeEach(async () => {
 	await setup();
 	vi.clearAllMocks();
@@ -58,6 +78,7 @@ beforeEach(async () => {
 
 describe('automation runs dialog', () => {
 	it('shows status, time, output, errors, skip reasons and the thread link', async () => {
+		signIn('u1', ['ai:chat']);
 		get.mockResolvedValue({
 			data: [
 				{ ...baseRun, id: 1, status: 'ok', threadId: 9, output: 'Plain <b>output</b>.' },
@@ -93,5 +114,30 @@ describe('automation runs dialog', () => {
 			{ wrapper: QueryWrapper }
 		);
 		expect(await screen.findByText('No runs yet.')).toBeTruthy();
+	});
+
+	it('hides the thread link for non-creators and viewers without ai:chat', async () => {
+		get.mockResolvedValue({
+			data: [{ ...baseRun, id: 1, status: 'ok', threadId: 9 }],
+			error: undefined
+		} as never);
+		signIn('u2', ['ai:chat']);
+		render(
+			AutomationRunsDialog,
+			{ props: { open: true, rule } },
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Ok')).toBeTruthy();
+		expect(screen.queryByRole('link', { name: 'Open Assistant thread' })).toBeNull();
+
+		cleanup();
+		signIn('u1', []);
+		render(
+			AutomationRunsDialog,
+			{ props: { open: true, rule } },
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Ok')).toBeTruthy();
+		expect(screen.queryByRole('link', { name: 'Open Assistant thread' })).toBeNull();
 	});
 });

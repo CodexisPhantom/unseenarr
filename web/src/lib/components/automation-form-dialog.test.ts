@@ -245,4 +245,88 @@ describe('automation form dialog', () => {
 		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
 		expect(screen.getAllByRole('button', { name: 'Close' }).length).toBeGreaterThan(0);
 	});
+
+	it('shows pinned providers and configured tools hidden from a read-only viewer', async () => {
+		await renderDialog(
+			{
+				...scheduleRule,
+				id: 5,
+				name: 'Restricted',
+				providerId: 4,
+				tools: ['set_monitored', 'hidden_tool'],
+				autoApprove: ['hidden_tool']
+			},
+			true
+		);
+		expect(await screen.findByText('Local')).toBeTruthy();
+		expect(screen.queryByText('Default (first enabled)')).toBeNull();
+		expect(screen.getByRole('checkbox', { name: 'hidden_tool' })).toBeTruthy();
+		expect(screen.getByRole('checkbox', { name: 'Auto-approve hidden_tool' })).toBeTruthy();
+
+		cleanup();
+		await renderDialog({ ...scheduleRule, providerId: 99 }, true);
+		expect(await screen.findByText('Provider #99')).toBeTruthy();
+	});
+
+	it('rejects fractional and over-limit numbers before saving', async () => {
+		await renderDialog(null);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Rule' } });
+		await fireEvent.input(screen.getByLabelText('Prompt template'), {
+			target: { value: 'Run' }
+		});
+		const debounce = screen.getByLabelText('Debounce (seconds)') as HTMLInputElement;
+		expect(debounce.step).toBe('1');
+		expect((screen.getByLabelText('Cooldown (seconds)') as HTMLInputElement).step).toBe('1');
+		expect((screen.getByLabelText('Runs per hour') as HTMLInputElement).step).toBe('1');
+		expect((screen.getByLabelText('Tokens per day') as HTMLInputElement).step).toBe('1');
+
+		await fireEvent.input(debounce, { target: { value: '1.5' } });
+		expect((await screen.findByRole('alert')).textContent).toBe('Enter a whole number.');
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+
+		await fireEvent.input(debounce, { target: { value: '86401' } });
+		expect(await screen.findByText('Must be at most 86400.')).toBeTruthy();
+		expect(post).not.toHaveBeenCalled();
+	});
+
+	it('shows client validation only after an edit or save attempt', async () => {
+		await renderDialog(null);
+		expect(screen.queryByText('Enter a name.')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+		await fireEvent.submit(formOf());
+		expect((await screen.findByRole('alert')).textContent).toBe('Enter a name.');
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect(post).not.toHaveBeenCalled();
+	});
+
+	it('keeps schedule errors off the trigger field and groups tool choices in fieldsets', async () => {
+		patch.mockResolvedValue({
+			data: undefined,
+			error: {
+				status: 422,
+				title: 'Validation failed',
+				code: 'validation',
+				errors: [{ field: 'schedule', message: 'must have 5 fields' }]
+			}
+		} as never);
+		await renderDialog(scheduleRule);
+		const tools = screen.getByRole('group', { name: 'Tools' });
+		const autoApprove = screen.getByRole('group', { name: 'Auto-approve' });
+		expect(tools.tagName).toBe('FIELDSET');
+		expect(autoApprove.tagName).toBe('FIELDSET');
+		await fireEvent.submit(formOf());
+		expect(await screen.findByText('must have 5 fields')).toBeTruthy();
+		const triggerField = document
+			.getElementById('automation-trigger')
+			?.closest('[data-slot="field"]');
+		expect(triggerField?.getAttribute('data-invalid')).not.toBe('true');
+		const scheduleField = document
+			.getElementById('automation-schedule')
+			?.closest('[data-slot="field"]');
+		expect(scheduleField?.getAttribute('data-invalid')).toBe('true');
+	});
 });

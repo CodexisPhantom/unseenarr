@@ -158,6 +158,34 @@ describe('rule drafts', () => {
 		});
 	});
 
+	it('rejects fractional numbers and values above the server limits', () => {
+		expect(numberFieldErrors(draft({ debounceSeconds: 1.5 }))).toEqual({
+			debounceSeconds: 'Enter a whole number.'
+		});
+		expect(numberFieldErrors(draft({ debounceSeconds: 86_401 }))).toEqual({
+			debounceSeconds: 'Must be at most 86400.'
+		});
+		expect(numberFieldErrors(draft({ cooldownSeconds: 604_801 }))).toEqual({
+			cooldownSeconds: 'Must be at most 604800.'
+		});
+		expect(numberFieldErrors(draft({ maxRunsPerHour: 10_001 }))).toEqual({
+			maxRunsPerHour: 'Must be at most 10000.'
+		});
+		expect(numberFieldErrors(draft({ maxTokensPerDay: 100_000_001 }))).toEqual({
+			maxTokensPerDay: 'Must be at most 100000000.'
+		});
+		expect(
+			numberFieldErrors(
+				draft({
+					debounceSeconds: 86_400,
+					cooldownSeconds: 604_800,
+					maxRunsPerHour: 10_000,
+					maxTokensPerDay: 100_000_000
+				})
+			)
+		).toEqual({});
+	});
+
 	it('builds create and update bodies for both trigger types', () => {
 		const eventDraft = draft({
 			filters: '{"movieId": 7}',
@@ -202,12 +230,12 @@ describe('rule drafts', () => {
 			maxTokensPerDay: 100_000
 		});
 
-		expect(ruleUpdateBody(eventDraft, scheduleRule, tools)).toMatchObject({
+		expect(ruleUpdateBody(eventDraft, tools)).toMatchObject({
 			eventKind: 'movie.added',
 			schedule: null,
 			filters: { movieId: 7 }
 		});
-		expect(ruleUpdateBody(scheduledDraft, eventRule, tools)).toMatchObject({
+		expect(ruleUpdateBody(scheduledDraft, tools)).toMatchObject({
 			eventKind: 'schedule',
 			schedule: '0 0 * * *',
 			filters: {}
@@ -246,6 +274,11 @@ describe('rule drafts', () => {
 		expect(ruleNextRunLabel(eventRule)).toBe('');
 		expect(ruleNextRunLabel({ ...scheduleRule, enabled: false, nextRunAt: null })).toBe('');
 		expect(ruleNextRunLabel(scheduleRule)).toContain('Next run');
+		const zone = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' })
+			.formatToParts(new Date(scheduleRule.nextRunAt!))
+			.find((part) => part.type === 'timeZoneName')?.value;
+		expect(zone).toBeTruthy();
+		expect(ruleNextRunLabel(scheduleRule)).toContain(zone!);
 		expect(formatLocalDateTime(scheduleRule.nextRunAt)).not.toBe('');
 		expect(formatLocalDateTime(null)).toBe('');
 		expect(formatLocalDateTime('not a date')).toBe('');

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
+	import { afterNavigate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { api } from '#lib/api/client.js';
@@ -39,11 +40,14 @@
 		}
 	}));
 
-	function initialThreadId(): number | null {
-		const raw = page.url.searchParams.get('thread');
+	function threadIdParam(raw: string | null): number | null {
 		if (!raw) return null;
 		const id = Number(raw);
 		return Number.isInteger(id) && id > 0 ? id : null;
+	}
+
+	function initialThreadId(): number | null {
+		return threadIdParam(page.url.searchParams.get('thread'));
 	}
 
 	let selectedId = $state<number | null>(initialThreadId());
@@ -126,6 +130,12 @@
 		failure = '';
 		deciding = null;
 	}
+
+	afterNavigate((navigation) => {
+		if (!navigation.to) return;
+		const id = threadIdParam(navigation.to.url.searchParams.get('thread'));
+		if (id !== null && id !== selectedId) selectThread(id);
+	});
 
 	type ProbeOutcome = 'retry' | 'stop' | 'forbidden' | 'missing';
 

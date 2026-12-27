@@ -143,7 +143,7 @@
 	{:else if rules.isError}
 		<p role="alert" class="mt-4 text-destructive">{rules.error.message}</p>
 	{:else if rules.data.length === 0}
-		<p class="mt-4 text-muted-foreground">No automation yet.</p>
+		<p class="mt-4 text-muted-foreground">No automations yet.</p>
 	{:else}
 		<Table.Root class="mt-4">
 			<Table.Header>
@@ -176,8 +176,7 @@
 						<Table.Cell>
 							<Switch
 								checked={rule.enabled}
-								disabled={!canToggleRule(rule, userId) ||
-									(toggle.isPending && toggle.variables?.rule.id === rule.id)}
+								disabled={!canToggleRule(rule, userId) || toggle.isPending}
 								aria-label={`Enable ${rule.name}`}
 								onCheckedChange={(checked) => setEnabled(rule, checked === true)}
 							/>

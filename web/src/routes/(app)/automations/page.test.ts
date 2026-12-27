@@ -164,4 +164,29 @@ describe('automations page', () => {
 			})
 		);
 	});
+
+	it('disables every enable switch while one toggle is saving', async () => {
+		get.mockResolvedValue({ data: [eventRule, scheduleRule], error: undefined } as never);
+		let resolvePatch: (value: unknown) => void = () => {};
+		patch.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolvePatch = resolve;
+				}) as never
+		);
+		render(AutomationsPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('Event watcher');
+		await fireEvent.click(screen.getByRole('switch', { name: 'Enable Event watcher' }));
+		await vi.waitFor(() =>
+			expect(
+				(screen.getByRole('switch', { name: 'Enable Event watcher' }) as HTMLButtonElement)
+					.disabled
+			).toBe(true)
+		);
+		expect(
+			(screen.getByRole('switch', { name: 'Enable Scheduled watcher' }) as HTMLButtonElement)
+				.disabled
+		).toBe(true);
+		resolvePatch({ data: { ...eventRule, enabled: false }, error: undefined });
+	});
 });

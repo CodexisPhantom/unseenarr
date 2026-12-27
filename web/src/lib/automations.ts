@@ -49,6 +49,13 @@ export const RULE_NUMBER_FIELDS: readonly RuleNumberField[] = [
   'maxTokensPerDay'
 ];
 
+const NUMBER_LIMITS: Record<RuleNumberField, { min: number; max: number }> = {
+  debounceSeconds: { min: 0, max: 86_400 },
+  cooldownSeconds: { min: 0, max: 604_800 },
+  maxRunsPerHour: { min: 1, max: 10_000 },
+  maxTokensPerDay: { min: 0, max: 100_000_000 }
+};
+
 export const TOOL_RISKS: readonly ToolRisk[] = ['read', 'mutate', 'destructive'];
 
 export interface RuleDraft {
@@ -124,18 +131,16 @@ export function numberFieldErrors(
   const errors: Partial<Record<RuleNumberField, string>> = {};
   for (const field of RULE_NUMBER_FIELDS) {
     const value = draft[field];
+    const limits = NUMBER_LIMITS[field];
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       errors[field] = 'Enter a number.';
-    } else if (value < 0) {
-      errors[field] = 'Must be 0 or more.';
+    } else if (!Number.isInteger(value)) {
+      errors[field] = 'Enter a whole number.';
+    } else if (value < limits.min) {
+      errors[field] = field === 'maxRunsPerHour' ? 'Must be at least 1.' : 'Must be 0 or more.';
+    } else if (value > limits.max) {
+      errors[field] = `Must be at most ${limits.max}.`;
     }
-  }
-  if (
-    typeof draft.maxRunsPerHour === 'number' &&
-    Number.isFinite(draft.maxRunsPerHour) &&
-    draft.maxRunsPerHour < 1
-  ) {
-    errors.maxRunsPerHour = 'Must be at least 1.';
   }
   if (draft.trigger === 'schedule' && draft.debounceSeconds !== 0) {
     errors.debounceSeconds = 'Scheduled rules have no debounce.';
@@ -218,11 +223,7 @@ export function ruleCreateBody(draft: RuleDraft, tools: readonly AiTool[] = []) 
   };
 }
 
-export function ruleUpdateBody(
-  draft: RuleDraft,
-  current: AiRule,
-  tools: readonly AiTool[] = []
-) {
+export function ruleUpdateBody(draft: RuleDraft, tools: readonly AiTool[] = []) {
   const common = commonBody(draft, tools);
   if (draft.trigger === 'schedule') {
     return {
@@ -250,9 +251,23 @@ export function ruleTriggerLabel(rule: AiRule): string {
   return rule.eventKind === SCHEDULE_EVENT_KIND ? (rule.schedule ?? '') : rule.eventKind;
 }
 
+function formatLocalDateTimeWithZone(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'short'
+  });
+}
+
 export function ruleNextRunLabel(rule: AiRule): string {
   if (rule.eventKind !== SCHEDULE_EVENT_KIND || !rule.nextRunAt) return '';
-  return `Next run ${formatLocalDateTime(rule.nextRunAt)}`;
+  return `Next run ${formatLocalDateTimeWithZone(rule.nextRunAt)}`;
 }
 
 export function runStatusLabel(status: string): string {

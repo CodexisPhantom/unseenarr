@@ -8,6 +8,14 @@ import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 import AssistantPage from './+page.svelte';
 
 const appState = vi.hoisted(() => ({ url: new URL('http://localhost/assistant') }));
+const navigation = vi.hoisted(() => ({
+	handlers: [] as ((navigation: { to: { url: URL } | null }) => void)[]
+}));
+vi.mock('$app/navigation', () => ({
+	afterNavigate: (handler: (navigation: { to: { url: URL } | null }) => void) => {
+		navigation.handlers.push(handler);
+	}
+}));
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)
 }));
@@ -131,6 +139,7 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 	globalThis.EventSource = originalEventSource;
 	appState.url = new URL('http://localhost/assistant');
+	navigation.handlers = [];
 	session.me = null;
 	vi.clearAllMocks();
 });
@@ -157,6 +166,12 @@ async function openThread() {
 	render(AssistantPage, {}, { wrapper: QueryWrapper });
 	await vi.waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
 	return MockEventSource.instances[0]!;
+}
+
+function navigateTo(href: string) {
+	const url = new URL(href);
+	appState.url = url;
+	navigation.handlers.at(-1)?.({ to: { url } });
 }
 
 describe('assistant page', () => {
@@ -548,5 +563,51 @@ describe('assistant page', () => {
 		expect(await screen.findByText('Second reply')).toBeTruthy();
 		expect(detailParams).toContain(2);
 		expect(MockEventSource.instances[0]?.url).toContain('/api/v1/ai/threads/2/stream');
+	});
+
+	it('follows ?thread changes after a client-side navigation', async () => {
+		appState.url = new URL('http://localhost/assistant?thread=1');
+		const secondThread: AiThread = { ...thread, id: 2, title: 'Second chat' };
+		const firstDetail: AiThreadDetail = {
+			...emptyDetail,
+			lastSeq: 1,
+			messages: [
+				{ role: 'assistant', content: 'First reply', state: 'complete', createdAt: iso }
+			]
+		};
+		const secondDetail: AiThreadDetail = {
+			...emptyDetail,
+			...secondThread,
+			lastSeq: 1,
+			messages: [
+				{ role: 'assistant', content: 'Second reply', state: 'complete', createdAt: iso }
+			]
+		};
+		get.mockImplementation((async (
+			path: string,
+			options?: { params?: { path?: { id?: number } } }
+		) => {
+			if (path === '/api/v1/ai/threads') {
+				return { data: [thread, secondThread], error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/ai/threads/{id}') {
+				const id = options?.params?.path?.id;
+				return {
+					data: id === 2 ? secondDetail : firstDetail,
+					error: undefined,
+					response: { status: 200 }
+				};
+			}
+			if (path === '/api/v1/ai/threads/{id}/approvals') {
+				return { data: [], error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+
+		render(AssistantPage, {}, { wrapper: QueryWrapper });
+		expect(await screen.findByText('First reply')).toBeTruthy();
+		navigateTo('http://localhost/assistant?thread=2');
+		expect(await screen.findByText('Second reply')).toBeTruthy();
+		expect(MockEventSource.instances.at(-1)?.url).toContain('/api/v1/ai/threads/2/stream');
 	});
 });

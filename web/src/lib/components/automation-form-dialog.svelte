@@ -53,12 +53,13 @@
 	let draft = $state<RuleDraft>(ruleDraftOf(null));
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+	let showProblems = $state(false);
 
 	const queryClient = useQueryClient();
 
 	const providers = createQuery(() => ({
 		queryKey: ['ai-providers'],
-		enabled: open && !readOnly,
+		enabled: open,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/ai/providers');
 			if (!data) throw new Error(error?.detail ?? 'The AI providers could not be loaded.');
@@ -81,6 +82,7 @@
 		draft = ruleDraftOf(rule);
 		failure = '';
 		fieldErrors = {};
+		showProblems = false;
 	});
 
 	const problem = $derived(ruleDraftProblem(draft));
@@ -88,11 +90,28 @@
 	const toolOptions = $derived(tools.data ?? []);
 	const toolGroups = $derived(groupToolsByRisk(toolOptions));
 	const autoOptions = $derived(autoApproveOptions(toolOptions, draft.tools));
+	const hiddenTools = $derived(
+		readOnly && tools.data !== undefined
+			? draft.tools.filter((name) => !toolOptions.some((tool) => tool.name === name))
+			: []
+	);
+	const hiddenAutoApprove = $derived(
+		readOnly && tools.data !== undefined
+			? draft.autoApprove.filter((name) => !autoOptions.some((tool) => tool.name === name))
+			: []
+	);
+	const providerLabel = $derived(
+		providerOptions.find((provider) => String(provider.id) === draft.providerId)?.name ??
+			(draft.providerId === DEFAULT_PROVIDER
+				? 'Default (first enabled)'
+				: `Provider #${draft.providerId}`)
+	);
 	const filtersMessage = $derived(
 		fieldErrors.filters ?? (draft.trigger === 'event' ? filtersProblem(draft) : '')
 	);
 
 	function toggleTool(name: string, checked: boolean) {
+		showProblems = true;
 		if (checked) {
 			if (!draft.tools.includes(name)) draft.tools = [...draft.tools, name];
 		} else {
@@ -102,6 +121,7 @@
 	}
 
 	function toggleAutoApprove(name: string, checked: boolean) {
+		showProblems = true;
 		draft.autoApprove = checked
 			? [...draft.autoApprove.filter((tool) => tool !== name), name]
 			: draft.autoApprove.filter((tool) => tool !== name);
@@ -111,7 +131,7 @@
 		mutationFn: async () => {
 			if (readOnly) return;
 			const body = rule
-				? ruleUpdateBody(draft, rule, toolOptions)
+				? ruleUpdateBody(draft, toolOptions)
 				: ruleCreateBody(draft, toolOptions);
 			const { error } = rule
 				? await api.PATCH('/api/v1/ai/rules/{id}', {
@@ -147,8 +167,10 @@
 		</Dialog.Header>
 		<form
 			class="grid gap-4"
+			oninput={() => (showProblems = true)}
 			onsubmit={(event) => {
 				event.preventDefault();
+				showProblems = true;
 				if (!readOnly && !problem) save.mutate();
 			}}
 		>
@@ -165,7 +187,7 @@
 						/>
 						<FieldError message={fieldErrors.name} />
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.schedule)}>
+					<Field.Field>
 						<Field.FieldLabel for="automation-trigger">Trigger type</Field.FieldLabel>
 						<Select.Root
 							type="single"
@@ -174,6 +196,7 @@
 								if (readOnly || (value !== 'event' && value !== 'schedule')) return;
 								draft.trigger = value;
 								if (value === 'schedule') draft.debounceSeconds = 0;
+								showProblems = true;
 							}}
 						>
 							<Select.Trigger id="automation-trigger" class="w-full" disabled={readOnly}>
@@ -211,7 +234,10 @@
 									variant="outline"
 									size="sm"
 									disabled={readOnly}
-									onclick={() => (draft.schedule = preset.expression)}
+									onclick={() => {
+										draft.schedule = preset.expression;
+										showProblems = true;
+									}}
 								>
 									{preset.label}
 								</Button>
@@ -225,7 +251,10 @@
 							type="single"
 							value={draft.eventKind}
 							onValueChange={(value) => {
-								if (!readOnly && value) draft.eventKind = value;
+								if (!readOnly && value) {
+									draft.eventKind = value;
+									showProblems = true;
+								}
 							}}
 						>
 							<Select.Trigger id="automation-event-kind" class="w-full" disabled={readOnly}>
@@ -280,12 +309,14 @@
 						type="single"
 						value={draft.providerId}
 						onValueChange={(value) => {
-							if (!readOnly && value) draft.providerId = value;
+							if (!readOnly && value) {
+								draft.providerId = value;
+								showProblems = true;
+							}
 						}}
 					>
 						<Select.Trigger id="automation-provider" class="w-full" disabled={readOnly}>
-							{providerOptions.find((provider) => String(provider.id) === draft.providerId)?.name ??
-								'Default (first enabled)'}
+							{providerLabel}
 						</Select.Trigger>
 						<Select.Content>
 							<Select.Group>
@@ -302,8 +333,9 @@
 					{/if}
 				</Field.Field>
 
-				<Field.Field data-invalid={Boolean(fieldErrors.tools)}>
-					<Field.FieldLabel>Tools</Field.FieldLabel>
+				<Field.FieldSet>
+					<Field.FieldLegend variant="label">Tools</Field.FieldLegend>
+					<Field.Field data-invalid={Boolean(fieldErrors.tools)}>
 					{#if tools.isPending}
 						<p class="text-sm text-muted-foreground">Loading tools…</p>
 					{:else if tools.isError}
@@ -344,16 +376,29 @@
 							{/each}
 						</div>
 					{/if}
+					{#if hiddenTools.length > 0}
+						<div class="flex flex-col gap-2">
+							<p class="text-sm font-medium">Other configured tools</p>
+							{#each hiddenTools as name (name)}
+								<label class="flex items-start gap-2 text-sm">
+									<Checkbox aria-label={name} checked disabled />
+									<span class="font-mono text-xs">{name}</span>
+								</label>
+							{/each}
+						</div>
+					{/if}
 					<FieldError message={fieldErrors.tools} />
-				</Field.Field>
+					</Field.Field>
+				</Field.FieldSet>
 
-				<Field.Field data-invalid={Boolean(fieldErrors.autoApprove)}>
-					<Field.FieldLabel>Auto-approve</Field.FieldLabel>
-					{#if autoOptions.length === 0}
+				<Field.FieldSet>
+					<Field.FieldLegend variant="label">Auto-approve</Field.FieldLegend>
+					<Field.Field data-invalid={Boolean(fieldErrors.autoApprove)}>
+					{#if autoOptions.length === 0 && !readOnly}
 						<p class="text-sm text-muted-foreground">
 							Select a mutate tool above to let the rule run it without waiting for approval.
 						</p>
-					{:else}
+					{:else if autoOptions.length > 0}
 						<div class="flex flex-col gap-2">
 							{#each autoOptions as tool (tool.name)}
 								<label class="flex items-start gap-2 text-sm">
@@ -371,12 +416,24 @@
 							{/each}
 						</div>
 					{/if}
+					{#if hiddenAutoApprove.length > 0}
+						<div class="flex flex-col gap-2">
+							<p class="text-sm font-medium">Other configured auto-approvals</p>
+							{#each hiddenAutoApprove as name (name)}
+								<label class="flex items-start gap-2 text-sm">
+									<Checkbox aria-label={`Auto-approve ${name}`} checked disabled />
+									<span class="font-mono text-xs">{name}</span>
+								</label>
+							{/each}
+						</div>
+					{/if}
 					<FieldError message={fieldErrors.autoApprove} />
 					<Field.Description>
 						Only selected mutate tools can be auto-approved. Destructive tools always wait for a
 						person.
 					</Field.Description>
-				</Field.Field>
+					</Field.Field>
+				</Field.FieldSet>
 
 				<div class="grid gap-4 sm:grid-cols-2">
 					{#if draft.trigger === 'event'}
@@ -387,6 +444,7 @@
 								type="number"
 								min="0"
 								max="86400"
+							step="1"
 								disabled={readOnly}
 								bind:value={draft.debounceSeconds}
 							/>
@@ -400,6 +458,7 @@
 							type="number"
 							min="0"
 							max="604800"
+							step="1"
 							disabled={readOnly}
 							bind:value={draft.cooldownSeconds}
 						/>
@@ -412,6 +471,7 @@
 							type="number"
 							min="1"
 							max="10000"
+							step="1"
 							disabled={readOnly}
 							bind:value={draft.maxRunsPerHour}
 						/>
@@ -424,6 +484,7 @@
 							type="number"
 							min="0"
 							max="100000000"
+							step="1"
 							disabled={readOnly}
 							bind:value={draft.maxTokensPerDay}
 						/>
@@ -434,12 +495,17 @@
 
 				<div class="flex items-center justify-between gap-4">
 					<Field.FieldLabel for="automation-enabled">Enabled</Field.FieldLabel>
-					<Switch id="automation-enabled" disabled={readOnly} bind:checked={draft.enabled} />
+					<Switch
+						id="automation-enabled"
+						disabled={readOnly}
+						bind:checked={draft.enabled}
+						onCheckedChange={() => (showProblems = true)}
+					/>
 				</div>
 				<FieldError message={fieldErrors.enabled} />
 			</Field.FieldGroup>
 
-			{#if failure || (!readOnly && problem)}
+			{#if failure || (!readOnly && showProblems && problem)}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>
 			{/if}
 			<Dialog.Footer>
