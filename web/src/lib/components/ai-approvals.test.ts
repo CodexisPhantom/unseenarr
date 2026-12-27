@@ -46,6 +46,26 @@ const ruleApproval: AiApproval = {
 	error: null
 };
 
+function forbidden(permission: string) {
+	return {
+		type: 'https://unseenarr.invalid/problems/forbidden',
+		title: 'Permission denied',
+		status: 403,
+		code: 'forbidden',
+		detail: `missing permission \`${permission}\``,
+		requiredPermission: permission
+	};
+}
+
+function notFound() {
+	return {
+		type: 'https://unseenarr.invalid/problems/not_found',
+		title: 'Not found',
+		status: 404,
+		code: 'not_found'
+	};
+}
+
 function signIn(permissions: string[]) {
 	session.me = {
 		user: {
@@ -70,16 +90,26 @@ afterEach(() => {
 
 beforeEach(async () => {
 	await setup();
-	signIn(['ai:manage']);
+	signIn(['ai:manage', 'ai:chat']);
 });
 
 function mockPending(initial: AiApproval[]) {
 	let approvals = [...initial];
-	get.mockImplementation(async () => ({ data: approvals, error: undefined }) as never);
+	get.mockImplementation(async () => {
+		if (!session.can('ai:manage')) {
+			return { data: undefined, error: forbidden('ai:manage') } as never;
+		}
+		return { data: approvals, error: undefined } as never;
+	});
 	post.mockImplementation(async (path: string, options: { params: { path: { id: number } } }) => {
+		if (!session.can('ai:chat')) {
+			return { data: undefined, error: forbidden('ai:chat') } as never;
+		}
 		const id = options.params.path.id;
 		const approval = approvals.find((candidate) => candidate.id === id);
-		if (!approval) throw new Error(`Unknown approval ${id}`);
+		if (!approval || approval.userId !== session.me?.user.id) {
+			return { data: undefined, error: notFound() } as never;
+		}
 		approvals = approvals.filter((candidate) => candidate.id !== id);
 		return {
 			data: { ...approval, status: path.endsWith('/approve') ? 'approved' : 'denied' },
@@ -102,6 +132,35 @@ describe('AiApprovals', () => {
 		expect(screen.getAllByText(approvalExpiry(chatApproval.expiresAt))).toHaveLength(2);
 	});
 
+	it('enables decisions only for the owner and shows other rows read-only', async () => {
+		mockPending([chatApproval, ruleApproval]);
+		render(AiApprovals, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: 'set_monitored' });
+
+		expect(screen.getByRole('button', { name: 'Approve set_monitored 5' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Deny set_monitored 5' })).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'Approve remove_queue_item 9' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Deny remove_queue_item 9' })).toBeNull();
+		expect(screen.getByText('Read only')).toBeTruthy();
+		expect(
+			screen.getByText('Only the thread owner can approve or deny this request.')
+		).toBeTruthy();
+	});
+
+	it('lists every row read-only without ai:chat', async () => {
+		signIn(['ai:manage']);
+		mockPending([chatApproval, ruleApproval]);
+		render(AiApprovals, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: 'set_monitored' });
+
+		expect(screen.queryByRole('button', { name: /Approve/ })).toBeNull();
+		expect(screen.queryByRole('button', { name: /Deny/ })).toBeNull();
+		expect(screen.getAllByText('Read only')).toHaveLength(2);
+		expect(
+			screen.getAllByText('Approving or denying needs the ai:chat permission.')
+		).toHaveLength(2);
+	});
+
 	it('approves through the same route as the chat and removes the row', async () => {
 		mockPending([chatApproval, ruleApproval]);
 		render(AiApprovals, {}, { wrapper: QueryWrapper });
@@ -115,7 +174,9 @@ describe('AiApprovals', () => {
 			})
 		);
 		expect(await screen.findByText('set_monitored was approved and run.')).toBeTruthy();
-		await vi.waitFor(() => expect(screen.queryByRole('heading', { name: 'set_monitored' })).toBeNull());
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('heading', { name: 'set_monitored' })).toBeNull()
+		);
 		expect(screen.getByRole('heading', { name: 'remove_queue_item' })).toBeTruthy();
 	});
 
@@ -132,24 +193,72 @@ describe('AiApprovals', () => {
 			})
 		);
 		expect(await screen.findByText('set_monitored was denied.')).toBeTruthy();
-		await vi.waitFor(() => expect(screen.queryByRole('heading', { name: 'set_monitored' })).toBeNull());
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('heading', { name: 'set_monitored' })).toBeNull()
+		);
 	});
 
-	it('shows a refusal and refreshes the list', async () => {
+	it('shows a real 403 refusal and refreshes the list', async () => {
 		mockPending([chatApproval]);
-		post.mockResolvedValue({
-			data: undefined,
-			error: { detail: 'The approval belongs to another user.' }
-		} as never);
+		post.mockResolvedValue({ data: undefined, error: forbidden('library:edit') } as never);
+		const { container } = render(AiApprovals, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: 'set_monitored' });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Approve set_monitored 5' }));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toBe('missing permission `library:edit`');
+		expect(container.querySelector('[aria-live="polite"]')?.textContent).toBe('');
+		await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+		expect(screen.getByRole('heading', { name: 'set_monitored' })).toBeTruthy();
+	});
+
+	it('shows a real 404 refusal and refreshes the list', async () => {
+		mockPending([chatApproval]);
+		post.mockResolvedValue({ data: undefined, error: notFound() } as never);
 		render(AiApprovals, {}, { wrapper: QueryWrapper });
 		await screen.findByRole('heading', { name: 'set_monitored' });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Approve set_monitored 5' }));
 
 		const alert = await screen.findByRole('alert');
-		expect(alert.textContent).toBe('The approval belongs to another user.');
+		expect(alert.textContent).toBe('Not found');
 		await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
 		expect(screen.getByRole('heading', { name: 'set_monitored' })).toBeTruthy();
+	});
+
+	it('clears the previous announcement when a new decision starts', async () => {
+		const secondApproval: AiApproval = {
+			...ruleApproval,
+			id: 10,
+			threadId: 2,
+			userId: 'u1'
+		};
+		const approvals = [chatApproval, secondApproval];
+		let release!: () => void;
+		const waiting = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		get.mockImplementation(async () => ({ data: [...approvals], error: undefined }) as never);
+		post.mockImplementation(async (_path: string, options: { params: { path: { id: number } } }) => {
+			const id = options.params.path.id;
+			const approval = approvals.find((candidate) => candidate.id === id);
+			if (!approval) return { data: undefined, error: notFound() } as never;
+			if (id === 10) await waiting;
+			return {
+				data: { ...approval, status: id === 5 ? 'approved' : 'denied' },
+				error: undefined
+			} as never;
+		});
+		const { container } = render(AiApprovals, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: 'set_monitored' });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Approve set_monitored 5' }));
+		expect(await screen.findByText('set_monitored was approved and run.')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Deny remove_queue_item 10' }));
+		expect(container.querySelector('[aria-live="polite"]')?.textContent).toBe('');
+		release();
+		expect(await screen.findByText('remove_queue_item was denied.')).toBeTruthy();
 	});
 
 	it('shows the empty state', async () => {
@@ -162,7 +271,7 @@ describe('AiApprovals', () => {
 	it('shows the load error', async () => {
 		get.mockResolvedValue({
 			data: undefined,
-			error: { detail: 'Pending approvals could not be loaded.' }
+			error: { title: 'Internal server error', status: 500, code: 'internal' }
 		} as never);
 		render(AiApprovals, {}, { wrapper: QueryWrapper });
 

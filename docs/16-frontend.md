@@ -65,7 +65,7 @@ src/routes/
     automations/            AI rules: event and cron triggers, run now,
                             runs and approval thread links (ai:manage)
     approvals/              pending AI tool approvals from chats and rules
-                            with approve and deny (ai:manage)
+                            (ai:manage); the thread owner decides with ai:chat
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers, clients,
