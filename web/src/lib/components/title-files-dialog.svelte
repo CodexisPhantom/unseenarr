@@ -151,19 +151,24 @@
 		},
 		onSuccess: async () => {
 			open = false;
+			const invalidated = [
+				queryClient.invalidateQueries({ queryKey: ['root-folders'] }),
+				queryClient.invalidateQueries({ queryKey: ['organize-preview'] })
+			];
 			if (kind === 'movie') {
-				await Promise.all([
+				invalidated.push(
 					queryClient.invalidateQueries({ queryKey: ['movies'] }),
 					queryClient.invalidateQueries({ queryKey: ['movie', id] }),
 					queryClient.invalidateQueries({ queryKey: ['movie', id, 'files'] }),
 					queryClient.invalidateQueries({ queryKey: ['movie', id, 'subtitles'] })
-				]);
+				);
 			} else {
-				await Promise.all([
+				invalidated.push(
 					queryClient.invalidateQueries({ queryKey: ['shows'] }),
 					queryClient.invalidateQueries({ queryKey: ['show', id] })
-				]);
+				);
 			}
+			await Promise.all(invalidated);
 		},
 		onError: (error) => (failure = error.message)
 	}));
@@ -173,6 +178,9 @@
 	<Dialog.Content
 		class="max-h-[90svh] overflow-y-auto sm:max-w-2xl"
 		onEscapeKeydown={(event) => {
+			if (apply.isPending) event.preventDefault();
+		}}
+		onInteractOutside={(event) => {
 			if (apply.isPending) event.preventDefault();
 		}}
 	>
@@ -208,7 +216,10 @@
 						<Select.Root
 							type="single"
 							value={selectedRootId === null ? '' : String(selectedRootId)}
-							onValueChange={(value) => (chosenRootId = Number(value))}
+							onValueChange={(value) => {
+								chosenRootId = Number(value);
+								failure = '';
+							}}
 						>
 							<Select.Trigger id="move-target-root" class="w-full">
 								{rootOptionsLabel}
