@@ -930,7 +930,7 @@ pub async fn import_manual(
     let folder = resolve_folder(&state, &caller, &body.path).await?;
     let mut seen_paths = HashSet::new();
     let mut assigned_episodes = HashMap::new();
-    let mut prepared = Vec::with_capacity(body.files.len());
+    let mut prepared = Vec::new();
     for file in &body.files {
         let item = prepare_file(&state, &caller, &folder, file, &mut assigned_episodes).await?;
         if !seen_paths.insert(item.source.clone()) {
@@ -1336,7 +1336,7 @@ pub(crate) async fn validate_queue_files(
     }
     let mut seen_paths = HashSet::new();
     let mut seen_episodes = HashSet::new();
-    let mut mappings = Vec::with_capacity(files.len());
+    let mut mappings = Vec::new();
     for file in files {
         let relative = safe_relative(&file.path)?;
         let joined = source.canonical_root.join(&relative);
