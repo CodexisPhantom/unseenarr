@@ -195,8 +195,10 @@ In order:
   missing `Origin` is accepted for non-browser clients.
 - `mcp.enabled` (default `true`) turns the endpoint off; a disabled `/mcp`
   answers 404. When enabled, every request still needs a key.
-- MCP write tools run with the key's permissions. Destructive tools are only
-  listed and callable for clients that declare form elicitation. A destructive
+- MCP write tools run with the key's permissions. Destructive or security
+  relevant tools, including settings, indexer, download client and
+  notification writes and every delete, are only listed and callable for
+  clients that declare form elicitation. A destructive
   call asks the client to confirm, and the confirmation is sealed to the API
   key and the exact arguments with an HMAC-SHA256 tag, a random single-use
   nonce and a two minute expiry. The response must have action `accept` and
@@ -223,6 +225,18 @@ In order:
   label, the provider API key removed and the 8,000 character cap.
   Release names, file names, metadata and provider text stay untrusted.
   Model output never reaches SQL, paths or a shell.
+- Configuration tools never accept or return a secret, connection URL,
+  username or host path. Their inputs refuse those fields with
+  `deny_unknown_fields`. Results remove `url`, `username`, `localPath`,
+  `remotePath`, the recycle bin `path`, the import `filesystemWarning` and
+  task `lastError`; root folders return only the id, media kind, library id
+  and last path component. People enter connection details in the web
+  interface.
+- Settings writes, indexer, download client and notification writes, and
+  every delete are destructive or security relevant. They wait for a person,
+  never auto-approve and MCP clients must confirm them. Quality profile,
+  custom format, quality size, language profile, tag and TRaSH apply writes
+  are mutate.
 - Mutating calls are stored in `ai_approvals` with the exact arguments and
   wait for a person to approve them. The approval flow reloads the approver's
   live permissions and library scope. Destructive tools are never

@@ -526,13 +526,35 @@ startup, before the next user message, or when the thread is read with no
 turn running.
 
 During a chat turn the model receives the catalog tools the caller may use,
-with their input schemas. The catalog includes mutating tools (`add_movie`,
-`set_monitored`, `request_media`, `grab_release`, `retry_queue_item` and
-`match_queue_item`) and the destructive `remove_queue_item`, `delete_movie`,
-`delete_show` and `delete_file` tools. `remove_queue_item` deletes the item and
-its files from the download client because `removeFromClient` defaults to
-true, and `delete_file` deletes a movie file from disk. Each
-tool carries its risk class and the permission of its backing route. The
+with their input schemas. Read tools cover movies, shows, queue, history,
+indexers, requests, language profiles, quality profiles, custom formats,
+quality definitions, settings sections, tags, TRaSH guides, download clients,
+notification targets, root folders and tasks. Mutating tools include
+`add_movie`, `set_monitored`, `request_media`, `grab_release`,
+`retry_queue_item`, `match_queue_item`, `create_quality_profile`,
+`update_quality_profile`, `create_custom_format`, `update_custom_format`,
+`update_quality_definition`, `create_language_profile`,
+`update_language_profile`, `create_tag`, `update_tag`,
+`apply_trash_guides`, `sync_trash_guides` and `run_task`. Destructive or
+security relevant tools include
+`remove_queue_item`, `delete_movie`, `delete_show`, `delete_file`,
+`delete_quality_profile`, `delete_custom_format`, `delete_language_profile`,
+`delete_tag`,
+`update_settings`, `update_subtitle_settings`, `delete_indexer`,
+`update_indexer`, `delete_download_client`, `update_download_client`,
+`delete_notification` and `update_notification`. `remove_queue_item` deletes
+the item and its files from the download client because `removeFromClient`
+defaults to true, and `delete_file` deletes a movie file from disk. Every
+settings write, indexer, download client and notification write, and every
+delete is destructive or security relevant; they wait for approval and never
+auto-approve, and MCP clients must confirm them. No tool input accepts a
+secret, connection URL, username or host path, and no tool result returns
+them. `update_settings` names exactly one settings section with at least one
+field; `list_root_folders` returns only the id, media kind, library id and
+last path component. `list_trash_guides` filters the guide list and returns
+only `trashId`, `name`, `kind`, `mediaKind`, `state`, `keepInSync` and the
+match count. Each tool carries its risk class and the permission of its
+backing route. The
 worker reloads the caller's permissions, library scope, session or API key,
 and two-factor requirement before each provider request and again when a tool
 executes. A turn whose access is gone stops with an `error` part and makes no
@@ -669,9 +691,11 @@ next background event, bounded by `cooldownSeconds` and `maxRunsPerHour`.
 
 `/mcp` is Streamable HTTP with bearer API keys. Tools come from the shared
 catalog and are listed and callable only when the key holds their backing
-permission. Write tools run with the key's permissions. Destructive tools are
-listed only for clients that declare form elicitation, and a direct call from
-another client is refused. A destructive call asks the client to confirm. The
+permission. Write tools run with the key's permissions. Destructive tools,
+including settings, indexer, download client and notification writes and every
+delete, are listed only for clients that declare form elicitation, and a
+direct call from another client is refused. A destructive call asks the
+client to confirm. The
 confirmation is sealed to the API key and exact arguments with an HMAC-SHA256
 tag, a random single-use nonce and a two minute expiry. A terminal response is
 accepted only when the elicitation action is `accept` and its content has

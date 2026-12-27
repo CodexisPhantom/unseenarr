@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use schemars::{JsonSchema, SchemaGenerator};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use unseenarr_core::permission::{EffectivePermissions, Permission};
 
 /// What a tool can do to the server.
@@ -14,6 +14,8 @@ use unseenarr_core::permission::{EffectivePermissions, Permission};
 pub enum Risk {
     Read,
     Mutate,
+    /// Destructive or security relevant: a call waits for a person, never
+    /// auto-approves and an MCP client must confirm it through elicitation.
     Destructive,
 }
 
@@ -359,6 +361,795 @@ pub struct MatchQueueItemInput {
     pub movie_id: i32,
 }
 
+/// An input without fields.
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyInput {}
+
+/// Input targeting one record by id.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IdInput {
+    pub id: i32,
+}
+
+/// One settings section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsSection {
+    Search,
+    Downloads,
+    Import,
+    Naming,
+    Scoring,
+    Tasks,
+    Requests,
+    RecycleBin,
+    Retention,
+    Logs,
+    Backup,
+    NotificationsDelivery,
+    Auth,
+    Ai,
+    Tmdb,
+    Tvdb,
+}
+
+impl SettingsSection {
+    /// The route path of the section.
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Search => "/api/v1/settings/search",
+            Self::Downloads => "/api/v1/settings/downloads",
+            Self::Import => "/api/v1/settings/import",
+            Self::Naming => "/api/v1/settings/naming",
+            Self::Scoring => "/api/v1/settings/scoring",
+            Self::Tasks => "/api/v1/settings/tasks",
+            Self::Requests => "/api/v1/settings/requests",
+            Self::RecycleBin => "/api/v1/settings/recycle-bin",
+            Self::Retention => "/api/v1/settings/retention",
+            Self::Logs => "/api/v1/settings/logs",
+            Self::Backup => "/api/v1/settings/backup",
+            Self::NotificationsDelivery => "/api/v1/settings/notifications/delivery",
+            Self::Auth => "/api/v1/settings/auth",
+            Self::Ai => "/api/v1/settings/ai",
+            Self::Tmdb => "/api/v1/settings/tmdb",
+            Self::Tvdb => "/api/v1/settings/tvdb",
+        }
+    }
+
+    /// The input property that names the section.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Downloads => "downloads",
+            Self::Import => "import",
+            Self::Naming => "naming",
+            Self::Scoring => "scoring",
+            Self::Tasks => "tasks",
+            Self::Requests => "requests",
+            Self::RecycleBin => "recycleBin",
+            Self::Retention => "retention",
+            Self::Logs => "logs",
+            Self::Backup => "backup",
+            Self::NotificationsDelivery => "notificationsDelivery",
+            Self::Auth => "auth",
+            Self::Ai => "ai",
+            Self::Tmdb => "tmdb",
+            Self::Tvdb => "tvdb",
+        }
+    }
+}
+
+/// Input of `get_settings`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GetSettingsInput {
+    pub section: SettingsSection,
+}
+
+macro_rules! settings_section {
+    ($(#[$meta:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        pub struct $name {
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $field: $ty,
+            )*
+        }
+    };
+}
+
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+settings_section!(
+    /// Fields of the search settings.
+    SearchSettingsFields {
+        minimum_seeders: Option<i64>,
+        missing_run_limit: Option<i64>,
+        missing_search_delay_ms: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the download settings.
+    DownloadsSettingsFields {
+        stalled_timeout_minutes: Option<i64>,
+        compat_refresh_interval_seconds: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the import settings.
+    ImportSettingsFields {
+        use_hardlinks: Option<bool>,
+        skip_free_space_check: Option<bool>,
+        extra_file_extensions: Option<String>,
+        request_timeout_seconds: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the naming settings.
+    NamingSettingsFields {
+        movie_folder: Option<String>,
+        movie_file: Option<String>,
+        rename_movies: Option<bool>,
+        show_folder: Option<String>,
+        season_folder: Option<String>,
+        specials_folder: Option<String>,
+        episode_standard: Option<String>,
+        episode_daily: Option<String>,
+        episode_anime: Option<String>,
+        multi_episode_style: Option<String>,
+        rename_episodes: Option<bool>,
+        replace_illegal_characters: Option<bool>,
+        colon_replacement: Option<String>,
+    }
+);
+
+settings_section!(
+    /// Fields of the scoring settings.
+    ScoringSettingsFields {
+        protocol_preference: Option<String>,
+        retention_days: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the task settings.
+    TaskSettingsFields {
+        paused: Option<bool>,
+        rss_sync_interval_minutes: Option<i64>,
+        missing_search_interval_hours: Option<i64>,
+        metadata_refresh_interval_hours: Option<i64>,
+        subtitle_search_interval_hours: Option<i64>,
+        disk_scan_interval_hours: Option<i64>,
+        requests_expire_interval_hours: Option<i64>,
+        trash_sync_interval_hours: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the request settings.
+    RequestSettingsFields {
+        max_open_per_user: Option<i64>,
+        expiry_days: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the recycle bin settings.
+    RecycleBinSettingsFields {
+        retention_days: Option<i64>,
+        cleanup_interval_hours: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the retention settings.
+    RetentionSettingsFields {
+        audit_log_retention_days: Option<i64>,
+        history_retention_days: Option<i64>,
+        chat_retention_days: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the log settings.
+    LogSettingsFields {
+        retention_days: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the backup settings.
+    BackupSettingsFields {
+        interval_hours: Option<i64>,
+        retention: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the notification delivery settings.
+    NotificationDeliverySettingsFields {
+        delivery_interval_seconds: Option<i64>,
+        max_attempts: Option<i64>,
+        retry_seconds: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the auth settings.
+    AuthSettingsFields {
+        require_two_factor: Option<String>,
+        session_days: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the AI settings.
+    AiSettingsFields {
+        daily_token_cap: Option<i64>,
+        provider_timeout_seconds: Option<i64>,
+        max_tool_iterations: Option<i64>,
+        max_tool_calls_per_turn: Option<i64>,
+        max_tokens_per_turn: Option<i64>,
+    }
+);
+
+settings_section!(
+    /// Fields of the TMDB settings. The API key is entered in the web interface.
+    TmdbSettingsFields {
+        language: Option<String>,
+    }
+);
+
+settings_section!(
+    /// Fields of the TVDB settings. The API key is entered in the web interface.
+    TvdbSettingsFields {
+        provider_order: Option<Vec<String>>,
+    }
+);
+
+/// Input of `update_settings`. Exactly one section with at least one field.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateSettingsInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<DownloadsSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming: Option<NamingSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoring: Option<ScoringSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<TaskSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<RequestSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recycle_bin: Option<RecycleBinSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<LogSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_delivery: Option<NotificationDeliverySettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb: Option<TmdbSettingsFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvdb: Option<TvdbSettingsFields>,
+}
+
+impl UpdateSettingsInput {
+    /// The single named section and its request body.
+    pub fn selected(&self) -> Result<(SettingsSection, Value), ToolError> {
+        let mut named: Vec<(SettingsSection, Value)> = Vec::new();
+        macro_rules! collect {
+            ($field:ident, $section:expr) => {
+                if let Some(fields) = &self.$field {
+                    let body = serde_json::to_value(fields)
+                        .map_err(|error| ToolError::Failed(error.to_string()))?;
+                    named.push(($section, body));
+                }
+            };
+        }
+        collect!(search, SettingsSection::Search);
+        collect!(downloads, SettingsSection::Downloads);
+        collect!(import, SettingsSection::Import);
+        collect!(naming, SettingsSection::Naming);
+        collect!(scoring, SettingsSection::Scoring);
+        collect!(tasks, SettingsSection::Tasks);
+        collect!(requests, SettingsSection::Requests);
+        collect!(recycle_bin, SettingsSection::RecycleBin);
+        collect!(retention, SettingsSection::Retention);
+        collect!(logs, SettingsSection::Logs);
+        collect!(backup, SettingsSection::Backup);
+        collect!(
+            notifications_delivery,
+            SettingsSection::NotificationsDelivery
+        );
+        collect!(auth, SettingsSection::Auth);
+        collect!(ai, SettingsSection::Ai);
+        collect!(tmdb, SettingsSection::Tmdb);
+        collect!(tvdb, SettingsSection::Tvdb);
+        if named.len() != 1 {
+            return Err(ToolError::InvalidArguments(
+                "update_settings must name exactly one settings section".to_owned(),
+            ));
+        }
+        let (section, body) = match named.pop() {
+            Some(entry) => entry,
+            None => {
+                return Err(ToolError::InvalidArguments(
+                    "update_settings must name exactly one settings section".to_owned(),
+                ));
+            }
+        };
+        if body.as_object().is_none_or(|fields| fields.is_empty()) {
+            return Err(ToolError::InvalidArguments(format!(
+                "settings section `{}` must set at least one field",
+                section.label()
+            )));
+        }
+        Ok((section, body))
+    }
+}
+
+/// Input of `update_subtitle_settings`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateSubtitleSettingsInput {
+    /// `null` clears the default profile.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable"
+    )]
+    pub default_profile_id: Option<Option<i32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_machine_translated: Option<bool>,
+}
+
+/// One entry of a quality profile's ordered quality list.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProfileItemInput {
+    #[serde(rename_all = "camelCase")]
+    Quality { quality_id: i32, allowed: bool },
+    #[serde(rename_all = "camelCase")]
+    Group {
+        id: i32,
+        name: String,
+        quality_ids: Vec<i32>,
+        allowed: bool,
+    },
+}
+
+/// One custom format score in a quality profile.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatScoreInput {
+    pub custom_format_id: i32,
+    pub score: i32,
+}
+
+/// Input of `create_quality_profile`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateQualityProfileInput {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_allowed: Option<bool>,
+    pub cutoff: i32,
+    pub items: Vec<ProfileItemInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_format_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_format_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_upgrade_format_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_preference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_scores: Option<Vec<FormatScoreInput>>,
+}
+
+/// Input of `update_quality_profile`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateQualityProfileInput {
+    pub id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<ProfileItemInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_format_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_format_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_upgrade_format_score: Option<i32>,
+    /// `null` clears the preference back to inheriting the global setting.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable"
+    )]
+    pub protocol_preference: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_scores: Option<Vec<FormatScoreInput>>,
+}
+
+fn body_without<T: Serialize>(value: &T, keys: &[&str]) -> Result<Value, ToolError> {
+    let mut body =
+        serde_json::to_value(value).map_err(|error| ToolError::Failed(error.to_string()))?;
+    if let Some(map) = body.as_object_mut() {
+        for key in keys {
+            map.remove(*key);
+        }
+    }
+    Ok(body)
+}
+
+impl UpdateQualityProfileInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// One field of a custom format specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpecificationFieldInput {
+    pub name: String,
+    pub value: Value,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One condition of a custom format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFormatSpecificationInput {
+    #[serde(default)]
+    pub name: String,
+    pub implementation: String,
+    #[serde(default)]
+    pub negate: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, deserialize_with = "deserialize_spec_fields")]
+    pub fields: Vec<SpecificationFieldInput>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn deserialize_spec_fields<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SpecificationFieldInput>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Array(entries) => entries
+            .into_iter()
+            .map(|entry| serde_json::from_value(entry).map_err(serde::de::Error::custom))
+            .collect(),
+        Value::Object(entries) => Ok(entries
+            .into_iter()
+            .map(|(name, value)| SpecificationFieldInput {
+                name,
+                value,
+                extra: Map::new(),
+            })
+            .collect()),
+        _ => Err(serde::de::Error::custom(
+            "fields must be a list of field objects or a map",
+        )),
+    }
+}
+
+/// Input of `create_custom_format`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateCustomFormatInput {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_custom_format_when_renaming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specifications: Option<Vec<CustomFormatSpecificationInput>>,
+}
+
+/// Input of `update_custom_format`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateCustomFormatInput {
+    pub id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_custom_format_when_renaming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specifications: Option<Vec<CustomFormatSpecificationInput>>,
+}
+
+impl UpdateCustomFormatInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// Input of `test_custom_formats`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestCustomFormatsInput {
+    pub release_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer_flags: Option<Vec<i32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_year: Option<i32>,
+}
+
+/// Input of `update_quality_definition`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateQualityDefinitionInput {
+    pub quality_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable"
+    )]
+    pub preferred_size: Option<Option<f64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable"
+    )]
+    pub max_size: Option<Option<f64>>,
+}
+
+impl UpdateQualityDefinitionInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["qualityId", "mediaKind"])
+    }
+}
+
+/// What a subtitle is for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleKind {
+    Normal,
+    Hi,
+    Forced,
+}
+
+/// One wanted subtitle.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LanguageItemInput {
+    pub language: String,
+    pub kind: SubtitleKind,
+}
+
+/// Input of `create_language_profile`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateLanguageProfileInput {
+    pub name: String,
+    pub items: Vec<LanguageItemInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<i32>,
+}
+
+/// Input of `update_language_profile`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateLanguageProfileInput {
+    pub id: i32,
+    pub name: String,
+    pub items: Vec<LanguageItemInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<i32>,
+}
+
+impl UpdateLanguageProfileInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// Input of `create_tag`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateTagInput {
+    pub label: String,
+}
+
+/// Input of `update_tag`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateTagInput {
+    pub id: i32,
+    pub label: String,
+}
+
+impl UpdateTagInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// Input of `list_trash_guides`.
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListTrashGuidesInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Case-insensitive part of the guide item name.
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// 1 to 100. Default 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// One TRaSH guide item to apply.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyItemInput {
+    pub kind: String,
+    pub trash_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_in_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_profile_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+}
+
+/// Input of `preview_trash_guides` and `apply_trash_guides`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyTrashGuidesInput {
+    pub items: Vec<ApplyItemInput>,
+}
+
+/// Input of `update_indexer`. Connection details are entered in the web interface.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateIndexerInput {
+    pub id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<i32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tv_categories: Option<Vec<i32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_delay_seconds: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<i32>>,
+}
+
+impl UpdateIndexerInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// Input of `update_download_client`. Connection details are entered in the web interface.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateDownloadClientInput {
+    pub id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<i32>>,
+}
+
+impl UpdateDownloadClientInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// Input of `update_notification`. The URL is entered in the web interface.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateNotificationInput {
+    pub id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl UpdateNotificationInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
+/// Input of `run_task`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunTaskInput {
+    pub name: String,
+}
+
 /// Why a tool call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
@@ -609,6 +1400,244 @@ impl Catalog {
                     risk: Risk::Destructive,
                     input_schema: schema_of::<DeleteFileInput>(),
                 },
+                ToolDef {
+                    name: "get_settings",
+                    description: "Get one settings section.",
+                    permission: Some(Permission::SettingsRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<GetSettingsInput>(),
+                },
+                ToolDef {
+                    name: "update_settings",
+                    description: "Change one settings section. Name exactly one section with at least one field. Secrets, connection URLs, usernames and host paths are entered in the web interface and are refused here. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::SettingsManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<UpdateSettingsInput>(),
+                },
+                ToolDef {
+                    name: "get_subtitle_settings",
+                    description: "Get the subtitle settings without credentials.",
+                    permission: Some(Permission::LibraryRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "update_subtitle_settings",
+                    description: "Change the subtitle settings. Credentials are entered in the web interface and are refused here. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<UpdateSubtitleSettingsInput>(),
+                },
+                ToolDef {
+                    name: "create_quality_profile",
+                    description: "Create a quality profile. Needs approval before it runs.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<CreateQualityProfileInput>(),
+                },
+                ToolDef {
+                    name: "update_quality_profile",
+                    description: "Change a quality profile. Needs approval before it runs.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<UpdateQualityProfileInput>(),
+                },
+                ToolDef {
+                    name: "delete_quality_profile",
+                    description: "Delete a quality profile that no movie or show uses. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "create_custom_format",
+                    description: "Create a custom format. Needs approval before it runs.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<CreateCustomFormatInput>(),
+                },
+                ToolDef {
+                    name: "update_custom_format",
+                    description: "Change a custom format. Needs approval before it runs.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<UpdateCustomFormatInput>(),
+                },
+                ToolDef {
+                    name: "delete_custom_format",
+                    description: "Delete a custom format and remove its scores from every quality profile. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "test_custom_formats",
+                    description: "Test a release name against the custom formats and quality profiles.",
+                    permission: Some(Permission::ProfilesRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<TestCustomFormatsInput>(),
+                },
+                ToolDef {
+                    name: "update_quality_definition",
+                    description: "Change the size limits of one quality for a media kind. Needs approval before it runs.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<UpdateQualityDefinitionInput>(),
+                },
+                ToolDef {
+                    name: "create_language_profile",
+                    description: "Create a subtitle language profile. Needs approval before it runs.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<CreateLanguageProfileInput>(),
+                },
+                ToolDef {
+                    name: "update_language_profile",
+                    description: "Replace a subtitle language profile. Needs approval before it runs.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<UpdateLanguageProfileInput>(),
+                },
+                ToolDef {
+                    name: "delete_language_profile",
+                    description: "Delete a subtitle language profile that no movie uses. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "list_tags",
+                    description: "List the tags.",
+                    permission: Some(Permission::LibraryRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "create_tag",
+                    description: "Create a tag. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<CreateTagInput>(),
+                },
+                ToolDef {
+                    name: "update_tag",
+                    description: "Rename a tag. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<UpdateTagInput>(),
+                },
+                ToolDef {
+                    name: "delete_tag",
+                    description: "Delete a tag that nothing carries. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "list_trash_guides",
+                    description: "List TRaSH guide items, filtered by kind, media kind, state and a case-insensitive name query.",
+                    permission: Some(Permission::ProfilesRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<ListTrashGuidesInput>(),
+                },
+                ToolDef {
+                    name: "preview_trash_guides",
+                    description: "Preview the changes applying TRaSH guide items would make, without writing anything.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<ApplyTrashGuidesInput>(),
+                },
+                ToolDef {
+                    name: "apply_trash_guides",
+                    description: "Apply TRaSH guide items. Needs approval before it runs.",
+                    permission: Some(Permission::ProfilesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<ApplyTrashGuidesInput>(),
+                },
+                ToolDef {
+                    name: "sync_trash_guides",
+                    description: "Download the TRaSH guides and re-apply the items kept in sync. Needs approval before it runs.",
+                    permission: Some(Permission::SystemTasks),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "update_indexer",
+                    description: "Change an indexer. A connection URL and API key are entered in the web interface and are refused here. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::IndexersManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<UpdateIndexerInput>(),
+                },
+                ToolDef {
+                    name: "delete_indexer",
+                    description: "Delete an indexer. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::IndexersManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "list_download_clients",
+                    description: "List the download clients without connection details or credentials.",
+                    permission: Some(Permission::ClientsRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "update_download_client",
+                    description: "Change a download client. Its URL, username, password, API key and remote or local path are entered in the web interface and are refused here. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::ClientsManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<UpdateDownloadClientInput>(),
+                },
+                ToolDef {
+                    name: "delete_download_client",
+                    description: "Delete a download client. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::ClientsManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "list_notifications",
+                    description: "List the notification targets without URLs.",
+                    permission: Some(Permission::SettingsRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "update_notification",
+                    description: "Change a notification target. Its URL is entered in the web interface and is refused here. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::SettingsManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<UpdateNotificationInput>(),
+                },
+                ToolDef {
+                    name: "delete_notification",
+                    description: "Delete a notification target. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::SettingsManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "list_root_folders",
+                    description: "List the root folders with their id, media kind, library id and only the last path component.",
+                    permission: Some(Permission::SettingsRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "list_tasks",
+                    description: "List the scheduled tasks and their last run status.",
+                    permission: Some(Permission::SystemTasks),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "run_task",
+                    description: "Start a scheduled task now. Needs approval before it runs.",
+                    permission: Some(Permission::SystemTasks),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<RunTaskInput>(),
+                },
             ],
         }
     }
@@ -688,8 +1717,38 @@ pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
         "delete_file" => serde_json::from_value::<DeleteFileInput>(args.clone())
             .ok()
             .and_then(|input| serde_json::to_value(input).ok()),
+        "update_settings" => effective::<UpdateSettingsInput>(args),
+        "update_subtitle_settings" => effective::<UpdateSubtitleSettingsInput>(args),
+        "create_quality_profile" => effective::<CreateQualityProfileInput>(args),
+        "update_quality_profile" => effective::<UpdateQualityProfileInput>(args),
+        "delete_quality_profile" => effective::<IdInput>(args),
+        "create_custom_format" => effective::<CreateCustomFormatInput>(args),
+        "update_custom_format" => effective::<UpdateCustomFormatInput>(args),
+        "delete_custom_format" => effective::<IdInput>(args),
+        "update_quality_definition" => effective::<UpdateQualityDefinitionInput>(args),
+        "create_language_profile" => effective::<CreateLanguageProfileInput>(args),
+        "update_language_profile" => effective::<UpdateLanguageProfileInput>(args),
+        "delete_language_profile" => effective::<IdInput>(args),
+        "create_tag" => effective::<CreateTagInput>(args),
+        "update_tag" => effective::<UpdateTagInput>(args),
+        "delete_tag" => effective::<IdInput>(args),
+        "apply_trash_guides" => effective::<ApplyTrashGuidesInput>(args),
+        "sync_trash_guides" => effective::<EmptyInput>(args),
+        "update_indexer" => effective::<UpdateIndexerInput>(args),
+        "delete_indexer" => effective::<IdInput>(args),
+        "update_download_client" => effective::<UpdateDownloadClientInput>(args),
+        "delete_download_client" => effective::<IdInput>(args),
+        "update_notification" => effective::<UpdateNotificationInput>(args),
+        "delete_notification" => effective::<IdInput>(args),
+        "run_task" => effective::<RunTaskInput>(args),
         _ => None,
     }
+}
+
+fn effective<T: serde::de::DeserializeOwned + Serialize>(args: &Value) -> Option<Value> {
+    serde_json::from_value::<T>(args.clone())
+        .ok()
+        .and_then(|input| serde_json::to_value(input).ok())
 }
 
 #[cfg(test)]
@@ -732,6 +1791,8 @@ mod tests {
                 "list_movie_subtitles",
                 "list_show_subtitles",
                 "get_health",
+                "get_subtitle_settings",
+                "list_tags",
             ]
         );
     }
@@ -851,6 +1912,18 @@ mod tests {
             "delete_movie",
             "delete_show",
             "delete_file",
+            "update_settings",
+            "update_subtitle_settings",
+            "delete_quality_profile",
+            "delete_custom_format",
+            "delete_language_profile",
+            "delete_tag",
+            "update_indexer",
+            "delete_indexer",
+            "update_download_client",
+            "delete_download_client",
+            "update_notification",
+            "delete_notification",
         ] {
             let schema = &catalog().get(name).unwrap().input_schema;
             let properties = schema["properties"].as_object().expect("properties");
@@ -958,5 +2031,292 @@ mod tests {
             .map(|value| value.as_str().expect("string enum value"))
             .collect();
         assert_eq!(values, vec!["announced", "inCinemas", "released"]);
+    }
+
+    #[test]
+    fn update_settings_schema_names_every_section_without_a_top_level_one_of() {
+        let schema = &catalog().get("update_settings").unwrap().input_schema;
+        assert!(schema.get("oneOf").is_none(), "{schema}");
+        let properties = schema["properties"].as_object().expect("properties");
+        for section in [
+            "search",
+            "downloads",
+            "import",
+            "naming",
+            "scoring",
+            "tasks",
+            "requests",
+            "recycleBin",
+            "retention",
+            "logs",
+            "backup",
+            "notificationsDelivery",
+            "auth",
+            "ai",
+            "tmdb",
+            "tvdb",
+        ] {
+            assert!(
+                properties.contains_key(section),
+                "missing {section}: {schema}"
+            );
+        }
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+    }
+
+    #[test]
+    fn update_settings_requires_one_non_empty_section_without_credentials() {
+        let input: UpdateSettingsInput = serde_json::from_value(json!({
+            "search": { "minimumSeeders": 5 }
+        }))
+        .unwrap();
+        let (section, body) = input.selected().unwrap();
+        assert_eq!(section, SettingsSection::Search);
+        assert_eq!(body, json!({ "minimumSeeders": 5 }));
+        assert_eq!(
+            effective_arguments(
+                "update_settings",
+                &json!({
+                    "search": { "minimumSeeders": 5 }
+                })
+            ),
+            Some(json!({ "search": { "minimumSeeders": 5 } }))
+        );
+
+        for invalid in [
+            json!({ "unknown": { "x": 1 } }),
+            json!({ "tmdb": { "apiKey": "secret" } }),
+            json!({ "search": { "url": "http://example.test" } }),
+            json!({ "recycleBin": { "path": "/tmp" } }),
+        ] {
+            assert!(
+                serde_json::from_value::<UpdateSettingsInput>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            json!({ "search": { "minimumSeeders": 1 }, "downloads": { "stalledTimeoutMinutes": 1 } }),
+            json!({ "search": {} }),
+            json!({}),
+        ] {
+            let input: UpdateSettingsInput = serde_json::from_value(invalid.clone()).unwrap();
+            assert!(
+                matches!(input.selected(), Err(ToolError::InvalidArguments(_))),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_inputs_keep_null_and_absent_distinct() {
+        let update: UpdateQualityProfileInput =
+            serde_json::from_value(json!({ "id": 3, "protocolPreference": null })).unwrap();
+        assert_eq!(
+            update.body().unwrap(),
+            json!({ "protocolPreference": null })
+        );
+        let update: UpdateQualityProfileInput =
+            serde_json::from_value(json!({ "id": 3, "name": "HD" })).unwrap();
+        assert_eq!(update.body().unwrap(), json!({ "name": "HD" }));
+
+        let definition: UpdateQualityDefinitionInput =
+            serde_json::from_value(json!({ "qualityId": 7, "preferredSize": null })).unwrap();
+        assert_eq!(definition.body().unwrap(), json!({ "preferredSize": null }));
+        let definition: UpdateQualityDefinitionInput =
+            serde_json::from_value(json!({ "qualityId": 7, "minSize": 1.0 })).unwrap();
+        assert_eq!(definition.body().unwrap(), json!({ "minSize": 1.0 }));
+
+        let subtitles: UpdateSubtitleSettingsInput =
+            serde_json::from_value(json!({ "defaultProfileId": null })).unwrap();
+        assert_eq!(
+            serde_json::to_value(subtitles).unwrap(),
+            json!({ "defaultProfileId": null })
+        );
+        let subtitles: UpdateSubtitleSettingsInput =
+            serde_json::from_value(json!({ "minimumScore": 10 })).unwrap();
+        assert_eq!(
+            serde_json::to_value(subtitles).unwrap(),
+            json!({ "minimumScore": 10 })
+        );
+
+        for invalid in [
+            json!({ "apiKey": "secret" }),
+            json!({ "username": "user" }),
+            json!({ "password": "secret" }),
+        ] {
+            assert!(
+                serde_json::from_value::<UpdateSubtitleSettingsInput>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_tools_declare_their_permission_and_risk() {
+        let expected = [
+            ("get_settings", Permission::SettingsRead, Risk::Read),
+            (
+                "update_settings",
+                Permission::SettingsManage,
+                Risk::Destructive,
+            ),
+            ("get_subtitle_settings", Permission::LibraryRead, Risk::Read),
+            (
+                "update_subtitle_settings",
+                Permission::SubtitlesManage,
+                Risk::Destructive,
+            ),
+            (
+                "create_quality_profile",
+                Permission::ProfilesManage,
+                Risk::Mutate,
+            ),
+            (
+                "update_quality_profile",
+                Permission::ProfilesManage,
+                Risk::Mutate,
+            ),
+            (
+                "delete_quality_profile",
+                Permission::ProfilesManage,
+                Risk::Destructive,
+            ),
+            (
+                "create_custom_format",
+                Permission::ProfilesManage,
+                Risk::Mutate,
+            ),
+            (
+                "update_custom_format",
+                Permission::ProfilesManage,
+                Risk::Mutate,
+            ),
+            (
+                "delete_custom_format",
+                Permission::ProfilesManage,
+                Risk::Destructive,
+            ),
+            ("test_custom_formats", Permission::ProfilesRead, Risk::Read),
+            (
+                "update_quality_definition",
+                Permission::ProfilesManage,
+                Risk::Mutate,
+            ),
+            (
+                "create_language_profile",
+                Permission::SubtitlesManage,
+                Risk::Mutate,
+            ),
+            (
+                "update_language_profile",
+                Permission::SubtitlesManage,
+                Risk::Mutate,
+            ),
+            (
+                "delete_language_profile",
+                Permission::SubtitlesManage,
+                Risk::Destructive,
+            ),
+            ("list_tags", Permission::LibraryRead, Risk::Read),
+            ("create_tag", Permission::LibraryEdit, Risk::Mutate),
+            ("update_tag", Permission::LibraryEdit, Risk::Mutate),
+            ("delete_tag", Permission::LibraryEdit, Risk::Destructive),
+            ("list_trash_guides", Permission::ProfilesRead, Risk::Read),
+            (
+                "preview_trash_guides",
+                Permission::ProfilesManage,
+                Risk::Read,
+            ),
+            (
+                "apply_trash_guides",
+                Permission::ProfilesManage,
+                Risk::Mutate,
+            ),
+            ("sync_trash_guides", Permission::SystemTasks, Risk::Mutate),
+            (
+                "update_indexer",
+                Permission::IndexersManage,
+                Risk::Destructive,
+            ),
+            (
+                "delete_indexer",
+                Permission::IndexersManage,
+                Risk::Destructive,
+            ),
+            ("list_download_clients", Permission::ClientsRead, Risk::Read),
+            (
+                "update_download_client",
+                Permission::ClientsManage,
+                Risk::Destructive,
+            ),
+            (
+                "delete_download_client",
+                Permission::ClientsManage,
+                Risk::Destructive,
+            ),
+            ("list_notifications", Permission::SettingsRead, Risk::Read),
+            (
+                "update_notification",
+                Permission::SettingsManage,
+                Risk::Destructive,
+            ),
+            (
+                "delete_notification",
+                Permission::SettingsManage,
+                Risk::Destructive,
+            ),
+            ("list_root_folders", Permission::SettingsRead, Risk::Read),
+            ("list_tasks", Permission::SystemTasks, Risk::Read),
+            ("run_task", Permission::SystemTasks, Risk::Mutate),
+        ];
+        for (name, permission, risk) in expected {
+            let tool = catalog()
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert_eq!(tool.permission, Some(permission), "{name}");
+            assert_eq!(tool.risk, risk, "{name}");
+        }
+    }
+
+    #[test]
+    fn credential_fields_are_refused_by_connection_tool_inputs() {
+        assert!(
+            serde_json::from_value::<UpdateIndexerInput>(json!({ "id": 1, "url": "http://x" }))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UpdateIndexerInput>(json!({ "id": 1, "apiKey": "x" }))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UpdateDownloadClientInput>(
+                json!({ "id": 1, "username": "x" })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UpdateDownloadClientInput>(
+                json!({ "id": 1, "password": "x" })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UpdateDownloadClientInput>(
+                json!({ "id": 1, "localPath": "/x" })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UpdateDownloadClientInput>(
+                json!({ "id": 1, "remotePath": "/x" })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UpdateNotificationInput>(
+                json!({ "id": 1, "url": "https://x" })
+            )
+            .is_err()
+        );
     }
 }

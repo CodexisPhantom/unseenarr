@@ -2669,3 +2669,47 @@ async fn rule_final_answer_at_the_daily_token_cap_succeeds_and_stops_the_next_ru
     assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
     assert_eq!(runs[0]["reason"], "daily_token_cap");
 }
+
+#[tokio::test]
+async fn settings_and_delete_tools_never_auto_approve_but_trash_apply_can() {
+    let app = App::new().await;
+    for tool in [
+        "update_settings",
+        "update_indexer",
+        "delete_quality_profile",
+    ] {
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                RULES,
+                Some(json!({
+                    "name": format!("Cannot auto {tool}"),
+                    "eventKind": "movie.added",
+                    "promptTemplate": "x",
+                    "tools": [tool],
+                    "autoApprove": [tool]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{tool}: {reply}");
+        assert_eq!(
+            reply["errors"][0]["field"], "autoApprove",
+            "{tool}: {reply}"
+        );
+    }
+
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Trash apply can auto approve",
+                "eventKind": "movie.added",
+                "promptTemplate": "Check guides",
+                "tools": ["apply_trash_guides"],
+                "autoApprove": ["apply_trash_guides"]
+            }),
+        )
+        .await;
+    assert_eq!(rule["autoApprove"], json!(["apply_trash_guides"]));
+    assert_eq!(rule["tools"], json!(["apply_trash_guides"]));
+}
