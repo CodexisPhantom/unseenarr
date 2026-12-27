@@ -18,7 +18,7 @@ This document explains the conventions. The compat APIs are in
 | Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
-| Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
+| Libraries | `/libraries`, `/libraries/{id}/request-limits`, `/assignable-libraries` | M11 (ADR 0012) |
 | Quality profiles | `/quality-profiles` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
@@ -411,6 +411,18 @@ other requester) and `already_in_library` (the title is in the library).
 An action on a request in the wrong state (approve a cancelled request,
 cancel a fulfilled one) is also 409. Out-of-scope titles, libraries and
 requests answer 404, as elsewhere.
+
+## Library request limits
+
+`GET /api/v1/libraries/{id}/request-limits` reads the request limits of one
+library. `PUT` changes them. Both need `settings:manage` in that library;
+a library outside the caller's scope answers 404. The `PUT` body holds
+`maxOpenPerUser` and `expiryDays`: an absent field keeps the stored
+override, a number sets it, and `null` removes it so the global setting
+applies again. `maxOpenPerUser` accepts 0 to 1,000,000 and `expiryDays`
+accepts 0 to 3650; other values answer 422. The response returns the stored
+overrides, the global values and the limits in force. A change writes a
+`library.updated` audit row targeting the library with each changed field.
 
 ## Import lists (design, ADR 0014)
 

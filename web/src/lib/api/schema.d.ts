@@ -1062,6 +1062,24 @@ export interface paths {
         patch: operations["update_library"];
         trace?: never;
     };
+    "/api/v1/libraries/{id}/request-limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The request limits of a library. */
+        get: operations["get_library_request_limits"];
+        /** Changes the request limits of a library. */
+        put: operations["update_library_request_limits"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/adopt": {
         parameters: {
             query?: never;
@@ -4190,6 +4208,55 @@ export interface components {
         };
         LibraryBody: {
             name: string;
+        };
+        /** @description The request limits of a library: the stored overrides and the limits in force. */
+        LibraryRequestLimits: {
+            /**
+             * Format: int64
+             * @description The expiry window in force for this library, in days. Zero means never.
+             */
+            effectiveExpiryDays: number;
+            /**
+             * Format: int64
+             * @description The open-request limit in force for this library. Zero is unlimited.
+             */
+            effectiveMaxOpenPerUser: number;
+            /**
+             * Format: int32
+             * @description Days a pending request stays open. Null means the global setting applies.
+             */
+            expiryDays?: number | null;
+            /**
+             * Format: int64
+             * @description The global expiry window, used when the library override is null.
+             */
+            globalExpiryDays: number;
+            /**
+             * Format: int64
+             * @description The global open-request limit, used when the library override is null.
+             */
+            globalMaxOpenPerUser: number;
+            /**
+             * Format: int32
+             * @description Open requests one user may hold in this library. Null means the global setting applies.
+             */
+            maxOpenPerUser?: number | null;
+        };
+        /**
+         * @description Changes the request limits of a library. An absent field keeps the stored
+         *     override; `null` removes it and uses the global setting.
+         */
+        LibraryRequestLimitsPatch: {
+            /**
+             * Format: int32
+             * @description Absent keeps the override; null removes it.
+             */
+            expiryDays?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the override; null removes it.
+             */
+            maxOpenPerUser?: number | null;
         };
         /** @description One structured log entry written to a daily file and returned by the API. */
         LogEntry: {
@@ -10215,6 +10282,101 @@ export interface operations {
             };
             /** @description The name is taken */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_library_request_limits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Library id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The limits */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryRequestLimits"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such library */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_library_request_limits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Library id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryRequestLimitsPatch"];
+            };
+        };
+        responses: {
+            /** @description The limits after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryRequestLimits"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such library */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1088,3 +1088,199 @@ async fn scoped_roles_manage_holder_cannot_edit_server_wide_role_content() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
 }
+
+#[tokio::test]
+async fn library_request_limits_can_be_set_changed_and_removed_and_audited() {
+    let app = App::new().await;
+    let default_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = format!("/api/v1/libraries/{default_id}/request-limits");
+
+    let (status, body) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "maxOpenPerUser": null,
+            "expiryDays": null,
+            "globalMaxOpenPerUser": 20,
+            "globalExpiryDays": 7,
+            "effectiveMaxOpenPerUser": 20,
+            "effectiveExpiryDays": 7
+        })
+    );
+
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            &path,
+            Some(json!({ "maxOpenPerUser": 5, "expiryDays": 30 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["maxOpenPerUser"], 5);
+    assert_eq!(body["expiryDays"], 30);
+    assert_eq!(body["effectiveMaxOpenPerUser"], 5);
+    assert_eq!(body["effectiveExpiryDays"], 30);
+
+    // An absent field keeps the stored override.
+    let (status, body) = app
+        .owner(Method::PUT, &path, Some(json!({ "maxOpenPerUser": 3 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["maxOpenPerUser"], 3);
+    assert_eq!(body["expiryDays"], 30);
+    assert_eq!(body["globalMaxOpenPerUser"], 20);
+    assert_eq!(body["globalExpiryDays"], 7);
+
+    // Null removes the override and falls back to the global setting.
+    let (status, body) = app
+        .owner(Method::PUT, &path, Some(json!({ "maxOpenPerUser": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["maxOpenPerUser"], Value::Null);
+    assert_eq!(body["expiryDays"], 30);
+    assert_eq!(body["effectiveMaxOpenPerUser"], 20);
+    assert_eq!(body["effectiveExpiryDays"], 30);
+
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/requests",
+            Some(json!({ "maxOpenPerUser": 4, "expiryDays": 2 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = app
+        .owner(Method::PUT, &path, Some(json!({ "expiryDays": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["maxOpenPerUser"], Value::Null);
+    assert_eq!(body["expiryDays"], Value::Null);
+    assert_eq!(body["globalMaxOpenPerUser"], 4);
+    assert_eq!(body["globalExpiryDays"], 2);
+    assert_eq!(body["effectiveMaxOpenPerUser"], 4);
+    assert_eq!(body["effectiveExpiryDays"], 2);
+
+    // Out of range values change nothing.
+    for patch in [
+        json!({ "maxOpenPerUser": -1 }),
+        json!({ "maxOpenPerUser": 1_000_001 }),
+        json!({ "expiryDays": -1 }),
+        json!({ "expiryDays": 3651 }),
+    ] {
+        let (status, reply) = app.owner(Method::PUT, &path, Some(patch)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["code"], "validation", "{reply}");
+    }
+    let (_, body) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(body["maxOpenPerUser"], Value::Null);
+    assert_eq!(body["expiryDays"], Value::Null);
+
+    let (status, log) = app
+        .owner(
+            Method::GET,
+            &format!(
+                "/api/v1/audit-log?action=library.updated&targetKind=library&targetId={default_id}"
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let rows = log["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{log}");
+    let oldest = &rows[3];
+    assert_eq!(oldest["action"], "library.updated");
+    assert_eq!(oldest["targetKind"], "library");
+    assert_eq!(oldest["targetId"], default_id.to_string());
+    assert_eq!(oldest["data"]["maxOpenPerUser"]["old"], Value::Null);
+    assert_eq!(oldest["data"]["maxOpenPerUser"]["new"], 5);
+    assert_eq!(oldest["data"]["expiryDays"]["old"], Value::Null);
+    assert_eq!(oldest["data"]["expiryDays"]["new"], 30);
+    let newest = &rows[0];
+    assert_eq!(newest["data"]["expiryDays"]["old"], 30);
+    assert_eq!(newest["data"]["expiryDays"]["new"], Value::Null);
+    assert!(newest["data"].get("maxOpenPerUser").is_none(), "{newest}");
+
+    let (status, _) = app
+        .owner(Method::GET, "/api/v1/libraries/999999/request-limits", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn library_request_limits_need_settings_manage_in_the_library() {
+    let app = App::new().await;
+    let default_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, kids) = app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids}");
+    let kids_id = kids["id"].as_i64().unwrap() as i32;
+
+    let reader_role = app.create_role("Settings Reader", &["settings:read"]).await;
+    let (_, reader_cookie) = app
+        .create_user(
+            "reader@example.com",
+            json!([{ "roleId": reader_role, "libraryIds": null }]),
+        )
+        .await;
+    let kids_path = format!("/api/v1/libraries/{kids_id}/request-limits");
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::PUT, Some(json!({ "maxOpenPerUser": 2 }))),
+    ] {
+        let (status, _, reply) = app
+            .send(method, &kids_path, Some(&reader_cookie), None, body)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(reply["requiredPermission"], "settings:manage");
+    }
+
+    let manager_role = app
+        .create_role("Library Manager", &["settings:manage"])
+        .await;
+    let (_, manager_cookie) = app
+        .create_user(
+            "manager@example.com",
+            json!([{ "roleId": manager_role, "libraryIds": [kids_id] }]),
+        )
+        .await;
+    let (status, _, body) = app
+        .send(Method::GET, &kids_path, Some(&manager_cookie), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            &kids_path,
+            Some(&manager_cookie),
+            None,
+            Some(json!({ "maxOpenPerUser": 2 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["maxOpenPerUser"], 2);
+
+    let default_path = format!("/api/v1/libraries/{default_id}/request-limits");
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::PUT, Some(json!({ "maxOpenPerUser": 7 }))),
+    ] {
+        let (status, _, reply) = app
+            .send(method, &default_path, Some(&manager_cookie), None, body)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    }
+    let (_, body) = app.owner(Method::GET, &default_path, None).await;
+    assert_eq!(body["maxOpenPerUser"], Value::Null);
+}

@@ -15,8 +15,8 @@ use crate::access::{Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 
-const MAX_OPEN_PER_USER: i64 = 1_000_000;
-const MAX_EXPIRY_DAYS: i64 = 3650;
+pub(crate) const MAX_OPEN_PER_USER: i64 = 1_000_000;
+pub(crate) const MAX_EXPIRY_DAYS: i64 = 3650;
 
 /// The global request settings.
 #[derive(Serialize, ToSchema)]
@@ -65,12 +65,20 @@ async fn setting(state: &AppState, key: &str, default: i64) -> Result<i64, Probl
     Ok(value.unwrap_or(default).max(0))
 }
 
+pub(crate) async fn global_limits(state: &AppState) -> Result<(i64, i64), Problem> {
+    let max_open_per_user =
+        setting(state, MAX_OPEN_PER_USER_KEY, DEFAULT_MAX_OPEN_PER_USER).await?;
+    let expiry_days = setting(state, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS)
+        .await?
+        .min(db::requests::MAX_EXPIRY_DAYS_FOR_SECONDS);
+    Ok((max_open_per_user, expiry_days))
+}
+
 async fn current(state: &AppState) -> Result<RequestSettings, Problem> {
+    let (max_open_per_user, expiry_days) = global_limits(state).await?;
     Ok(RequestSettings {
-        max_open_per_user: setting(state, MAX_OPEN_PER_USER_KEY, DEFAULT_MAX_OPEN_PER_USER).await?,
-        expiry_days: setting(state, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS)
-            .await?
-            .min(db::requests::MAX_EXPIRY_DAYS_FOR_SECONDS),
+        max_open_per_user,
+        expiry_days,
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))

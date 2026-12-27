@@ -4720,6 +4720,132 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/libraries/{id}/request-limits": {
+      "get": {
+        "tags": [
+          "libraries"
+        ],
+        "summary": "The request limits of a library.",
+        "operationId": "get_library_request_limits",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Library id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryRequestLimits"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "put": {
+        "tags": [
+          "libraries"
+        ],
+        "summary": "Changes the request limits of a library.",
+        "operationId": "update_library_request_limits",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Library id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryRequestLimitsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The limits after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryRequestLimits"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/library/adopt": {
       "post": {
         "tags": [
@@ -16076,6 +16202,76 @@
         "properties": {
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "LibraryRequestLimits": {
+        "type": "object",
+        "description": "The request limits of a library: the stored overrides and the limits in force.",
+        "required": [
+          "globalMaxOpenPerUser",
+          "globalExpiryDays",
+          "effectiveMaxOpenPerUser",
+          "effectiveExpiryDays"
+        ],
+        "properties": {
+          "effectiveExpiryDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The expiry window in force for this library, in days. Zero means never."
+          },
+          "effectiveMaxOpenPerUser": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The open-request limit in force for this library. Zero is unlimited."
+          },
+          "expiryDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days a pending request stays open. Null means the global setting applies."
+          },
+          "globalExpiryDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The global expiry window, used when the library override is null."
+          },
+          "globalMaxOpenPerUser": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The global open-request limit, used when the library override is null."
+          },
+          "maxOpenPerUser": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Open requests one user may hold in this library. Null means the global setting applies."
+          }
+        }
+      },
+      "LibraryRequestLimitsPatch": {
+        "type": "object",
+        "description": "Changes the request limits of a library. An absent field keeps the stored\noverride; `null` removes it and uses the global setting.",
+        "properties": {
+          "expiryDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the override; null removes it."
+          },
+          "maxOpenPerUser": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the override; null removes it."
           }
         }
       },
