@@ -478,7 +478,7 @@ impl ToolExecutor for ApiToolExecutor {
             }
             "update_quality_definition" => {
                 let input: UpdateQualityDefinitionInput = parse_args(args)?;
-                let media_kind = input.media_kind.as_deref().unwrap_or("movie");
+                let media_kind = checked_media_kind(input.media_kind.as_deref())?;
                 let path = template
                     .replace("{mediaKind}", media_kind)
                     .replace("{qualityId}", &input.quality_id.to_string());
@@ -662,7 +662,8 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
         "update_custom_format" => parse_stored::<UpdateCustomFormatInput>(args).map(|_| ()),
         "delete_custom_format" => parse_stored::<IdInput>(args).map(|_| ()),
         "update_quality_definition" => {
-            parse_stored::<UpdateQualityDefinitionInput>(args).map(|_| ())
+            let input = parse_stored::<UpdateQualityDefinitionInput>(args)?;
+            checked_media_kind(input.media_kind.as_deref()).map(|_| ())
         }
         "create_language_profile" => parse_stored::<CreateLanguageProfileInput>(args).map(|_| ()),
         "update_language_profile" => parse_stored::<UpdateLanguageProfileInput>(args).map(|_| ()),
@@ -688,6 +689,16 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, ToolError> {
     serde_json::to_value(value).map_err(|error| ToolError::Failed(error.to_string()))
+}
+
+/// The media kind goes into the route path, so only the two known values pass.
+fn checked_media_kind(media_kind: Option<&str>) -> Result<&str, ToolError> {
+    match media_kind.unwrap_or("movie") {
+        kind @ ("movie" | "show") => Ok(kind),
+        _ => Err(ToolError::InvalidArguments(
+            "mediaKind must be `movie` or `show`".to_owned(),
+        )),
+    }
 }
 
 fn validate_task_name(name: &str) -> Result<(), ToolError> {
@@ -989,6 +1000,24 @@ mod tests {
     async fn a_body_over_the_limit_fails() {
         let result = read_body(Body::from(vec![b'x'; 32]), 16).await;
         assert!(matches!(result, Err(ToolError::Failed(_))));
+    }
+
+    #[test]
+    fn a_quality_definition_media_kind_cannot_change_the_route_path() {
+        for kind in ["show/5?x=", "movie/7#", "../custom-formats", ""] {
+            assert!(
+                matches!(
+                    validate_arguments(
+                        "update_quality_definition",
+                        &json!({ "qualityId": 7, "mediaKind": kind, "minSize": 1.0 }),
+                    ),
+                    Err(ToolError::InvalidArguments(_))
+                ),
+                "{kind}"
+            );
+        }
+        assert_eq!(checked_media_kind(None), Ok("movie"));
+        assert_eq!(checked_media_kind(Some("show")), Ok("show"));
     }
 
     #[test]

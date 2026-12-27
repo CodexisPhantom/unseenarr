@@ -532,13 +532,14 @@ quality definitions, settings sections, tags, TRaSH guides, download clients,
 notification targets, root folders and tasks. Mutating tools include
 `add_movie`, `set_monitored`, `request_media`, `grab_release`,
 `retry_queue_item`, `match_queue_item`, `create_quality_profile`,
-`update_quality_profile`, `delete_quality_profile`, `create_custom_format`,
-`update_custom_format`, `delete_custom_format`, `update_quality_definition`,
-`create_language_profile`, `update_language_profile`,
-`delete_language_profile`, `create_tag`, `update_tag`, `delete_tag`,
+`update_quality_profile`, `create_custom_format`, `update_custom_format`,
+`update_quality_definition`, `create_language_profile`,
+`update_language_profile`, `create_tag`, `update_tag`,
 `apply_trash_guides`, `sync_trash_guides` and `run_task`. Destructive or
 security relevant tools include
 `remove_queue_item`, `delete_movie`, `delete_show`, `delete_file`,
+`delete_quality_profile`, `delete_custom_format`, `delete_language_profile`,
+`delete_tag`,
 `update_settings`, `update_subtitle_settings`, `delete_indexer`,
 `update_indexer`, `delete_download_client`, `update_download_client`,
 `delete_notification` and `update_notification`. `remove_queue_item` deletes
