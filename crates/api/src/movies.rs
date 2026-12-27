@@ -1158,7 +1158,7 @@ pub async fn delete_movie(
         return Err(crate::downloads::active_downloads_problem("movie", &active));
     }
     let delete_files = params.delete_files.unwrap_or(false);
-    let mut partial: Option<(String, PathBuf, bool, bool)> = None;
+    let mut partial: Option<PartialDelete> = None;
     if delete_files {
         let root = root_path(&state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
@@ -1233,18 +1233,14 @@ pub async fn delete_movie(
                     detail = ?problem.detail,
                     "movie delete stopped after discarding some files"
                 );
-                let partial = reconcile_partial_delete(
-                    &state,
-                    &movie,
-                    &root,
-                    &dir,
-                    !shared,
+                let folder = PartialDelete {
+                    root: root.clone(),
+                    dir: dir.clone(),
+                    folder_discarded: !shared,
                     folder_was_present,
                     library_id,
-                    problem,
-                )
-                .await;
-                return Err(partial);
+                };
+                return Err(reconcile_partial_delete(&state, &movie, &folder, problem).await);
             }
             if let Some(subtitles) = file.subtitles
                 && let Err(error) = subtitles.execute().await
@@ -1258,14 +1254,19 @@ pub async fn delete_movie(
             }
             prune_empty_parents(&prune_path, FsPath::new(&file.root));
         }
-        partial = Some((root, dir, shared, folder_was_present));
+        partial = Some(PartialDelete {
+            root,
+            dir,
+            folder_discarded: !shared,
+            folder_was_present,
+            library_id,
+        });
     }
     let txn = match db::begin_immediate(&state.db).await {
         Ok(txn) => txn,
         Err(error) => {
             let problem = failed(error);
-            let problem =
-                reconcile_after_discards(&state, &movie, library_id, &partial, problem).await;
+            let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
             return Err(problem);
         }
     };
@@ -1284,8 +1285,7 @@ pub async fn delete_movie(
         Ok(()) => {
             if let Err(error) = txn.commit().await {
                 let problem = failed(error);
-                let problem =
-                    reconcile_after_discards(&state, &movie, library_id, &partial, problem).await;
+                let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
                 return Err(problem);
             }
         }
@@ -1293,8 +1293,7 @@ pub async fn delete_movie(
             if let Err(error) = txn.rollback().await {
                 tracing::error!(%error, movie_id = id, "movie delete rollback failed");
             }
-            let problem =
-                reconcile_after_discards(&state, &movie, library_id, &partial, problem).await;
+            let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
             return Err(problem);
         }
     }
@@ -1312,27 +1311,23 @@ pub async fn delete_movie(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Where a movie delete with files stopped and what it may need to reconcile.
+struct PartialDelete {
+    root: String,
+    dir: PathBuf,
+    folder_discarded: bool,
+    folder_was_present: bool,
+    library_id: i32,
+}
+
 async fn reconcile_after_discards(
     state: &AppState,
     movie: &movies::Model,
-    library_id: i32,
-    partial: &Option<(String, PathBuf, bool, bool)>,
+    partial: &Option<PartialDelete>,
     problem: Problem,
 ) -> Problem {
     match partial {
-        Some((root, dir, shared, folder_was_present)) => {
-            reconcile_partial_delete(
-                state,
-                movie,
-                root,
-                dir,
-                !shared,
-                *folder_was_present,
-                library_id,
-                problem,
-            )
-            .await
-        }
+        Some(partial) => reconcile_partial_delete(state, movie, partial, problem).await,
         None => problem,
     }
 }
@@ -1406,17 +1401,13 @@ async fn delete_gone_movie_files(state: &AppState, gone: &[(i32, String)]) -> Re
 async fn reconcile_partial_delete(
     state: &AppState,
     movie: &movies::Model,
-    root: &str,
-    dir: &FsPath,
-    folder_discarded: bool,
-    folder_was_present: bool,
-    library_id: i32,
+    partial: &PartialDelete,
     problem: Problem,
 ) -> Problem {
-    let folder_removed = folder_discarded
-        && folder_was_present
+    let folder_removed = partial.folder_discarded
+        && partial.folder_was_present
         && matches!(
-            std::fs::symlink_metadata(dir),
+            std::fs::symlink_metadata(&partial.dir),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
     let files = match db::movies::files_of(&state.db, movie.id).await {
@@ -1441,8 +1432,9 @@ async fn reconcile_partial_delete(
             return reconcile_could_not_update(problem, &movie.folder_name, folder_removed, &[]);
         }
     };
-    let root = root.to_owned();
-    let dir = dir.to_path_buf();
+    let root = partial.root.clone();
+    let dir = partial.dir.clone();
+    let library_id = partial.library_id;
     let root_folder_id = movie.root_folder_id;
     let classified = tokio::task::spawn_blocking(move || {
         let mut gone = Vec::new();

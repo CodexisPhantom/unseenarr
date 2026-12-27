@@ -111,8 +111,8 @@ pub(crate) fn folder_lock_keys(root_folder_id: i32, folder_name: &str) -> Vec<St
 }
 
 enum FolderLockGuardKind {
-    Read(OwnedRwLockReadGuard<()>),
-    Write(OwnedRwLockWriteGuard<()>),
+    Read { _guard: OwnedRwLockReadGuard<()> },
+    Write { _guard: OwnedRwLockWriteGuard<()> },
 }
 
 /// Holds the shared ancestor locks and the exclusive folder lock of one
@@ -173,9 +173,13 @@ impl ProfileLocks {
                 Arc::clone(locks.entry(key).or_default())
             };
             if index == last {
-                guards.push(FolderLockGuardKind::Write(lock.write_owned().await));
+                guards.push(FolderLockGuardKind::Write {
+                    _guard: lock.write_owned().await,
+                });
             } else {
-                guards.push(FolderLockGuardKind::Read(lock.read_owned().await));
+                guards.push(FolderLockGuardKind::Read {
+                    _guard: lock.read_owned().await,
+                });
             }
         }
         FolderLockGuard { _guards: guards }
