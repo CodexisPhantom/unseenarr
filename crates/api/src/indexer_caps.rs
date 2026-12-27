@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
 use unseenarr_core::newznab::{self, NewznabClient};
 use unseenarr_core::torznab::{self, TorznabClient};
 
@@ -24,15 +23,16 @@ pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 struct Identity {
     url: String,
     kind: String,
-    key_digest: [u8; 32],
+    /// The stored encrypted key, so a changed key cannot match the old entry.
+    stored_key: String,
 }
 
 impl Identity {
-    fn new(url: &str, kind: &str, api_key: &str) -> Self {
+    fn new(url: &str, kind: &str, stored_key: &str) -> Self {
         Self {
             url: url.to_owned(),
             kind: kind.to_owned(),
-            key_digest: Sha256::digest(api_key.as_bytes()).into(),
+            stored_key: stored_key.to_owned(),
         }
     }
 }
@@ -132,10 +132,10 @@ impl IndexerCapsCache {
         indexer_id: i32,
         url: &str,
         kind: &str,
-        api_key: &str,
+        stored_key: &str,
         client: &TorznabClient,
     ) -> Result<torznab::Caps, torznab::TorznabError> {
-        let identity = Identity::new(url, kind, api_key);
+        let identity = Identity::new(url, kind, stored_key);
         if let Some(CachedCaps::Torznab(caps)) = self.get(indexer_id, &identity) {
             return Ok(caps);
         }
@@ -151,10 +151,10 @@ impl IndexerCapsCache {
         indexer_id: i32,
         url: &str,
         kind: &str,
-        api_key: &str,
+        stored_key: &str,
         client: &NewznabClient,
     ) -> Result<newznab::Caps, newznab::NewznabError> {
-        let identity = Identity::new(url, kind, api_key);
+        let identity = Identity::new(url, kind, stored_key);
         if let Some(CachedCaps::Newznab(caps)) = self.get(indexer_id, &identity) {
             return Ok(caps);
         }
@@ -168,8 +168,8 @@ impl IndexerCapsCache {
 mod tests {
     use super::*;
 
-    fn identity(url: &str, kind: &str, key: &str) -> Identity {
-        Identity::new(url, kind, key)
+    fn identity(url: &str, kind: &str, stored_key: &str) -> Identity {
+        Identity::new(url, kind, stored_key)
     }
 
     fn torznab_caps() -> CachedCaps {

@@ -633,6 +633,7 @@ pub(crate) async fn search_movie_profile(
         let indexer_id = model.id;
         let indexer_name = model.name;
         let indexer_url = model.url;
+        let stored_key = model.api_key;
         let indexer_priority = model.priority;
         let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
         let indexer_tags = indexer.tags;
@@ -656,13 +657,7 @@ pub(crate) async fn search_movie_profile(
                         .with_min_delay(min_delay, pacer.clone());
                     async {
                         let caps = caps_cache
-                            .newznab_caps(
-                                indexer_id,
-                                &indexer_url,
-                                &kind,
-                                api_key.expose(),
-                                &client,
-                            )
+                            .newznab_caps(indexer_id, &indexer_url, &kind, &stored_key, &client)
                             .await?;
                         let retention_days = caps.retention_days;
                         let items = client.search_movie(&caps, &query).await?;
@@ -689,13 +684,7 @@ pub(crate) async fn search_movie_profile(
                         .with_min_delay(min_delay, pacer);
                     async {
                         let caps = caps_cache
-                            .torznab_caps(
-                                indexer_id,
-                                &indexer_url,
-                                &kind,
-                                api_key.expose(),
-                                &client,
-                            )
+                            .torznab_caps(indexer_id, &indexer_url, &kind, &stored_key, &client)
                             .await?;
                         client.search_movie(&caps, &query).await
                     }
