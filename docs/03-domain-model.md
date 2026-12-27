@@ -22,7 +22,7 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 | Monitored | Unseenarr searches for the item. | No |
 | Minimum availability | Earliest release stage at which to search: `announced`, `inCinemas`, `released`. | No |
 | Wanted item | A monitored movie profile that has no file or whose file is below cutoff. | No separate name upstream |
-| Indexer | A Torznab or Newznab endpoint. | Managed in Unseenarr, not in Prowlarr |
+| Indexer | A search source: a Torznab or Newznab endpoint, a tracker described by a Cardigann definition, or a built-in tracker client. | Managed in Unseenarr, not in Prowlarr |
 | Release | One search result from an indexer: a name, a size, a download link. Nothing is downloaded yet. | No |
 | Grab | The act of sending a release to a download client. | No |
 | Download | A release that a download client is handling. Has progress and a state. | Upstream calls this a "queue item" |
