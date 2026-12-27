@@ -1667,6 +1667,108 @@ async fn deleting_a_movie_with_files_discards_outside_files_and_subtitles() {
 }
 
 #[tokio::test]
+async fn deleting_with_files_reports_what_was_removed_when_a_later_discard_fails() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let good_dir = second_root.path().join("a-good");
+    let blocked_dir = second_root.path().join("z-blocked");
+    std::fs::create_dir_all(&good_dir).unwrap();
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let good = good_dir.join("good.mkv");
+    let blocked = blocked_dir.join("blocked.mkv");
+    std::fs::write(&good, b"video").unwrap();
+    std::fs::write(&blocked, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    for path in [&good, &blocked] {
+        movie_files::ActiveModel {
+            movie_id: Set(movie_id),
+            relative_path: Set(path.to_string_lossy().to_string()),
+            size: Set(5),
+            quality_id: Set(7),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&lib.app.state.db)
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    let unix_permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(&blocked_dir).unwrap().permissions();
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        permissions
+    };
+    #[cfg(windows)]
+    let blocked_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&blocked)
+            .unwrap()
+    };
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    #[cfg(unix)]
+    std::fs::set_permissions(&blocked_dir, unix_permissions).unwrap();
+    #[cfg(windows)]
+    drop(blocked_lock);
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("Some files were already removed"),
+        "{detail}"
+    );
+    assert!(detail.contains("Matrix.mkv"), "{detail}");
+    let good_text = good.to_string_lossy().into_owned();
+    let blocked_text = blocked.to_string_lossy().into_owned();
+    assert!(detail.contains(&good_text), "{detail}");
+    assert!(detail.contains(&blocked_text), "{detail}");
+    assert!(detail.contains("Not removed"), "{detail}");
+    assert!(!movie_folder.exists(), "the movie folder was discarded");
+    assert!(!good.exists(), "the first outside file was discarded");
+    assert!(blocked.exists(), "the failed outside file stays on disk");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the movie stays in the library");
+    let (status, files) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    let files = files.as_array().unwrap();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0]["relativePath"], blocked_text);
+}
+
+#[tokio::test]
 async fn deleting_a_movie_with_files_checks_delete_permission_on_an_outside_library() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
