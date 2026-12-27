@@ -39,6 +39,27 @@ pub fn folder_key(name: &str) -> String {
     name.replace('\\', "/").to_lowercase()
 }
 
+fn folder_parts(name: &str) -> Vec<String> {
+    folder_key(name)
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `inner` is `outer` or a folder below it, compared by whole path
+/// components and ignoring case and path separator.
+pub fn folder_contains(outer: &str, inner: &str) -> bool {
+    let outer = folder_parts(outer);
+    let inner = folder_parts(inner);
+    !outer.is_empty() && inner.starts_with(&outer)
+}
+
+/// Whether either folder is the same as or nested inside the other.
+pub fn folders_nested(first: &str, second: &str) -> bool {
+    folder_contains(first, second) || folder_contains(second, first)
+}
+
 /// The folders on disk that no movie uses, sorted. `known` holds the folder
 /// names of the movies in the root folder. Names compare without regard to
 /// case, so a library can move between filesystems.
@@ -87,6 +108,22 @@ mod tests {
         );
         assert_eq!(found, None);
         assert_eq!(overlap(Path::new("/x"), []), None);
+    }
+
+    #[test]
+    fn folder_containment_uses_whole_components() {
+        assert!(folder_contains("Foo", "foo/bar"));
+        assert!(folder_contains(r"Foo\Bar", "foo/bar/baz"));
+        assert!(folder_contains("Foo", "FOO"));
+        assert!(folder_contains("Foo", "Foo/./Bar"));
+        assert!(folder_contains("Foo/.", "Foo"));
+        assert_eq!(folder_parts("Foo/./Bar/."), ["foo", "bar"]);
+        assert!(!folder_contains("Foo", "FooBar"));
+        assert!(!folder_contains("Foo/Bar", "Foo"));
+        assert!(folders_nested("Foo", "Foo/Bar"));
+        assert!(folders_nested("Foo/Bar", "Foo"));
+        assert!(folders_nested(r"Foo\Bar", "foo/bar"));
+        assert!(!folders_nested("Foo", "FooBar"));
     }
 
     #[test]

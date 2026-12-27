@@ -3,8 +3,9 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, shows, user_roles};
+use db::entities::{role_permissions, roles, shows, user_role_libraries, user_roles};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path, query_param};
@@ -141,13 +142,110 @@ impl App {
         .unwrap();
         (user_id, cookie.unwrap(), role.id)
     }
+
+    /// Attaches a role restricted to some libraries to an existing user.
+    async fn add_scoped_role(&self, user_id: &str, permissions: &[&str], library_ids: &[i32]) {
+        let role = roles::ActiveModel {
+            name: Set(format!("Scoped role of {user_id}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id.to_owned()),
+            role_id: Set(role.id),
+            all_libraries: Set(false),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for library_id in library_ids {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id.to_owned()),
+                role_id: Set(role.id),
+                library_id: Set(*library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn add_indexer(&self, server: &MockServer) {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                "/api/v1/indexers",
+                Some(json!({
+                    "name": "Alpha",
+                    "url": server.uri(),
+                    "apiKey": "indexer-key",
+                    "categories": [5000],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
 }
 
 const SHOWS: &str = "/api/v1/shows";
 const KEY: &str = "fixture-key-0123456789abcdef";
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+const EMPTY_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel></channel></rss>
+"#;
+/// Serialises the search-on-add tests in this module. It does not serialise
+/// tests in other test binaries or modules.
+static SEARCH_ON_ADD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+fn xml_body(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "application/xml")
+        .set_body_string(body)
+}
+
+async fn mount_empty_tv_indexer(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml_body(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(xml_body(EMPTY_FEED))
+        .mount(server)
+        .await;
+}
+
+async fn search_reached_indexer(server: &MockServer) -> bool {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=tvsearch"))
+        })
 }
 
 /// An app whose TMDB key is set, with a real root folder.
@@ -318,6 +416,34 @@ async fn add_in(lib: &Library, tmdb_id: i64, root_folder_id: i64, option: &str) 
 
 async fn add(lib: &Library, option: &str) -> Value {
     add_in(lib, 1001, lib.root, option).await
+}
+
+async fn seed_show_in_root(
+    db: &db::DatabaseConnection,
+    root: i32,
+    id: i32,
+    folder_name: &str,
+) -> i32 {
+    shows::ActiveModel {
+        tvdb_id: Set(Some(id)),
+        tmdb_id: Set(Some(id)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set(format!("Seed {id}")),
+        sort_title: Set(format!("seed {id}")),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set(folder_name.into()),
+        root_folder_id: Set(root),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+    .id
 }
 
 fn monitored_flags(show: &Value) -> Vec<(i32, i32, bool)> {
@@ -531,6 +657,312 @@ async fn adding_a_show_twice_is_a_409() {
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "show_exists");
     assert_eq!(show["tmdbId"], 1001);
+}
+
+#[tokio::test]
+async fn search_on_add_skips_unmonitored_shows_and_unaired_episodes() {
+    let _serial = SEARCH_ON_ADD.lock().await;
+    for (monitored, monitor_option) in [(false, "all"), (true, "future")] {
+        let server = MockServer::start().await;
+        tmdb_show(&server).await;
+        let lib = library(&server).await;
+        let indexer = MockServer::start().await;
+        mount_empty_tv_indexer(&indexer).await;
+        lib.app.add_indexer(&indexer).await;
+        db::settings::set_i64(
+            &lib.app.state.db,
+            api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+            1,
+        )
+        .await
+        .unwrap();
+
+        let (status, show) = lib
+            .app
+            .owner(
+                Method::POST,
+                SHOWS,
+                Some(json!({
+                    "tmdbId": 1001,
+                    "rootFolderId": lib.root,
+                    "monitored": monitored,
+                    "monitorOption": monitor_option,
+                    "searchOnAdd": true,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{show}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !search_reached_indexer(&indexer).await,
+            "search ran for monitored={monitored} monitorOption={monitor_option}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_on_add_searches_monitored_aired_episodes_and_respects_the_run_limit() {
+    let _serial = SEARCH_ON_ADD.lock().await;
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let indexer = MockServer::start().await;
+    mount_empty_tv_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    db::settings::set_i64(&lib.app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &lib.app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "monitored": true,
+                "monitorOption": "all",
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !search_reached_indexer(&indexer).await {
+        assert!(
+            Instant::now() < deadline,
+            "search on add did not reach the indexer"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let requests: Vec<_> = indexer
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=tvsearch"))
+        })
+        .collect();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the run limit must stop the search after one episode"
+    );
+    let show_id = show["id"].as_i64().unwrap() as i32;
+    let episodes = db::shows::episodes_of(&lib.app.state.db, show_id)
+        .await
+        .unwrap();
+    assert!(
+        episodes
+            .iter()
+            .any(|episode| episode.last_search_at.is_some()),
+        "an attempted search records its last_search_at"
+    );
+    let params: Vec<(String, String)> = requests[0]
+        .url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let param = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(param("season"), Some("1"), "{params:?}");
+    assert_eq!(param("ep"), Some("1"), "{params:?}");
+}
+
+#[tokio::test]
+async fn search_on_add_does_not_start_after_shutdown() {
+    let _serial = SEARCH_ON_ADD.lock().await;
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let indexer = MockServer::start().await;
+    mount_empty_tv_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    lib.app.state.shutdown.cancel();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "monitored": true,
+                "monitorOption": "all",
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!search_reached_indexer(&indexer).await);
+}
+
+#[tokio::test]
+async fn search_on_add_needs_search_run_in_the_show_library() {
+    let _serial = SEARCH_ON_ADD.lock().await;
+    for (email, scoped_elsewhere) in [
+        ("show-adder@example.com", false),
+        ("show-elsewhere@example.com", true),
+    ] {
+        let server = MockServer::start().await;
+        tmdb_show(&server).await;
+        let lib = library(&server).await;
+        let indexer = MockServer::start().await;
+        mount_empty_tv_indexer(&indexer).await;
+        lib.app.add_indexer(&indexer).await;
+        db::settings::set_i64(
+            &lib.app.state.db,
+            api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+            1,
+        )
+        .await
+        .unwrap();
+        let (user_id, cookie, _) = lib.app.member(email, &["library:add"]).await;
+        if scoped_elsewhere {
+            let (status, other) = lib
+                .app
+                .owner(
+                    Method::POST,
+                    "/api/v1/libraries",
+                    Some(json!({ "name": "Other" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{other}");
+            let other_id = other["id"].as_i64().unwrap() as i32;
+            lib.app
+                .add_scoped_role(&user_id, &["search:run"], &[other_id])
+                .await;
+        }
+        let (status, _, show) = lib
+            .app
+            .send(
+                Method::POST,
+                SHOWS,
+                Some(&cookie),
+                Some(json!({
+                    "tmdbId": 1001,
+                    "rootFolderId": lib.root,
+                    "monitored": true,
+                    "searchOnAdd": true,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{show}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !search_reached_indexer(&indexer).await,
+            "a search ran without `search:run` in the show's library ({email})"
+        );
+    }
+
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let indexer = MockServer::start().await;
+    mount_empty_tv_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    db::settings::set_i64(
+        &lib.app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+    let (_, cookie, _) = lib
+        .app
+        .member("show-searcher@example.com", &["library:add", "search:run"])
+        .await;
+    let (status, _, show) = lib
+        .app
+        .send(
+            Method::POST,
+            SHOWS,
+            Some(&cookie),
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "monitored": true,
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !search_reached_indexer(&indexer).await {
+        assert!(
+            Instant::now() < deadline,
+            "search on add did not reach the indexer"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn search_on_add_is_skipped_while_automation_is_paused() {
+    let _serial = SEARCH_ON_ADD.lock().await;
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let indexer = MockServer::start().await;
+    mount_empty_tv_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    db::settings::set_bool(&lib.app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &lib.app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "monitored": true,
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "search on add ran while automation is paused"
+    );
+    assert_eq!(
+        db::settings::get_bool(&lib.app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
 }
 
 #[tokio::test]
@@ -1773,9 +2205,119 @@ async fn adding_a_second_show_with_the_same_folder_is_a_409() {
     assert_eq!(reply["code"], "folder_taken");
     assert_eq!(
         reply["title"],
-        "Another show in this root folder has the same folder name"
+        "Another show or movie in this root folder has the same folder name or a nested folder"
     );
     assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn adding_a_show_with_a_nested_or_containing_folder_is_a_409() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    // New folder inside an existing show folder.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "showFolder": "{Series Title}/Nested" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    seed_show_in_root(&lib.app.state.db, lib.root as i32, 9801, "Test Show 1001").await;
+    let (status, reply) = lib
+        .app
+        .owner(Method::POST, SHOWS, Some(add_body(&lib)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+
+    // New folder around an existing nested show folder.
+    let second_dir = tempfile::tempdir().unwrap();
+    let (status, root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": second_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    let root_b = root["id"].as_i64().unwrap() as i32;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "showFolder": "{Series Title}" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    seed_show_in_root(&lib.app.state.db, root_b, 9802, "Test Show 1001/Nested").await;
+    let mut body = add_body(&lib);
+    body["rootFolderId"] = json!(root_b);
+    let (status, reply) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_show_with_files_keeps_or_removes_a_nested_folder() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let outer_id = seed_show_in_root(&lib.app.state.db, lib.root as i32, 9901, "Outer").await;
+    let inner_id = seed_show_in_root(&lib.app.state.db, lib.root as i32, 9902, "Outer/Inner").await;
+    let outer_dir = lib.dir.path().join("Outer");
+    let inner_dir = outer_dir.join("Inner");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::write(outer_dir.join("outer.mkv"), b"video").unwrap();
+    std::fs::write(inner_dir.join("ep.mkv"), b"video").unwrap();
+
+    // Deleting the outer show keeps the folder that holds the inner one.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{outer_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(inner_dir.join("ep.mkv").exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::shows::find(&lib.app.state.db, inner_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the inner show removes only its own folder.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{inner_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!inner_dir.exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::shows::find(&lib.app.state.db, inner_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

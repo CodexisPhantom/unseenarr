@@ -2,7 +2,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 use db::entities::{role_permissions, roles, shows, user_roles};
 use serde_json::{Value, json};
 use std::fs;
@@ -702,10 +702,11 @@ async fn a_rescan_forgets_a_file_deleted_from_disk() {
 
     // The profile has no file any more, so the movie is wanted again; the
     // unmanaged 720p file stays stored.
-    let (_, movie) = lib
+    let (status, movie) = lib
         .app
         .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
         .await;
+    assert_eq!(status, StatusCode::OK, "{movie}");
     assert_eq!(movie["profiles"][0]["fileId"], Value::Null);
     let files = movie_files(&lib, movie_id).await;
     assert_eq!(files.len(), 1);
@@ -777,6 +778,157 @@ async fn a_rescan_matches_a_renamed_replacement_to_the_empty_profile() {
         "The Matrix (1999) Bluray-1080p REPLACED.mkv"
     );
     assert_eq!(main["size"], 4000);
+}
+
+/// Whether `dir` treats two names that differ only in case as one path.
+fn case_insensitive_filesystem(dir: &Path) -> bool {
+    let lower = dir.join("unseenarr-case-probe");
+    let upper = dir.join("UNSEENARR-CASE-PROBE");
+    fs::write(&lower, b"probe").unwrap();
+    let same = fs::metadata(&upper).is_ok();
+    fs::remove_file(&lower).unwrap();
+    same
+}
+
+#[tokio::test]
+async fn a_rescan_updates_the_stored_path_of_a_case_only_rename() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    if !case_insensitive_filesystem(lib.dir.path()) {
+        return;
+    }
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+    let before = movie_files(&lib, movie_id).await;
+    let main_id = before.iter().find(|file| file["managed"] == true).unwrap()["id"].clone();
+    let movie_dir = lib.dir.path().join("The Matrix (1999)");
+    fs::rename(
+        movie_dir.join("The Matrix (1999) Bluray-1080p.mkv"),
+        movie_dir.join("case-rename.mkv"),
+    )
+    .unwrap();
+    fs::rename(
+        movie_dir.join("case-rename.mkv"),
+        movie_dir.join("THE MATRIX (1999) BLURAY-1080P.MKV"),
+    )
+    .unwrap();
+
+    let summary = rescan(&lib).await;
+
+    assert_eq!(summary["filesAdded"], 0);
+    assert_eq!(summary["filesRemoved"], 0);
+    assert_eq!(summary["filesUpdated"], 1);
+    let files = movie_files(&lib, movie_id).await;
+    assert_eq!(files.len(), 2);
+    let main = files.iter().find(|file| file["managed"] == true).unwrap();
+    assert_eq!(main["id"], main_id);
+    assert_eq!(main["relativePath"], "THE MATRIX (1999) BLURAY-1080P.MKV");
+    assert!(
+        files
+            .iter()
+            .all(|file| file["relativePath"] != "The Matrix (1999) Bluray-1080p.mkv")
+    );
+}
+
+#[tokio::test]
+async fn a_rescan_rolls_back_the_new_file_when_attaching_it_fails_and_repairs_on_the_next_run() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+    fs::remove_file(
+        lib.dir
+            .path()
+            .join("The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv"),
+    )
+    .unwrap();
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p REPLACED.mkv",
+        4000,
+    );
+    lib.app
+        .state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_movie_file_attach \
+             BEFORE UPDATE OF movie_profile_id ON movie_files \
+             WHEN NEW.movie_profile_id IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+        )
+        .await
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/rescan"),
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    let files = movie_files(&lib, movie_id).await;
+    assert!(
+        files
+            .iter()
+            .all(|file| file["relativePath"] != "The Matrix (1999) Bluray-1080p REPLACED.mkv"),
+        "the new file was rolled back with its attachment: {files:?}"
+    );
+    let (_, movie) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
+        .await;
+    assert_eq!(movie["profiles"][0]["fileId"], Value::Null);
+
+    lib.app
+        .state
+        .db
+        .execute_unprepared("DROP TRIGGER fail_movie_file_attach")
+        .await
+        .unwrap();
+    let summary = rescan(&lib).await;
+    assert_eq!(summary["filesAdded"], 1);
+    assert_eq!(summary["filesMatched"], 1);
+    let files = movie_files(&lib, movie_id).await;
+    let main = files.iter().find(|file| file["managed"] == true).unwrap();
+    assert_eq!(
+        main["relativePath"],
+        "The Matrix (1999) Bluray-1080p REPLACED.mkv"
+    );
+}
+
+#[tokio::test]
+async fn a_rescan_keeps_two_files_that_differ_only_in_case_on_a_case_sensitive_filesystem() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    if case_insensitive_filesystem(lib.dir.path()) {
+        return;
+    }
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/THE MATRIX (1999) BLURAY-1080P.MKV",
+        4000,
+    );
+
+    let summary = rescan(&lib).await;
+
+    assert_eq!(summary["filesAdded"], 1);
+    assert_eq!(summary["filesRemoved"], 0);
+    assert_eq!(summary["filesMatched"], 0);
+    let files = movie_files(&lib, movie_id).await;
+    assert_eq!(files.len(), 3);
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| file["relativePath"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"The Matrix (1999) Bluray-1080p.mkv"));
+    assert!(paths.contains(&"THE MATRIX (1999) BLURAY-1080P.MKV"));
 }
 
 #[tokio::test]
@@ -1576,7 +1728,7 @@ async fn adopting_a_show_folder_ignores_case_when_another_show_uses_it() {
     assert_eq!(failed[0]["code"], "folder_taken");
     assert_eq!(
         failed[0]["message"],
-        "Another show in this root folder has the same folder name"
+        "Another show or movie in this root folder has the same or a nested folder name"
     );
     let stored = db::shows::list(&lib.app.state.db).await.unwrap();
     assert_eq!(stored.len(), 1);

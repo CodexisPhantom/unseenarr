@@ -397,6 +397,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
     let mut requests = 0usize;
     let mut handled_episodes: HashSet<(usize, i32)> = HashSet::new();
     let mut searched_seasons: HashSet<(usize, i32)> = HashSet::new();
+    let mut skipped_seasons: HashSet<(usize, i32)> = HashSet::new();
     for item in queue {
         if summary.searched as usize >= limit {
             break;
@@ -488,13 +489,20 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                 else {
                     continue;
                 };
+                if skipped_seasons.contains(&(show_index, season)) {
+                    continue;
+                }
                 let season_ids = season_wanted_ids(show_context, season);
                 if season_whole_wanted(show_context, season)
                     && season_ids.first().copied() == Some(episode_id)
                     && !searched_seasons.contains(&(show_index, season))
-                    && let Some(_season_guard) =
-                        InFlightGuard::claim(season_search_key(show_id, show_profile_id, season))
                 {
+                    let Some(_season_guard) =
+                        InFlightGuard::claim(season_search_key(show_id, show_profile_id, season))
+                    else {
+                        skipped_seasons.insert((show_index, season));
+                        continue;
+                    };
                     let season_active = match show_profile_id {
                         Some(link) => {
                             db::downloads::has_active_for_show_profile(&state.db, link, &season_ids)
@@ -739,14 +747,35 @@ pub(crate) async fn search_show_missing(
             }
             let whole_season_wanted = whole_season_wanted(&episodes, &wanted_ids, *season);
             let mut grabbed_episodes: HashSet<i32> = HashSet::new();
-            if whole_season_wanted
-                && let Some(_season_guard) =
-                    InFlightGuard::claim(season_search_key(show.id, input.show_profile_id, *season))
-            {
+            if whole_season_wanted {
+                let Some(_season_guard) = InFlightGuard::claim(season_search_key(
+                    show.id,
+                    input.show_profile_id,
+                    *season,
+                )) else {
+                    continue;
+                };
                 if summary.searched > 0 || delay_first {
                     sleep_delay(delay_ms).await;
                 }
                 summary.searched += 1;
+                let season_ids: Vec<i32> = wanted.iter().map(|episode| episode.id).collect();
+                let searched_at = db::now();
+                if let Err(error) = mark_show_episodes_searched(
+                    state,
+                    input.show_profile_id,
+                    &season_ids,
+                    &searched_at,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        show_id = show.id,
+                        season,
+                        %error,
+                        "could not record the season search time"
+                    );
+                }
                 match search_tv(
                     state.clone(),
                     show.clone(),
@@ -811,6 +840,22 @@ pub(crate) async fn search_show_missing(
                     sleep_delay(delay_ms).await;
                 }
                 summary.searched += 1;
+                let searched_at = db::now();
+                if let Err(error) = mark_show_episodes_searched(
+                    state,
+                    input.show_profile_id,
+                    &[episode.id],
+                    &searched_at,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        show_id = show.id,
+                        episode_id = episode.id,
+                        %error,
+                        "could not record the episode search time"
+                    );
+                }
                 match search_tv(
                     state.clone(),
                     show.clone(),

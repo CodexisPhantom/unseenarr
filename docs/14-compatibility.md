@@ -185,9 +185,9 @@ The paths a source reports are not trusted:
 A movie on the import exclusion list that is not already in the library is
 skipped instead of imported, in a preview and a run alike, and the report
 names it. Merging a movie that is already in the library is not an add and
-is unaffected. A show whose folder name another show in the same root folder
-uses, ignoring case, is skipped in a preview and a run alike and named in the
-report.
+is unaffected. A show or movie whose folder is the same as, inside, or around another
+show or movie folder in the same root folder, ignoring case and path
+separator, is skipped in a preview and a run alike and named in the report.
 
 A preview writes no library row, no `import_map` row, no `lastImportAt` value
 and no audit row, and it does not call TMDB for a new collection. A preview
@@ -500,14 +500,16 @@ Notes:
   decides which seasons and episodes start out monitored (an explicit
   `addOptions.monitor` wins over the list); those overrides are stored in
   the same transaction as the show itself. A duplicate TVDB id returns a
-  `400` validation array (`SeriesExistsValidator`). A folder name another
-  show in the same root folder uses, ignoring case, returns a `400`
-  validation array on `folderName`.
+  `400` validation array (`SeriesExistsValidator`). A folder name that equals,
+  contains or sits inside another show or movie folder in the same root
+  folder, ignoring case and path separator, returns a `400` validation
+  array on `folderName`.
 - `DELETE /series/{id}` with `addImportExclusion=true` puts the show on the
   import exclusion list (see Known differences); with `deleteFiles=true` the
   library record is removed first and the show folder discarded after it
   (compat handler only; the native shows delete discards first and is
-  unchanged), unless another show still references that folder. A failed
+  unchanged), unless another show or movie still references that folder or
+  a folder inside it. A failed
   discard leaves an orphan folder on disk, logged as an `error` with its
   path, and the removal still succeeds. Both compat
   deletes check the root folder before changing the library. When the root

@@ -251,11 +251,13 @@ A permission can be given to one user without creating a role, for example
 - `GET /api/v1/me` returns user, roles and effective permissions. The UI
   hides what the user cannot do; security never depends on that.
 - A search started as a side effect needs its own permission: `searchOnAdd`
-  on `POST /movies` (and `searchForMovie` in the compat API) searches only
-  when the caller holds `search:run` in the added movie's library. The
-  route itself needs `library:add`; without `search:run` there the movie is
-  added and no search runs. The add dialog likewise hides "Search when
-  added" in a library where the user lacks `search:run` and never sends
+  on `POST /movies` and `POST /shows` (and `searchForMovie`, Sonarr
+  `searchForMissingEpisodes` and `searchForCutoffUnmetEpisodes` in the compat
+  APIs) searches only when the caller holds `search:run` in the added title's
+  library. The add route
+  itself needs `library:add`; without `search:run` there the title is added
+  and no search runs. The add dialogs likewise hide "Search when added" in a
+  library where the user lacks `search:run` and never send
   `searchOnAdd: true` without it.
 - SSE events are filtered by permission when sent.
 - Secrets are write-only for callers without `*:manage` on that resource.
@@ -295,6 +297,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /root-folders`, `GET /libraries` | `settings:read` |
 | `GET /settings/auth`, `GET /settings/import`, `GET /settings/naming`, `POST /settings/naming/preview`, `GET /settings/proxy`, `GET /settings/recycle-bin`, `GET /settings/scoring`, `GET /settings/search`, `GET /settings/downloads`, `GET /settings/tasks`, `GET /settings/ai`, `GET /settings/requests`, `GET /settings/tmdb`, `GET /settings/tvdb`, `GET /settings/backup`, `GET /settings/logs`, `GET /settings/retention` | `settings:read` |
 | `POST /root-folders`, `PATCH /root-folders/{id}`, `DELETE /root-folders/{id}`, `POST /libraries`, `PATCH /libraries/{id}`, `DELETE /libraries/{id}`, `GET /filesystem` | `settings:manage` |
+| `GET /libraries/{id}/request-limits`, `PUT /libraries/{id}/request-limits` | `settings:manage` in that library; 404 outside it |
 | `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `PUT /settings/proxy`, `POST /settings/proxy/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/ai`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
 | `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |

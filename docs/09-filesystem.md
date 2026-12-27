@@ -374,11 +374,11 @@ subtitles are the same for episode files.
 - Several show profiles share the show folder and the season folder. The
   target name must be unique in the folder, as for movies; the default
   templates contain `{Quality Full}`.
-- Two shows in one root folder cannot share a folder name, compared without
-  regard to case. The native add, Sonarr add, Sonarr import, adoption and
-  request fulfilment all refuse or skip the second show. Deleting a show with
-  `deleteFiles=true` keeps the folder on disk while another show still
-  references it.
+- Two shows in one root folder cannot share a folder name or have one folder
+  inside the other, compared without regard to case and path separator. The
+  native add, Sonarr add, Sonarr import, adoption and request fulfilment all
+  refuse or skip the second show. Deleting a show with `deleteFiles=true`
+  keeps the folder on disk while another show uses it or a folder inside it.
 
 ### Naming templates for TV
 
@@ -562,16 +562,24 @@ unmanaged.
   a folder recursively, with everything in it, sidecar subtitles included —
   and the original is removed only after the copy. Symlinks in the tree are
   recreated as links and are not followed, so a link that points at the tree
-  or at one of its ancestors cannot loop the copy. When a discard fails,
-  the delete that asked for it deletes nothing: no file is discarded and
-  no library row is removed, and the response is 500
+  or at one of its ancestors cannot loop the copy. When the folder discard fails,
+  the delete that asked for it removes nothing, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
-  record is not a silently lost delete. Retrying after fixing the bin path
-  or permissions completes it. A title folder, movie file or episode file
-  that is already gone from disk counts as discarded. The discard succeeds
-  and creates no timestamp folder in the bin. Before a delete with files
-  changes the library it checks the root folder. The delete fails with 500
-  `library_root_unavailable` and changes nothing when the root folder is
+  record is not a silently lost delete. For the native
+  `DELETE /api/v1/movies/{id}`, when an outside file discard fails after the
+  folder or an earlier outside file was discarded, the request still fails
+  with 500, the stored file rows whose files are gone are removed in one
+  transaction, and the detail keeps the original reason and lists what was
+  removed, what was not and what could not be verified because its root
+  folder is unavailable. Rows under an unavailable root are kept. The Radarr
+  compatible delete removes the library row before discarding and leaves any
+  failed folder or file on disk instead of reconciling rows. Retrying after
+  fixing the bin path or permissions completes it. A title folder, movie file
+  or episode file that is already gone from disk counts as discarded. The
+  discard succeeds and creates no timestamp folder in the bin. Before a
+  delete with files changes the library it checks the root folder. When that
+  check refuses before any discard, the delete fails with 500
+  `library_root_unavailable` and changes nothing: the root folder is
   missing, is not a directory, cannot be read, or is empty while the item
   to delete is missing. An unmounted network or bind mount can leave an
   empty folder in place of the root, so the empty check refuses that case

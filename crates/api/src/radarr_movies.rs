@@ -838,7 +838,7 @@ pub async fn create_movie(
         db::movies::MovieError::Excluded => excluded_tmdb(add.tmdb_id),
         db::movies::MovieError::FolderTaken => CompatError::validation(
             "folderName",
-            "Another movie in this root folder has the same folder name",
+            "Another movie or show in this root folder has the same folder name or a nested folder",
         ),
         db::movies::MovieError::Db(error) => db_failed(error),
         _ => {
@@ -873,22 +873,41 @@ pub async fn create_movie(
             let state = state.clone();
             let created = created.clone();
             let search_actor = crate::events::actor_of(&caller);
+            let shutdown = state.shutdown.clone();
             tokio::spawn(async move {
-                if crate::automation::paused(&state).await {
+                if shutdown.is_cancelled() {
                     tracing::info!(
                         movie_id = created.model.id,
-                        "radarr compat search on add skipped because automation is paused"
+                        "radarr compat search on add skipped because shutdown has begun"
                     );
                     return;
                 }
-                if let Err(problem) =
-                    crate::missing_search::search_movie(&state, &created, &search_actor).await
-                {
-                    tracing::warn!(
-                        movie_id = created.model.id,
-                        detail = %problem.title,
-                        "search on add failed"
-                    );
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        tracing::info!(
+                            movie_id = created.model.id,
+                            "radarr compat search on add interrupted by shutdown"
+                        );
+                    }
+                    () = async {
+                        if crate::automation::paused(&state).await {
+                            tracing::info!(
+                                movie_id = created.model.id,
+                                "radarr compat search on add skipped because automation is paused"
+                            );
+                            return;
+                        }
+                        if let Err(problem) =
+                            crate::missing_search::search_movie(&state, &created, &search_actor).await
+                        {
+                            tracing::warn!(
+                                movie_id = created.model.id,
+                                detail = %problem.title,
+                                "search on add failed"
+                            );
+                        }
+                    } => {}
                 }
             });
         } else {
@@ -1258,16 +1277,42 @@ pub async fn delete_movie(
             tracing::error!("radarr compat movie delete: unsafe folder name");
             CompatError::internal()
         })?;
-        crate::recycle_bin::check_root_for_source(&root, &dir)
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    root = %root,
-                    %error,
-                    "radarr compat movie delete: root folder is not available"
-                );
-                CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(error))
-            })?;
+        if crate::movies::folder_parent_has_symlink(&root, &movie.folder_name) {
+            tracing::error!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "radarr compat movie delete: folder passes through a symlinked folder"
+            );
+            return Err(CompatError::internal());
+        }
+        let shared = db::movies::folder_holds_other(
+            &state.db,
+            movie.root_folder_id,
+            &movie.folder_name,
+            Some(id),
+        )
+        .await
+        .map_err(db_failed)?;
+        if shared {
+            tracing::info!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "radarr compat movie delete: folder holds another title; keeping it"
+            );
+        } else {
+            crate::recycle_bin::check_root_for_source(&root, &dir)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        root = %root,
+                        %error,
+                        "radarr compat movie delete: root folder is not available"
+                    );
+                    CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(
+                        error,
+                    ))
+                })?;
+        }
         outside_files = crate::movies::outside_movie_files_to_discard(
             &state,
             &root,
@@ -1308,7 +1353,7 @@ pub async fn delete_movie(
                     ))
                 })?;
         }
-        Some((root, dir))
+        (!shared).then_some((root, dir))
     } else {
         None
     };
@@ -1354,19 +1399,15 @@ pub async fn delete_movie(
     }
     let mut discard_failed = false;
     if let Some((root, dir)) = target {
-        let path = dir.display().to_string();
-        if let Err(problem) =
-            crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await
-        {
-            tracing::error!(
-                movie_id = id,
-                path,
-                code = %problem.code,
-                detail = ?problem.detail,
-                "radarr compat movie delete: movie deleted, folder left behind"
-            );
-            discard_failed = true;
-        }
+        discard_failed = discard_movie_folder(
+            &state,
+            id,
+            movie.root_folder_id,
+            &movie.folder_name,
+            &root,
+            dir,
+        )
+        .await;
         for file in outside_files {
             let path = file.path;
             let root = file.root;
@@ -1409,9 +1450,120 @@ pub async fn delete_movie(
     Ok(StatusCode::OK)
 }
 
+/// Discards a deleted movie's folder under the folder lock, unless another
+/// title still uses the folder or one inside it. Returns true when the
+/// discard failed and the folder may be left behind.
+async fn discard_movie_folder(
+    state: &AppState,
+    movie_id: i32,
+    root_folder_id: i32,
+    folder_name: &str,
+    root: &str,
+    dir: std::path::PathBuf,
+) -> bool {
+    let _folder_guard = state
+        .grabs
+        .acquire_folder(root_folder_id, folder_name)
+        .await;
+    let still_shared =
+        match db::movies::folder_holds_other(&state.db, root_folder_id, folder_name, None).await {
+            Ok(shared) => shared,
+            Err(error) => {
+                tracing::error!(
+                    movie_id,
+                    %error,
+                    "radarr compat movie delete: folder shared check failed; keeping folder"
+                );
+                true
+            }
+        };
+    if still_shared {
+        tracing::info!(
+            movie_id,
+            folder = folder_name,
+            "radarr compat movie delete: folder is shared with another title; keeping it"
+        );
+        return false;
+    }
+    let path = dir.display().to_string();
+    match crate::recycle_bin::discard_in_root(state, root, dir, folder_name).await {
+        Ok(()) => false,
+        Err(problem) => {
+            tracing::error!(
+                movie_id,
+                path,
+                code = %problem.code,
+                detail = ?problem.detail,
+                "radarr compat movie delete: movie deleted, folder left behind"
+            );
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use db::entities::movies;
+    use sea_orm::{ActiveModelTrait, Set};
+
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_movie_folder_keeps_a_folder_added_while_waiting_for_the_lock() {
+        let (db, temp) = db::testing::temp_db().await;
+        let root_dir = temp.path().join("movies");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root_path = root_dir.to_string_lossy().into_owned();
+        let root = db::root_folders::create(&db, root_path.clone())
+            .await
+            .unwrap();
+        let folder = root_dir.join("Shared Movie");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("movie.mkv"), b"video").unwrap();
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+
+        let held = state.grabs.acquire_folder(root.id, "Shared Movie").await;
+        let task_state = state.clone();
+        let task_root = root_path.clone();
+        let task_dir = folder.clone();
+        let task = tokio::spawn(async move {
+            discard_movie_folder(
+                &task_state,
+                1,
+                root.id,
+                "Shared Movie",
+                &task_root,
+                task_dir,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        movies::ActiveModel {
+            tmdb_id: Set(9001),
+            title: Set("Shared Movie Remake".into()),
+            sort_title: Set("shared movie remake".into()),
+            year: Set(2020),
+            status: Set("released".into()),
+            genres: Set(serde_json::json!([])),
+            folder_name: Set("SHARED MOVIE".into()),
+            root_folder_id: Set(root.id),
+            monitored: Set(true),
+            minimum_availability: Set("released".into()),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        drop(held);
+        let failed = task.await.unwrap();
+        assert!(
+            !failed,
+            "the shared folder is kept without a discard failure"
+        );
+        assert!(folder.join("movie.mkv").exists(), "the shared folder stays");
+    }
 
     fn scored(name: &str, pattern: &str, score: i32) -> ScoredFormat {
         let specifications: Vec<Specification> = serde_json::from_value(serde_json::json!([{
