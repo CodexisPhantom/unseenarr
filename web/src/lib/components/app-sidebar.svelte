@@ -22,6 +22,7 @@
 	import SlidersIcon from '@lucide/svelte/icons/sliders-horizontal';
 	import ServerIcon from '@lucide/svelte/icons/server';
 	import SettingsIcon from '@lucide/svelte/icons/settings';
+	import WorkflowIcon from '@lucide/svelte/icons/workflow';
 	import { afterNavigate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -37,6 +38,7 @@
 		collections: LayersIcon,
 		add: PlusIcon,
 		assistant: MessageCircleIcon,
+		automations: WorkflowIcon,
 		'my-requests': ClipboardListIcon,
 		requests: InboxIcon,
 		import: ImportIcon,

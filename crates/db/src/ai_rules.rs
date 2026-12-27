@@ -1,4 +1,4 @@
-//! Event-triggered AI rules and their persisted runs (ADR 0015,
+//! Event- and schedule-triggered AI rules and their persisted runs (ADR 0015,
 //! docs/04-database.md, "AI rules"). A run is unique per rule and dedupe key.
 
 use sea_orm::sea_query::Expr;
@@ -43,6 +43,8 @@ pub const SKIP_RULE_DELETED: &str = "rule_deleted";
 pub const SKIP_CANCELLED: &str = "cancelled";
 /// The creator must enrol a second factor under `auth.require_two_factor`.
 pub const SKIP_TWO_FACTOR_REQUIRED: &str = "two_factor_required";
+/// The rule's trigger changed after the run was queued.
+pub const SKIP_TRIGGER_CHANGED: &str = "trigger_changed";
 
 #[derive(Debug)]
 pub enum RuleError {
@@ -66,6 +68,8 @@ pub struct Values {
     pub name: String,
     pub enabled: bool,
     pub event_kind: String,
+    pub schedule: Option<String>,
+    pub next_run_at: Option<String>,
     pub filters: Value,
     pub prompt_template: String,
     pub provider_id: Option<i32>,
@@ -112,6 +116,8 @@ pub async fn create(
         name: Set(values.name),
         enabled: Set(values.enabled),
         event_kind: Set(values.event_kind),
+        schedule: Set(values.schedule),
+        next_run_at: Set(values.next_run_at),
         filters: Set(values.filters),
         prompt_template: Set(values.prompt_template),
         provider_id: Set(values.provider_id),
@@ -132,7 +138,7 @@ pub async fn create(
 
 /// Replaces every editable field of one rule.
 pub async fn update(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
     values: Values,
 ) -> Result<ai_rules::Model, RuleError> {
@@ -143,6 +149,8 @@ pub async fn update(
     active.name = Set(values.name);
     active.enabled = Set(values.enabled);
     active.event_kind = Set(values.event_kind);
+    active.schedule = Set(values.schedule);
+    active.next_run_at = Set(values.next_run_at);
     active.filters = Set(values.filters);
     active.prompt_template = Set(values.prompt_template);
     active.provider_id = Set(values.provider_id);
@@ -196,9 +204,42 @@ fn string_list(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Every enabled scheduled rule whose next slot is at or before `now`,
+/// ordered by id.
+pub async fn list_due_schedules(
+    db: &impl ConnectionTrait,
+    now: &str,
+) -> Result<Vec<ai_rules::Model>, DbErr> {
+    ai_rules::Entity::find()
+        .filter(ai_rules::Column::Enabled.eq(true))
+        .filter(ai_rules::Column::EventKind.eq("schedule"))
+        .filter(ai_rules::Column::NextRunAt.is_not_null())
+        .filter(ai_rules::Column::NextRunAt.lte(now))
+        .order_by_asc(ai_rules::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Sets or clears a rule's next scheduled slot.
+pub async fn set_next_run_at(
+    db: &impl ConnectionTrait,
+    id: i32,
+    next_run_at: Option<&str>,
+) -> Result<bool, DbErr> {
+    let result = ai_rules::Entity::update_many()
+        .col_expr(
+            ai_rules::Column::NextRunAt,
+            Expr::value(next_run_at.map(str::to_owned)),
+        )
+        .filter(ai_rules::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected > 0)
+}
+
 /// Stores a pending run unless one with the same rule and dedupe key exists.
 pub async fn create_run(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     rule_id: i32,
     event_id: Option<i32>,
     dedupe_key: &str,
@@ -237,6 +278,22 @@ pub async fn find_run(
     id: i32,
 ) -> Result<Option<ai_rule_runs::Model>, DbErr> {
     ai_rule_runs::Entity::find_by_id(id).one(db).await
+}
+
+/// Stores the Assistant thread a run opened for approvals. Returns false when
+/// the run already has one or does not exist.
+pub async fn set_run_thread(
+    db: &impl ConnectionTrait,
+    id: i32,
+    thread_id: i32,
+) -> Result<bool, DbErr> {
+    let result = ai_rule_runs::Entity::update_many()
+        .col_expr(ai_rule_runs::Column::ThreadId, Expr::value(Some(thread_id)))
+        .filter(ai_rule_runs::Column::Id.eq(id))
+        .filter(ai_rule_runs::Column::ThreadId.is_null())
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected > 0)
 }
 
 /// Every rule's runs, newest first, at most `limit`.
@@ -443,6 +500,8 @@ mod tests {
             name: name.into(),
             enabled: true,
             event_kind: "release.grabbed".into(),
+            schedule: None,
+            next_run_at: None,
             filters: json!({ "movieId": 7 }),
             prompt_template: "Release {{title}} was grabbed".into(),
             provider_id: None,
@@ -593,5 +652,88 @@ mod tests {
         let recovered = find_run(&db, third.id).await.unwrap().unwrap();
         assert_eq!(recovered.status, STATUS_FAILED);
         assert!(recovered.error.unwrap().contains("restart"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_rules_store_schedule_next_run_and_run_thread() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let mut scheduled = values("Nightly");
+        scheduled.event_kind = "schedule".into();
+        scheduled.schedule = Some("0 3 * * *".into());
+        scheduled.next_run_at = Some("2026-12-21T03:00:00.000Z".into());
+        scheduled.filters = json!({});
+        scheduled.debounce_seconds = 0;
+        let rule = create(&db, "u1", scheduled.clone()).await.unwrap();
+        assert_eq!(rule.schedule.as_deref(), Some("0 3 * * *"));
+        assert_eq!(
+            rule.next_run_at.as_deref(),
+            Some("2026-12-21T03:00:00.000Z")
+        );
+        assert_eq!(
+            list_due_schedules(&db, "2026-12-21T02:59:59.999Z")
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            list_due_schedules(&db, "2026-12-21T03:00:00.000Z")
+                .await
+                .unwrap()
+                .iter()
+                .map(|rule| rule.id)
+                .collect::<Vec<_>>(),
+            vec![rule.id]
+        );
+        assert!(
+            set_next_run_at(&db, rule.id, Some("2026-12-22T03:00:00.000Z"))
+                .await
+                .unwrap()
+        );
+        let advanced = find(&db, rule.id).await.unwrap().unwrap();
+        assert_eq!(
+            advanced.next_run_at.as_deref(),
+            Some("2026-12-22T03:00:00.000Z")
+        );
+        let mut disabled = scheduled.clone();
+        disabled.name = "Disabled".into();
+        disabled.enabled = false;
+        disabled.next_run_at = None;
+        let disabled = create(&db, "u1", disabled).await.unwrap();
+        assert_eq!(disabled.next_run_at, None);
+        assert_eq!(
+            list_due_schedules(&db, "2026-12-30T00:00:00.000Z")
+                .await
+                .unwrap()
+                .iter()
+                .map(|rule| rule.id)
+                .collect::<Vec<_>>(),
+            vec![rule.id]
+        );
+
+        let run = create_run(
+            &db,
+            rule.id,
+            None,
+            "schedule:slot",
+            "2026-12-21T03:00:00.000Z",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(run.thread_id, None);
+        let thread = crate::ai_chat::create_thread(&db, "u1", "Nightly", None)
+            .await
+            .unwrap();
+        let other = crate::ai_chat::create_thread(&db, "u1", "Other", None)
+            .await
+            .unwrap();
+        assert!(set_run_thread(&db, run.id, thread.id).await.unwrap());
+        assert!(!set_run_thread(&db, run.id, other.id).await.unwrap());
+        assert_eq!(
+            find_run(&db, run.id).await.unwrap().unwrap().thread_id,
+            Some(thread.id)
+        );
     }
 }

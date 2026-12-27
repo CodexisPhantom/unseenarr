@@ -818,6 +818,70 @@
         "x-permission": "ai:manage"
       }
     },
+    "/api/v1/ai/rules/{id}/run": {
+      "post": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "Queues a scheduled, enabled rule for an immediate run. Only the rule's\ncreator may run it now, from a session.",
+        "operationId": "run_rule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "AI rule id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The queued run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRuleRun"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied, not the creator, or an API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such AI rule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The rule is not scheduled or is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "ai:manage"
+      }
+    },
     "/api/v1/ai/rules/{id}/runs": {
       "get": {
         "tags": [
@@ -1334,6 +1398,41 @@
           }
         },
         "x-permission": "ai:chat"
+      }
+    },
+    "/api/v1/ai/tools": {
+      "get": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "The catalog tools the caller may use, without input schemas.",
+        "operationId": "list_tools",
+        "responses": {
+          "200": {
+            "description": "The tools available to the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AiTool"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "ai:manage"
       }
     },
     "/api/v1/api-keys": {
@@ -13406,6 +13505,13 @@
           "name": {
             "type": "string"
           },
+          "nextRunAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next scheduled slot in UTC, null for event rules and disabled rules."
+          },
           "promptTemplate": {
             "type": "string"
           },
@@ -13415,6 +13521,13 @@
               "null"
             ],
             "format": "int32"
+          },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cron expression for a scheduled rule, null for an event rule."
           },
           "tools": {
             "type": "array",
@@ -13504,6 +13617,12 @@
             ],
             "format": "int32"
           },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tools": {
             "type": [
               "array",
@@ -13586,6 +13705,14 @@
           "status": {
             "type": "string",
             "description": "`pending`, `running`, `ok`, `failed` or `skipped`."
+          },
+          "threadId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The Assistant thread opened for approvals of this run, if any."
           }
         }
       },
@@ -13673,6 +13800,41 @@
               "null"
             ],
             "format": "int64"
+          }
+        }
+      },
+      "AiTool": {
+        "type": "object",
+        "description": "One tool in the catalog as a rule form shows it.",
+        "required": [
+          "name",
+          "description",
+          "risk",
+          "requiresApproval",
+          "mayAutoApprove"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "mayAutoApprove": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "permission": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requiresApproval": {
+            "type": "boolean"
+          },
+          "risk": {
+            "type": "string",
+            "description": "`read`, `mutate` or `destructive`."
           }
         }
       },
@@ -17305,6 +17467,12 @@
               "null"
             ],
             "format": "int32"
+          },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "tools": {
             "type": [

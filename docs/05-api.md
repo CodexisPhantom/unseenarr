@@ -41,6 +41,7 @@ This document explains the conventions. The compat APIs are in
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 | AI providers | `/ai/providers`, `/ai/providers/{id}`, `/ai/providers/{id}/test` | #521 |
 | AI chat | `/ai/threads`, `/ai/threads/{id}`, `/ai/threads/{id}/messages`, `/ai/threads/{id}/stream` | #522 |
+| AI rules and tools | `/ai/rules`, `/ai/rules/{id}`, `/ai/rules/{id}/runs`, `/ai/rules/{id}/run`, `/ai/tools` | #526, #663 |
 
 ## Conventions
 
@@ -526,13 +527,36 @@ startup, before the next user message, or when the thread is read with no
 turn running.
 
 During a chat turn the model receives the catalog tools the caller may use,
-with their input schemas. The catalog includes mutating tools (`add_movie`,
-`set_monitored`, `request_media`, `grab_release`, `retry_queue_item` and
-`match_queue_item`) and the destructive `remove_queue_item`, `delete_movie`,
-`delete_show` and `delete_file` tools. `remove_queue_item` deletes the item and
-its files from the download client because `removeFromClient` defaults to
-true, and `delete_file` deletes a movie file from disk. Each
-tool carries its risk class and the permission of its backing route. The
+with their input schemas. Read tools cover movies, shows, queue, history,
+indexers, requests, language profiles, quality profiles, custom formats,
+quality definitions, settings sections, tags, TRaSH guides, download clients,
+notification targets, root folders and tasks. Mutating tools include
+`add_movie`, `set_monitored`, `request_media`, `grab_release`,
+`retry_queue_item`, `match_queue_item`, `create_quality_profile`,
+`update_quality_profile`, `create_custom_format`, `update_custom_format`,
+`update_quality_definition`, `create_language_profile`,
+`update_language_profile`, `create_tag`, `update_tag`,
+`apply_trash_guides` and `sync_trash_guides`. Destructive or
+security relevant tools include `run_task`,
+`remove_queue_item`, `delete_movie`, `delete_show`, `delete_file`,
+`delete_quality_profile`, `delete_custom_format`, `delete_language_profile`,
+`delete_tag`,
+`update_settings`, `update_subtitle_settings`, `delete_indexer`,
+`update_indexer`, `delete_download_client`, `update_download_client`,
+`delete_notification` and `update_notification`. `remove_queue_item` deletes
+the item and its files from the download client because `removeFromClient`
+defaults to true, `delete_file` deletes a movie file from disk, and `run_task`
+can start recycle bin cleanup, prune tasks and backups. Every settings write,
+task run, indexer, download client and notification write, and every delete
+is destructive or security relevant; they wait for approval and never
+auto-approve, and MCP clients must confirm them. No tool input accepts a
+secret, connection URL, username or host path, and no tool result returns
+them. `update_settings` names exactly one settings section with at least one
+field; `list_root_folders` returns only the id, media kind, library id and
+last path component. `list_trash_guides` filters the guide list and returns
+only `trashId`, `name`, `kind`, `mediaKind`, `state`, `keepInSync` and the
+match count. Each tool carries its risk class and the permission of its
+backing route. The
 worker reloads the caller's permissions, library scope, session or API key,
 and two-factor requirement before each provider request and again when a tool
 executes. A turn whose access is gone stops with an `error` part and makes no
@@ -604,33 +628,57 @@ also ends when the caller is disabled, the session or API key is revoked,
 A dropped connection resumes without loss by passing the last seen `seq` as
 `after`.
 
-## AI rules (#526)
+## AI rules and tools (#526, #663)
 
 Routes need `ai:manage`. `GET /api/v1/ai/rules` lists rules by name.
 `POST /api/v1/ai/rules` accepts `name`, `eventKind` (one of the persisted
-event kinds), optional `filters` (default `{}`), `promptTemplate`,
+event kinds, or the reserved kind `schedule`), optional `schedule` for a
+scheduled rule, optional `filters` (default `{}`), `promptTemplate`,
 `providerId`, `tools`, `autoApprove`, `debounceSeconds` (0 to 86400),
 `cooldownSeconds` (0 to 604800), `maxRunsPerHour` (1 to 10000, default 60),
 `maxTokensPerDay` (0 to 100000000, default 100000; zero turns the cap off) and
-`enabled` (default true). `GET /api/v1/ai/rules/{id}` returns one rule,
-`PATCH` changes present fields (`providerId: null` clears it), and `DELETE`
-removes the rule and its runs. Only the creator may change the behavior
-fields (`eventKind`, `filters`, `promptTemplate`, `providerId`, `tools`,
-`autoApprove` and limits) or re-enable a rule. Another `ai:manage` user may
-only send `enabled: false` to disable it or delete it; any other change
-answers 403 `rule_creator_only`. Creating a rule and any `PATCH` other than
-`enabled: false` need a session, not an API key, because a rule runs with its
-creator's full live grants rather than the key's permission subset; an API
-key caller answers 403 `session_required`. An API key with `ai:manage` may
-still disable or delete a rule. `GET /api/v1/ai/rules/{id}/runs` lists the
-latest 200 runs newest first with `id`, `ruleId`, `eventId`, `dedupeKey`,
-`status` (`pending`, `running`, `ok`, `failed`, `skipped`), `dueAt`,
-`startedAt`, `finishedAt`, optional `output`, `error`, `reason` and
-`createdAt`. `dedupeKey` is the event dedupe key prefixed `key:`, or
-`event:<id>` when the event has none. A duplicate name answers 409
-`name_taken`. An unknown event kind or tool, a destructive or unlisted
-`autoApprove` tool, invalid filter syntax, or an unknown `providerId` answers
-422.
+`enabled` (default true). `GET /api/v1/ai/rules/{id}` returns one rule with
+`schedule` and `nextRunAt`, which are null for an event rule. `PATCH` changes
+present fields (`providerId: null` clears it, `schedule: null` clears a
+schedule), and `DELETE` removes the rule and its runs. Only the creator may
+change the behavior fields (`eventKind`, `schedule`, `filters`,
+`promptTemplate`, `providerId`, `tools`, `autoApprove` and limits) or
+re-enable a rule. Another `ai:manage` user may only send `enabled: false` to
+disable it or delete it; any other change answers 403 `rule_creator_only`.
+Creating a rule and any `PATCH` other than `enabled: false` need a session,
+not an API key, because a rule runs with its creator's full live grants rather
+than the key's permission subset; an API key caller answers 403
+`session_required`. An API key with `ai:manage` may still disable or delete a
+rule.
+
+A scheduled rule uses a 5-field UTC cron expression in `schedule` (minute,
+hour, day of month, month, day of week). Its `filters` must be empty and
+`debounceSeconds` must be zero. `schedule` is required for `schedule` and
+refused for every other kind. Six fields, `@` shortcuts, text over 100
+characters and expressions with no future slot answer 422 on `schedule`.
+`nextRunAt` is computed at create, on a schedule change and when the rule is
+enabled again; it is null for event rules and disabled rules. For a scheduled
+rule, `POST /api/v1/ai/rules/{id}/run` queues a pending run with dedupe key
+`manual:<unique>` and answers 202 with the run. It needs a session and the
+creator; another manager answers 403 `rule_creator_only`, an API key answers
+403 `session_required`, an event rule answers 409 `rule_not_scheduled` and a
+disabled rule answers 409 `rule_disabled`. The request writes an `ai.rule_run`
+audit row with status `pending` and trigger `manual`.
+
+`GET /api/v1/ai/tools` lists the catalog tools the caller may use, each with
+`name`, `description`, `permission`, `risk` (`read`, `mutate` or `destructive`),
+`requiresApproval` and `mayAutoApprove`. It returns no input schemas.
+
+`GET /api/v1/ai/rules/{id}/runs` lists the latest 200 runs newest first with
+`id`, `ruleId`, `eventId`, `threadId`, `dedupeKey`, `status` (`pending`,
+`running`, `ok`, `failed`, `skipped`), `dueAt`, `startedAt`, `finishedAt`,
+optional `output`, `error`, `reason` and `createdAt`. `dedupeKey` is the event
+dedupe key prefixed `key:`, `event:<id>` when the event has none,
+`schedule:<slot>` for a scheduled slot or `manual:<unique>` for run now.
+`threadId` is set once the run opens an Assistant thread for approvals. A
+duplicate name answers 409 `name_taken`. An unknown event kind or tool, a
+destructive or unlisted `autoApprove` tool, invalid filter syntax, or an
+unknown `providerId` answers 422.
 
 `filters` maps event field paths to a literal equality value or an object of
 operators `eq`, `ne`, `in`, `notIn`, `contains`, `startsWith`, `endsWith`,
@@ -641,9 +689,13 @@ value renders as JSON and a missing value as empty.
 
 A matching event stores a pending run with the event dedupe key prefixed
 `key:` or `event:<id>`, unique per rule and key, so a redelivered event runs
-once. Events with an `agent:` actor never trigger rules. The scheduler task
-`ai.rules` runs every 5 seconds and runs up to 4 distinct rules concurrently,
-keeping one rule's runs in order. One run's outer timeout is
+once. Events with an `agent:` actor never trigger rules. A scheduled rule
+stores one run per due slot with key `schedule:<slot>` and moves its next slot
+to the first slot after now in the same transaction, so restarts do not repeat
+a slot and downtime runs once. A scheduled run builds an event with kind
+`schedule`, actor `system` and payload `{"scheduledAt":"..."}`. The scheduler
+task `ai.rules` runs every 5 seconds and runs up to 4 distinct rules
+concurrently, keeping one rule's runs in order. One run's outer timeout is
 `(maxToolIterations + 1)` provider timeout windows plus 30 seconds for tool
 calls, and it stores at most 16,000 characters of output with a truncation
 marker. A rule or creator permission change takes effect before the next
@@ -652,13 +704,23 @@ maximum wait of the larger of `debounceSeconds` and 300 seconds after the
 earliest pending event. `cooldownSeconds` skips runs while the previous run
 is too recent, and `maxRunsPerHour` skips runs after the hourly cap; skipped
 runs record `debounced`, `cooldown`, `hourly_cap`, `daily_token_cap` or
-`global_token_cap` in `reason`. A rule or global daily token cap stops a run
+`global_token_cap` in `reason`. A pending run whose kind no longer matches the
+rule's trigger records `trigger_changed` before debounce is evaluated. A rule
+or global daily token cap stops a run
 before the next provider call and records `ai.budget_exceeded`. A rule runs
 as its creator and stops with `creator_disabled`, `permission_lost` or
 `two_factor_required` when that user is disabled, loses `ai:manage` or a
 configured tool's permission, or must enrol a second factor. Only `mutate`
 tools listed in `autoApprove` run without approval; destructive tools never
-auto-approve. Rule tool calls carry an `agent:` actor, so their events do not
+auto-approve. A listed tool that needs approval and is not auto-approved
+stores a pending approval instead of running. The first such call in a run
+opens one Assistant thread owned by the rule creator, titled with the rule
+name up to 120 characters, and stores its id in `threadId`. The model receives
+the pending result that the action has not run and waits for a person. The
+creator approves or denies through the existing approval routes. When the run
+ends, its output is appended to that thread as an assistant message. A tool
+not in the rule's list stays forbidden, and a creator without `ai:chat` gets
+the refusal. Rule tool calls carry an `agent:` actor, so their events do not
 trigger rules.
 
 Background work emits events with actor `system`. A rule with auto-approved
@@ -669,9 +731,12 @@ next background event, bounded by `cooldownSeconds` and `maxRunsPerHour`.
 
 `/mcp` is Streamable HTTP with bearer API keys. Tools come from the shared
 catalog and are listed and callable only when the key holds their backing
-permission. Write tools run with the key's permissions. Destructive tools are
-listed only for clients that declare form elicitation, and a direct call from
-another client is refused. A destructive call asks the client to confirm. The
+permission. Write tools run with the key's permissions. Destructive tools,
+including settings, task runs, indexer, download client and notification
+writes and every delete, are listed only for clients that declare form
+elicitation, and a
+direct call from another client is refused. A destructive call asks the
+client to confirm. The
 confirmation is sealed to the API key and exact arguments with an HMAC-SHA256
 tag, a random single-use nonce and a two minute expiry. A terminal response is
 accepted only when the elicitation action is `accept` and its content has

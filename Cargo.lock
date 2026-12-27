@@ -180,6 +180,7 @@ dependencies = [
  "better-auth",
  "chrono",
  "core",
+ "croner",
  "db",
  "fs4",
  "futures-util",
@@ -1223,6 +1224,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "croner"
+version = "5.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a43a7a5e466026996d96573b8cdec6a2f634375d36c05353a78489409dd3d0f"
+dependencies = [
+ "chrono",
+ "jiff 1.1.1",
+ "serde",
 ]
 
 [[package]]

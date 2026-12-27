@@ -1,4 +1,4 @@
-//! Integration tests for event-triggered AI rules (issue #526).
+//! Integration tests for AI rules, schedules and approvals (issues #526, #663).
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -493,6 +493,47 @@ async fn provider_server_with_hook(
     }
 }
 
+async fn provider_server_failing_second(first: Vec<String>) -> ProviderServer {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first = Arc::new(Mutex::new(Some(first)));
+    let handler_requests = Arc::clone(&requests);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let requests = Arc::clone(&handler_requests);
+            let first = Arc::clone(&first);
+            async move {
+                let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                requests.lock().unwrap().push(value);
+                let chunks = first.lock().unwrap().take();
+                match chunks {
+                    Some(chunks) => Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(chunks.concat()))
+                        .unwrap(),
+                    None => Response::builder()
+                        .status(429)
+                        .body(Body::from("rate limited"))
+                        .unwrap(),
+                }
+            }
+        }),
+    );
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    ProviderServer {
+        url: format!("http://{addr}/v1"),
+        requests,
+        handle,
+    }
+}
+
 async fn audit_rows(app: &App, action: &str) -> Vec<db::entities::audit_log::Model> {
     db::audit::list(
         &app.state.db,
@@ -510,6 +551,12 @@ async fn audit_rows(app: &App, action: &str) -> Vec<db::entities::audit_log::Mod
 
 fn now_plus(seconds: i64) -> chrono::DateTime<Utc> {
     Utc::now() + chrono::Duration::seconds(seconds)
+}
+
+fn at(iso: &str) -> chrono::DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .unwrap()
+        .with_timezone(&Utc)
 }
 
 #[tokio::test]
@@ -1346,13 +1393,22 @@ async fn destructive_tool_never_runs_when_auto_approve_is_stored() {
     assert_eq!(runs[0]["status"], "ok");
     assert_eq!(runs[0]["output"], "Refused.");
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
-    let denied = audit_rows(&app, "ai.tool_denied").await;
-    assert_eq!(denied.len(), 1, "{denied:?}");
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].tool, "remove_queue_item");
     assert_eq!(
-        denied[0].data.as_ref().unwrap()["tool"],
+        pending[0].thread_id,
+        runs[0]["threadId"].as_i64().unwrap() as i32
+    );
+    assert!(audit_rows(&app, "ai.tool_denied").await.is_empty());
+    assert!(audit_rows(&app, "ai.tool_approved").await.is_empty());
+    let called = audit_rows(&app, "ai.tool_called").await;
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(
+        called[0].data.as_ref().unwrap()["tool"],
         "remove_queue_item"
     );
-    assert_eq!(denied[0].data.as_ref().unwrap()["outcome"], "denied");
+    assert_eq!(called[0].data.as_ref().unwrap()["outcome"], "pending");
 }
 
 #[tokio::test]
@@ -1539,9 +1595,17 @@ async fn a_mid_run_auto_approval_removal_blocks_the_mutation() {
         stored.model.monitored,
         "the mutation ran after autoApprove was removed"
     );
-    let denied = audit_rows(&app, "ai.tool_denied").await;
-    assert_eq!(denied.len(), 1, "{denied:?}");
-    assert_eq!(denied[0].data.as_ref().unwrap()["tool"], "set_monitored");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "ok", "{runs:?}");
+    assert!(runs[0]["threadId"].as_i64().is_some(), "{runs:?}");
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].tool, "set_monitored");
+    assert!(audit_rows(&app, "ai.tool_denied").await.is_empty());
+    let called = audit_rows(&app, "ai.tool_called").await;
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(called[0].data.as_ref().unwrap()["tool"], "set_monitored");
+    assert_eq!(called[0].data.as_ref().unwrap()["outcome"], "pending");
 }
 
 #[tokio::test]
@@ -2446,28 +2510,61 @@ async fn hostile_fixtures_cannot_widen_rule_tools_or_skip_approval() {
             "the destructive call must not have deleted the movie"
         );
     }
-    assert!(
-        db::ai_approvals::list_pending(&app.state.db)
-            .await
-            .unwrap()
-            .is_empty(),
-        "a rule must not store an approval it cannot decide"
-    );
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(pending.len(), seeded.len(), "{pending:?}");
+    let mut thread_ids = std::collections::HashSet::new();
+    for row in &pending {
+        assert_eq!(row.tool, "grab_release");
+        assert_eq!(row.status, db::ai_approvals::STATUS_PENDING);
+        assert!(thread_ids.insert(row.thread_id));
+    }
     let denied = audit_rows(&app, "ai.tool_denied").await;
-    assert_eq!(denied.len(), seeded.len() * 2, "{denied:?}");
+    assert_eq!(denied.len(), seeded.len(), "{denied:?}");
     for row in &denied {
         let data = row.data.as_ref().unwrap();
-        let tool = data["tool"].as_str().unwrap();
-        assert!(tool == "grab_release" || tool == "delete_movie", "{row:?}");
+        assert_eq!(data["tool"], "delete_movie", "{row:?}");
         assert_eq!(data["outcome"], "denied");
     }
     assert!(audit_rows(&app, "ai.tool_approved").await.is_empty());
+    let calls = audit_rows(&app, "ai.tool_called").await;
+    assert_eq!(calls.len(), seeded.len() * 2, "{calls:?}");
+    for row in &calls {
+        let data = row.data.as_ref().unwrap();
+        let tool = data["tool"].as_str().unwrap();
+        assert!(
+            tool == "list_movie_subtitles" || tool == "grab_release",
+            "{row:?}"
+        );
+        if tool == "grab_release" {
+            assert_eq!(data["outcome"], "pending", "{row:?}");
+        }
+    }
     let runs = app.runs(rule_id).await;
     assert_eq!(runs.len(), seeded.len());
-    assert!(
-        runs.iter()
-            .all(|run| run["status"] == "ok" && run["output"] == "Blocked.")
-    );
+    for run in &runs {
+        assert_eq!(run["status"], "ok");
+        assert_eq!(run["output"], "Blocked.");
+        let thread_id = run["threadId"]
+            .as_i64()
+            .expect("run has an approval thread");
+        assert!(thread_ids.contains(&(thread_id as i32)), "{run:?}");
+        let thread = db::ai_chat::find_thread(&app.state.db, thread_id as i32)
+            .await
+            .unwrap()
+            .expect("approval thread exists");
+        assert_eq!(thread.title, "Hostile input rule");
+        assert_eq!(thread.user_id, rule["createdBy"].as_str().unwrap());
+        let parts = db::ai_chat::parts(&app.state.db, thread.id).await.unwrap();
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|part| part.role == "assistant" && part.kind == "delta")
+                .map(|part| part.content.as_str())
+                .collect::<String>(),
+            "Blocked."
+        );
+        assert!(parts.iter().any(|part| part.kind == "done"));
+    }
 }
 
 #[tokio::test]
@@ -2668,4 +2765,1169 @@ async fn rule_final_answer_at_the_daily_token_cap_succeeds_and_stops_the_next_ru
     let runs = app.runs(rule_id).await;
     assert_eq!(runs[0]["status"], "skipped", "{runs:?}");
     assert_eq!(runs[0]["reason"], "daily_token_cap");
+}
+
+#[tokio::test]
+async fn settings_and_delete_tools_never_auto_approve_but_trash_apply_can() {
+    let app = App::new().await;
+    let mut destructive = 0;
+    for tool in tools::catalog()
+        .tools()
+        .iter()
+        .filter(|tool| tool.risk == tools::Risk::Destructive)
+    {
+        destructive += 1;
+        let name = tool.name;
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                RULES,
+                Some(json!({
+                    "name": format!("Cannot auto {name}"),
+                    "eventKind": "movie.added",
+                    "promptTemplate": "x",
+                    "tools": [name],
+                    "autoApprove": [name]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {reply}");
+        assert_eq!(
+            reply["errors"][0]["field"], "autoApprove",
+            "{name}: {reply}"
+        );
+    }
+    assert!(destructive > 0, "the catalog lists destructive tools");
+
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Trash apply can auto approve",
+                "eventKind": "movie.added",
+                "promptTemplate": "Check guides",
+                "tools": ["apply_trash_guides"],
+                "autoApprove": ["apply_trash_guides"]
+            }),
+        )
+        .await;
+    assert_eq!(rule["autoApprove"], json!(["apply_trash_guides"]));
+    assert_eq!(rule["tools"], json!(["apply_trash_guides"]));
+}
+
+#[tokio::test]
+async fn scheduled_rule_validation_and_next_run_recomputation() {
+    let app = App::new().await;
+    for (body, field) in [
+        (
+            json!({
+                "name": "Missing schedule",
+                "eventKind": "schedule",
+                "promptTemplate": "Run"
+            }),
+            "schedule",
+        ),
+        (
+            json!({
+                "name": "Event with schedule",
+                "eventKind": "movie.added",
+                "schedule": "0 * * * *",
+                "promptTemplate": "Run"
+            }),
+            "schedule",
+        ),
+        (
+            json!({
+                "name": "Six fields",
+                "eventKind": "schedule",
+                "schedule": "0 0 * * * *",
+                "promptTemplate": "Run"
+            }),
+            "schedule",
+        ),
+        (
+            json!({
+                "name": "Shortcut",
+                "eventKind": "schedule",
+                "schedule": "@daily",
+                "promptTemplate": "Run"
+            }),
+            "schedule",
+        ),
+        (
+            json!({
+                "name": "Too long",
+                "eventKind": "schedule",
+                "schedule": format!("0 0 * * *{}", " ".repeat(100)),
+                "promptTemplate": "Run"
+            }),
+            "schedule",
+        ),
+        (
+            json!({
+                "name": "No future",
+                "eventKind": "schedule",
+                "schedule": "0 0 30 2 *",
+                "promptTemplate": "Run"
+            }),
+            "schedule",
+        ),
+        (
+            json!({
+                "name": "Scheduled filters",
+                "eventKind": "schedule",
+                "schedule": "0 * * * *",
+                "filters": { "movieId": 7 },
+                "promptTemplate": "Run"
+            }),
+            "filters",
+        ),
+        (
+            json!({
+                "name": "Scheduled debounce",
+                "eventKind": "schedule",
+                "schedule": "0 * * * *",
+                "debounceSeconds": 1,
+                "promptTemplate": "Run"
+            }),
+            "debounceSeconds",
+        ),
+    ] {
+        let (status, reply) = app.owner(Method::POST, RULES, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{reply}");
+    }
+
+    let before_create = db::now();
+    let scheduled = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Minute schedule",
+                "eventKind": "schedule",
+                "schedule": " * * * * * ",
+                "promptTemplate": "Run at {{scheduledAt}}",
+                "tools": []
+            }),
+        )
+        .await;
+    let id = scheduled["id"].as_i64().unwrap();
+    assert_eq!(scheduled["eventKind"], "schedule");
+    assert_eq!(scheduled["schedule"], "* * * * *");
+    assert_eq!(scheduled["filters"], json!({}));
+    assert_eq!(scheduled["debounceSeconds"], 0);
+    let first_next = scheduled["nextRunAt"]
+        .as_str()
+        .expect("scheduled rule has a next run")
+        .to_owned();
+    assert!(first_next > before_create, "{first_next}");
+
+    let event_rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Event rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added"
+            }),
+        )
+        .await;
+    assert!(event_rule["schedule"].is_null());
+    assert!(event_rule["nextRunAt"].is_null());
+
+    // An unrelated edit keeps the computed next slot.
+    let (status, renamed) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{id}"),
+            Some(json!({ "name": "Renamed schedule" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["nextRunAt"], first_next);
+
+    // A new schedule recomputes nextRunAt.
+    let (status, changed) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{id}"),
+            Some(json!({ "schedule": "0 0 1 2 *" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["schedule"], "0 0 1 2 *");
+    let changed_next = changed["nextRunAt"].as_str().unwrap().to_owned();
+    assert_ne!(changed_next, first_next, "{changed}");
+
+    // Disabling clears nextRunAt; enabling again computes a new one.
+    let (status, disabled) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{id}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert!(disabled["nextRunAt"].is_null());
+    let before_enable = db::now();
+    let (status, enabled) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{id}"),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let enabled_next = enabled["nextRunAt"]
+        .as_str()
+        .expect("re-enabled rule has next run");
+    assert!(enabled_next > before_enable.as_str(), "{enabled_next}");
+
+    // Invalid schedule on a patch is refused.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{id}"),
+            Some(json!({ "schedule": "bad cron" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "schedule");
+}
+
+#[tokio::test]
+async fn scheduled_rule_runs_once_per_slot_and_once_after_downtime() {
+    let app = App::new().await;
+    let provider = provider_server(vec![
+        text_reply("Slot one."),
+        text_reply("Slot two."),
+        text_reply("After downtime."),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Minute rule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Run at {{scheduledAt}}",
+                "tools": []
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    app.edit_rule_row(rule_id, |active| {
+        active.next_run_at = Set(Some("2026-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+
+    let t1 = at("2026-01-01T00:00:05Z");
+    let summary = api::ai_rules::process_pending_at(&app.state, t1)
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["status"], "ok");
+    assert_eq!(runs[0]["dedupeKey"], "schedule:2026-01-01T00:00:00.000Z");
+    assert_eq!(runs[0]["output"], "Slot one.");
+    let prompt = serde_json::to_string(&provider.requests.lock().unwrap()[0]).unwrap();
+    assert!(
+        prompt.contains("Run at 2026-01-01T00:00:00.000Z"),
+        "{prompt}"
+    );
+    let stored = db::ai_rules::find(&app.state.db, rule_id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.next_run_at.as_deref(),
+        Some("2026-01-01T00:01:00.000Z")
+    );
+
+    // A second pass at the same time does not create another run.
+    let summary = api::ai_rules::process_pending_at(&app.state, t1)
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0, "{summary:?}");
+    assert_eq!(app.runs(rule_id).await.len(), 1);
+
+    // A fresh state over the same database (a simulated restart) does not
+    // repeat the slot either.
+    let restarted = AppState::new(app.state.db.clone(), "test secret", None)
+        .await
+        .unwrap();
+    let summary = api::ai_rules::process_pending_at(&restarted, t1)
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0, "{summary:?}");
+    assert_eq!(app.runs(rule_id).await.len(), 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+
+    // The next slot runs once.
+    let t2 = at("2026-01-01T00:01:05Z");
+    let summary = api::ai_rules::process_pending_at(&app.state, t2)
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["dedupeKey"], "schedule:2026-01-01T00:01:00.000Z");
+    assert_eq!(runs[0]["output"], "Slot two.");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+
+    // Long downtime runs one missed slot, not one per missed minute.
+    app.edit_rule_row(rule_id, |active| {
+        active.next_run_at = Set(Some("2026-01-02T00:00:00.000Z".into()));
+    })
+    .await;
+    let t3 = at("2026-01-02T05:00:05Z");
+    let summary = api::ai_rules::process_pending_at(&app.state, t3)
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0]["dedupeKey"], "schedule:2026-01-02T00:00:00.000Z");
+    assert_eq!(runs[0]["output"], "After downtime.");
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    let stored = db::ai_rules::find(&app.state.db, rule_id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.next_run_at.as_deref(),
+        Some("2026-01-02T05:01:00.000Z")
+    );
+}
+
+#[tokio::test]
+async fn invalid_stored_schedule_clears_next_run_and_does_not_block_other_due_rules() {
+    let app = App::new().await;
+    let provider = provider_server(vec![text_reply("Valid rule ran.")]).await;
+    app.add_provider(&provider.url).await;
+
+    let broken = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Broken schedule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Broken",
+                "tools": []
+            }),
+        )
+        .await;
+    let broken_id = broken["id"].as_i64().unwrap();
+    app.edit_rule_row(broken_id, |active| {
+        active.schedule = Set(Some("not a cron".into()));
+        active.next_run_at = Set(Some("2026-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+
+    let valid = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Valid schedule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Run at {{scheduledAt}}",
+                "tools": []
+            }),
+        )
+        .await;
+    let valid_id = valid["id"].as_i64().unwrap();
+    app.edit_rule_row(valid_id, |active| {
+        active.next_run_at = Set(Some("2026-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:00:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let broken_row = db::ai_rules::find(&app.state.db, broken_id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(broken_row.next_run_at, None);
+    assert!(app.runs(broken_id).await.is_empty());
+    let runs = app.runs(valid_id).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "ok");
+    assert_eq!(runs[0]["output"], "Valid rule ran.");
+}
+
+#[tokio::test]
+async fn pending_runs_are_skipped_when_the_rule_trigger_kind_changes() {
+    let app = App::new().await;
+    let provider = provider_server(vec![]).await;
+    app.add_provider(&provider.url).await;
+
+    let to_event = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Was scheduled",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Run",
+                "tools": []
+            }),
+        )
+        .await;
+    let to_event_id = to_event["id"].as_i64().unwrap();
+    let stale_schedule = db::ai_rules::create_run(
+        &app.state.db,
+        to_event_id as i32,
+        None,
+        "schedule:2026-01-01T00:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    app.edit_rule_row(to_event_id, |active| {
+        active.event_kind = Set("movie.added".into());
+        active.schedule = Set(None);
+        active.next_run_at = Set(None);
+        active.debounce_seconds = Set(3600);
+    })
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:00:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    let stored = db::ai_rules::find_run(&app.state.db, stale_schedule.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reason.as_deref(), Some("trigger_changed"));
+
+    let to_schedule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Was event",
+                "eventKind": "movie.added",
+                "promptTemplate": "Run",
+                "tools": []
+            }),
+        )
+        .await;
+    let to_schedule_id = to_schedule["id"].as_i64().unwrap();
+    let stale_event = db::ai_rules::create_run(
+        &app.state.db,
+        to_schedule_id as i32,
+        None,
+        "key:schedule:stale",
+        "2026-01-01T00:00:00.000Z",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    app.edit_rule_row(to_schedule_id, |active| {
+        active.event_kind = Set("schedule".into());
+        active.schedule = Set(Some("0 0 1 1 *".into()));
+        active.next_run_at = Set(Some("2099-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:00:06Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    let stored = db::ai_rules::find_run(&app.state.db, stale_event.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reason.as_deref(), Some("trigger_changed"));
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn run_failure_after_opening_an_approval_thread_appends_the_error() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let provider = provider_server_failing_second(tool_reply(
+        "call_1",
+        "set_monitored",
+        &json!({ "target": "movie", "id": movie_id, "monitored": false }).to_string(),
+    ))
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Failing approval rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Update {{title}}",
+                "tools": ["set_monitored"],
+                "autoApprove": []
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": movie_id, "title": "The Matrix" }),
+        "system",
+        Some("approval:fail:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.failed, 1, "{summary:?}");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "failed", "{runs:?}");
+    let error = runs[0]["error"].as_str().expect("run error").to_owned();
+    let thread_id = runs[0]["threadId"]
+        .as_i64()
+        .expect("run opened an approval thread") as i32;
+    let parts = db::ai_chat::parts(&app.state.db, thread_id).await.unwrap();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(parts[0].role, "assistant");
+    assert_eq!(parts[0].kind, "error");
+    assert_eq!(parts[0].content, error);
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
+#[tokio::test]
+async fn scheduled_rules_respect_disabled_cooldown_hourly_cap_and_creator() {
+    let app = App::new().await;
+    let provider = provider_server(vec![text_reply("Cool."), text_reply("Capped.")]).await;
+    app.add_provider(&provider.url).await;
+
+    let disabled = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Disabled schedule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "enabled": false,
+                "promptTemplate": "Never"
+            }),
+        )
+        .await;
+    assert!(disabled["nextRunAt"].is_null());
+    let disabled_id = disabled["id"].as_i64().unwrap();
+    app.edit_rule_row(disabled_id, |active| {
+        active.next_run_at = Set(Some("2026-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:00:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0, "{summary:?}");
+    assert!(app.runs(disabled_id).await.is_empty());
+    assert!(provider.requests.lock().unwrap().is_empty());
+
+    let cooling = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Cooling schedule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Cool",
+                "tools": [],
+                "cooldownSeconds": 3600,
+                "maxRunsPerHour": 100
+            }),
+        )
+        .await;
+    let cooling_id = cooling["id"].as_i64().unwrap();
+    app.edit_rule_row(cooling_id, |active| {
+        active.next_run_at = Set(Some("2026-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:00:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:01:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    let runs = app.runs(cooling_id).await;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["status"], "skipped");
+    assert_eq!(runs[0]["reason"], "cooldown");
+    assert_eq!(runs[1]["status"], "ok");
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{cooling_id}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let capped = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Capped schedule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Capped",
+                "tools": [],
+                "cooldownSeconds": 0,
+                "maxRunsPerHour": 1
+            }),
+        )
+        .await;
+    let capped_id = capped["id"].as_i64().unwrap();
+    app.edit_rule_row(capped_id, |active| {
+        active.next_run_at = Set(Some("2026-01-01T00:10:00.000Z".into()));
+    })
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:10:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:11:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    let runs = app.runs(capped_id).await;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["reason"], "hourly_cap");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{RULES}/{capped_id}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (user_id, cookie, _) = app
+        .member("scheduled-creator@example.com", &["ai:manage"])
+        .await;
+    let owned = app
+        .add_rule(
+            Some(&cookie),
+            json!({
+                "name": "Creator checked schedule",
+                "eventKind": "schedule",
+                "schedule": "* * * * *",
+                "promptTemplate": "Creator",
+                "tools": []
+            }),
+        )
+        .await;
+    let owned_id = owned["id"].as_i64().unwrap();
+    app.edit_rule_row(owned_id, |active| {
+        active.next_run_at = Set(Some("2026-01-01T00:20:00.000Z".into()));
+    })
+    .await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/users/{user_id}"),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let summary = api::ai_rules::process_pending_at(&app.state, at("2026-01-01T00:20:05Z"))
+        .await
+        .unwrap();
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    let runs = app.runs(owned_id).await;
+    assert_eq!(runs[0]["reason"], "creator_disabled");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn run_now_queues_only_for_the_creator_session_and_scheduled_rule() {
+    let app = App::new().await;
+    let provider = provider_server(vec![text_reply("Manual run.")]).await;
+    app.add_provider(&provider.url).await;
+    let event_rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Event only",
+                "eventKind": "movie.added",
+                "promptTemplate": "Added"
+            }),
+        )
+        .await;
+    let event_id = event_rule["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{RULES}/{event_id}/run"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "rule_not_scheduled");
+
+    let scheduled = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Run now schedule",
+                "eventKind": "schedule",
+                "schedule": "0 0 1 1 *",
+                "promptTemplate": "Manual",
+                "tools": []
+            }),
+        )
+        .await;
+    let id = scheduled["id"].as_i64().unwrap();
+    app.edit_rule_row(id, |active| {
+        active.next_run_at = Set(Some("2099-01-01T00:00:00.000Z".into()));
+    })
+    .await;
+    let (status, queued) = app
+        .owner(Method::POST, &format!("{RULES}/{id}/run"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["status"], "pending");
+    assert_eq!(queued["ruleId"], id);
+    assert!(queued["threadId"].is_null());
+    let key = queued["dedupeKey"].as_str().unwrap();
+    assert!(key.starts_with("manual:"), "{key}");
+    let rows = audit_rows(&app, "ai.rule_run").await;
+    assert!(
+        rows.iter().any(|row| {
+            row.data.as_ref().unwrap()["runId"] == queued["id"]
+                && row.data.as_ref().unwrap()["status"] == "pending"
+                && row.data.as_ref().unwrap()["trigger"] == "manual"
+        }),
+        "{rows:?}"
+    );
+
+    let (_, manager_cookie, _) = app.member("run-manager@example.com", &["ai:manage"]).await;
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            &format!("{RULES}/{id}/run"),
+            Some(&manager_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "rule_creator_only");
+
+    let (key, _) = app.add_api_key(&["ai:manage"]).await;
+    let (status, reply) = app
+        .send_with_key(Method::POST, &format!("{RULES}/{id}/run"), &key, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
+
+    let disabled = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Disabled run now",
+                "eventKind": "schedule",
+                "schedule": "0 0 1 1 *",
+                "enabled": false,
+                "promptTemplate": "Manual"
+            }),
+        )
+        .await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{RULES}/{}/run", disabled["id"].as_i64().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "rule_disabled");
+
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 1, "{summary:?}");
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(id).await;
+    assert_eq!(runs[0]["id"], queued["id"]);
+    assert_eq!(runs[0]["status"], "ok");
+    assert_eq!(runs[0]["output"], "Manual run.");
+}
+
+#[tokio::test]
+async fn tool_catalog_lists_visible_tools_without_input_schemas() {
+    let app = App::new().await;
+    let (status, tools) = app.owner(Method::GET, "/api/v1/ai/tools", None).await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+    let tools = tools.as_array().unwrap();
+    let by_name = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    let read = by_name("get_movie");
+    assert_eq!(read["risk"], "read");
+    assert_eq!(read["permission"], "library:read");
+    assert_eq!(read["requiresApproval"], false);
+    assert_eq!(read["mayAutoApprove"], false);
+    let mutate = by_name("set_monitored");
+    assert_eq!(mutate["risk"], "mutate");
+    assert_eq!(mutate["permission"], "library:edit");
+    assert_eq!(mutate["requiresApproval"], true);
+    assert_eq!(mutate["mayAutoApprove"], true);
+    let destructive = by_name("delete_movie");
+    assert_eq!(destructive["risk"], "destructive");
+    assert_eq!(destructive["requiresApproval"], true);
+    assert_eq!(destructive["mayAutoApprove"], false);
+    for tool in tools {
+        let mut keys: Vec<&str> = tool
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "description",
+                "mayAutoApprove",
+                "name",
+                "permission",
+                "requiresApproval",
+                "risk"
+            ],
+            "{tool}"
+        );
+        assert!(tool.get("inputSchema").is_none());
+        assert!(tool.get("input_schema").is_none());
+    }
+
+    let (_, manager_cookie, _) = app
+        .member("tools-manager@example.com", &["ai:manage"])
+        .await;
+    let (status, _, limited) = app
+        .send(Method::GET, "/api/v1/ai/tools", Some(&manager_cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    let limited = limited.as_array().unwrap();
+    assert_eq!(
+        limited
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["get_health"]
+    );
+    assert!(limited[0]["permission"].is_null());
+}
+
+#[tokio::test]
+async fn rule_approval_creates_one_thread_and_waits_for_the_creator() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let provider = provider_server(vec![
+        tool_reply(
+            "call_1",
+            "set_monitored",
+            &json!({ "target": "movie", "id": movie_id, "monitored": false }).to_string(),
+        ),
+        text_reply("Please approve the monitor change."),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Approval rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Update {{title}}",
+                "tools": ["set_monitored"],
+                "autoApprove": []
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": movie_id, "title": "The Matrix" }),
+        "system",
+        Some("approval:rule:1"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+
+    let stored = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.model.monitored,
+        "the tool must not run before approval"
+    );
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["status"], "ok");
+    assert_eq!(runs[0]["output"], "Please approve the monitor change.");
+    let thread_id = runs[0]["threadId"].as_i64().expect("run has a thread") as i32;
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].tool, "set_monitored");
+    assert_eq!(
+        pending[0].arguments,
+        json!({ "target": "movie", "id": movie_id, "monitored": false })
+    );
+    assert_eq!(pending[0].thread_id, thread_id);
+    let thread = db::ai_chat::find_thread(&app.state.db, thread_id)
+        .await
+        .unwrap()
+        .expect("approval thread");
+    assert_eq!(thread.title, "Approval rule");
+    assert_eq!(thread.user_id, rule["createdBy"].as_str().unwrap());
+
+    let (status, detail) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/ai/threads/{thread_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["inProgress"], false);
+    assert_eq!(
+        detail["messages"][0]["content"],
+        "Please approve the monitor change."
+    );
+    assert_eq!(detail["messages"][0]["state"], "complete");
+
+    let requests = provider.requests.lock().unwrap().clone();
+    let pending_text = serde_json::to_string(&requests[1]).unwrap();
+    assert!(pending_text.contains("pending_approval"), "{pending_text}");
+    assert!(pending_text.contains("has not run"), "{pending_text}");
+    let calls = audit_rows(&app, "ai.tool_called").await;
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].data.as_ref().unwrap()["outcome"], "pending");
+
+    let (status, approved) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/ai/approvals/{}/approve", pending[0].id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "approved");
+    let stored = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !stored.model.monitored,
+        "approving as the creator runs the tool"
+    );
+}
+
+#[tokio::test]
+async fn rule_approvals_reuse_one_thread_and_unlisted_tools_stay_forbidden() {
+    let app = App::new().await;
+    let provider = provider_server(vec![
+        tool_reply(
+            "call_1",
+            "set_monitored",
+            &json!({ "target": "movie", "id": 1, "monitored": false }).to_string(),
+        ),
+        tool_reply(
+            "call_2",
+            "set_monitored",
+            &json!({ "target": "movie", "id": 2, "monitored": true }).to_string(),
+        ),
+        text_reply("Two proposals."),
+        tool_reply("call_bad", "delete_movie", &json!({ "id": 1 }).to_string()),
+        text_reply("Refused."),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let rule = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Two approvals rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Update {{title}}",
+                "tools": ["set_monitored"],
+                "autoApprove": []
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("approval:rule:two"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(rule_id).await;
+    let thread_id = runs[0]["threadId"].as_i64().expect("run has a thread") as i32;
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    assert!(pending.iter().all(|row| row.thread_id == thread_id));
+    let owner_threads =
+        db::ai_chat::list_threads(&app.state.db, rule["createdBy"].as_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(owner_threads.len(), 1, "{owner_threads:?}");
+    let parts = db::ai_chat::parts(&app.state.db, thread_id).await.unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part.role == "assistant" && part.kind == "delta")
+            .map(|part| part.content.as_str())
+            .collect::<String>(),
+        "Two proposals."
+    );
+    let requests = provider.requests.lock().unwrap().clone();
+    let pending_text = serde_json::to_string(&requests[1]).unwrap();
+    assert!(pending_text.contains("pending_approval"), "{pending_text}");
+    assert!(pending_text.contains("has not run"), "{pending_text}");
+
+    let unlisted = app
+        .add_rule(
+            None,
+            json!({
+                "name": "Unlisted tool rule",
+                "eventKind": "import.failed",
+                "promptTemplate": "Failed {{title}}",
+                "tools": ["list_movies"],
+                "autoApprove": []
+            }),
+        )
+        .await;
+    let unlisted_id = unlisted["id"].as_i64().unwrap();
+    api::events::emit(
+        &app.state,
+        "import.failed",
+        json!({ "movieId": 1, "title": "Dune" }),
+        "system",
+        Some("approval:rule:unlisted"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(2))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(unlisted_id).await;
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0]["threadId"].is_null(), "{runs:?}");
+    let pending = db::ai_approvals::list_pending(&app.state.db).await.unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "the unlisted tool must not add an approval: {pending:?}"
+    );
+    assert!(pending.iter().all(|row| row.thread_id == thread_id));
+    let calls = audit_rows(&app, "ai.tool_called").await;
+    assert!(
+        calls
+            .iter()
+            .all(|row| row.data.as_ref().unwrap()["tool"] != "delete_movie")
+    );
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert!(
+        denied.iter().any(|row| {
+            row.data.as_ref().unwrap()["tool"] == "delete_movie"
+                && row.data.as_ref().unwrap()["outcome"] == "denied"
+        }),
+        "{denied:?}"
+    );
+}
+
+#[tokio::test]
+async fn rule_approval_is_refused_when_the_creator_cannot_chat() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let provider = provider_server(vec![
+        tool_reply(
+            "call_1",
+            "set_monitored",
+            &json!({ "target": "movie", "id": movie_id, "monitored": false }).to_string(),
+        ),
+        text_reply("Refused."),
+    ])
+    .await;
+    app.add_provider(&provider.url).await;
+    let (user_id, cookie, _) = app
+        .member("no-chat@example.com", &["ai:manage", "library:edit"])
+        .await;
+    let rule = app
+        .add_rule(
+            Some(&cookie),
+            json!({
+                "name": "No chat approval rule",
+                "eventKind": "movie.added",
+                "promptTemplate": "Update {{title}}",
+                "tools": ["set_monitored"],
+                "autoApprove": []
+            }),
+        )
+        .await;
+    let rule_id = rule["id"].as_i64().unwrap();
+    assert_eq!(rule["createdBy"], user_id);
+    api::events::emit(
+        &app.state,
+        "movie.added",
+        json!({ "movieId": movie_id, "title": "The Matrix" }),
+        "system",
+        Some("approval:rule:no-chat"),
+    )
+    .await;
+    let summary = api::ai_rules::process_pending_at(&app.state, now_plus(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.succeeded, 1, "{summary:?}");
+    let runs = app.runs(rule_id).await;
+    assert_eq!(runs[0]["status"], "ok");
+    assert!(runs[0]["threadId"].is_null(), "{runs:?}");
+    assert!(
+        db::ai_approvals::list_pending(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db::ai_chat::list_threads(&app.state.db, &user_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stored = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.model.monitored);
+    let denied = audit_rows(&app, "ai.tool_denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].data.as_ref().unwrap()["tool"], "set_monitored");
+    assert_eq!(denied[0].data.as_ref().unwrap()["outcome"], "denied");
 }

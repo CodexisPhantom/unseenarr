@@ -60,7 +60,10 @@ src/routes/
     add/                    search TMDB and add; the add dialog remembers the
                             last root folder and profile in localStorage
     assistant/              AI chat threads with streaming replies, owned by
-                            the signed-in user (ADR 0015)
+                            the signed-in user (ADR 0015); `?thread=<id>`
+                            opens one thread
+    automations/            AI rules: event and cron triggers, run now,
+                            runs and approval thread links (ai:manage)
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers, clients,
@@ -96,6 +99,11 @@ src/routes/
   (`@tanstack/svelte-query` 6, which uses runes: `createQuery(() => ({ ... }))`
   returns a reactive object). Query functions call the API client. Mutations
   invalidate by query key.
+- Forms are dialogs that copy the existing `FormDialog` patterns and map
+  problem details `errors[]` to fields. The Automations page uses the same
+  table, switch, confirmation dialog and TanStack Query patterns as the AI
+  providers section and the notifications page. Model output in run views is
+  rendered as plain text, never `{@html}`.
 
 ## Auth
 

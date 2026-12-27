@@ -1112,6 +1112,8 @@ pub fn routes() -> ApiRouter {
         .require(Permission::AiManage, routes!(ai_rules::update_rule))
         .require(Permission::AiManage, routes!(ai_rules::delete_rule))
         .require(Permission::AiManage, routes!(ai_rules::list_rule_runs))
+        .require(Permission::AiManage, routes!(ai_rules::run_rule))
+        .require(Permission::AiManage, routes!(ai_rules::list_tools))
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.

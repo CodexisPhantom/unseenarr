@@ -2787,3 +2787,64 @@ async fn stateless_post_checks_headers_then_limits_and_parse_errors() {
     let (status, _, body) = app.send(request).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+#[tokio::test]
+async fn settings_manage_listing_of_update_settings_needs_elicitation() {
+    let app = App::new(None).await;
+    let (key, _) = app.key(&["settings:manage"]).await;
+    app.initialize(&key).await;
+
+    let listed = app
+        .call(
+            &key,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !names.contains(&"update_settings"),
+        "non-eliciting client saw update_settings: {names:?}"
+    );
+
+    let session = app.initialize_eliciting(&key).await;
+    let listed = app
+        .call_with_session(
+            &key,
+            &session,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+        )
+        .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"update_settings"),
+        "eliciting legacy client missed update_settings: {names:?}"
+    );
+
+    for elicitation in [false, true] {
+        let (status, listed) = app
+            .modern_call(&key, "tools/list", None, json!({}), elicitation)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names.contains(&"update_settings"),
+            elicitation,
+            "elicitation {elicitation}: {names:?}"
+        );
+    }
+}

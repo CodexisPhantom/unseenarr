@@ -692,18 +692,45 @@ permissions and library scope. Pending calls expire after 24 hours, a denied or
 expired call never runs, and destructive tools never auto-approve. A tool
 result is quoted data for the model; release names, file names and metadata
 are treated as untrusted and cannot widen the offered tools or approve a call.
+The assistant can read and change selected settings sections, quality
+profiles, custom formats, quality sizes, language profiles, tags, TRaSH
+guides, indexers, download clients, notification targets, tasks and subtitle
+settings. Users, roles, API keys, ownership, backups, proxy settings, AI
+providers, AI rules, libraries and root folder writes stay out. No tool asks
+for or returns a secret, connection URL, username or host path; enter those
+in the web interface. Root folders show only the id, media kind, library id
+and last path component. Settings writes, task runs, indexer, download client
+and notification writes, and every delete are destructive or security
+relevant: a person approves each call and rules cannot auto-approve it.
+Quality profiles, custom formats, quality sizes, language profiles, tags and
+TRaSH apply and sync are mutate, so they can be listed in `autoApprove`.
 
-Rules fire on persisted domain events (`movie.added`, `movie.requested`,
-`release.grabbed`, `download.completed`, `download.failed`,
-`import.completed`, `import.failed` and `search.empty`) when their filters
-match. Each rule has a prompt template, an optional provider and a list of
-tools. Rules are managed with `ai:manage` through `/api/v1/ai/rules`; creating
-or changing a rule needs a signed-in session, not an API key, because a rule
-runs with its creator's live grants. Another manager may only disable or
-delete a rule. A rule stops when its creator is disabled, loses `ai:manage` or
-a tool permission, or must enrol a second factor. Only `mutate` tools named in
-`autoApprove` skip approval; destructive tools never auto-approve. Events
-caused by an agent action never trigger rules, which prevents loops.
+Open Automations (`ai:manage`) to create, edit, enable, delete and run AI
+rules, and to read their runs. A rule fires on a persisted domain event
+(`movie.added`, `movie.requested`, `release.grabbed`, `download.completed`,
+`download.failed`, `import.completed`, `import.failed` and `search.empty`)
+when its filters match, or on a 5-field UTC cron schedule. Scheduled rules
+run once per slot, do not catch up on missed slots, and can be queued with
+Run now. The form edits the name, trigger, prompt template, provider, tools,
+auto-approval, debounce (events only), cooldown, runs per hour and tokens per
+day. Filters are a JSON object of event field paths to values or operators.
+Prompt templates use `{{path}}` placeholders such as `{{kind}}`, `{{actor}}`,
+`{{id}}`, `{{dedupeKey}}`, `{{createdAt}}`, `{{payload}}`, payload fields and
+`{{scheduledAt}}` for scheduled rules.
+
+Rules are managed with `ai:manage` through `/api/v1/ai/rules`; creating or
+changing a rule needs a signed-in session, not an API key, because a rule runs
+with its creator's live grants. Another manager may only disable or delete a
+rule, and sees it read-only in Automations. A rule stops when its creator is
+disabled, loses `ai:manage` or a tool permission, or must enrol a second
+factor. Only `mutate` tools named in `autoApprove` skip approval; destructive
+tools never auto-approve. A listed tool that needs approval is stored as a
+pending approval in an Assistant thread owned by the rule's creator, titled
+with the rule name. The model is told the action has not run, and when the run
+ends its output is added to that thread so the reason sits next to the
+approval. Tools outside the rule's list stay forbidden, and a creator without
+`ai:chat` cannot receive rule approvals. Events caused by an agent action
+never trigger rules, which prevents loops.
 
 Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
 `settings:read` and `settings:manage`. The defaults are a global daily cap of
@@ -758,11 +785,13 @@ sub-path is configured. `mcp.enabled` is on by default; set
 MCP lists the read and write tools the key's permissions allow, resources
 (`unseenarr://movies`, `unseenarr://movie/{id}`, `unseenarr://queue` and
 similar) and prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
-Read and write tools run with the key's permissions. Destructive tools are
-listed only for clients that support elicitation, and each destructive call
-asks the client to confirm the exact tool and arguments; a `confirm` argument
-in tool input is refused. Each tool call and resource read is audited with the
-key id.
+Read and write tools run with the key's permissions. Destructive or security
+relevant tools, including settings, task runs, indexer, download client and
+notification writes and every delete, are listed only for clients that support
+elicitation, and each destructive call asks the client to confirm the exact
+tool and arguments; a `confirm` argument in tool input is refused. No tool
+takes or returns a secret, connection URL, username or host path. Each tool
+call and resource read is audited with the key id.
 
 ## Reverse proxy, sub-paths and trusted proxies
 
