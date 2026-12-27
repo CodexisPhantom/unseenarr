@@ -18,7 +18,7 @@ This document explains the conventions. The compat APIs are in
 | Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
-| Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
+| Libraries | `/libraries`, `/libraries/{id}/request-limits`, `/assignable-libraries` | M11 (ADR 0012) |
 | Quality profiles | `/quality-profiles` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
@@ -176,10 +176,11 @@ still succeeds and removes the record, without creating a timestamp folder in
 the recycle bin. Before the delete changes the library it checks the root
 folder. The delete returns 500 `library_root_unavailable` and changes nothing
 when the root folder is missing, is not a directory, cannot be read, or is
-empty while the item to delete is missing. Deleting a show with
-`deleteFiles=true` keeps the folder on disk when another show still
-references it in the same root folder. A new show whose folder name another
-show in the same root folder uses, ignoring case, is refused with 409
+empty while the item to delete is missing. Deleting a movie or show with
+`deleteFiles=true` keeps the folder on disk when another title uses that
+folder or a folder inside it in the same root folder. A new movie or show
+whose folder name equals, contains or sits inside another title's folder in
+the same root folder, ignoring case and path separator, is refused with 409
 `folder_taken`.
 
 ## Deleting download clients
@@ -451,10 +452,13 @@ verdict was. The RSS sync and the automatic searches grab only freshly
 scored releases, per wanted movie profile; they go through the same
 rechecks.
 
-`searchOnAdd` on `POST /movies` (and `searchForMovie` in the compat API)
-runs a search only when the caller also holds `search:run` in the new
-movie's library. Without it the movie is still added and no search
-runs.
+`searchOnAdd` on `POST /movies` and `POST /shows` (and `searchForMovie`,
+Sonarr `searchForMissingEpisodes` and `searchForCutoffUnmetEpisodes` in the
+compat APIs) runs a search only when the caller also holds `search:run` in
+the new title's library. Without it the
+title is still added and no search runs. Adding a show searches its monitored,
+aired episodes in the background, up to `search.missing_run_limit` searches
+spaced by `search.missing_search_delay_ms`.
 
 ## Requests (ADR 0013)
 
@@ -482,6 +486,18 @@ other requester) and `already_in_library` (the title is in the library).
 An action on a request in the wrong state (approve a cancelled request,
 cancel a fulfilled one) is also 409. Out-of-scope titles, libraries and
 requests answer 404, as elsewhere.
+
+## Library request limits
+
+`GET /api/v1/libraries/{id}/request-limits` reads the request limits of one
+library. `PUT` changes them. Both need `settings:manage` in that library;
+a library outside the caller's scope answers 404. The `PUT` body holds
+`maxOpenPerUser` and `expiryDays`: an absent field keeps the stored
+override, a number sets it, and `null` removes it so the global setting
+applies again. `maxOpenPerUser` accepts 0 to 1,000,000 and `expiryDays`
+accepts 0 to 3650; other values answer 422. The response returns the stored
+overrides, the global values and the limits in force. A change writes a
+`library.updated` audit row targeting the library with each changed field.
 
 ## Import lists (design, ADR 0014)
 

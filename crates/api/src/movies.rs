@@ -229,7 +229,7 @@ fn movie_error(error: MovieError) -> Problem {
         ),
         MovieError::FolderTaken => Problem::conflict(
             "folder_taken",
-            "Another movie in this root folder has the same folder name",
+            "Another movie or show in this root folder has the same folder name or a nested folder",
         ),
         MovieError::UnknownReference => {
             Problem::validation("primaryProfileId", "must be a profile of this movie")
@@ -309,6 +309,33 @@ pub(crate) async fn check_profile_for_kind(
 /// several parts, so any number of normal parts is accepted here.
 pub(crate) fn movie_dir(root: &str, folder_name: &str) -> Option<PathBuf> {
     path_inside(FsPath::new(root), folder_name)
+}
+
+/// Whether a parent folder of `folder_name` below `root` is a symlink. A
+/// delete with files refuses such a folder so it cannot discard a folder
+/// outside the root through the link.
+pub(crate) fn folder_parent_has_symlink(root: &str, folder_name: &str) -> bool {
+    let mut parts = Vec::new();
+    for component in FsPath::new(folder_name).components() {
+        let Component::Normal(part) = component else {
+            return true;
+        };
+        parts.push(part.to_string_lossy().into_owned());
+    }
+    if parts.len() <= 1 {
+        return false;
+    }
+    let mut current = PathBuf::from(root);
+    for part in &parts[..parts.len() - 1] {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// A file below the movie's folder, or `None` for a path that is absolute,
@@ -908,22 +935,41 @@ pub async fn create_movie(
             let state = state.clone();
             let created = created.clone();
             let search_actor = crate::events::actor_of(&caller);
+            let shutdown = state.shutdown.clone();
             tokio::spawn(async move {
-                if crate::automation::paused(&state).await {
+                if shutdown.is_cancelled() {
                     tracing::info!(
                         movie_id = created.model.id,
-                        "search on add skipped because automation is paused"
+                        "search on add skipped because shutdown has begun"
                     );
                     return;
                 }
-                if let Err(problem) =
-                    crate::missing_search::search_movie(&state, &created, &search_actor).await
-                {
-                    tracing::warn!(
-                        movie_id = created.model.id,
-                        detail = %problem.title,
-                        "search on add failed"
-                    );
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        tracing::info!(
+                            movie_id = created.model.id,
+                            "search on add interrupted by shutdown"
+                        );
+                    }
+                    () = async {
+                        if crate::automation::paused(&state).await {
+                            tracing::info!(
+                                movie_id = created.model.id,
+                                "search on add skipped because automation is paused"
+                            );
+                            return;
+                        }
+                        if let Err(problem) =
+                            crate::missing_search::search_movie(&state, &created, &search_actor).await
+                        {
+                            tracing::warn!(
+                                movie_id = created.model.id,
+                                detail = %problem.title,
+                                "search on add failed"
+                            );
+                        }
+                    } => {}
                 }
             });
         } else {
@@ -1209,10 +1255,37 @@ pub async fn delete_movie(
         return Err(crate::downloads::active_downloads_problem("movie", &active));
     }
     let delete_files = params.delete_files.unwrap_or(false);
+    let mut partial: Option<PartialDelete> = None;
     if delete_files {
         let root = root_path(&state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+        if folder_parent_has_symlink(&root, &movie.folder_name) {
+            tracing::error!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "movie delete refused: folder passes through a symlinked folder"
+            );
+            return Err(failed(format!(
+                "movie folder {:?} passes through a symlinked folder",
+                movie.folder_name
+            )));
+        }
+        let shared = db::movies::folder_holds_other(
+            &state.db,
+            movie.root_folder_id,
+            &movie.folder_name,
+            Some(movie.id),
+        )
+        .await
+        .map_err(failed)?;
+        if shared {
+            tracing::info!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "movie folder holds another title; keeping it on disk"
+            );
+        }
         let outside = outside_movie_files_to_discard(
             &state,
             &root,
@@ -1229,15 +1302,43 @@ pub async fn delete_movie(
                     .await?;
             }
         }
-        crate::recycle_bin::ensure_root_for_source(&root, &dir).await?;
+        if !shared {
+            crate::recycle_bin::ensure_root_for_source(&root, &dir).await?;
+        }
         for file in &outside {
             crate::recycle_bin::ensure_root_for_source(&file.root, &file.path).await?;
         }
-        crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await?;
+        let folder_was_present = !shared && std::fs::symlink_metadata(&dir).is_ok();
+        if !shared {
+            crate::recycle_bin::discard_in_root(&state, &root, dir.clone(), &movie.folder_name)
+                .await?;
+        }
         for file in outside {
             let prune_path = file.path.clone();
-            crate::recycle_bin::discard_in_root(&state, &file.root, file.path, &file.relative_path)
-                .await?;
+            if let Err(problem) = crate::recycle_bin::discard_in_root(
+                &state,
+                &file.root,
+                file.path,
+                &file.relative_path,
+            )
+            .await
+            {
+                tracing::error!(
+                    movie_id = id,
+                    path = %prune_path.display(),
+                    code = %problem.code,
+                    detail = ?problem.detail,
+                    "movie delete stopped after discarding some files"
+                );
+                let folder = PartialDelete {
+                    root: root.clone(),
+                    dir: dir.clone(),
+                    folder_discarded: !shared,
+                    folder_was_present,
+                    library_id,
+                };
+                return Err(reconcile_partial_delete(&state, &movie, &folder, problem).await);
+            }
             if let Some(subtitles) = file.subtitles
                 && let Err(error) = subtitles.execute().await
             {
@@ -1250,12 +1351,27 @@ pub async fn delete_movie(
             }
             prune_empty_parents(&prune_path, FsPath::new(&file.root));
         }
+        partial = Some(PartialDelete {
+            root,
+            dir,
+            folder_discarded: !shared,
+            folder_was_present,
+            library_id,
+        });
     }
-    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let txn = match db::begin_immediate(&state.db).await {
+        Ok(txn) => txn,
+        Err(error) => {
+            let problem = failed(error);
+            let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
+            return Err(problem);
+        }
+    };
     let deleted: Result<(), Problem> = async {
-        let active = db::downloads::list_active_for_movie(&txn, id)
-            .await
-            .map_err(failed)?;
+        let active = match db::downloads::list_active_for_movie(&txn, id).await {
+            Ok(active) => active,
+            Err(error) => return Err(failed(error)),
+        };
         if !active.is_empty() {
             return Err(crate::downloads::active_downloads_problem("movie", &active));
         }
@@ -1263,9 +1379,18 @@ pub async fn delete_movie(
     }
     .await;
     match deleted {
-        Ok(()) => txn.commit().await.map_err(failed)?,
+        Ok(()) => {
+            if let Err(error) = txn.commit().await {
+                let problem = failed(error);
+                let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
+                return Err(problem);
+            }
+        }
         Err(problem) => {
-            txn.rollback().await.map_err(failed)?;
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, movie_id = id, "movie delete rollback failed");
+            }
+            let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
             return Err(problem);
         }
     }
@@ -1281,6 +1406,226 @@ pub async fn delete_movie(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Where a movie delete with files stopped and what it may need to reconcile.
+struct PartialDelete {
+    root: String,
+    dir: PathBuf,
+    folder_discarded: bool,
+    folder_was_present: bool,
+    library_id: i32,
+}
+
+async fn reconcile_after_discards(
+    state: &AppState,
+    movie: &movies::Model,
+    partial: &Option<PartialDelete>,
+    problem: Problem,
+) -> Problem {
+    match partial {
+        Some(partial) => reconcile_partial_delete(state, movie, partial, problem).await,
+        None => problem,
+    }
+}
+
+fn detail_paths(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return "none".to_owned();
+    }
+    paths
+        .iter()
+        .map(|path| format!("\"{path}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn append_problem_detail(mut problem: Problem, note: &str) -> Problem {
+    let detail = match problem.detail.take() {
+        Some(existing) if !existing.is_empty() => format!("{existing} {note}"),
+        _ => note.to_owned(),
+    };
+    problem.detail = Some(detail);
+    problem
+}
+
+fn reconcile_could_not_update(
+    problem: Problem,
+    folder_name: &str,
+    folder_removed: bool,
+    removed_files: &[String],
+) -> Problem {
+    let mut removed = Vec::new();
+    if folder_removed {
+        removed.push(folder_name.to_owned());
+    }
+    removed.extend(removed_files.iter().cloned());
+    let note = if removed.is_empty() {
+        "Files were removed from disk, but the stored file rows could not be updated. \
+         Retry the delete after checking the database."
+            .to_owned()
+    } else {
+        format!(
+            "Some files were already removed: {}. The stored file rows could not be \
+             updated; retry the delete after checking the database.",
+            detail_paths(&removed)
+        )
+    };
+    append_problem_detail(problem, &note)
+}
+
+async fn delete_gone_movie_files(state: &AppState, gone: &[(i32, String)]) -> Result<(), String> {
+    let txn = db::begin_immediate(&state.db)
+        .await
+        .map_err(|error| error.to_string())?;
+    for (file_id, _) in gone {
+        if let Err(error) = db::movies::delete_file(&txn, *file_id).await {
+            if let Err(rollback) = txn.rollback().await {
+                tracing::error!(
+                    %rollback,
+                    "partial movie delete: could not roll back stored file row deletes"
+                );
+            }
+            return Err(error.to_string());
+        }
+    }
+    txn.commit().await.map_err(|error| error.to_string())
+}
+
+/// Drops the stored file rows of a movie whose files are gone from disk after
+/// a delete stopped partway, and returns the original problem with a detail
+/// reporting what was removed, what was kept and what could not be verified.
+async fn reconcile_partial_delete(
+    state: &AppState,
+    movie: &movies::Model,
+    partial: &PartialDelete,
+    problem: Problem,
+) -> Problem {
+    let folder_removed = partial.folder_discarded
+        && partial.folder_was_present
+        && matches!(
+            std::fs::symlink_metadata(&partial.dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    let files = match db::movies::files_of(&state.db, movie.id).await {
+        Ok(files) => files,
+        Err(error) => {
+            tracing::error!(
+                movie_id = movie.id,
+                %error,
+                "partial movie delete: could not read the stored files"
+            );
+            return reconcile_could_not_update(problem, &movie.folder_name, folder_removed, &[]);
+        }
+    };
+    let roots = match db::root_folders::list(&state.db).await {
+        Ok(roots) => roots,
+        Err(error) => {
+            tracing::error!(
+                movie_id = movie.id,
+                %error,
+                "partial movie delete: could not read the root folders"
+            );
+            return reconcile_could_not_update(problem, &movie.folder_name, folder_removed, &[]);
+        }
+    };
+    let root = partial.root.clone();
+    let dir = partial.dir.clone();
+    let library_id = partial.library_id;
+    let root_folder_id = movie.root_folder_id;
+    let classified = tokio::task::spawn_blocking(move || {
+        let mut gone = Vec::new();
+        let mut kept = Vec::new();
+        let mut unverified = Vec::new();
+        for file in files {
+            let Some(resolved) = resolve_stored_movie_file(
+                &roots,
+                &root,
+                root_folder_id,
+                Some(&dir),
+                &file.relative_path,
+            ) else {
+                kept.push(file.relative_path);
+                continue;
+            };
+            match std::fs::symlink_metadata(&resolved.path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let inside_removed_folder = folder_removed && resolved.folder_dir.is_some();
+                    if inside_removed_folder
+                        || crate::recycle_bin::check_root_for_source_on_disk(
+                            FsPath::new(&resolved.root),
+                            &resolved.path,
+                        )
+                        .is_ok()
+                    {
+                        gone.push((file.id, file.relative_path));
+                    } else {
+                        unverified.push(file.relative_path);
+                    }
+                }
+                _ => kept.push(file.relative_path),
+            }
+        }
+        (gone, kept, unverified)
+    })
+    .await;
+    let (gone, kept, unverified) = match classified {
+        Ok(classified) => classified,
+        Err(error) => {
+            tracing::error!(
+                movie_id = movie.id,
+                %error,
+                "partial movie delete: could not check the stored files on disk"
+            );
+            return reconcile_could_not_update(problem, &movie.folder_name, folder_removed, &[]);
+        }
+    };
+    if !gone.is_empty() {
+        if let Err(error) = delete_gone_movie_files(state, &gone).await {
+            tracing::error!(
+                movie_id = movie.id,
+                %error,
+                "partial movie delete: could not drop the stored file rows"
+            );
+            let gone_paths: Vec<String> = gone.iter().map(|(_, path)| path.clone()).collect();
+            return reconcile_could_not_update(
+                problem,
+                &movie.folder_name,
+                folder_removed,
+                &gone_paths,
+            );
+        }
+        state.publish_movie_changed_in_library(movie.id, library_id);
+    }
+    let mut removed = Vec::new();
+    if folder_removed {
+        removed.push(movie.folder_name.clone());
+    }
+    removed.extend(gone.iter().map(|(_, path)| path.clone()));
+    let mut parts = Vec::new();
+    if !removed.is_empty() {
+        parts.push(format!(
+            "Some files were already removed: {}.",
+            detail_paths(&removed)
+        ));
+    }
+    if !kept.is_empty() {
+        parts.push(format!("Not removed: {}.", detail_paths(&kept)));
+    }
+    if !unverified.is_empty() {
+        parts.push(format!(
+            "Not verified because a root folder is unavailable: {}.",
+            detail_paths(&unverified)
+        ));
+        parts.push(
+            "The movie stays in the library and the unverified stored files were kept.".to_owned(),
+        );
+    } else {
+        parts.push(
+            "The movie stays in the library and its stored files now match the disk.".to_owned(),
+        );
+    }
+    append_problem_detail(problem, &parts.join(" "))
 }
 
 /// Attaches one more quality profile to a movie. It is not primary.

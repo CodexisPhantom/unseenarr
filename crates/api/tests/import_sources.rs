@@ -3164,6 +3164,52 @@ async fn an_excluded_show_is_skipped_by_sonarr_import_and_preview() {
 }
 
 #[tokio::test]
+async fn a_sonarr_preview_and_run_skip_a_series_whose_folder_a_movie_uses() {
+    let (app, _tmdb) = app().await;
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = db::root_folders::create_with_kind(&app.state.db, "/tv".into(), library_id, "show")
+        .await
+        .unwrap();
+    db::entities::movies::ActiveModel {
+        tmdb_id: Set(999999),
+        title: Set("Legacy Movie".into()),
+        sort_title: Set("legacy movie".into()),
+        year: Set(2015),
+        status: Set("released".into()),
+        folder_name: Set("THE EXPANSE".into()),
+        root_folder_id: Set(root.id),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    for action in ["preview", "run"] {
+        let report = import(&app, id, action).await;
+        assert_eq!(created(&report, "series"), 0, "{action}: {report}");
+        assert_eq!(report["series"]["skipped"], 1, "{action}: {report}");
+        assert!(
+            report["notes"].as_array().unwrap().iter().any(|note| note
+                .as_str()
+                .unwrap()
+                .contains("folder name is already used")),
+            "{action}: {report}"
+        );
+    }
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_sonarr_import_skips_a_series_whose_folder_is_taken() {
     let (app, _tmdb) = app().await;
     let library_id = db::libraries::default_id(&app.state.db)

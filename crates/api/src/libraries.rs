@@ -5,15 +5,17 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::libraries::{LibraryDetail, LibraryError};
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::permission::Permission;
 use utoipa::ToSchema;
 
 use crate::AppState;
-use crate::access::{Require, SettingsManage, SettingsRead, UsersManage};
+use crate::access::{Caller, Require, SettingsManage, SettingsRead, UsersManage};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::requests_settings::{MAX_EXPIRY_DAYS, MAX_OPEN_PER_USER};
 
 const NAME_MAX: usize = 64;
 
@@ -237,4 +239,175 @@ pub async fn delete_library(
         .data(json!({ "name": current.library.name }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The request limits of a library: the stored overrides and the limits in force.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRequestLimits {
+    /// Open requests one user may hold in this library. Null means the global setting applies.
+    max_open_per_user: Option<i32>,
+    /// Days a pending request stays open. Null means the global setting applies.
+    expiry_days: Option<i32>,
+    /// The global open-request limit, used when the library override is null.
+    global_max_open_per_user: i64,
+    /// The global expiry window, used when the library override is null.
+    global_expiry_days: i64,
+    /// The open-request limit in force for this library. Zero is unlimited.
+    effective_max_open_per_user: i64,
+    /// The expiry window in force for this library, in days. Zero means never.
+    effective_expiry_days: i64,
+}
+
+/// Changes the request limits of a library. An absent field keeps the stored
+/// override; `null` removes it and uses the global setting.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRequestLimitsPatch {
+    /// Absent keeps the override; null removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    max_open_per_user: Option<Option<i32>>,
+    /// Absent keeps the override; null removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    expiry_days: Option<Option<i32>>,
+}
+
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn ensure_library_manage_permission(caller: &Caller, id: i32) -> Result<(), Problem> {
+    if !caller.allows_in_library(Permission::SettingsManage, id) {
+        return Err(Problem::not_found());
+    }
+    Ok(())
+}
+
+async fn ensure_library_manage(state: &AppState, caller: &Caller, id: i32) -> Result<(), Problem> {
+    ensure_library_manage_permission(caller, id)?;
+    db::libraries::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    Ok(())
+}
+
+async fn request_limits(state: &AppState, id: i32) -> Result<LibraryRequestLimits, Problem> {
+    let row = db::requests::limit_for_library(&state.db, id)
+        .await
+        .map_err(failed)?;
+    let (global_max_open_per_user, global_expiry_days) =
+        crate::requests_settings::global_limits(state).await?;
+    let max_open_per_user = row.as_ref().and_then(|row| row.max_open_per_user);
+    let expiry_days = row.as_ref().and_then(|row| row.expiry_days);
+    let effective_max_open_per_user =
+        max_open_per_user.map_or(global_max_open_per_user, |value| i64::from(value).max(0));
+    let effective_expiry_days = expiry_days.map_or(global_expiry_days, |value| {
+        i64::from(value).clamp(0, db::requests::MAX_EXPIRY_DAYS_FOR_SECONDS)
+    });
+    Ok(LibraryRequestLimits {
+        max_open_per_user,
+        expiry_days,
+        global_max_open_per_user,
+        global_expiry_days,
+        effective_max_open_per_user,
+        effective_expiry_days,
+    })
+}
+
+/// The request limits of a library.
+#[utoipa::path(
+    get,
+    path = "/api/v1/libraries/{id}/request-limits",
+    tag = "libraries",
+    params(("id" = i32, Path, description = "Library id")),
+    responses(
+        (status = 200, description = "The limits", body = LibraryRequestLimits),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such library", body = Problem),
+    )
+)]
+pub async fn get_library_request_limits(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<LibraryRequestLimits>, Problem> {
+    ensure_library_manage(&state, &caller, id).await?;
+    request_limits(&state, id).await.map(Json)
+}
+
+/// Changes the request limits of a library.
+#[utoipa::path(
+    put,
+    path = "/api/v1/libraries/{id}/request-limits",
+    tag = "libraries",
+    params(("id" = i32, Path, description = "Library id")),
+    request_body = LibraryRequestLimitsPatch,
+    responses(
+        (status = 200, description = "The limits after the change", body = LibraryRequestLimits),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such library", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn update_library_request_limits(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<LibraryRequestLimitsPatch>,
+) -> Result<Json<LibraryRequestLimits>, Problem> {
+    ensure_library_manage_permission(&caller, id)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    if !db::libraries::exists(&txn, id).await.map_err(failed)? {
+        return Err(Problem::not_found());
+    }
+    if let Some(Some(value)) = body.max_open_per_user
+        && !(0..=MAX_OPEN_PER_USER).contains(&i64::from(value))
+    {
+        return Err(Problem::validation(
+            "maxOpenPerUser",
+            &format!("must be between 0 and {MAX_OPEN_PER_USER}"),
+        ));
+    }
+    if let Some(Some(value)) = body.expiry_days
+        && !(0..=MAX_EXPIRY_DAYS).contains(&i64::from(value))
+    {
+        return Err(Problem::validation(
+            "expiryDays",
+            &format!("must be between 0 and {MAX_EXPIRY_DAYS}"),
+        ));
+    }
+
+    let before = db::requests::limit_for_library(&txn, id)
+        .await
+        .map_err(failed)?;
+    let before_max = before.as_ref().and_then(|row| row.max_open_per_user);
+    let before_expiry = before.as_ref().and_then(|row| row.expiry_days);
+    let after_max = body.max_open_per_user.unwrap_or(before_max);
+    let after_expiry = body.expiry_days.unwrap_or(before_expiry);
+    let changed = before_max != after_max || before_expiry != after_expiry;
+    if changed {
+        db::requests::set_limit(&txn, id, after_max, after_expiry)
+            .await
+            .map_err(failed)?;
+    }
+    txn.commit().await.map_err(failed)?;
+    if changed {
+        let event = Event::new("library.updated").target("library", id).data(
+            Changes::new()
+                .field("maxOpenPerUser", before_max, after_max)
+                .field("expiryDays", before_expiry, after_expiry)
+                .into_data(),
+        );
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
+
+    request_limits(&state, id).await.map(Json)
 }

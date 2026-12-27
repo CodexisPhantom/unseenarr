@@ -3,6 +3,7 @@
 	import { z } from 'zod';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
+	import LibraryLimitsDialog from '#lib/components/library-limits-dialog.svelte';
 	import type { components } from '#lib/api/schema.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -38,6 +39,8 @@
 	let renaming = $state<Library | null>(null);
 	let renameValue = $state('');
 	let removing = $state<Library | null>(null);
+	let limitsLibrary = $state<Library | null>(null);
+	let limitsOpen = $state(false);
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
@@ -152,19 +155,31 @@
 						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="text-end">
-								<div class="flex justify-end gap-2">
+								<div class="flex flex-wrap justify-end gap-2">
 									<Button
 										variant="outline"
 										size="sm"
 										onclick={() => {
 											renaming = library;
 											renameValue = library.name;
-										fieldErrors = {};
+											fieldErrors = {};
 											failure = '';
 										}}
 									>
 										Rename
 									</Button>
+									{#if session.canInLibrary('settings:manage', library.id)}
+										<Button
+											variant="outline"
+											size="sm"
+											onclick={() => {
+												limitsLibrary = library;
+												limitsOpen = true;
+											}}
+										>
+											Request limits
+										</Button>
+									{/if}
 									<Button
 										variant="outline"
 										size="sm"
@@ -242,6 +257,8 @@
 		</form>
 	</Dialog.Content>
 </Dialog.Root>
+
+<LibraryLimitsDialog bind:open={limitsOpen} library={limitsLibrary} />
 
 <AlertDialog.Root open={removing !== null} onOpenChange={(open) => !open && (removing = null)}>
 	<AlertDialog.Content>

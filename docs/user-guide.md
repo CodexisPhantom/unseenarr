@@ -157,7 +157,9 @@ The same folder twice gives a 409.
 For the compose layout, add `/data/movies`. Every root folder belongs to
 one library. A fresh install has one library, `Default`. You create more
 libraries under Settings, Libraries, when you want per-library access
-scopes. See [Users, roles and API keys](#users-roles-and-api-keys).
+scopes. The Request limits button on each library sets the open-request
+limit and expiry for that library and overrides the global values under
+Settings, Requests. See [Users, roles and API keys](#users-roles-and-api-keys).
 
 ### Quality profiles
 
@@ -253,10 +255,13 @@ If the search finds nothing, or the grab fails, work through
 
 Shows follow the same shape as movies. Add a show from the Add page with
 the TV shows button, or adopt a folder from disk under Import, TV shows.
-The seeded `Any` profile allows every TV quality. Enter a TVDB key under
-Settings if TMDB lookups miss titles you add. Seerr talks to shows through
-the `/sonarr` compatibility base. See [Migrate from Sonarr](#migrate-from-sonarr)
-and [Seerr setup](#seerr-setup).
+Turn on Search when added in the add dialog to search the monitored, aired
+episodes at once. The search runs in the background and respects the
+missing-search run limit and delay. It needs `search:run` in the show's
+library. The seeded `Any` profile allows every TV quality. Enter a TVDB key
+under Settings if TMDB lookups miss titles you add. Seerr talks to shows
+through the `/sonarr` compatibility base. See
+[Migrate from Sonarr](#migrate-from-sonarr) and [Seerr setup](#seerr-setup).
 
 ## Migrate from Radarr
 
@@ -919,7 +924,7 @@ tasks and runs one now. Intervals live in settings. See the tasks rows in
 | Container exits or stays unhealthy at startup | Read `docker compose logs unseenarr`. Startup stops on an invalid `UNSEENARR_BASE_URL`, a weak `UNSEENARR_SECRET`, an invalid `UNSEENARR_TRUSTED_PROXIES` entry, or a failed migration. The health check probes the address in `UNSEENARR_BIND`, so map the published port to it when you change the bind |
 | Movie search fails, or Seerr lookups fail with 500 | No TMDB key is set, or the key is wrong. Set your own key under Settings, TMDB, or pass `UNSEENARR_SETTING_TMDB_API_KEY`. Lookups answer 409 `tmdb_not_configured` until a key exists |
 | Root folder rejected with 422, or the same folder gives 409 | The path must exist, be a directory, and be writable by the `PUID` and `PGID` user. Create it on the host first and fix ownership. A root folder cannot sit inside another root folder, or contain one |
-| Adding a show answers 409 `folder_taken` | Another show in the same root folder already uses that folder name, ignoring case. Change the show folder template to include the year, for example `{Series TitleYear}`, then add the show again |
+| Adding a show or movie answers 409 `folder_taken` | Another title in the same root folder already uses that folder name, a containing folder or a nested folder, ignoring case and path separator. Change the folder template to include the year, for example `{Series TitleYear}`, then add the title again |
 | Search finds no releases | Test the indexer under Settings, Indexers. Check the quality profile allows a quality the indexer carries, and the minimum seeders setting in Settings. Torrents below the minimum are rejected |
 | Nothing downloads after a grab | Test the download client under Settings. Check the category in Unseenarr matches the client. Unseenarr tracks downloads by category only, so a release in another category is invisible to it |
 | Download completes but never imports | Check the category, then the remote path mapping. Leave both mapping fields empty only when Unseenarr and the client see the download folder at the same path. Look at the error under Activity and in System, Logs |

@@ -389,7 +389,7 @@ pub(crate) fn check_root_on_disk(root: &Path) -> io::Result<()> {
 /// Checks the root folder before a delete that discards `source`. A missing
 /// source with an empty root folder is refused because the root may be an
 /// unmounted mount point.
-fn check_root_for_source_on_disk(root: &Path, source: &Path) -> io::Result<()> {
+pub(crate) fn check_root_for_source_on_disk(root: &Path, source: &Path) -> io::Result<()> {
     let has_entries = read_root_on_disk(root)?;
     let source_missing = matches!(
         std::fs::symlink_metadata(source),

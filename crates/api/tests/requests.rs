@@ -1559,7 +1559,9 @@ async fn approval_fails_when_another_show_uses_the_folder() {
     assert_eq!(failed["state"], "failed");
     let reason = failed["failureReason"].as_str().unwrap_or_default();
     assert!(
-        reason.contains("another show in this root folder has the same folder name"),
+        reason.contains(
+            "another show or movie in this root folder has the same or a nested folder name"
+        ),
         "{reason}"
     );
     assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);

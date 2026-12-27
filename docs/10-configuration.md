@@ -79,8 +79,8 @@ Settings. A missing row means the default below.
 | `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
-| `search.missing_run_limit` | `10`; wanted items per missing-search run, listed movie ids per compat `MoviesSearch`, and TV searches per compat `MissingEpisodeSearch` | `settings:manage` |
-| `search.missing_search_delay_ms` | `1000`; pause between two searches of a missing-search run and between searches of a compat command | `settings:manage` |
+| `search.missing_run_limit` | `10`; wanted items per missing-search run, TV searches of a show's search on add, listed movie ids per compat `MoviesSearch`, and TV searches per compat `MissingEpisodeSearch` | `settings:manage` |
+| `search.missing_search_delay_ms` | `1000`; pause between two searches of a missing-search run, between a show's search-on-add searches, and between searches of a compat command | `settings:manage` |
 | `scoring.protocol_preference` | `none`; a quality profile with no preference of its own inherits it (`prefer_usenet`, `prefer_torrent`, `only_usenet`, `only_torrent` reject or prefer by protocol) | `settings:manage` |
 | `scoring.retention_days` | `0`; `0` sets no limit. Above zero, Usenet releases older than this many days are rejected in scoring. The smaller positive limit of this setting and the retention an indexer advertises in its Newznab caps applies | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
@@ -117,22 +117,23 @@ ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
 setting exists yet.
 
 A change to a task interval applies to the running scheduler without a
-restart. The current wait keeps its start time and takes the new length. `automation.paused` is stored in the table, so the
-pause survives a restart. `UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it
-like every other setting.
+restart. The current wait keeps its start time and takes the new length.
+`automation.paused` is stored in the table, so the pause survives a restart.
+`UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it like every other setting.
 
 `{MediaInfo ...}` naming tokens read the release name. Files are not probed,
 and there is no setting for media probing. Changing a naming setting never
 renames existing files; `POST /movies/{id}/rename` and
 `POST /shows/{id}/rename` apply the templates to a title on request.
 
-`search.missing_run_limit` also bounds the compat search commands. `MoviesSearch`
-processes at most that many listed movie ids per command, and
-`MissingEpisodeSearch` runs at most that many TV searches per command, whether
-it names a series or asks for every monitored series. The rest of the request
-is skipped. `search.missing_search_delay_ms` spaces those searches. A second
-compat `RefreshMonitoredDownloads` inside `compat.refresh_interval_seconds`
-returns the queued command without polling the download clients again.
+`search.missing_run_limit` also bounds a show's search on add and the compat
+search commands. `MoviesSearch` processes at most that many listed movie ids
+per command, and `MissingEpisodeSearch` runs at most that many TV searches per
+command, whether it names a series or asks for every monitored series. The
+rest of the request is skipped. `search.missing_search_delay_ms` spaces those
+searches. A second compat `RefreshMonitoredDownloads` inside
+`compat.refresh_interval_seconds` returns the queued command without polling
+the download clients again.
 
 Import sources run sequentially against one source, and a source has at most
 one run at a time. A second `POST /api/v1/import-sources/{id}/run` while one is

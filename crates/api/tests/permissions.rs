@@ -1060,6 +1060,16 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/libraries/{id}/request-limits",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/libraries/{id}/request-limits",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/root-folders",
                 Permission::SettingsRead
             ),

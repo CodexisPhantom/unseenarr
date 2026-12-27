@@ -1012,6 +1012,14 @@ pub fn routes() -> ApiRouter {
             routes!(libraries::update_library, libraries::delete_library),
         )
         .require(
+            Permission::SettingsManage,
+            routes!(libraries::get_library_request_limits),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(libraries::update_library_request_limits),
+        )
+        .require(
             Permission::SettingsRead,
             routes!(root_folders::list_root_folders),
         )

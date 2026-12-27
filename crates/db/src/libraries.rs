@@ -65,6 +65,11 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<LibraryDetail>, DbErr> 
         .collect())
 }
 
+/// Whether a library with this id exists.
+pub async fn exists(db: &impl ConnectionTrait, id: i32) -> Result<bool, DbErr> {
+    Ok(libraries::Entity::find_by_id(id).one(db).await?.is_some())
+}
+
 /// One library by id, with its root folder ids.
 pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<LibraryDetail>, DbErr> {
     let Some(library) = libraries::Entity::find_by_id(id).one(db).await? else {

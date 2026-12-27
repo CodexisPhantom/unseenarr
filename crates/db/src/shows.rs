@@ -15,7 +15,7 @@ use unseenarr_core::root_folder;
 use crate::downloads::FINAL_STATES;
 use crate::entities::{
     download_episodes, downloads, episode_file_episodes, episode_files, episode_profile_searches,
-    episodes, quality_profiles, seasons, show_aliases, show_profiles, show_tags, shows,
+    episodes, movies, quality_profiles, seasons, show_aliases, show_profiles, show_tags, shows,
 };
 
 /// Loads one show by id.
@@ -1382,7 +1382,7 @@ pub enum ShowError {
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
     Excluded,
-    /// Another show of the root folder has this folder name, ignoring case.
+    /// Another show or movie of the root folder uses this folder or a nested folder, ignoring case.
     FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
     UnknownReference,
@@ -1783,16 +1783,16 @@ pub async fn create_with_episode_files_and_flags(
     Ok(show)
 }
 
-/// Whether a show other than `except_show_id` uses `folder_name` in
-/// `root_folder_id`, ignoring case and path separator.
+/// Whether a show other than `except_show_id` has `folder_name` or a folder
+/// inside or around it in `root_folder_id`, ignoring case and path separator.
+/// Movies in a legacy mixed root folder count too.
 pub async fn folder_taken(
     db: &impl ConnectionTrait,
     root_folder_id: i32,
     folder_name: &str,
     except_show_id: Option<i32>,
 ) -> Result<bool, DbErr> {
-    let wanted = root_folder::folder_key(folder_name);
-    let rows = shows::Entity::find()
+    let show_rows = shows::Entity::find()
         .select_only()
         .column(shows::Column::Id)
         .column(shows::Column::FolderName)
@@ -1800,9 +1800,58 @@ pub async fn folder_taken(
         .into_tuple::<(i32, String)>()
         .all(db)
         .await?;
-    Ok(rows
+    if show_rows.into_iter().any(|(id, name)| {
+        Some(id) != except_show_id && root_folder::folders_nested(folder_name, &name)
+    }) {
+        return Ok(true);
+    }
+    let movie_rows = movies::Entity::find()
+        .select_only()
+        .column(movies::Column::Id)
+        .column(movies::Column::FolderName)
+        .filter(movies::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(movie_rows
         .into_iter()
-        .any(|(id, name)| Some(id) != except_show_id && root_folder::folder_key(&name) == wanted))
+        .any(|(_, name)| root_folder::folders_nested(folder_name, &name)))
+}
+
+/// Whether a show other than `except_show_id` lives at `folder_name` or in a
+/// folder inside it in `root_folder_id`, ignoring case and path separator.
+/// Deleting `folder_name` would remove its files. Movies in a legacy mixed root
+/// folder count too.
+pub async fn folder_holds_other(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_show_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let show_rows = shows::Entity::find()
+        .select_only()
+        .column(shows::Column::Id)
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    if show_rows.into_iter().any(|(id, name)| {
+        Some(id) != except_show_id && root_folder::folder_contains(folder_name, &name)
+    }) {
+        return Ok(true);
+    }
+    let movie_rows = movies::Entity::find()
+        .select_only()
+        .column(movies::Column::Id)
+        .column(movies::Column::FolderName)
+        .filter(movies::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(movie_rows
+        .into_iter()
+        .any(|(_, name)| root_folder::folder_contains(folder_name, &name)))
 }
 
 /// The taken, excluded and folder checks every add path goes through (see
