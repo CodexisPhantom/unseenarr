@@ -1044,3 +1044,82 @@ async fn a_failed_mapped_show_import_keeps_the_manual_mapping() {
         "{plan}"
     );
 }
+
+#[tokio::test]
+async fn queue_source_refuses_a_content_path_outside_the_clients_local_path() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let root = library.path().join("tv");
+    std::fs::create_dir_all(&root).unwrap();
+    let (show_id, episode_ids) = seed_show(&app.state, &root.to_string_lossy()).await;
+    let show_profile_id = attach_show_profile(&app.state, show_id).await;
+    let client_dir = tempfile::tempdir().unwrap();
+    let client = db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Mapped".into(),
+            kind: "qbittorrent".into(),
+            url: "http://localhost:8080".into(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: Some("/downloads".into()),
+            local_path: Some(client_dir.path().to_string_lossy().into_owned()),
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(&outside.path().join("outside.mkv"), "video");
+    let download = db::downloads::create_for_show(
+        &app.state.db,
+        NewShowDownload {
+            show_id,
+            show_profile_id: Some(show_profile_id),
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: Some(client.model.id),
+            client_download_id: "outside-local-path".into(),
+            release_title: "Example.Show.S01E01.1080p.WEBDL".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &app.state.db,
+        download.id,
+        &outside.path().join("outside.mkv").to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(Method::GET, &format!("/api/v1/queue/{}/files", download.id), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "path_outside", "{reply}");
+
+    // The same content under the client's local path is listed.
+    write(&client_dir.path().join("inside.mkv"), "video");
+    db::downloads::set_content_path(
+        &app.state.db,
+        download.id,
+        &client_dir.path().join("inside.mkv").to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .owner(Method::GET, &format!("/api/v1/queue/{}/files", download.id), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["files"].as_array().unwrap().len(), 1, "{reply}");
+}

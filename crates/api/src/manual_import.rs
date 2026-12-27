@@ -1130,31 +1130,6 @@ pub struct QueueFiles {
     pub files: Vec<QueueFile>,
 }
 
-/// The local path of a download's content, using its client's path mapping.
-pub(crate) async fn download_content_path(
-    state: &AppState,
-    download: &downloads::Model,
-) -> Result<String, Problem> {
-    let client = match download.download_client_id {
-        Some(id) => db::download_clients::find(&state.db, id)
-            .await
-            .map_err(failed)?,
-        None => None,
-    };
-    let content_path = download.content_path.as_deref().ok_or_else(|| {
-        Problem::conflict("path_missing", "The download's source path is missing")
-    })?;
-    Ok(crate::import_sources::local_path(
-        client
-            .as_ref()
-            .and_then(|client| client.model.remote_path.as_deref()),
-        client
-            .as_ref()
-            .and_then(|client| client.model.local_path.as_deref()),
-        content_path,
-    ))
-}
-
 struct QueueSource {
     canonical_root: PathBuf,
     /// Canonical path to relative path and size, sorted by relative path.
@@ -1165,7 +1140,30 @@ async fn queue_source(
     state: &AppState,
     download: &downloads::Model,
 ) -> Result<QueueSource, Problem> {
-    let content = download_content_path(state, download).await?;
+    let client = match download.download_client_id {
+        Some(id) => db::download_clients::find(&state.db, id)
+            .await
+            .map_err(failed)?,
+        None => None,
+    };
+    let content_path = download.content_path.as_deref().ok_or_else(|| {
+        Problem::conflict("path_missing", "The download's source path is missing")
+    })?;
+    let content = crate::import_sources::local_path(
+        client
+            .as_ref()
+            .and_then(|client| client.model.remote_path.as_deref()),
+        client
+            .as_ref()
+            .and_then(|client| client.model.local_path.as_deref()),
+        content_path,
+    );
+    let local_root = client
+        .as_ref()
+        .and_then(|client| client.model.local_path.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     tokio::task::spawn_blocking(move || {
         let content_path = PathBuf::from(&content);
         let metadata = std::fs::metadata(&content_path).map_err(|error| match error.kind() {
@@ -1183,6 +1181,20 @@ async fn queue_source(
                 "The download's source path cannot be read",
             )
         })?;
+        if let Some(local_root) = local_root {
+            let canonical_root = std::fs::canonicalize(&local_root).map_err(|_| {
+                Problem::conflict(
+                    "path_unreadable",
+                    "The download client's local path cannot be read",
+                )
+            })?;
+            if !canonical.starts_with(&canonical_root) {
+                return Err(Problem::conflict(
+                    "path_outside",
+                    "The download's source path is outside the download client's local path",
+                ));
+            }
+        }
         let (root, videos) = if metadata.is_file() {
             let root = canonical
                 .parent()
