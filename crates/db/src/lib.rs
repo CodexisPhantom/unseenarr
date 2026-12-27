@@ -2738,7 +2738,7 @@ mod tests {
         .await
         .unwrap();
 
-        migration::Migrator::up(&db, None).await.unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
         let row = db
             .query_one_raw(Statement::from_string(
                 backend,
@@ -2810,7 +2810,7 @@ mod tests {
         .await
         .unwrap();
 
-        migration::Migrator::up(&db, None).await.unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
         assert!(
             table_columns(&db, "ai_rules")
                 .await
