@@ -69,6 +69,11 @@ describe('entryFor', () => {
 			path: 'automations',
 			anyOf: ['ai:manage']
 		});
+		expect(entryFor('approvals')).toEqual({
+			title: 'Approvals',
+			path: 'approvals',
+			anyOf: ['ai:manage']
+		});
 		expect(entryFor('settings')?.anyOf).toContain('ai:manage');
 	});
 

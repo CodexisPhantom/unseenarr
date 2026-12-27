@@ -15,6 +15,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Add', path: 'add', anyOf: ['library:add'] },
 	{ title: 'Assistant', path: 'assistant', anyOf: ['ai:chat'] },
 	{ title: 'Automations', path: 'automations', anyOf: ['ai:manage'] },
+	{ title: 'Approvals', path: 'approvals', anyOf: ['ai:manage'] },
 	{ title: 'My requests', path: 'my-requests', anyOf: ['requests:create'] },
 	{ title: 'Requests', path: 'requests', anyOf: ['requests:approve'] },
 	{ title: 'Import', path: 'import', anyOf: ['import:run'] },
@@ -55,7 +56,7 @@ export function entryFor(relativePath: string): NavEntry | undefined {
 /** Sidebar sections, in display order. Each entry belongs to exactly one. */
 export const navGroups: readonly { title: string; paths: readonly string[] }[] = [
 	{ title: 'Media', paths: ['library', 'shows', 'collections', 'add', 'import'] },
-	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'my-requests', 'requests', 'activity'] },
+	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'approvals', 'my-requests', 'requests', 'activity'] },
 	{
 		title: 'Configuration',
 		paths: [

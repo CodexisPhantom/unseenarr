@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AiLimitsSection from '#lib/components/ai-limits-section.svelte';
 	import AiProvidersSection from '#lib/components/ai-providers-section.svelte';
 	import DownloadClientsSection from '#lib/components/download-clients-section.svelte';
 	import DownloadsSection from '#lib/components/downloads-section.svelte';
@@ -56,6 +57,9 @@
 		<ScoringSection />
 	{/if}
 	<SecuritySection />
+	{#if session.can('settings:read')}
+		<AiLimitsSection />
+	{/if}
 	{#if session.can('ai:manage')}
 		<AiProvidersSection />
 	{/if}
