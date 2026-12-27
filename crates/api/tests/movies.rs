@@ -3,7 +3,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
-use db::entities::{movie_files, role_permissions, roles, user_role_libraries, user_roles};
+use db::entities::{movie_files, movies, role_permissions, roles, user_role_libraries, user_roles};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -996,6 +996,33 @@ async fn the_primary_profile_route_moves_primary_and_is_idempotent() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+async fn seed_movie_in_root(
+    db: &db::DatabaseConnection,
+    root: i32,
+    tmdb_id: i32,
+    folder_name: &str,
+) -> i32 {
+    movies::ActiveModel {
+        tmdb_id: Set(tmdb_id),
+        title: Set(format!("Seed {tmdb_id}")),
+        sort_title: Set(format!("seed {tmdb_id}")),
+        year: Set(2020),
+        status: Set("released".into()),
+        genres: Set(json!([])),
+        root_folder_id: Set(root),
+        folder_name: Set(folder_name.into()),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+    .id
+}
+
 /// The movie folder with one file, written to disk and recorded.
 async fn with_file(lib: &Library, movie: &Value, name: &str, managed: bool) -> (i64, PathBuf) {
     let folder = lib.dir.path().join(movie["folderName"].as_str().unwrap());
@@ -1905,6 +1932,120 @@ async fn deleting_with_files_removes_the_folder_and_only_that_folder() {
     assert!(!folder.exists());
     assert!(neighbour.exists());
     assert!(lib.dir.path().exists(), "the root folder stays");
+}
+
+#[tokio::test]
+async fn adding_a_movie_with_a_nested_or_containing_folder_is_a_409() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+
+    // New folder inside an existing movie folder.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "movieFolder": "{Movie Title} ({Release Year})/Nested" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    seed_movie_in_root(&lib.app.state.db, lib.root as i32, 901, "The Matrix (1999)").await;
+    let (status, reply) = lib
+        .app
+        .owner(Method::POST, MOVIES, Some(add_body(&lib)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(db::movies::list(&lib.app.state.db).await.unwrap().len(), 1);
+
+    // New folder around an existing nested movie folder.
+    let second_dir = tempfile::tempdir().unwrap();
+    let (status, root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_dir.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    let root_b = root["id"].as_i64().unwrap() as i32;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "movieFolder": "{Movie Title} ({Release Year})" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    seed_movie_in_root(&lib.app.state.db, root_b, 902, "The Matrix (1999)/Nested").await;
+    let mut body = add_body(&lib);
+    body["rootFolderId"] = json!(root_b);
+    let (status, reply) = lib.app.owner(Method::POST, MOVIES, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(db::movies::list(&lib.app.state.db).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_movie_with_files_keeps_or_removes_a_nested_folder() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let outer_id =
+        seed_movie_in_root(&lib.app.state.db, lib.root as i32, 911, "Outer (2020)").await;
+    let inner_id = seed_movie_in_root(
+        &lib.app.state.db,
+        lib.root as i32,
+        912,
+        "Outer (2020)/Inner (2021)",
+    )
+    .await;
+    let outer_dir = lib.dir.path().join("Outer (2020)");
+    let inner_dir = outer_dir.join("Inner (2021)");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::write(outer_dir.join("outer.mkv"), b"video").unwrap();
+    std::fs::write(inner_dir.join("inner.mkv"), b"video").unwrap();
+
+    // Deleting the outer title keeps the folder that holds the inner one.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{outer_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(inner_dir.join("inner.mkv").exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::movies::find(&lib.app.state.db, inner_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the inner title removes only its own folder.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{inner_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!inner_dir.exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::movies::find(&lib.app.state.db, inner_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

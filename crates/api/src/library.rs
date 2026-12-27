@@ -1253,7 +1253,11 @@ pub async fn adopt_shows(
                 "no_video_file",
                 "The folder holds no show video file",
             )),
-            Some(_) if taken_folders.contains(&root_folder::folder_key(&item.folder_name)) => {
+            Some(_)
+                if taken_folders
+                    .iter()
+                    .any(|name| root_folder::folders_nested(name, &item.folder_name)) =>
+            {
                 failed_items.push(failure(
                     &item.folder_name,
                     "folder_taken",

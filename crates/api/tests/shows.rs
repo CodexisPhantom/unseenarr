@@ -320,6 +320,34 @@ async fn add(lib: &Library, option: &str) -> Value {
     add_in(lib, 1001, lib.root, option).await
 }
 
+async fn seed_show_in_root(
+    db: &db::DatabaseConnection,
+    root: i32,
+    id: i32,
+    folder_name: &str,
+) -> i32 {
+    shows::ActiveModel {
+        tvdb_id: Set(Some(id)),
+        tmdb_id: Set(Some(id)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set(format!("Seed {id}")),
+        sort_title: Set(format!("seed {id}")),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set(folder_name.into()),
+        root_folder_id: Set(root),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+    .id
+}
+
 fn monitored_flags(show: &Value) -> Vec<(i32, i32, bool)> {
     let mut flags = Vec::new();
     for season in show["seasons"].as_array().unwrap() {
@@ -1776,6 +1804,116 @@ async fn adding_a_second_show_with_the_same_folder_is_a_409() {
         "Another show in this root folder has the same folder name"
     );
     assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn adding_a_show_with_a_nested_or_containing_folder_is_a_409() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    // New folder inside an existing show folder.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "showFolder": "{Series Title}/Nested" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    seed_show_in_root(&lib.app.state.db, lib.root as i32, 9801, "Test Show 1001").await;
+    let (status, reply) = lib
+        .app
+        .owner(Method::POST, SHOWS, Some(add_body(&lib)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+
+    // New folder around an existing nested show folder.
+    let second_dir = tempfile::tempdir().unwrap();
+    let (status, root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": second_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    let root_b = root["id"].as_i64().unwrap() as i32;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "showFolder": "{Series Title}" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    seed_show_in_root(&lib.app.state.db, root_b, 9802, "Test Show 1001/Nested").await;
+    let mut body = add_body(&lib);
+    body["rootFolderId"] = json!(root_b);
+    let (status, reply) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_show_with_files_keeps_or_removes_a_nested_folder() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let outer_id = seed_show_in_root(&lib.app.state.db, lib.root as i32, 9901, "Outer").await;
+    let inner_id = seed_show_in_root(&lib.app.state.db, lib.root as i32, 9902, "Outer/Inner").await;
+    let outer_dir = lib.dir.path().join("Outer");
+    let inner_dir = outer_dir.join("Inner");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::write(outer_dir.join("outer.mkv"), b"video").unwrap();
+    std::fs::write(inner_dir.join("ep.mkv"), b"video").unwrap();
+
+    // Deleting the outer show keeps the folder that holds the inner one.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{outer_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(inner_dir.join("ep.mkv").exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::shows::find(&lib.app.state.db, inner_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the inner show removes only its own folder.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{inner_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!inner_dir.exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::shows::find(&lib.app.state.db, inner_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -1010,10 +1010,14 @@ pub async fn delete_show(
     }
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
-        let shared =
-            db::shows::folder_taken(&state.db, show.root_folder_id, &show.folder_name, Some(id))
-                .await
-                .map_err(failed)?;
+        let shared = db::shows::folder_holds_other(
+            &state.db,
+            show.root_folder_id,
+            &show.folder_name,
+            Some(id),
+        )
+        .await
+        .map_err(failed)?;
         if shared {
             tracing::info!(
                 show_id = id,

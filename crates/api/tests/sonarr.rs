@@ -4526,6 +4526,66 @@ async fn delete_series_keeps_a_folder_another_show_still_uses() {
 }
 
 #[tokio::test]
+async fn delete_series_keeps_or_removes_a_nested_folder() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["library:delete", "library:read"])
+        .await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = create_show_root(&app.state.db, root_path).await.unwrap();
+    let outer = add_show(&app, root.id, 91189, "Outer").await;
+    let inner = add_show(&app, root.id, 91190, "Outer/Inner").await;
+    let outer_dir = tv_dir.path().join("Outer");
+    let inner_dir = outer_dir.join("Inner");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::write(outer_dir.join("outer.mkv"), b"video").unwrap();
+    std::fs::write(inner_dir.join("ep.mkv"), b"video").unwrap();
+
+    let deleted = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{outer}?deleteFiles=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(outer_dir.exists());
+    assert!(inner_dir.join("ep.mkv").exists());
+    assert!(
+        db::shows::find(&app.state.db, inner)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let deleted = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{inner}?deleteFiles=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(!inner_dir.exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::shows::find(&app.state.db, inner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn delete_series_removes_record_and_folder_only_when_asked() {
     let app = App::new().await;
     let key = app

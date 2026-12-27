@@ -1091,6 +1091,68 @@ async fn create_refuses_a_folder_name_that_differs_only_by_separator() {
 }
 
 #[tokio::test]
+async fn create_refuses_nested_folders_in_both_directions() {
+    let (db, _dir) = temp_db().await;
+    let root_a = root_folders::ActiveModel {
+        path: Set("/shows-a".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap()
+    .id;
+    let mut outer = new_show(metadata(2161, "Outer Show"), root_a);
+    outer.folder_name = "Outer".into();
+    db::shows::create(&db, outer).await.unwrap();
+    let mut inner = new_show(metadata(2162, "Inner Show"), root_a);
+    inner.folder_name = "outer/Inner".into();
+    assert!(matches!(
+        db::shows::create(&db, inner).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+    assert!(
+        db::shows::folder_holds_other(&db, root_a, "Outer", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_holds_other(&db, root_a, "Outer/Inner", None)
+            .await
+            .unwrap()
+    );
+
+    let root_b = root_folders::ActiveModel {
+        path: Set("/shows-b".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap()
+    .id;
+    let mut inner = new_show(metadata(2163, "Inner Show"), root_b);
+    inner.folder_name = "Outer/Child".into();
+    let inner = db::shows::create(&db, inner).await.unwrap();
+    let mut outer = new_show(metadata(2164, "Outer Show"), root_b);
+    outer.folder_name = "OUTER".into();
+    assert!(matches!(
+        db::shows::create(&db, outer).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+    assert!(
+        db::shows::folder_holds_other(&db, root_b, "Outer", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_holds_other(&db, root_b, "Outer/Child", Some(inner.id))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn patch_and_bulk_patch_change_the_series_type_and_season_folder() {
     let (db, _dir) = temp_db().await;
     let root = root_folder(&db).await;

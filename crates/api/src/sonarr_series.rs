@@ -1325,7 +1325,7 @@ async fn discard_series_folder(
         .await;
     let path = dir.display().to_string();
     let still_shared =
-        match db::shows::folder_taken(&state.db, root_folder_id, folder_name, None).await {
+        match db::shows::folder_holds_other(&state.db, root_folder_id, folder_name, None).await {
             Ok(shared) => shared,
             Err(error) => {
                 tracing::error!(
@@ -1405,7 +1405,7 @@ pub async fn delete_series(
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     let shared = if delete_files {
-        db::shows::folder_taken(&state.db, show.root_folder_id, &show.folder_name, Some(id))
+        db::shows::folder_holds_other(&state.db, show.root_folder_id, &show.folder_name, Some(id))
             .await
             .map_err(db_failed)?
     } else {

@@ -1166,6 +1166,13 @@ impl Run<'_> {
             self.skip_movie(movie, "it has no usable folder name");
             return Ok(());
         }
+        if movies::folder_taken(&self.state.db, root_id, &folder_name, None)
+            .await
+            .map_err(failed)?
+        {
+            self.skip_movie(movie, "its folder name is already used in the root folder");
+            return Ok(());
+        }
         if !self.apply {
             self.report.movies.created += 1;
             return Ok(());
@@ -2465,8 +2472,10 @@ impl SonarrRun<'_> {
             self.skip_series(series, "it has no year");
             return Ok(());
         };
-        let folder_key = (root_id, root_folder::folder_key(&folder_name));
-        if self.taken_show_folders.contains(&folder_key) {
+        let folder_key = root_folder::folder_key(&folder_name);
+        if self.taken_show_folders.iter().any(|(taken_root, taken)| {
+            *taken_root == root_id && root_folder::folders_nested(taken, &folder_key)
+        }) {
             self.skip_series(series, "its folder name is already used in the root folder");
             return Ok(());
         }
@@ -2482,7 +2491,7 @@ impl SonarrRun<'_> {
         let folder = format!("{root_stored}/{folder_name}");
         let files = self.episode_files(series, episodes, &folder);
         if !self.apply {
-            self.taken_show_folders.insert(folder_key);
+            self.taken_show_folders.insert((root_id, folder_key));
             self.report.series.created += 1;
             if metadata_provider == "tvdb" {
                 self.tvdb_numbered_created += 1;
@@ -2557,7 +2566,7 @@ impl SonarrRun<'_> {
         };
         match created {
             Ok(show) => {
-                self.taken_show_folders.insert(folder_key);
+                self.taken_show_folders.insert((root_id, folder_key));
                 self.report.series.created += 1;
                 if metadata_provider == "tvdb" {
                     self.tvdb_numbered_created += 1;
