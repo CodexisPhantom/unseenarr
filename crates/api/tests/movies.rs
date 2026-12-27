@@ -2,7 +2,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{movie_files, movies, role_permissions, roles, user_role_libraries, user_roles};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1850,6 +1850,195 @@ async fn deleting_a_shared_movie_folder_reports_only_discarded_files_when_a_late
     let (status, _) = lib
         .app
         .owner(Method::GET, &format!("{MOVIES}/{outer_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the movie stays in the library");
+}
+
+#[tokio::test]
+async fn deleting_with_files_keeps_rows_under_an_unavailable_outside_root() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    // A stored absolute file under the movie root, outside the movie folder,
+    // that is missing on disk. The root still holds the movie folder before
+    // the folder discard, so it passes the pre-delete root check. After the
+    // folder discard the root is empty and the file cannot be verified.
+    let outside = lib.dir.path().join("outside.mkv");
+    let outside_text = outside.to_string_lossy().into_owned();
+    movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(outside_text.clone()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("is empty"), "{detail}");
+    assert!(
+        detail.contains("Some files were already removed"),
+        "{detail}"
+    );
+    assert!(detail.contains("Matrix.mkv"), "{detail}");
+    assert!(detail.contains("Not verified"), "{detail}");
+    assert!(detail.contains(&outside_text), "{detail}");
+    assert!(!movie_folder.exists());
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the movie stays in the library");
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+        .await;
+    let files = files.as_array().unwrap();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0]["relativePath"], outside_text);
+}
+
+#[tokio::test]
+async fn deleting_with_files_keeps_rows_and_reports_when_reconciliation_fails() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, _movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    let second_root = tempfile::tempdir().unwrap();
+    let good_dir = second_root.path().join("a-good");
+    let blocked_dir = second_root.path().join("z-blocked");
+    std::fs::create_dir_all(&good_dir).unwrap();
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let good = good_dir.join("good.mkv");
+    let blocked = blocked_dir.join(format!("{}.mkv", "x".repeat(300)));
+    std::fs::write(&good, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    for path in [&good, &blocked] {
+        movie_files::ActiveModel {
+            movie_id: Set(movie_id),
+            relative_path: Set(path.to_string_lossy().to_string()),
+            size: Set(5),
+            quality_id: Set(7),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&lib.app.state.db)
+        .await
+        .unwrap();
+    }
+    lib.app
+        .state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_movie_file_delete \
+             BEFORE DELETE ON movie_files \
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+        )
+        .await
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("Nothing was deleted"), "{detail}");
+    assert!(
+        detail.contains("Some files were already removed"),
+        "{detail}"
+    );
+    assert!(detail.contains("could not be updated"), "{detail}");
+    assert!(detail.contains("Matrix.mkv"), "{detail}");
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+        .await;
+    assert_eq!(files.as_array().unwrap().len(), 3, "{files}");
+}
+
+#[tokio::test]
+async fn deleting_with_files_reconciles_rows_when_the_movie_delete_fails() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    lib.app
+        .state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_movie_delete \
+             BEFORE DELETE ON movies \
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+        )
+        .await
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "internal", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("Some files were already removed"),
+        "{detail}"
+    );
+    assert!(detail.contains("Matrix.mkv"), "{detail}");
+    assert!(
+        detail.contains("stored files now match the disk"),
+        "{detail}"
+    );
+    assert!(!movie_folder.exists());
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+        .await;
+    assert!(files.as_array().unwrap().is_empty(), "{files}");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
         .await;
     assert_eq!(status, StatusCode::OK, "the movie stays in the library");
 }

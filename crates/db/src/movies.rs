@@ -1229,7 +1229,7 @@ pub async fn find_file(
         .await
 }
 
-pub async fn delete_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
+pub async fn delete_file(db: &impl ConnectionTrait, file_id: i32) -> Result<(), DbErr> {
     movie_files::Entity::delete_by_id(file_id).exec(db).await?;
     Ok(())
 }

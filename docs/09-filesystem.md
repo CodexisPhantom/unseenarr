@@ -565,15 +565,21 @@ unmanaged.
   or at one of its ancestors cannot loop the copy. When the folder discard fails,
   the delete that asked for it removes nothing, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
-  record is not a silently lost delete. When an outside file discard fails
-  after the folder or an earlier outside file was discarded, the request
-  still fails with 500, the stored file rows whose files are gone are
-  removed, and the detail lists what was removed and what was not.
-  Retrying after fixing the bin path or permissions completes it. A title folder, movie file or episode file
-  that is already gone from disk counts as discarded. The discard succeeds
-  and creates no timestamp folder in the bin. Before a delete with files
-  changes the library it checks the root folder. The delete fails with 500
-  `library_root_unavailable` and changes nothing when the root folder is
+  record is not a silently lost delete. For the native
+  `DELETE /api/v1/movies/{id}`, when an outside file discard fails after the
+  folder or an earlier outside file was discarded, the request still fails
+  with 500, the stored file rows whose files are gone are removed in one
+  transaction, and the detail keeps the original reason and lists what was
+  removed, what was not and what could not be verified because its root
+  folder is unavailable. Rows under an unavailable root are kept. The Radarr
+  compatible delete removes the library row before discarding and leaves any
+  failed folder or file on disk instead of reconciling rows. Retrying after
+  fixing the bin path or permissions completes it. A title folder, movie file
+  or episode file that is already gone from disk counts as discarded. The
+  discard succeeds and creates no timestamp folder in the bin. Before a
+  delete with files changes the library it checks the root folder. When that
+  check refuses before any discard, the delete fails with 500
+  `library_root_unavailable` and changes nothing: the root folder is
   missing, is not a directory, cannot be read, or is empty while the item
   to delete is missing. An unmounted network or bind mount can leave an
   empty folder in place of the root, so the empty check refuses that case
