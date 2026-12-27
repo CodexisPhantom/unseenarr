@@ -15,10 +15,13 @@
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { formatDate, formatRuntime, posterUrl } from '#lib/library.js';
+	import { qualityName, tvQualityIds } from '#lib/profiles.js';
+	import { formatBytes } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
 		defaultOpenSeason,
 		episodeCode,
+		filesForEpisode,
 		isValidShowId,
 		monitorNewItemsNames,
 		monitoredEpisodes,
@@ -26,6 +29,7 @@
 		unattachedShowProfiles,
 		withEpisodeMonitored,
 		withSeasonMonitored,
+		type EpisodeFile,
 		type Show
 	} from '#lib/shows.js';
 
@@ -77,10 +81,25 @@
 		}
 	}));
 
+	const files = createQuery(() => ({
+		queryKey: ['show', id, 'files'],
+		enabled: read && validId && show.isSuccess,
+		retry: false,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/shows/{id}/files', {
+				params: { path: { id } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The episode files could not be loaded.');
+			return data;
+		}
+	}));
+
 	let failure = $state('');
 	let deleteOpen = $state(false);
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
+	let removingFile = $state<EpisodeFile | null>(null);
+	let fileFailure = $state('');
 	const openSeasons = new SvelteSet<number>();
 	let openedFor = $state<number | null>(null);
 
@@ -99,6 +118,15 @@
 			allProfiles.data?.find((entry) => entry.id === profile.qualityProfileId)?.name ??
 			`Profile ${profile.qualityProfileId}`;
 		removingProfile = { id: profile.id, name };
+	}
+
+	function openRemoveFile(file: EpisodeFile) {
+		fileFailure = '';
+		removingFile = file;
+	}
+
+	function qualityOptions(current: number): number[] {
+		return tvQualityIds.includes(current) ? [...tvQualityIds] : [...tvQualityIds, current];
 	}
 
 	function toggleSeason(seasonNumber: number) {
@@ -122,6 +150,41 @@
 		queryClient.invalidateQueries({ queryKey: ['show', id] });
 		queryClient.invalidateQueries({ queryKey: ['shows'] });
 	}
+
+	function invalidateFiles() {
+		queryClient.invalidateQueries({ queryKey: ['show', id, 'files'] });
+		queryClient.invalidateQueries({ queryKey: ['show', id] });
+	}
+
+	const regradeFile = createMutation(() => ({
+		mutationFn: async (input: { fileId: number; qualityId: number }) => {
+			const { data, error } = await api.PATCH('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id, fid: input.fileId } },
+				body: { qualityId: input.qualityId }
+			});
+			if (!data) {
+				throw new Error(error?.detail ?? error?.title ?? 'The file could not be re-graded.');
+			}
+			return data;
+		},
+		onSuccess: invalidateFiles,
+		onError: (error) => (failure = error.message)
+	}));
+
+	const deleteFile = createMutation(() => ({
+		mutationFn: async (fid: number) => {
+			const { error } = await api.DELETE('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id, fid } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => {
+			removingFile = null;
+			fileFailure = '';
+			invalidateFiles();
+		},
+		onError: (error) => (fileFailure = error.message)
+	}));
 
 	const seasonToggle = createMutation(() => ({
 		mutationFn: async (input: { seasonNumber: number; monitored: boolean }) => {
