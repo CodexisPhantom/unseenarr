@@ -7161,7 +7161,7 @@ async fn interactive_tv_search_respects_the_interactive_switch_only() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
-    let (status, _) = app
+    let (status, reply) = app
         .owner(
             Method::POST,
             "/api/v1/indexers",
@@ -7194,4 +7194,154 @@ async fn interactive_tv_search_respects_the_interactive_switch_only() {
         "an indexer with interactive search off must receive no manual TV search request"
     );
     off.verify().await;
+}
+
+#[tokio::test]
+async fn a_season_search_respects_the_interactive_switch_only() {
+    let off = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&off)
+        .await;
+    let on = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &on,
+        feed(
+            "Example.Show.S01.1080p.WEBDL.x264-GRP",
+            "guid-season-interactive",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-season-interactive").await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Interactive off",
+                "url": format!("{}/api", off.uri()),
+                "apiKey": "off-key",
+                "enableAutomaticSearch": true,
+                "enableInteractiveSearch": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Interactive on",
+                "url": format!("{}/api", on.uri()),
+                "apiKey": "on-key",
+                "enableAutomaticSearch": false,
+                "enableInteractiveSearch": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["indexerErrors"], json!([]));
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["indexerName"], "Interactive on");
+    assert_eq!(releases[0]["episodeIds"], json!(episode_ids));
+    assert!(
+        off.received_requests().await.unwrap_or_default().is_empty(),
+        "an indexer with interactive search off must receive no manual season search request"
+    );
+    off.verify().await;
+}
+
+#[tokio::test]
+async fn a_failed_tv_download_retry_skips_an_indexer_with_automatic_search_off() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+    mount_error_torrent(&qbittorrent, HASH_ONE).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-failed-auto-off").await;
+    db::indexers::create(
+        &app.state.db,
+        db::indexers::Values {
+            name: "Automatic off".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", torznab.uri()),
+            api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: false,
+            enable_interactive_search: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let client_id = add_client(&app.state, &qbittorrent).await;
+    let (profile, _) = attach_show_profile(&app, show_id, None).await;
+    let failed = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: Some(profile),
+            episode_ids: vec![episode_ids[1]],
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: HASH_ONE.into(),
+            release_title: "Example.Show.S01E02.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut poller = api::downloads::Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+
+    let failed = db::downloads::find(&app.state.db, failed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, "failed");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "no replacement search runs");
+    assert!(
+        torznab
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "the TV failed-download retry counts as automatic search and must skip the indexer"
+    );
+    torznab.verify().await;
+    qbittorrent.verify().await;
 }

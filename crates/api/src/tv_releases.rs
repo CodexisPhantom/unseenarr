@@ -510,7 +510,7 @@ pub(crate) async fn search_tv(
     episodes: Vec<db::entities::episodes::Model>,
     target: TvTarget,
     profile_id: Option<i32>,
-    manual_override: bool,
+    search_kind: db::indexers::SearchKind,
     actor: &str,
 ) -> Result<TvReleases, Problem> {
     let input = tv_scoring_input(&state, show.id, profile_id).await?;
@@ -550,13 +550,7 @@ pub(crate) async fn search_tv(
         TvTarget::Season(season) => (u16::try_from(season).ok(), None),
     };
 
-    // Every manual release list is the interactive search; automatic paths
-    // (missing search, search on add, failed-download retry) pass false.
-    let search_kind = if manual_override {
-        db::indexers::SearchKind::Interactive
-    } else {
-        db::indexers::SearchKind::Automatic
-    };
+    let manual_override = matches!(search_kind, db::indexers::SearchKind::Interactive);
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
         .map_err(failed)?
@@ -950,7 +944,7 @@ pub async fn search_episode_releases(
         episodes,
         TvTarget::Episode(episode_id),
         params.profile_id,
-        true,
+        db::indexers::SearchKind::Interactive,
         &actor,
     )
     .await?;
@@ -992,7 +986,7 @@ pub async fn search_season_releases(
         episodes,
         TvTarget::Season(season_number),
         params.profile_id,
-        true,
+        db::indexers::SearchKind::Interactive,
         &actor,
     )
     .await?;

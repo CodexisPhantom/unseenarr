@@ -9,6 +9,7 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { indexerKindLabel, testSummary, type Indexer } from '#lib/indexers.js';
 	import { session } from '#lib/session.svelte.js';
+	import { cn } from '#lib/utils.js';
 
 	const read = $derived(session.can('indexers:read'));
 	const manage = $derived(session.can('indexers:manage'));
@@ -159,7 +160,7 @@
 						</Table.Cell>
 						<Table.Cell>{indexer.priority}</Table.Cell>
 						<Table.Cell>
-							<div class="flex flex-wrap gap-1">
+							<div class={cn('flex flex-wrap gap-1', !indexer.enabled && 'opacity-50')}>
 								{#if indexer.enableRss}<Badge variant="outline">RSS</Badge>{/if}
 								{#if indexer.enableAutomaticSearch}<Badge variant="outline">Automatic</Badge>{/if}
 								{#if indexer.enableInteractiveSearch}<Badge variant="outline">Interactive</Badge>{/if}

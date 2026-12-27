@@ -1,5 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 
@@ -185,4 +187,97 @@ fn a_newznab_release_converts_to_the_common_release() {
     assert_eq!(release.leechers(), None);
     assert_eq!(release.password_protected, Some(true));
     assert_eq!(release.imdb_id.as_deref(), Some("tt0133093"));
+}
+
+#[test]
+fn the_protocol_decides_which_date_counts() {
+    let published = fixed_now();
+    let usenet_date = published - chrono::Duration::hours(2);
+    let mut release = TestIndexer.release("Release");
+    release.usenet_date = Some(usenet_date);
+    assert_eq!(release.posted_at(), Some(published));
+    release.protocol = Protocol::Usenet;
+    assert_eq!(release.posted_at(), Some(usenet_date));
+    release.usenet_date = None;
+    assert_eq!(release.posted_at(), Some(published));
+}
+
+#[tokio::test]
+async fn get_file_returns_bytes_and_names_an_error_element() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(vec![0, 1, 2, 255], "application/x-bittorrent"),
+        )
+        .mount(&server)
+        .await;
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "download-secret",
+    );
+    let bytes = http
+        .get_file(&format!("{}/release.torrent", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(bytes, [0, 1, 2, 255]);
+
+    let error_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release.nzb"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="202" description="bad key download-secret" />"#),
+        )
+        .mount(&error_server)
+        .await;
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        &error_server.uri(),
+        "download-secret",
+    );
+    match http
+        .get_file(&format!("{}/release.nzb", error_server.uri()))
+        .await
+    {
+        Err(HttpFailure::ErrorElement {
+            code,
+            description,
+            status,
+            ..
+        }) => {
+            assert_eq!(code, 202);
+            assert_eq!(status, StatusCode::OK);
+            assert!(description.contains("[redacted]"), "{description}");
+            assert!(!description.contains("download-secret"));
+        }
+        other => panic!("expected an error element, got {other:?}"),
+    }
+
+    let failed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/missing.nzb"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .mount(&failed_server)
+        .await;
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        &failed_server.uri(),
+        "download-secret",
+    );
+    match http
+        .get_file(&format!("{}/missing.nzb", failed_server.uri()))
+        .await
+    {
+        Err(HttpFailure::HttpStatus {
+            status,
+            description,
+            ..
+        }) => {
+            assert_eq!(status, 404);
+            assert!(description.contains("not found"), "{description}");
+        }
+        other => panic!("expected an HTTP status error, got {other:?}"),
+    }
 }
