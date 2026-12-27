@@ -866,23 +866,42 @@ pub async fn create_series(
             let state = state.clone();
             let created = created.clone();
             let search_actor = crate::events::actor_of(&caller);
+            let shutdown = state.shutdown.clone();
             tokio::spawn(async move {
-                if crate::automation::paused(&state).await {
+                if shutdown.is_cancelled() {
                     tracing::info!(
                         show_id = created.id,
-                        "sonarr compat search on add skipped because automation is paused"
+                        "sonarr compat search on add skipped because shutdown has begun"
                     );
                     return;
                 }
-                crate::missing_search::search_show_missing(
-                    &state,
-                    &created,
-                    usize::MAX,
-                    0,
-                    false,
-                    &search_actor,
-                )
-                .await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        tracing::info!(
+                            show_id = created.id,
+                            "sonarr compat search on add interrupted by shutdown"
+                        );
+                    }
+                    () = async {
+                        if crate::automation::paused(&state).await {
+                            tracing::info!(
+                                show_id = created.id,
+                                "sonarr compat search on add skipped because automation is paused"
+                            );
+                            return;
+                        }
+                        crate::missing_search::search_show_missing(
+                            &state,
+                            &created,
+                            usize::MAX,
+                            0,
+                            false,
+                            &search_actor,
+                        )
+                        .await;
+                    } => {}
+                }
             });
         } else {
             tracing::warn!(

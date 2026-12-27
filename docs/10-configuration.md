@@ -117,9 +117,9 @@ ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
 setting exists yet.
 
 A change to a task interval applies to the running scheduler without a
-restart. The current wait keeps its start time and takes the new length. `automation.paused` is stored in the table, so the
-pause survives a restart. `UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it
-like every other setting.
+restart. The current wait keeps its start time and takes the new length.
+`automation.paused` is stored in the table, so the pause survives a restart.
+`UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it like every other setting.
 
 `{MediaInfo ...}` naming tokens read the release name. Files are not probed,
 and there is no setting for media probing.
@@ -129,9 +129,9 @@ search commands. `MoviesSearch` processes at most that many listed movie ids
 per command, and `MissingEpisodeSearch` runs at most that many TV searches per
 command, whether it names a series or asks for every monitored series. The
 rest of the request is skipped. `search.missing_search_delay_ms` spaces those
-searches. A second
-compat `RefreshMonitoredDownloads` inside `compat.refresh_interval_seconds`
-returns the queued command without polling the download clients again.
+searches. A second compat `RefreshMonitoredDownloads` inside
+`compat.refresh_interval_seconds` returns the queued command without polling
+the download clients again.
 
 Import sources run sequentially against one source, and a source has at most
 one run at a time. A second `POST /api/v1/import-sources/{id}/run` while one is

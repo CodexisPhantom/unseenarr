@@ -251,9 +251,10 @@ A permission can be given to one user without creating a role, for example
 - `GET /api/v1/me` returns user, roles and effective permissions. The UI
   hides what the user cannot do; security never depends on that.
 - A search started as a side effect needs its own permission: `searchOnAdd`
-  on `POST /movies` and `POST /shows` (and `searchForMovie` and Sonarr
-  `searchForMissingEpisodes` in the compat APIs) searches only when the
-  caller holds `search:run` in the added title's library. The add route
+  on `POST /movies` and `POST /shows` (and `searchForMovie`, Sonarr
+  `searchForMissingEpisodes` and `searchForCutoffUnmetEpisodes` in the compat
+  APIs) searches only when the caller holds `search:run` in the added title's
+  library. The add route
   itself needs `library:add`; without `search:run` there the title is added
   and no search runs. The add dialogs likewise hide "Search when added" in a
   library where the user lacks `search:run` and never send

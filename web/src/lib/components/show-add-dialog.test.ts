@@ -119,7 +119,7 @@ describe('show-add-dialog', () => {
 		);
 	});
 
-	it('disables the switch and sends searchOnAdd false for an unmonitored show', async () => {
+	it('disables and unchecks the switch, links the hint and sends searchOnAdd false for an unmonitored show', async () => {
 		signIn(['library:add', 'search:run']);
 		const { form } = await renderDialog();
 
@@ -127,11 +127,13 @@ describe('show-add-dialog', () => {
 			'switch',
 			{ name: 'Search when added' }
 		)) as HTMLButtonElement;
+		await fireEvent.click(toggle);
+		expect(toggle.getAttribute('aria-checked')).toBe('true');
 		await fireEvent.click(screen.getByRole('switch', { name: 'Monitored' }));
 		expect(toggle.disabled).toBe(true);
-		expect(
-			screen.getByText('Search on add needs a monitored show.')
-		).toBeTruthy();
+		expect(toggle.getAttribute('aria-checked')).toBe('false');
+		const hint = screen.getByText('Search on add needs a monitored show.');
+		expect(toggle.getAttribute('aria-describedby')).toBe(hint.id);
 		await fireEvent.click(toggle);
 		await fireEvent.submit(form);
 

@@ -378,9 +378,10 @@ verdict was. The RSS sync and the automatic searches grab only freshly
 scored releases, per wanted movie profile; they go through the same
 rechecks.
 
-`searchOnAdd` on `POST /movies` and `POST /shows` (and `searchForMovie` and
-Sonarr `searchForMissingEpisodes` in the compat APIs) runs a search only when
-the caller also holds `search:run` in the new title's library. Without it the
+`searchOnAdd` on `POST /movies` and `POST /shows` (and `searchForMovie`,
+Sonarr `searchForMissingEpisodes` and `searchForCutoffUnmetEpisodes` in the
+compat APIs) runs a search only when the caller also holds `search:run` in
+the new title's library. Without it the
 title is still added and no search runs. Adding a show searches its monitored,
 aired episodes in the background, up to `search.missing_run_limit` searches
 spaced by `search.missing_search_delay_ms`.

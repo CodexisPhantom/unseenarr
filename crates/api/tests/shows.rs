@@ -207,8 +207,8 @@ const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.
 const EMPTY_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel></channel></rss>
 "#;
-/// Searches share process-wide in-flight claims, so search-on-add tests run
-/// one at a time.
+/// Serialises the search-on-add tests in this module. It does not serialise
+/// tests in other test binaries or modules.
 static SEARCH_ON_ADD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
@@ -761,6 +761,16 @@ async fn search_on_add_searches_monitored_aired_episodes_and_respects_the_run_li
         requests.len(),
         1,
         "the run limit must stop the search after one episode"
+    );
+    let show_id = show["id"].as_i64().unwrap() as i32;
+    let episodes = db::shows::episodes_of(&lib.app.state.db, show_id)
+        .await
+        .unwrap();
+    assert!(
+        episodes
+            .iter()
+            .any(|episode| episode.last_search_at.is_some()),
+        "an attempted search records its last_search_at"
     );
     let params: Vec<(String, String)> = requests[0]
         .url

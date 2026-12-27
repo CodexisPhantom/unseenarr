@@ -838,22 +838,41 @@ pub async fn create_movie(
             let state = state.clone();
             let created = created.clone();
             let search_actor = crate::events::actor_of(&caller);
+            let shutdown = state.shutdown.clone();
             tokio::spawn(async move {
-                if crate::automation::paused(&state).await {
+                if shutdown.is_cancelled() {
                     tracing::info!(
                         movie_id = created.model.id,
-                        "search on add skipped because automation is paused"
+                        "search on add skipped because shutdown has begun"
                     );
                     return;
                 }
-                if let Err(problem) =
-                    crate::missing_search::search_movie(&state, &created, &search_actor).await
-                {
-                    tracing::warn!(
-                        movie_id = created.model.id,
-                        detail = %problem.title,
-                        "search on add failed"
-                    );
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        tracing::info!(
+                            movie_id = created.model.id,
+                            "search on add interrupted by shutdown"
+                        );
+                    }
+                    () = async {
+                        if crate::automation::paused(&state).await {
+                            tracing::info!(
+                                movie_id = created.model.id,
+                                "search on add skipped because automation is paused"
+                            );
+                            return;
+                        }
+                        if let Err(problem) =
+                            crate::missing_search::search_movie(&state, &created, &search_actor).await
+                        {
+                            tracing::warn!(
+                                movie_id = created.model.id,
+                                detail = %problem.title,
+                                "search on add failed"
+                            );
+                        }
+                    } => {}
                 }
             });
         } else {

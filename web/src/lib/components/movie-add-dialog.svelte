@@ -188,15 +188,29 @@
 			</div>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="add-monitored">Monitored</Label>
-				<Switch id="add-monitored" bind:checked={monitored} />
+				<Switch
+					id="add-monitored"
+					bind:checked={monitored}
+					onCheckedChange={(on) => {
+						if (on !== true) searchOnAdd = false;
+					}}
+				/>
 			</div>
 			{#if canSearch}
 				<div class="flex items-center justify-between gap-4">
 					<Label for="add-search-on-add">Search when added</Label>
-					<Switch id="add-search-on-add" bind:checked={searchOnAdd} disabled={!monitored} />
+					<Switch
+						id="add-search-on-add"
+						checked={monitored && searchOnAdd}
+						onCheckedChange={(on) => (searchOnAdd = monitored && on === true)}
+						disabled={!monitored}
+						aria-describedby={!monitored ? 'add-search-on-add-hint' : undefined}
+					/>
 				</div>
 				{#if !monitored}
-					<p class="text-sm text-muted-foreground">Search on add needs a monitored movie.</p>
+					<p id="add-search-on-add-hint" class="text-sm text-muted-foreground">
+						Search on add needs a monitored movie.
+					</p>
 				{/if}
 			{/if}
 			{#if tags.length > 0}

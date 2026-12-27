@@ -250,9 +250,9 @@ pub struct NewShow {
     #[serde(default)]
     tags: Vec<i32>,
     /// Search for missing episodes at once after adding the show. Default
-    /// `false`. Needs `search:run` in the root folder's library: without it
-    /// the show is added without searching. Only monitored, aired episodes
-    /// are searched, up to the missing-search run limit and pause.
+    /// `false`. Needs `search:run` in the root folder's library. Without it
+    /// the show is added and nothing is searched. Only monitored, aired
+    /// episodes are searched, up to the missing-search run limit and pause.
     #[serde(default)]
     search_on_add: bool,
 }
@@ -639,28 +639,47 @@ pub async fn create_show(
             let state = state.clone();
             let created = created.clone();
             let search_actor = crate::events::actor_of(&caller);
+            let shutdown = state.shutdown.clone();
             tokio::spawn(async move {
-                if crate::automation::paused(&state).await {
+                if shutdown.is_cancelled() {
                     tracing::info!(
                         show_id = created.id,
-                        "search on add skipped because automation is paused"
+                        "search on add skipped because shutdown has begun"
                     );
                     return;
                 }
-                let limit = crate::missing_search::run_limit(&state).await;
-                if limit == 0 {
-                    return;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        tracing::info!(
+                            show_id = created.id,
+                            "search on add interrupted by shutdown"
+                        );
+                    }
+                    () = async {
+                        if crate::automation::paused(&state).await {
+                            tracing::info!(
+                                show_id = created.id,
+                                "search on add skipped because automation is paused"
+                            );
+                            return;
+                        }
+                        let limit = crate::missing_search::run_limit(&state).await;
+                        if limit == 0 {
+                            return;
+                        }
+                        let delay = crate::missing_search::indexer_delay_ms(&state).await;
+                        crate::missing_search::search_show_missing(
+                            &state,
+                            &created,
+                            limit,
+                            delay,
+                            false,
+                            &search_actor,
+                        )
+                        .await;
+                    } => {}
                 }
-                let delay = crate::missing_search::indexer_delay_ms(&state).await;
-                crate::missing_search::search_show_missing(
-                    &state,
-                    &created,
-                    limit,
-                    delay,
-                    false,
-                    &search_actor,
-                )
-                .await;
             });
         } else {
             tracing::warn!(

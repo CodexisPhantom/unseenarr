@@ -7097,8 +7097,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -18161,7 +18161,7 @@
           },
           "searchOnAdd": {
             "type": "boolean",
-            "description": "Search for missing episodes at once after adding the show. Default\n`false`. Needs `search:run` in the root folder's library: without it\nthe show is added without searching. Only monitored, aired episodes\nare searched, up to the missing-search run limit and pause."
+            "description": "Search for missing episodes at once after adding the show. Default\n`false`. Needs `search:run` in the root folder's library. Without it\nthe show is added and nothing is searched. Only monitored, aired\nepisodes are searched, up to the missing-search run limit and pause."
           },
           "seasonFolder": {
             "type": "boolean",
