@@ -2062,6 +2062,7 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
                     status: "continuing".into(),
                     network: None,
                     poster_path: None,
+                    proposed_series_type: "standard".into(),
                     seasons: vec![db::shows::SeasonMetadata {
                         season_number: 1,
                         episodes: vec![db::shows::EpisodeMetadata {

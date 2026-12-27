@@ -56,6 +56,13 @@ export const monitorNewItemsNames: Record<string, string> = {
 	none: 'Do not monitor new items'
 };
 
+/** How a show's series type is named in the UI. */
+export const seriesTypeNames: Record<string, string> = {
+	standard: 'Standard',
+	daily: 'Daily',
+	anime: 'Anime'
+};
+
 export function matchesShow(show: Show, filters: ShowFilters): boolean {
 	const text = filters.text.trim().toLowerCase();
 	if (

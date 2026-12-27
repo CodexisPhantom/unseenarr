@@ -5329,9 +5329,11 @@ export interface components {
             seasonFolder?: boolean;
             /**
              * @description `standard`, `daily` or `anime`: how release names are matched to
-             *     episodes. Defaults to `standard`.
+             *     episodes. Defaults to the type proposed from the show's metadata:
+             *     `anime` for an animated show with Japanese as its original language
+             *     or the TMDB keyword `anime`, else `standard`.
              */
-            seriesType?: string;
+            seriesType?: string | null;
             tags?: number[];
             /**
              * Format: int32
@@ -6444,6 +6446,11 @@ export interface components {
             overview: string;
             /** @description Path on TMDB's image host; the browser loads the image. */
             posterPath?: string | null;
+            /**
+             * @description `anime` for an animated show with Japanese as its original language
+             *     or the TMDB keyword `anime`, else `standard`.
+             */
+            proposedSeriesType: string;
             /** @description `continuing`, `ended` or `upcoming`, for a `tmdb:` lookup. */
             status?: string | null;
             title: string;

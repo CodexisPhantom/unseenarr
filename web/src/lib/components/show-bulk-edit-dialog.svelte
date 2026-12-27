@@ -8,7 +8,7 @@
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
-	import { monitorNewItemsNames } from '#lib/shows.js';
+	import { monitorNewItemsNames, seriesTypeNames } from '#lib/shows.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type Tag = { id: number; label: string };
@@ -34,6 +34,7 @@
 
 	let monitoredChoice = $state('');
 	let monitorNewItems = $state('');
+	let seriesType = $state('');
 	let profileId = $state('');
 	let addTagIds = $state<number[]>([]);
 	let removeTagIds = $state<number[]>([]);
@@ -46,6 +47,7 @@
 		if (!open) return;
 		monitoredChoice = '';
 		monitorNewItems = '';
+		seriesType = '';
 		profileId = '';
 		addTagIds = [];
 		removeTagIds = [];
@@ -57,6 +59,7 @@
 	const edit = $derived<BulkShowEdit>({
 		...(monitoredChoice === '' ? {} : { monitored: monitoredChoice === 'true' }),
 		...(monitorNewItems === '' ? {} : { monitorNewItems }),
+		...(seriesType === '' ? {} : { seriesType }),
 		...(profileId === '' ? {} : { qualityProfileId: Number(profileId) }),
 		addTags: addTagIds,
 		removeTags: removeTagIds,
@@ -88,6 +91,7 @@
 				fields: [
 					'monitored',
 					'monitorNewItems',
+					'seriesType',
 					'qualityProfileId',
 					'seasons',
 					'addTags',
@@ -155,6 +159,23 @@
 					</Select.Content>
 				</Select.Root>
 				<FieldError message={fieldErrors.monitorNewItems} />
+			</div>
+			<div class="grid gap-2">
+				<Label for="bulk-show-series-type">Series type</Label>
+				<Select.Root type="single" bind:value={seriesType}>
+					<Select.Trigger id="bulk-show-series-type" class="w-full">
+						{seriesType === ''
+							? 'Leave unchanged'
+							: (seriesTypeNames[seriesType] ?? seriesType)}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="" label="Leave unchanged" />
+						{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+							<Select.Item {value} {label} />
+						{/each}
+					</Select.Content>
+				</Select.Root>
+				<FieldError message={fieldErrors.seriesType} />
 			</div>
 			{#if profiles.length > 0}
 				<div class="grid gap-2">

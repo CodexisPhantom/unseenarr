@@ -253,6 +253,7 @@ async fn show_lookup_by_text_returns_the_fixture_results() {
     assert_eq!(results[0]["tmdbId"], 1001);
     assert_eq!(results[0]["title"], "Test Show");
     assert_eq!(results[0]["year"], 2020);
+    assert_eq!(results[0]["proposedSeriesType"], "standard");
     assert_eq!(results[1]["firstAirDate"], Value::Null);
 }
 
@@ -267,6 +268,44 @@ async fn show_lookup_by_tmdb_id_returns_ids_and_status() {
     assert_eq!(reply[0]["tvdbId"], 2001);
     assert_eq!(reply[0]["imdbId"], "tt1000001");
     assert_eq!(reply[0]["status"], "continuing");
+    assert_eq!(reply[0]["proposedSeriesType"], "standard");
+}
+
+#[tokio::test]
+async fn show_lookup_proposes_anime_for_japanese_animation_and_for_the_anime_keyword() {
+    let server = MockServer::start().await;
+    let mut animated: Value = serde_json::from_str(TV).unwrap();
+    animated["original_language"] = json!("ja");
+    animated["genres"] = json!([{ "id": 16, "name": "Animation" }]);
+    animated["keywords"] = json!({ "results": [] });
+    let mut keyword: Value = serde_json::from_str(TV).unwrap();
+    keyword["id"] = json!(1002);
+    keyword["name"] = json!("Keyword Show");
+    keyword["original_language"] = json!("en");
+    keyword["genres"] = json!([{ "id": 18, "name": "Drama" }]);
+    keyword["keywords"] = json!({ "results": [{ "id": 210024, "name": "anime" }] });
+    let app = configured(
+        &server,
+        "/3/tv/1001",
+        json_body(&animated.to_string(), 200),
+        1,
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1002"))
+        .and(query_param("api_key", KEY))
+        .respond_with(json_body(&keyword.to_string(), 200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (status, reply) = lookup_shows(&app, "tmdb:1001").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["proposedSeriesType"], "anime");
+
+    let (status, reply) = lookup_shows(&app, "tmdb:1002").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["proposedSeriesType"], "anime");
 }
 
 #[tokio::test]

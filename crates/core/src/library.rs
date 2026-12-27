@@ -420,6 +420,7 @@ mod tests {
             overview: String::new(),
             first_air_date: Some(date.to_owned()),
             poster_path: None,
+            genres: Vec::new(),
         }
     }
 

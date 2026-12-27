@@ -377,6 +377,32 @@ async fn tmdb_show(server: &MockServer) {
         .await;
 }
 
+async fn tmdb_anime_show(server: &MockServer) {
+    let mut details: Value = serde_json::from_str(TV).unwrap();
+    details["id"] = json!(1003);
+    details["name"] = json!("Anime Show");
+    details["original_name"] = json!("Anime Show");
+    details["original_language"] = json!("ja");
+    details["genres"] = json!([{ "id": 16, "name": "Animation" }]);
+    details["keywords"] = json!({ "results": [] });
+    details["external_ids"]["tvdb_id"] = json!(2003);
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1003"))
+        .respond_with(json_body(&details.to_string(), 200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1003/season/1"))
+        .respond_with(json_body(TV_S1, 200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1003/season/2"))
+        .respond_with(json_body(TV_S2, 200))
+        .mount(server)
+        .await;
+}
+
 struct Lib {
     app: App,
     root: i64,
@@ -1485,6 +1511,58 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
     // just the title) and episode files in season folders.
     assert_eq!(show["folderName"], "Test Show");
     assert_eq!(show["seasonFolder"], true);
+}
+
+#[tokio::test]
+async fn approval_fulfils_a_show_request_with_the_proposed_anime_type() {
+    let server = MockServer::start().await;
+    tmdb_anime_show(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("anime-fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member(
+            "anime-boss@example.com",
+            &["requests:approve", "library:add"],
+        )
+        .await;
+    let (status, created) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({
+                "targetKind": "show",
+                "tmdbId": 1003,
+                "rootFolderId": lib.show_root,
+                "qualityProfileId": lib.show_any,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    let (status, fulfilled) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fulfilled}");
+    assert_eq!(fulfilled["state"], "fulfilled");
+    let show_id = fulfilled["showId"].as_i64().unwrap();
+    let (status, show) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(show["seriesType"], "anime");
 }
 
 #[tokio::test]

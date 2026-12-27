@@ -1334,7 +1334,7 @@ async fn mount_show(
     });
     Mock::given(method("GET"))
         .and(path(format!("/3/tv/{id}")))
-        .and(query_param("append_to_response", "external_ids"))
+        .and(query_param("append_to_response", "external_ids,keywords"))
         .respond_with(json_body(&details.to_string(), 200))
         .mount(server)
         .await;
@@ -1346,6 +1346,41 @@ async fn mount_show(
             .mount(server)
             .await;
     }
+}
+
+/// One anime show on the mock TMDB, for the proposed series type.
+async fn mount_anime_show(server: &MockServer) {
+    let details = json!({
+        "id": 1003,
+        "name": "Anime Show",
+        "original_name": "Anime Show",
+        "original_language": "ja",
+        "overview": "A show for tests.",
+        "first_air_date": "2020-01-01",
+        "poster_path": null,
+        "status": "Ended",
+        "episode_run_time": [45],
+        "networks": [],
+        "genres": [{ "id": 16, "name": "Animation" }],
+        "keywords": { "results": [] },
+        "external_ids": { "imdb_id": "tt0001003", "tvdb_id": 2003 },
+        "seasons": [{ "season_number": 1, "name": "Season 1" }],
+    });
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1003"))
+        .and(query_param("append_to_response", "external_ids,keywords"))
+        .respond_with(json_body(&details.to_string(), 200))
+        .mount(server)
+        .await;
+    let episodes = json!({
+        "season_number": 1,
+        "episodes": [tv_episode(301, 1, "Pilot", "2020-01-01")],
+    });
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1003/season/1"))
+        .respond_with(json_body(&episodes.to_string(), 200))
+        .mount(server)
+        .await;
 }
 
 /// TMDB with Test Show (1001) and Flat Show (1002) as TV shows.
@@ -1734,6 +1769,40 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
         .map(|f| f["folderName"].as_str().unwrap())
         .collect();
     assert_eq!(left, ["Empty Show (2000)"]);
+}
+
+#[tokio::test]
+async fn adopting_an_anime_show_gets_the_proposed_type() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    mount_anime_show(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.show_dir.path(),
+        "Anime Show/Season 1/Anime Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        1000,
+    );
+
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([{ "folderName": "Anime Show", "tmdbId": 1003 }]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["failed"], json!([]));
+    let show_id = adopted["adopted"][0]["showId"].as_i64().unwrap() as i32;
+    let stored = db::shows::find(&lib.app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.series_type, "anime");
 }
 
 #[tokio::test]

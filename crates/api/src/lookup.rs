@@ -130,10 +130,14 @@ pub struct ShowLookup {
     pub(crate) poster_path: Option<String>,
     /// `continuing`, `ended` or `upcoming`, for a `tmdb:` lookup.
     pub(crate) status: Option<String>,
+    /// `anime` for an animated show with Japanese as its original language
+    /// or the TMDB keyword `anime`, else `standard`.
+    pub(crate) proposed_series_type: String,
 }
 
 impl ShowLookup {
     fn new(show: ShowSummary, tvdb_id: Option<i32>, imdb_id: Option<String>) -> Self {
+        let proposed_series_type = show.proposed_series_type().to_owned();
         Self {
             tmdb_id: show.tmdb_id,
             tvdb_id,
@@ -145,15 +149,17 @@ impl ShowLookup {
             overview: show.overview,
             poster_path: show.poster_path,
             status: None,
+            proposed_series_type,
         }
     }
 
     fn from_details(details: ShowDetails) -> Self {
         let status = details.show_status().to_owned();
-        Self {
-            status: Some(status),
-            ..Self::new(details.summary, details.tvdb_id, details.imdb_id)
-        }
+        let proposed_series_type = details.proposed_series_type().to_owned();
+        let mut lookup = Self::new(details.summary, details.tvdb_id, details.imdb_id);
+        lookup.status = Some(status);
+        lookup.proposed_series_type = proposed_series_type;
+        lookup
     }
 }
 

@@ -26,6 +26,7 @@
 		isValidShowId,
 		monitorNewItemsNames,
 		monitoredEpisodes,
+		seriesTypeNames,
 		seasonLabel,
 		unattachedShowProfiles,
 		withEpisodeMonitored,
@@ -320,6 +321,29 @@
 		onSettled: invalidateShow
 	}));
 
+	const seriesType = createMutation(() => ({
+		mutationFn: async (value: string) => {
+			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
+				params: { path: { id } },
+				body: { seriesType: value }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The show could not be updated.');
+			return data;
+		},
+		onMutate: async (value: string) => {
+			await queryClient.cancelQueries({ queryKey: ['show', id] });
+			const previous = queryClient.getQueryData<Show>(['show', id]);
+			if (previous) patchShow({ ...previous, seriesType: value });
+			return { previous };
+		},
+		onSuccess: (data) => patchShow(data),
+		onError: (error, _value, context) => {
+			if (context?.previous) patchShow(context.previous);
+			failure = error.message;
+		},
+		onSettled: invalidateShow
+	}));
+
 	const newItems = createMutation(() => ({
 		mutationFn: async (monitorNewItems: string) => {
 			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
@@ -402,7 +426,28 @@
 					<dt class="text-muted-foreground">Network</dt>
 					<dd>{s.network ?? '—'}</dd>
 					<dt class="text-muted-foreground">Series type</dt>
-					<dd class="capitalize">{s.seriesType}</dd>
+					<dd>
+						{#if edit}
+							<Select.Root
+								type="single"
+								value={s.seriesType}
+								onValueChange={(value) => {
+									if (value && value !== s.seriesType) seriesType.mutate(value);
+								}}
+							>
+								<Select.Trigger class="w-52" aria-label="Series type">
+									{seriesTypeNames[s.seriesType] ?? s.seriesType}
+								</Select.Trigger>
+								<Select.Content>
+									{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+										<Select.Item {value} {label} />
+									{/each}
+								</Select.Content>
+							</Select.Root>
+						{:else}
+							<span class="capitalize">{s.seriesType}</span>
+						{/if}
+					</dd>
 					<dt class="text-muted-foreground">Runtime</dt>
 					<dd>{formatRuntime(s.runtime)}</dd>
 					<dt class="text-muted-foreground">New items</dt>
