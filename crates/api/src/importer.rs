@@ -1668,6 +1668,12 @@ pub(crate) async fn import_with(
                 }
                 upgrade_old = Some(existing.clone());
             } else if existing.movie_profile_id.is_none() {
+                if !same_placement_off_thread(&source, &target).await {
+                    return Err(ImportError::Invalid(format!(
+                        "the target {} already exists",
+                        target.display()
+                    )));
+                }
                 promote_movie_file(context, profile_id, &download, &source, existing).await?;
                 let deleted = files
                     .iter()
@@ -6569,7 +6575,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_import_at_an_unmanaged_target_fills_the_release_values() {
+    async fn an_import_at_an_unmanaged_target_checks_the_content_before_promoting() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();
         let downloads = tempfile::tempdir().unwrap();
@@ -6616,7 +6622,7 @@ mod tests {
             &source,
         ));
         fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(&target, b"movie").unwrap();
+        fs::write(&target, b"different movie").unwrap();
         let promoted_id = db::movies::adopt_files(
             &db,
             movie_id,
@@ -6656,6 +6662,37 @@ mod tests {
             .await
             .unwrap();
 
+        let error = import_with(&ctx, download.id).await.unwrap_err();
+
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files
+                .iter()
+                .find(|file| file.id == old_id)
+                .unwrap()
+                .movie_profile_id,
+            Some(profiles[0])
+        );
+        assert_eq!(
+            files
+                .iter()
+                .find(|file| file.id == promoted_id)
+                .unwrap()
+                .movie_profile_id,
+            None
+        );
+        assert!(dir.join(old_relative).exists());
+        assert_eq!(fs::read(&target).unwrap(), b"different movie");
+        assert_eq!(fs::read(&source).unwrap(), b"movie");
+        let rows = db::entities::history::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(!rows.iter().any(|row| row.data.contains(old_relative)));
+
+        fs::write(&target, b"movie").unwrap();
         let outcome = import_with(&ctx, download.id).await.unwrap();
 
         assert!(outcome.already);
