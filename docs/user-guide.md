@@ -157,7 +157,9 @@ The same folder twice gives a 409.
 For the compose layout, add `/data/movies`. Every root folder belongs to
 one library. A fresh install has one library, `Default`. You create more
 libraries under Settings, Libraries, when you want per-library access
-scopes. See [Users, roles and API keys](#users-roles-and-api-keys).
+scopes. The Request limits button on each library sets the open-request
+limit and expiry for that library and overrides the global values under
+Settings, Requests. See [Users, roles and API keys](#users-roles-and-api-keys).
 
 ### Quality profiles
 
