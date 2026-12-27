@@ -63,9 +63,14 @@ Use only the search modes and parameters that `caps` advertises.
 
 Implementation notes (`torznab.rs`):
 
-- Capability fallback: a mode counts only when `available="yes"`. Every
-  search and RSS call reads `t=caps` first. Movie search tries `imdbid`,
-  then `tmdbid`, then `q` with `year` only when the mode supports it. A
+- Capability fallback: a mode counts only when `available="yes"`. The API
+  caches the parsed caps of each indexer in memory for one hour (issue #702).
+  Movie search, TV search, missing search and RSS sync reuse the cached
+  answer. The indexer test reads `t=caps` fresh and drops the cached entry.
+  Editing the indexer URL, kind or API key drops the entry, and a failed caps
+  request is not cached. The cache is not stored across restarts. Movie
+  search tries `imdbid`, then `tmdbid`, then `q` with `year` only when the
+  mode supports it. A
   `movie-search` mode that cannot serve the query falls back to `search`
   with the title and year in `q`. TV search tries `tvdbid`, then `imdbid`,
   then `tmdbid`, then `q`; `season` and `ep` go only to a mode that
@@ -238,9 +243,9 @@ overwrites local edits.
 
 Implementation notes (`newznab.rs`):
 
-- Same capability fallback, category selection and duplicate GUID rules as
-  Torznab above. Passes `extended=1` on every search and RSS request so
-  indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
+- Same capability cache, fallback, category selection and duplicate GUID
+  rules as Torznab above. Passes `extended=1` on every search and RSS request
+  so indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
   without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
   when the advertised `tv-search` mode supports them, and uses the same
@@ -263,8 +268,8 @@ Implementation notes (`newznab.rs`):
   attribute of 1 names `G_Scene` (128). A `nuked` attribute of 1 names
   `Nuked` (2048). Scoring passes these flags to indexer flag conditions.
 - Indexer rows accept `kind = "newznab"` alongside `"torznab"`, share the same
-  write-only encrypted `api_key` and outbound proxy rules, and validate via
-  `t=caps` followed by an RSS fetch with `limit=1`.
+  write-only encrypted `api_key` and outbound proxy rules, and validate via a
+  fresh `t=caps` followed by an RSS fetch with `limit=1`.
 
 ## qBittorrent (M4)
 

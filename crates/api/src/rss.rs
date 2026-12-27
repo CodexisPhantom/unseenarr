@@ -275,8 +275,9 @@ async fn fetch_feed(
         NEWZNAB => {
             let client = NewznabClient::new(http, &model.url, api_key.expose())
                 .with_min_delay(min_delay, pacer.clone());
-            let caps = client
-                .caps()
+            let caps = state
+                .indexer_caps
+                .newznab_caps(model.id, &model.url, kind, api_key.expose(), &client)
                 .await
                 .map_err(|error| IndexerFailure::from_newznab(&error))?;
             let retention_days = caps.retention_days;
@@ -294,8 +295,9 @@ async fn fetch_feed(
         _ => {
             let client = TorznabClient::new(http, &model.url, api_key.expose())
                 .with_min_delay(min_delay, pacer);
-            let caps = client
-                .caps()
+            let caps = state
+                .indexer_caps
+                .torznab_caps(model.id, &model.url, kind, api_key.expose(), &client)
                 .await
                 .map_err(|error| IndexerFailure::from_torznab(&error))?;
             client

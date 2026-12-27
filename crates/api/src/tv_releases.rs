@@ -695,6 +695,7 @@ pub(crate) async fn search_tv(
         let tmdb_id = show.tmdb_id;
         let imdb_id = show.imdb_id.clone();
         let title = show.title.clone();
+        let caps_cache = state.indexer_caps.clone();
         join_set.spawn(async move {
             let result = match kind.as_str() {
                 "newznab" => {
@@ -710,7 +711,15 @@ pub(crate) async fn search_tv(
                     let client = NewznabClient::new(http, &indexer_url, api_key.expose())
                         .with_min_delay(min_delay, pacer.clone());
                     async {
-                        let caps = client.caps().await?;
+                        let caps = caps_cache
+                            .newznab_caps(
+                                indexer_id,
+                                &indexer_url,
+                                &kind,
+                                api_key.expose(),
+                                &client,
+                            )
+                            .await?;
                         let retention_days = caps.retention_days;
                         let items = client.search_tv(&caps, &query).await?;
                         Ok::<_, NewznabError>((items, retention_days))
@@ -737,7 +746,15 @@ pub(crate) async fn search_tv(
                     let client = TorznabClient::new(http, &indexer_url, api_key.expose())
                         .with_min_delay(min_delay, pacer);
                     async {
-                        let caps = client.caps().await?;
+                        let caps = caps_cache
+                            .torznab_caps(
+                                indexer_id,
+                                &indexer_url,
+                                &kind,
+                                api_key.expose(),
+                                &client,
+                            )
+                            .await?;
                         client.search_tv(&caps, &query).await
                     }
                     .await

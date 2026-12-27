@@ -1128,3 +1128,34 @@ async fn a_rate_limited_rss_indexer_is_skipped_until_the_backoff_passes() {
     assert_eq!(indexed[0].model.consecutive_failures, 1);
     assert_eq!(indexed[0].model.backoff_until, until);
 }
+
+async fn caps_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "caps")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn two_rss_runs_share_one_caps_request() {
+    let torznab = MockServer::start().await;
+    mount_torznab(&torznab, feed(&[])).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(caps_requests(&torznab).await, 1);
+}

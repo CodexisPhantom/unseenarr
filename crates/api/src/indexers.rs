@@ -366,6 +366,12 @@ pub async fn update_indexer(
             return Err(problem);
         }
     };
+    if current.model.url != updated.model.url
+        || current.model.kind != updated.model.kind
+        || key_changed
+    {
+        state.indexer_caps.invalidate(id);
+    }
     let before = response(&state, current)?;
     let after = response(&state, updated)?;
     let mut changes = Changes::new()
@@ -414,6 +420,7 @@ pub async fn delete_indexer(
     db::indexers::delete(&state.db, id)
         .await
         .map_err(indexer_error)?;
+    state.indexer_caps.invalidate(id);
     let event = Event::new("indexer.deleted")
         .target("indexer", id)
         .data(json!({ "name": current.model.name }));
@@ -515,6 +522,7 @@ pub async fn test_indexer(
     Path(id): Path<i32>,
 ) -> Result<Json<IndexerTestResult>, Problem> {
     let model = load(&state.db, id).await?.model;
+    state.indexer_caps.invalidate(id);
     let key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
         Problem::conflict(
             "indexer_api_key_unreadable",

@@ -640,6 +640,7 @@ pub(crate) async fn search_movie_profile(
         let imdb_id = movie.model.imdb_id.clone();
         let title = movie.model.title.clone();
         let year = Some(movie.model.year);
+        let caps_cache = state.indexer_caps.clone();
 
         join_set.spawn(async move {
             let result = match kind.as_str() {
@@ -654,7 +655,15 @@ pub(crate) async fn search_movie_profile(
                     let client = NewznabClient::new(http, &indexer_url, api_key.expose())
                         .with_min_delay(min_delay, pacer.clone());
                     async {
-                        let caps = client.caps().await?;
+                        let caps = caps_cache
+                            .newznab_caps(
+                                indexer_id,
+                                &indexer_url,
+                                &kind,
+                                api_key.expose(),
+                                &client,
+                            )
+                            .await?;
                         let retention_days = caps.retention_days;
                         let items = client.search_movie(&caps, &query).await?;
                         Ok::<_, unseenarr_core::newznab::NewznabError>((items, retention_days))
@@ -679,7 +688,15 @@ pub(crate) async fn search_movie_profile(
                     let client = TorznabClient::new(http, &indexer_url, api_key.expose())
                         .with_min_delay(min_delay, pacer);
                     async {
-                        let caps = client.caps().await?;
+                        let caps = caps_cache
+                            .torznab_caps(
+                                indexer_id,
+                                &indexer_url,
+                                &kind,
+                                api_key.expose(),
+                                &client,
+                            )
+                            .await?;
                         client.search_movie(&caps, &query).await
                     }
                     .await
