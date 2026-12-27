@@ -9,10 +9,10 @@ export type ShowLookup = components['schemas']['ShowLookup'];
 export type ShowProfile = components['schemas']['ShowProfile'];
 
 /** The files that cover an episode. A multi-episode file appears for each. */
-export function filesForEpisode(
-	files: readonly EpisodeFile[],
+export function filesForEpisode<T extends Pick<EpisodeFile, 'episodeIds'>>(
+	files: readonly T[],
 	episodeId: number
-): EpisodeFile[] {
+): T[] {
 	return files.filter((file) => file.episodeIds.includes(episodeId));
 }
 

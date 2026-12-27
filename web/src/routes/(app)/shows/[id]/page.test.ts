@@ -21,6 +21,7 @@ vi.mock('#lib/api/client.js', () => ({
 }));
 
 const get = vi.mocked(api.GET);
+const patch = vi.mocked(api.PATCH);
 const del = vi.mocked(api.DELETE);
 
 const show: Show = {
@@ -92,6 +93,7 @@ describe('ShowPage', () => {
 				};
 			}
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/files') return { data: [], error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		del.mockResolvedValue({ data: undefined, error: undefined } as never);
@@ -230,5 +232,116 @@ describe('ShowPage', () => {
 		render(ShowPage, {}, { wrapper: QueryWrapper });
 		await screen.findByRole('heading', { name: /Pilot Show/ });
 		expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+	});
+
+	const episodeShow: Show = {
+		...show,
+		seasons: [
+			{
+				seasonNumber: 1,
+				monitored: true,
+				episodes: [
+					{
+						id: 101,
+						seasonNumber: 1,
+						episodeNumber: 1,
+						title: 'Pilot',
+						monitored: true,
+						airDate: '2020-01-01',
+						runtime: 45
+					},
+					{
+						id: 102,
+						seasonNumber: 1,
+						episodeNumber: 2,
+						title: 'Second',
+						monitored: true,
+						airDate: '2020-01-08',
+						runtime: 45
+					}
+				]
+			}
+		]
+	};
+	const episodeFile = {
+		id: 55,
+		relativePath: 'Season 1/Pilot.S01E01E02.mkv',
+		size: 1_073_741_824,
+		qualityId: 3,
+		releaseGroup: null,
+		sceneName: null,
+		languages: ['en'],
+		showProfileId: 9,
+		managed: true,
+		episodeIds: [101, 102],
+		addedAt: '2026-01-01T00:00:00.000Z'
+	};
+
+	function answerEpisodeGets() {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows/{id}') {
+				return { data: episodeShow, error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/shows/{id}/files') {
+				return { data: [episodeFile], error: undefined };
+			}
+			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+	}
+
+	it('shows a multi-episode file on each episode and re-grades it', async () => {
+		if (session.me) session.me.permissions = [...session.me.permissions, 'library:edit'];
+		answerEpisodeGets();
+		patch.mockResolvedValue({
+			data: { ...episodeFile, qualityId: 7 },
+			error: undefined
+		} as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		const paths = await screen.findAllByText(episodeFile.relativePath);
+		expect(paths).toHaveLength(2);
+		expect(screen.getAllByText('1.0 GB')).toHaveLength(2);
+		const row = paths[0].closest('tr');
+		if (!row) throw new Error('The episode row did not render.');
+		expect(within(row).getByRole('combobox')).toBeTruthy();
+
+		const trigger = within(row).getByRole('combobox', {
+			name: `Quality of ${episodeFile.relativePath}`
+		});
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Bluray-1080p' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id: 7, fid: 55 } },
+				body: { qualityId: 7 }
+			})
+		);
+	});
+
+	it('deletes a multi-episode file once after confirmation', async () => {
+		answerEpisodeGets();
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		const paths = await screen.findAllByText(episodeFile.relativePath);
+		expect(paths).toHaveLength(2);
+		const row = paths[0].closest('tr');
+		if (!row) throw new Error('The episode row did not render.');
+		await fireEvent.click(within(row).getByRole('button', { name: 'Delete file' }));
+		const dialog = await screen.findByRole('alertdialog');
+		expect(
+			within(dialog).getByText(/It covers 2 episodes and is deleted once for all of them\./)
+		).toBeTruthy();
+		expect(del).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() =>
+			expect(del).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id: 7, fid: 55 } }
+			})
+		);
 	});
 });

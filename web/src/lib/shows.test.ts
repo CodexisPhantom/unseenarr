@@ -270,7 +270,7 @@ describe('filesForEpisode', () => {
 		{ id: 1, episodeIds: [11, 12] },
 		{ id: 2, episodeIds: [12] },
 		{ id: 3, episodeIds: [13] }
-	] as Parameters<typeof filesForEpisode>[0];
+	];
 
 	it('returns a multi-episode file for each episode it covers', () => {
 		expect(filesForEpisode(files, 11).map((file) => file.id)).toEqual([1]);
