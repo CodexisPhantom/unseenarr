@@ -54,6 +54,21 @@ const OUTPUT_TRUNCATION_MARKER: &str = "\n... (truncated)";
 const EXPLICIT_DEDUPE_PREFIX: &str = "key:";
 /// Events without a dedupe key use their id with this prefix.
 const SYNTHETIC_DEDUPE_PREFIX: &str = "event:";
+/// Scheduled slot runs are stored with this prefix.
+const SCHEDULE_DEDUPE_PREFIX: &str = "schedule:";
+/// Run-now runs are stored with this prefix.
+const MANUAL_DEDUPE_PREFIX: &str = "manual:";
+
+fn is_schedule_run(dedupe_key: &str) -> bool {
+    dedupe_key.starts_with(SCHEDULE_DEDUPE_PREFIX) || dedupe_key.starts_with(MANUAL_DEDUPE_PREFIX)
+}
+
+fn event_dedupe_key(event: &events::Model) -> String {
+    match event.dedupe_key.as_deref() {
+        Some(key) => format!("{EXPLICIT_DEDUPE_PREFIX}{key}"),
+        None => format!("{SYNTHETIC_DEDUPE_PREFIX}{}", event.id),
+    }
+}
 /// Maximum debounce delay accepted by the API, in seconds.
 const MAX_DEBOUNCE_SECONDS: i64 = 86_400;
 /// Maximum cooldown accepted by the API, in seconds.
@@ -707,18 +722,23 @@ pub async fn update_rule(
     }
     let input = validate_patch(&existing, body);
     let mut values = checked_values(&state, input).await?;
-    let schedule_changed = existing.schedule != values.schedule;
-    let reenabled = !existing.enabled && values.enabled;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let Some(current) = db::ai_rules::find(&txn, id).await.map_err(failed)? else {
+        return Err(Problem::not_found());
+    };
+    let schedule_changed = current.schedule != values.schedule;
+    let reenabled = !current.enabled && values.enabled;
     values.next_run_at = if values.schedule.is_none() || !values.enabled {
         None
-    } else if existing.next_run_at.is_none() || schedule_changed || reenabled {
+    } else if current.next_run_at.is_none() || schedule_changed || reenabled {
         initial_next_run(&values, Utc::now())?
     } else {
-        existing.next_run_at.clone()
+        current.next_run_at.clone()
     };
-    let updated = db::ai_rules::update(&state.db, id, values)
+    let updated = db::ai_rules::update(&txn, id, values)
         .await
         .map_err(rule_error)?;
+    txn.commit().await.map_err(failed)?;
     let event = Event::new("ai.rule_updated")
         .target("ai_rule", updated.id)
         .data(json!({
@@ -871,7 +891,10 @@ pub async fn run_rule(
         ));
     }
     let now = db::now();
-    let dedupe_key = format!("manual:{}", crate::auth::hex(&rand::random::<[u8; 16]>()));
+    let dedupe_key = format!(
+        "{MANUAL_DEDUPE_PREFIX}{}",
+        crate::auth::hex(&rand::random::<[u8; 16]>())
+    );
     let run = db::ai_rules::create_run(&state.db, rule.id, None, &dedupe_key, &now)
         .await
         .map_err(failed)?
@@ -912,10 +935,7 @@ pub async fn on_event(state: &AppState, event: &events::Model) {
         dedupe_key: event.dedupe_key.as_deref(),
         created_at: &event.created_at,
     };
-    let dedupe_key = match event.dedupe_key.as_deref() {
-        Some(key) => format!("{EXPLICIT_DEDUPE_PREFIX}{key}"),
-        None => format!("{SYNTHETIC_DEDUPE_PREFIX}{}", event.id),
-    };
+    let dedupe_key = event_dedupe_key(event);
     for rule in rules {
         if let Err(message) = validate_filters(&rule.filters) {
             tracing::warn!(rule = rule.id, %message, "stored AI rule has invalid filters");
@@ -1176,6 +1196,12 @@ impl TurnSession for RuleToolExecutor {
                 if stored {
                     thread.id
                 } else {
+                    if let Err(error) =
+                        db::ai_chat::delete_thread(&self.state.db, thread.id, &rule.created_by)
+                            .await
+                    {
+                        tracing::error!(%error, run = self.run_id, thread = thread.id, "failed to delete unused approval thread");
+                    }
                     db::ai_rules::find_run(&self.state.db, self.run_id)
                         .await
                         .ok()
@@ -1411,6 +1437,14 @@ async fn append_run_output(
     error: Option<&str>,
     reason: Option<&str>,
 ) {
+    let Some(_turn) = state.ai_turns.try_start(thread_id) else {
+        tracing::info!(
+            run = run_id,
+            thread = thread_id,
+            "a chat turn is active, so the rule output is not appended to the approval thread"
+        );
+        return;
+    };
     let appended = match (output, error, reason) {
         (Some(output), _, _) => {
             if !output.is_empty() {
@@ -1721,59 +1755,89 @@ async fn materialize_scheduled_runs(state: &AppState, now: DateTime<Utc>) -> Res
             error.to_string()
         })?;
     let mut created = 0;
+    let mut first_error = None;
     for candidate in due {
-        let txn = db::begin_immediate(&state.db).await.map_err(|error| {
-            tracing::error!(%error, rule = candidate.id, "failed to start scheduled AI rule transaction");
-            error.to_string()
-        })?;
-        let Some(rule) = db::ai_rules::find(&txn, candidate.id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            continue;
-        };
-        if !rule.enabled || rule.event_kind != SCHEDULE_KIND {
-            continue;
-        }
-        let Some(slot) = rule.next_run_at.clone() else {
-            continue;
-        };
-        if slot > now_text {
-            continue;
-        }
-        let Some(schedule) = rule.schedule.as_deref() else {
-            tracing::warn!(rule = rule.id, "scheduled AI rule has no cron expression");
-            continue;
-        };
-        let next = match next_slot_after(schedule, now) {
-            Ok(next) => format_time(next),
-            Err(message) => {
-                tracing::warn!(rule = rule.id, %message, "scheduled AI rule has no next slot");
-                continue;
+        match materialize_scheduled_rule(state, candidate.id, &now_text, now).await {
+            Ok(true) => created += 1,
+            Ok(false) => {}
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
-        };
-        let dedupe_key = format!("schedule:{slot}");
-        let inserted = db::ai_rules::create_run(&txn, rule.id, None, &dedupe_key, &slot)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, rule = rule.id, "failed to create scheduled AI rule run");
-                error.to_string()
-            })?;
-        db::ai_rules::set_next_run_at(&txn, rule.id, Some(&next))
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, rule = rule.id, "failed to advance scheduled AI rule");
-                error.to_string()
-            })?;
-        txn.commit().await.map_err(|error| {
-            tracing::error!(%error, rule = rule.id, "failed to commit scheduled AI rule run");
-            error.to_string()
-        })?;
-        if inserted.is_some() {
-            created += 1;
         }
     }
-    Ok(created)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(created),
+    }
+}
+
+async fn materialize_scheduled_rule(
+    state: &AppState,
+    rule_id: i32,
+    now_text: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, String> {
+    let txn = db::begin_immediate(&state.db).await.map_err(|error| {
+        tracing::error!(%error, rule = rule_id, "failed to start scheduled AI rule transaction");
+        error.to_string()
+    })?;
+    let Some(rule) = db::ai_rules::find(&txn, rule_id).await.map_err(|error| {
+        tracing::error!(%error, rule = rule_id, "failed to load scheduled AI rule");
+        error.to_string()
+    })?
+    else {
+        return Ok(false);
+    };
+    if !rule.enabled || rule.event_kind != SCHEDULE_KIND {
+        return Ok(false);
+    }
+    let Some(slot) = rule.next_run_at.clone() else {
+        return Ok(false);
+    };
+    if slot.as_str() > now_text {
+        return Ok(false);
+    }
+    let Some(schedule) = rule.schedule.as_deref() else {
+        tracing::warn!(rule = rule.id, "scheduled AI rule has no cron expression");
+        return Ok(false);
+    };
+    let next = match next_slot_after(schedule, now) {
+        Ok(next) => format_time(next),
+        Err(message) => {
+            tracing::warn!(rule = rule.id, %message, "scheduled AI rule has no next slot");
+            db::ai_rules::set_next_run_at(&txn, rule.id, None)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, rule = rule.id, "failed to clear scheduled AI rule next run");
+                    error.to_string()
+                })?;
+            txn.commit().await.map_err(|error| {
+                tracing::error!(%error, rule = rule.id, "failed to commit cleared scheduled AI rule");
+                error.to_string()
+            })?;
+            return Ok(false);
+        }
+    };
+    let dedupe_key = format!("{SCHEDULE_DEDUPE_PREFIX}{slot}");
+    let inserted = db::ai_rules::create_run(&txn, rule.id, None, &dedupe_key, &slot)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, rule = rule.id, "failed to create scheduled AI rule run");
+            error.to_string()
+        })?;
+    db::ai_rules::set_next_run_at(&txn, rule.id, Some(&next))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, rule = rule.id, "failed to advance scheduled AI rule");
+            error.to_string()
+        })?;
+    txn.commit().await.map_err(|error| {
+        tracing::error!(%error, rule = rule.id, "failed to commit scheduled AI rule run");
+        error.to_string()
+    })?;
+    Ok(inserted.is_some())
 }
 
 /// Runs one worker pass using the current clock.
@@ -1793,7 +1857,14 @@ pub async fn process_pending_at(
             error.to_string()
         }
     };
-    let scheduled = materialize_scheduled_runs(state, now).await?;
+    let mut first_error = None;
+    let scheduled = match materialize_scheduled_runs(state, now).await {
+        Ok(scheduled) => scheduled,
+        Err(error) => {
+            first_error = Some(error);
+            0
+        }
+    };
     if scheduled > 0 {
         tracing::info!(scheduled, "scheduled AI rule runs created");
     }
@@ -1820,7 +1891,6 @@ pub async fn process_pending_at(
         });
     }
     let mut summary = ProcessSummary::default();
-    let mut first_error = None;
     while let Some(joined) = tasks.join_next().await {
         match joined {
             Ok(Ok(part)) => {
@@ -1900,6 +1970,24 @@ async fn process_rule(
         }
         return Ok(summary);
     }
+    let mut matching = Vec::with_capacity(runs.len());
+    for run in runs {
+        if is_schedule_run(&run.dedupe_key) != (rule.event_kind == SCHEDULE_KIND) {
+            mark_skipped_counted(
+                state,
+                &rule,
+                &run,
+                &actor_name,
+                db::ai_rules::SKIP_TRIGGER_CHANGED,
+                &now_text,
+                &mut summary,
+            )
+            .await;
+            continue;
+        }
+        matching.push(run);
+    }
+    let runs = matching;
     let candidates: Vec<ai_rule_runs::Model> =
         if rule.event_kind != SCHEDULE_KIND && rule.debounce_seconds > 0 {
             let Some(newest) = runs.last() else {
@@ -2151,7 +2239,172 @@ pub async fn run(state: &AppState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+
     use super::*;
+    use db::entities::user_permissions;
+
+    fn event_rule_values(name: &str) -> db::ai_rules::Values {
+        db::ai_rules::Values {
+            name: name.into(),
+            enabled: true,
+            event_kind: "movie.added".into(),
+            schedule: None,
+            next_run_at: None,
+            filters: json!({}),
+            prompt_template: "Added".into(),
+            provider_id: None,
+            tools: vec!["set_monitored".into()],
+            auto_approve: vec![],
+            debounce_seconds: 0,
+            cooldown_seconds: 0,
+            max_runs_per_hour: 10,
+            max_tokens_per_day: 1000,
+        }
+    }
+
+    #[test]
+    fn event_dedupe_keys_never_look_like_schedule_or_manual_keys() {
+        let event = |key: Option<&str>| events::Model {
+            id: 7,
+            kind: "movie.added".into(),
+            payload: json!({}),
+            actor: "system".into(),
+            dedupe_key: key.map(str::to_owned),
+            created_at: db::now(),
+        };
+        assert_eq!(
+            event_dedupe_key(&event(Some("schedule:slot"))),
+            "key:schedule:slot"
+        );
+        assert_eq!(
+            event_dedupe_key(&event(Some("manual:run"))),
+            "key:manual:run"
+        );
+        for key in [Some("schedule:slot"), Some("manual:run"), None] {
+            assert!(!is_schedule_run(&event_dedupe_key(&event(key))));
+        }
+        assert!(is_schedule_run("schedule:2026-01-01T00:00:00.000Z"));
+        assert!(is_schedule_run("manual:abc"));
+        assert!(!is_schedule_run("key:schedule:slot"));
+        assert!(!is_schedule_run("event:7"));
+    }
+
+    #[tokio::test]
+    async fn rule_output_is_skipped_while_a_chat_turn_is_active() {
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let rule = db::ai_rules::create(&db, "u1", event_rule_values("Active turn"))
+            .await
+            .unwrap();
+        let run =
+            db::ai_rules::create_run(&db, rule.id, None, "key:active", "2026-01-01T00:00:00.000Z")
+                .await
+                .unwrap()
+                .expect("run inserted");
+        let thread = db::ai_chat::create_thread(&db, "u1", "Approval", None)
+            .await
+            .unwrap();
+        assert!(
+            db::ai_rules::set_run_thread(&db, run.id, thread.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db::ai_rules::mark_running(&db, run.id, "2026-01-01T00:00:01.000Z")
+                .await
+                .unwrap()
+        );
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let stored = db::ai_rules::find_run(&state.db, run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let guard = state.ai_turns.try_start(thread.id).expect("turn starts");
+        finish_run(&state, &rule, &stored, "u1", RunResult::ok("Rule output.")).await;
+        assert!(
+            db::ai_chat::parts(&state.db, thread.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let runs = db::ai_rules::list_runs_for_rule(&state.db, rule.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(runs[0].status, db::ai_rules::STATUS_OK);
+        assert_eq!(runs[0].output.as_deref(), Some("Rule output."));
+        drop(guard);
+        assert!(!state.ai_turns.is_active(thread.id));
+    }
+
+    #[tokio::test]
+    async fn request_approval_deletes_a_thread_when_the_run_already_has_one() {
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        for permission in ["ai:manage", "ai:chat", "library:edit"] {
+            user_permissions::ActiveModel {
+                user_id: Set("u1".into()),
+                permission: Set(permission.into()),
+                all_libraries: Set(true),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        let rule = db::ai_rules::create(&db, "u1", event_rule_values("Thread race"))
+            .await
+            .unwrap();
+        let run =
+            db::ai_rules::create_run(&db, rule.id, None, "key:race", "2026-01-01T00:00:00.000Z")
+                .await
+                .unwrap()
+                .unwrap();
+        let other = db::ai_chat::create_thread(&db, "u1", "Existing", None)
+            .await
+            .unwrap();
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        state
+            .db
+            .execute_unprepared(&format!(
+                "CREATE TRIGGER claim_approval_thread AFTER INSERT ON ai_threads BEGIN UPDATE ai_rule_runs SET thread_id = {} WHERE id = {}; END",
+                other.id, run.id
+            ))
+            .await
+            .unwrap();
+        let executor = RuleToolExecutor {
+            state: state.clone(),
+            inner: crate::tools::ApiToolExecutor::new(state.clone()),
+            rule_id: rule.id,
+            run_id: run.id,
+            actor_name: "u1".into(),
+        };
+        let caller = Caller::new(
+            "u1",
+            EffectivePermissions::new(false, ["ai:manage", "ai:chat", "library:edit"]),
+            None,
+            None,
+        );
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "set_monitored".into(),
+            arguments: json!({ "target": "movie", "id": 9, "monitored": false }),
+        };
+        let reply = TurnSession::request_approval(&executor, &caller, &call)
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "pending_approval");
+        let threads = db::ai_chat::list_threads(&state.db, "u1").await.unwrap();
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert_eq!(threads[0].id, other.id);
+        let stored = db::ai_rules::find_run(&state.db, run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.thread_id, Some(other.id));
+        let pending = db::ai_approvals::list_pending(&state.db).await.unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].thread_id, other.id);
+    }
 
     #[test]
     fn run_timeout_follows_the_configured_provider_timeout() {

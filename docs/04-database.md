@@ -351,12 +351,12 @@ is audited once. Deleting the thread deletes its approvals.
 
 Created by migration `m0055_ai_rules` (#526, ADR 0015). Migration
 `m0057_ai_rule_schedules` (#663) adds `schedule` and `next_run_at` to
-`ai_rules`, and `thread_id` to `ai_rule_runs`.
+`ai_rules`, and `thread_id` with an index to `ai_rule_runs`.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `ai_rules` | `id` int PK, `name` text, `enabled` bool default true, `event_kind` text (`schedule` for a cron rule), `schedule` text null, `next_run_at` text null, `filters` json, `prompt_template` text, `provider_id` int null FK `ai_providers` set null, `tools` json, `auto_approve` json, `debounce_seconds` int default 0, `cooldown_seconds` int default 0, `max_runs_per_hour` int default 60, `max_tokens_per_day` int default 100000 (migration `m0056_ai_budgets`, zero turns the cap off), `created_by` text FK `user` cascade, `created_at`, `updated_at` | unique(`name`); index(`event_kind`, `enabled`); partial index(`next_run_at`) where `event_kind = 'schedule'` and `enabled = 1`; checks: `debounce_seconds >= 0`, `cooldown_seconds >= 0`, `max_runs_per_hour >= 1`, `max_tokens_per_day >= 0` |
-| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `thread_id` int null FK `ai_threads` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`) |
+| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `thread_id` int null FK `ai_threads` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`); index(`thread_id`) |
 
 `filters` is a JSON object of event field paths to conditions. A condition is
 a literal for equality or an object of declarative operators: `eq`, `ne`,
@@ -379,16 +379,18 @@ It is null for event rules and disabled rules. At the start of each worker pass,
 every enabled scheduled rule with `next_run_at <= now` creates one pending run
 with dedupe key `schedule:<slot>` and advances `next_run_at` to the first slot
 after now. Both writes share one transaction, so a restart cannot repeat a
-slot and downtime produces one run, not one per missed slot. A run now request
-stores a pending run with dedupe key `manual:<unique>`.
+slot and downtime produces one run, not one per missed slot. A stored cron
+expression that cannot produce a next slot clears `next_run_at` in its own
+transaction. A run now request stores a pending run with dedupe key
+`manual:<unique>`.
 
 When a rule calls a listed tool that needs approval and is not auto-approved,
 the run opens one Assistant thread owned by the rule creator (title is the
 rule name, cut to 120 characters), stores its id in `ai_rule_runs.thread_id`,
 and stores the pending approval for that thread through `ai_approvals`. When
 the run ends, its output is appended to the thread as an assistant message.
-A listed tool outside the rule's tool list stays forbidden, and a creator
-without `ai:chat` keeps the refusal.
+A tool outside the rule's tool list stays forbidden, and a creator without
+`ai:chat` keeps the refusal.
 
 The scheduler task `ai.rules` runs every 5 seconds. One tick runs up to 4
 distinct rules concurrently and keeps each rule's runs in id order. One run's
@@ -396,9 +398,12 @@ outer timeout is `(maxToolIterations + 1)` provider timeout windows plus 30
 seconds for tool calls, and it stores at most 16,000 characters of output with
 a truncation marker.
 
-A rule with `debounce_seconds > 0` waits for its newest pending run's `due_at`;
-older pending runs of the same rule are marked `skipped` with reason
-`debounced` and only the newest runs. A continuous burst waits at most the
+A pending run whose dedupe key is a `schedule:` or `manual:` run is skipped
+with reason `trigger_changed` when the rule is no longer a scheduled rule,
+and an event run is skipped with that reason when the rule is now scheduled.
+This check runs before debounce. A rule with `debounce_seconds > 0` waits for
+its newest pending run's `due_at`; older pending runs of the same rule are
+marked `skipped` with reason `debounced` and only the newest runs. A continuous burst waits at most the
 larger of `debounce_seconds` and 300 seconds after its earliest pending run.
 A run skipped for `cooldown` or `hourly_cap` has the same terminal `skipped`
 status with that reason; started runs in the last 3600 seconds count against

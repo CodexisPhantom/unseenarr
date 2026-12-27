@@ -4052,10 +4052,16 @@ impl MigrationTrait for M0057AiRuleSchedules {
             r#"CREATE INDEX IF NOT EXISTS ai_rules_next_run_idx
     ON ai_rules (next_run_at) WHERE event_kind = 'schedule' AND enabled = 1"#,
         )
+        .await?;
+        execute_sql(
+            manager,
+            "CREATE INDEX IF NOT EXISTS ai_rule_runs_thread_idx ON ai_rule_runs (thread_id)",
+        )
         .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP INDEX IF EXISTS ai_rule_runs_thread_idx").await?;
         execute_sql(manager, "DROP INDEX IF EXISTS ai_rules_next_run_idx").await?;
         drop_column_if_exists(manager, "ai_rule_runs", "thread_id").await?;
         drop_column_if_exists(manager, "ai_rules", "next_run_at").await?;

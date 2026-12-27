@@ -704,7 +704,9 @@ maximum wait of the larger of `debounceSeconds` and 300 seconds after the
 earliest pending event. `cooldownSeconds` skips runs while the previous run
 is too recent, and `maxRunsPerHour` skips runs after the hourly cap; skipped
 runs record `debounced`, `cooldown`, `hourly_cap`, `daily_token_cap` or
-`global_token_cap` in `reason`. A rule or global daily token cap stops a run
+`global_token_cap` in `reason`. A pending run whose kind no longer matches the
+rule's trigger records `trigger_changed` before debounce is evaluated. A rule
+or global daily token cap stops a run
 before the next provider call and records `ai.budget_exceeded`. A rule runs
 as its creator and stops with `creator_disabled`, `permission_lost` or
 `two_factor_required` when that user is disabled, loses `ai:manage` or a

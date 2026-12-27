@@ -43,6 +43,8 @@ pub const SKIP_RULE_DELETED: &str = "rule_deleted";
 pub const SKIP_CANCELLED: &str = "cancelled";
 /// The creator must enrol a second factor under `auth.require_two_factor`.
 pub const SKIP_TWO_FACTOR_REQUIRED: &str = "two_factor_required";
+/// The rule's trigger changed after the run was queued.
+pub const SKIP_TRIGGER_CHANGED: &str = "trigger_changed";
 
 #[derive(Debug)]
 pub enum RuleError {
@@ -136,7 +138,7 @@ pub async fn create(
 
 /// Replaces every editable field of one rule.
 pub async fn update(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
     values: Values,
 ) -> Result<ai_rules::Model, RuleError> {
