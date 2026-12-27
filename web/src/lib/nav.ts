@@ -14,6 +14,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Collections', path: 'collections', anyOf: ['library:read'] },
 	{ title: 'Add', path: 'add', anyOf: ['library:add'] },
 	{ title: 'Assistant', path: 'assistant', anyOf: ['ai:chat'] },
+	{ title: 'Automations', path: 'automations', anyOf: ['ai:manage'] },
 	{ title: 'My requests', path: 'my-requests', anyOf: ['requests:create'] },
 	{ title: 'Requests', path: 'requests', anyOf: ['requests:approve'] },
 	{ title: 'Import', path: 'import', anyOf: ['import:run'] },

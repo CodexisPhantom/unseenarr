@@ -7,8 +7,16 @@ import { session } from '#lib/session.svelte.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 import AssistantPage from './+page.svelte';
 
+const appState = vi.hoisted(() => ({ url: new URL('http://localhost/assistant') }));
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)
+}));
+vi.mock('$app/state', () => ({
+	page: {
+		get url() {
+			return appState.url;
+		}
+	}
 }));
 vi.mock('#lib/api/client.js', () => ({
 	api: { GET: vi.fn(), POST: vi.fn(), DELETE: vi.fn() }
@@ -122,6 +130,7 @@ afterEach(() => {
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
 	globalThis.EventSource = originalEventSource;
+	appState.url = new URL('http://localhost/assistant');
 	session.me = null;
 	vi.clearAllMocks();
 });
@@ -494,5 +503,50 @@ describe('assistant page', () => {
 				params: { path: { id: 6 } }
 			})
 		);
+	});
+
+	it('opens the thread named by the ?thread query parameter', async () => {
+		appState.url = new URL('http://localhost/assistant?thread=2');
+		const second: AiThread = { ...thread, id: 2, title: 'Second chat' };
+		const secondDetail: AiThreadDetail = {
+			...second,
+			lastSeq: 1,
+			inProgress: false,
+			messages: [
+				{
+					role: 'assistant',
+					content: 'Second reply',
+					state: 'complete',
+					createdAt: iso
+				}
+			]
+		};
+		const detailParams: number[] = [];
+		get.mockImplementation((async (
+			path: string,
+			options?: { params?: { path?: { id?: number } } }
+		) => {
+			if (path === '/api/v1/ai/threads') {
+				return { data: [thread, second], error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/ai/threads/{id}') {
+				const id = options?.params?.path?.id;
+				detailParams.push(id ?? 0);
+				return {
+					data: id === 2 ? secondDetail : emptyDetail,
+					error: undefined,
+					response: { status: 200 }
+				};
+			}
+			if (path === '/api/v1/ai/threads/{id}/approvals') {
+				return { data: [], error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+
+		render(AssistantPage, {}, { wrapper: QueryWrapper });
+		expect(await screen.findByText('Second reply')).toBeTruthy();
+		expect(detailParams).toContain(2);
+		expect(MockEventSource.instances[0]?.url).toContain('/api/v1/ai/threads/2/stream');
 	});
 });
