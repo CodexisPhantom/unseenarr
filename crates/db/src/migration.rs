@@ -68,6 +68,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0054AiApprovals),
             Box::new(M0055AiRules),
             Box::new(M0056AiBudgets),
+            Box::new(M0057AiRuleSchedules),
         ]
     }
 }
@@ -4004,5 +4005,60 @@ CREATE INDEX IF NOT EXISTS ai_token_usage_thread_idx ON ai_token_usage (thread_i
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(manager, "DROP TABLE IF EXISTS ai_token_usage").await?;
         drop_column_if_exists(manager, "ai_rules", "max_tokens_per_day").await
+    }
+}
+
+struct M0057AiRuleSchedules;
+
+impl MigrationName for M0057AiRuleSchedules {
+    fn name(&self) -> &str {
+        "m0057_ai_rule_schedules"
+    }
+}
+
+/// Scheduled AI rules, their computed next slot and the Assistant thread a
+/// run opens for approvals (issue #663, ADR 0015, docs/04-database.md,
+/// "AI rules").
+#[async_trait::async_trait]
+impl MigrationTrait for M0057AiRuleSchedules {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "ai_rules",
+            "schedule",
+            r#"ALTER TABLE ai_rules ADD COLUMN schedule text"#,
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "ai_rules",
+            "next_run_at",
+            r#"ALTER TABLE ai_rules ADD COLUMN next_run_at text"#,
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "ai_rule_runs",
+            "thread_id",
+            r#"ALTER TABLE ai_rule_runs ADD COLUMN thread_id integer REFERENCES ai_threads (id) ON DELETE SET NULL"#,
+        )
+        .await?;
+        execute_sql(
+            manager,
+            r#"CREATE INDEX IF NOT EXISTS ai_rules_next_run_idx
+    ON ai_rules (next_run_at) WHERE event_kind = 'schedule' AND enabled = 1"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP INDEX IF EXISTS ai_rules_next_run_idx").await?;
+        drop_column_if_exists(manager, "ai_rule_runs", "thread_id").await?;
+        drop_column_if_exists(manager, "ai_rules", "next_run_at").await?;
+        drop_column_if_exists(manager, "ai_rules", "schedule").await
     }
 }

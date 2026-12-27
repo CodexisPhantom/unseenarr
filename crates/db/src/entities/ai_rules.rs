@@ -1,6 +1,6 @@
 use sea_orm::entity::prelude::*;
 
-/// One event-triggered AI rule (ADR 0015, docs/04-database.md, "AI rules").
+/// One event- or schedule-triggered AI rule (ADR 0015, docs/04-database.md, "AI rules").
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "ai_rules")]
 pub struct Model {
@@ -9,6 +9,10 @@ pub struct Model {
     pub name: String,
     pub enabled: bool,
     pub event_kind: String,
+    /// Cron expression for a scheduled rule; null for an event rule.
+    pub schedule: Option<String>,
+    /// Next scheduled slot, UTC; null for event rules and disabled rules.
+    pub next_run_at: Option<String>,
     pub filters: Json,
     pub prompt_template: String,
     pub provider_id: Option<i32>,
