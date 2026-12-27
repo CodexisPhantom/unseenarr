@@ -365,34 +365,35 @@ fn path_inside(base: &FsPath, relative: &str) -> Option<PathBuf> {
     inside.then(|| base.join(relative))
 }
 
-/// A stored movie file resolved to its place on disk.
-pub(crate) struct ResolvedMovieFile {
+/// A stored movie or episode file resolved to its place on disk.
+pub(crate) struct ResolvedStoredFile {
     /// The root folder that holds the file.
     pub(crate) root_folder_id: i32,
     pub(crate) root: String,
     pub(crate) path: PathBuf,
     /// The path below `root`, with `/` between parts.
     pub(crate) root_relative: String,
-    /// The movie folder, when the stored path is relative to it.
-    pub(crate) movie_dir: Option<PathBuf>,
+    /// The title folder, when the stored path is relative to it.
+    pub(crate) folder_dir: Option<PathBuf>,
 }
 
-/// A stored movie subtitle resolved to its place on disk.
+/// A stored movie or episode subtitle resolved to its place on disk.
 pub(crate) struct ResolvedMovieSidecar {
     pub(crate) root_folder_id: i32,
     pub(crate) root: String,
     pub(crate) path: PathBuf,
 }
 
-/// The movie root folder with the longest trimmed path that contains
-/// `relative`.
-fn longest_movie_root<'a>(
+/// The root folder of `media_kind` with the longest trimmed path that
+/// contains `relative`.
+fn longest_root<'a>(
     roots: &'a [root_folders::Model],
     relative: &str,
+    media_kind: &str,
 ) -> Option<(&'a root_folders::Model, String)> {
     let mut best: Option<(&root_folders::Model, String)> = None;
     for folder in roots {
-        if folder.media_kind != db::profiles::MOVIE {
+        if folder.media_kind != media_kind {
             continue;
         }
         let Some(rest) = relative_to(&folder.path, relative) else {
@@ -409,28 +410,45 @@ fn longest_movie_root<'a>(
     best
 }
 
-/// Resolves an absolute stored movie file path inside a movie root folder.
-/// The path must stay below the root folder and must not pass through a
-/// symlinked directory below it.
-pub(crate) fn resolve_absolute_movie_file(
+#[cfg(test)]
+fn longest_movie_root<'a>(
+    roots: &'a [root_folders::Model],
+    relative: &str,
+) -> Option<(&'a root_folders::Model, String)> {
+    longest_root(roots, relative, db::profiles::MOVIE)
+}
+
+/// Resolves an absolute stored file path inside a root folder of
+/// `media_kind`. The path must stay below the root folder and must not pass
+/// through a symlinked directory below it.
+pub(crate) fn resolve_absolute_file(
     roots: &[root_folders::Model],
     relative: &str,
-) -> Option<ResolvedMovieFile> {
+    media_kind: &str,
+) -> Option<ResolvedStoredFile> {
     if !absolute_file_path(relative) {
         return None;
     }
-    let (folder, rest) = longest_movie_root(roots, relative)?;
+    let (folder, rest) = longest_root(roots, relative, media_kind)?;
     if has_symlink_dir_below(FsPath::new(&folder.path), &rest) {
         return None;
     }
     let path = FsPath::new(&folder.path).join(&rest);
-    Some(ResolvedMovieFile {
+    Some(ResolvedStoredFile {
         root_folder_id: folder.id,
         root: folder.path.clone(),
         path,
         root_relative: rest,
-        movie_dir: None,
+        folder_dir: None,
     })
+}
+
+/// Resolves an absolute stored movie file path inside a movie root folder.
+pub(crate) fn resolve_absolute_movie_file(
+    roots: &[root_folders::Model],
+    relative: &str,
+) -> Option<ResolvedStoredFile> {
+    resolve_absolute_file(roots, relative, db::profiles::MOVIE)
 }
 
 fn root_relative_path(root: &str, path: &FsPath, fallback: &str) -> String {
@@ -441,53 +459,92 @@ fn root_relative_path(root: &str, path: &FsPath, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-/// Resolves a stored movie file path. A relative path stays inside the movie
-/// folder. An absolute path must stay inside a movie root folder and must not
-/// pass through a symlinked directory below it.
+/// Resolves a stored file path of `media_kind`. A relative path stays inside
+/// the title folder. An absolute path must stay inside a root folder of that
+/// kind and must not pass through a symlinked directory below it.
+pub(crate) fn resolve_stored_file(
+    roots: &[root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    relative: &str,
+    media_kind: &str,
+) -> Option<ResolvedStoredFile> {
+    if absolute_file_path(relative) {
+        return resolve_absolute_file(roots, relative, media_kind);
+    }
+    let dir = dir?;
+    let path = movie_file_path(dir, relative)?;
+    let root_relative = root_relative_path(root, &path, relative);
+    Some(ResolvedStoredFile {
+        root_folder_id,
+        root: root.to_owned(),
+        path,
+        root_relative,
+        folder_dir: Some(dir.to_path_buf()),
+    })
+}
+
+/// Resolves a stored movie file path.
 pub(crate) fn resolve_stored_movie_file(
     roots: &[root_folders::Model],
     root: &str,
     root_folder_id: i32,
     dir: Option<&FsPath>,
     relative: &str,
-) -> Option<ResolvedMovieFile> {
-    if absolute_file_path(relative) {
-        return resolve_absolute_movie_file(roots, relative);
-    }
-    let dir = dir?;
-    let path = movie_file_path(dir, relative)?;
-    let root_relative = root_relative_path(root, &path, relative);
-    Some(ResolvedMovieFile {
+) -> Option<ResolvedStoredFile> {
+    resolve_stored_file(
+        roots,
+        root,
         root_folder_id,
-        root: root.to_owned(),
-        path,
-        root_relative,
-        movie_dir: Some(dir.to_path_buf()),
-    })
+        dir,
+        relative,
+        db::profiles::MOVIE,
+    )
 }
 
-/// Resolves a subtitle path of a stored movie file. An absolute subtitle path
-/// resolves like the movie file itself. A relative one stays inside the movie
-/// folder, or next to the absolute movie file under its root folder.
-pub(crate) fn resolve_movie_sidecar(
+/// Resolves a stored episode file path.
+pub(crate) fn resolve_stored_episode_file(
+    roots: &[root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    relative: &str,
+) -> Option<ResolvedStoredFile> {
+    resolve_stored_file(
+        roots,
+        root,
+        root_folder_id,
+        dir,
+        relative,
+        db::profiles::SHOW,
+    )
+}
+
+/// Resolves a subtitle path of a stored file of `media_kind`. An absolute
+/// subtitle path resolves like the video file itself. A relative one stays
+/// inside the title folder, or next to an absolute video file under its root
+/// folder.
+fn resolve_sidecar(
     roots: &[root_folders::Model],
     root: &str,
     root_folder_id: i32,
     dir: Option<&FsPath>,
     video_relative: &str,
     sidecar_relative: &str,
+    media_kind: &str,
 ) -> Option<ResolvedMovieSidecar> {
     if absolute_file_path(sidecar_relative) {
-        let resolved = resolve_absolute_movie_file(roots, sidecar_relative)?;
+        let resolved = resolve_absolute_file(roots, sidecar_relative, media_kind)?;
         return Some(ResolvedMovieSidecar {
             root_folder_id: resolved.root_folder_id,
             root: resolved.root,
             path: resolved.path,
         });
     }
-    let video = resolve_stored_movie_file(roots, root, root_folder_id, dir, video_relative)?;
-    let path = if let Some(movie_dir) = &video.movie_dir {
-        movie_file_path(movie_dir, sidecar_relative)?
+    let video = resolve_stored_file(roots, root, root_folder_id, dir, video_relative, media_kind)?;
+    let path = if let Some(folder_dir) = &video.folder_dir {
+        movie_file_path(folder_dir, sidecar_relative)?
     } else {
         let folder = video
             .root_relative
@@ -509,6 +566,46 @@ pub(crate) fn resolve_movie_sidecar(
         root: video.root,
         path,
     })
+}
+
+/// Resolves a subtitle path of a stored movie file.
+pub(crate) fn resolve_movie_sidecar(
+    roots: &[root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    video_relative: &str,
+    sidecar_relative: &str,
+) -> Option<ResolvedMovieSidecar> {
+    resolve_sidecar(
+        roots,
+        root,
+        root_folder_id,
+        dir,
+        video_relative,
+        sidecar_relative,
+        db::profiles::MOVIE,
+    )
+}
+
+/// Resolves a subtitle path of a stored episode file.
+pub(crate) fn resolve_episode_sidecar(
+    roots: &[root_folders::Model],
+    root: &str,
+    root_folder_id: i32,
+    dir: Option<&FsPath>,
+    video_relative: &str,
+    sidecar_relative: &str,
+) -> Option<ResolvedMovieSidecar> {
+    resolve_sidecar(
+        roots,
+        root,
+        root_folder_id,
+        dir,
+        video_relative,
+        sidecar_relative,
+        db::profiles::SHOW,
+    )
 }
 
 pub(crate) fn file_outside_library(path: &str) -> Problem {
@@ -566,7 +663,7 @@ pub(crate) async fn outside_movie_files_to_discard(
                 );
                 continue;
             };
-            if resolved.movie_dir.is_some() {
+            if resolved.folder_dir.is_some() {
                 continue;
             }
             if dir_owned
@@ -1447,13 +1544,21 @@ pub async fn delete_file(
         );
     }
     let prune_base = resolved
-        .movie_dir
+        .folder_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(&resolved.root));
     prune_empty_parents(&prune_path, &prune_base);
     db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;
+    let history = json!({
+        "fileId": fid,
+        "relativePath": file.relative_path,
+        "qualityId": file.quality_id,
+    });
+    if let Err(error) = db::history::record_file_deleted(&state.db, id, history.to_string()).await {
+        tracing::warn!(movie_id = id, file = fid, %error, "could not record the file delete in history");
+    }
     let event = Event::new("movie.file_deleted")
         .target("movie", id)
         .data(json!({ "relativePath": file.relative_path }));

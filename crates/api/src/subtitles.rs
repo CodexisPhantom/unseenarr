@@ -108,6 +108,7 @@ enum SidecarLocation {
         root: String,
         root_folder_id: i32,
         roots: Vec<db::entities::root_folders::Model>,
+        media_kind: &'static str,
     },
 }
 
@@ -120,15 +121,29 @@ impl SidecarLocation {
                 root,
                 root_folder_id,
                 roots,
-            } => crate::movies::resolve_movie_sidecar(
-                roots,
-                root,
-                *root_folder_id,
-                dir.as_deref(),
-                video_relative,
-                relative,
-            )
-            .map(|resolved| resolved.path),
+                media_kind,
+            } => {
+                let resolved = if *media_kind == db::profiles::SHOW {
+                    crate::movies::resolve_episode_sidecar(
+                        roots,
+                        root,
+                        *root_folder_id,
+                        dir.as_deref(),
+                        video_relative,
+                        relative,
+                    )
+                } else {
+                    crate::movies::resolve_movie_sidecar(
+                        roots,
+                        root,
+                        *root_folder_id,
+                        dir.as_deref(),
+                        video_relative,
+                        relative,
+                    )
+                };
+                resolved.map(|resolved| resolved.path)
+            }
         }
     }
 }
@@ -175,6 +190,62 @@ impl SubtitleDiscard {
         keep: &[PathBuf],
         discard: DiscardTarget<'_>,
     ) -> Result<Self, DiscardSubtitlesError> {
+        Self::prepare_stored_kind(
+            db,
+            roots,
+            root,
+            root_folder_id,
+            dir,
+            video,
+            history,
+            keep,
+            discard,
+            db::profiles::MOVIE,
+        )
+        .await
+    }
+
+    /// As [`Self::prepare_stored`], for an episode file and its show roots.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_episode_stored(
+        db: &DatabaseConnection,
+        roots: &[db::entities::root_folders::Model],
+        root: &str,
+        root_folder_id: i32,
+        dir: Option<&FsPath>,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+    ) -> Result<Self, DiscardSubtitlesError> {
+        Self::prepare_stored_kind(
+            db,
+            roots,
+            root,
+            root_folder_id,
+            dir,
+            video,
+            history,
+            keep,
+            discard,
+            db::profiles::SHOW,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_stored_kind(
+        db: &DatabaseConnection,
+        roots: &[db::entities::root_folders::Model],
+        root: &str,
+        root_folder_id: i32,
+        dir: Option<&FsPath>,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+        media_kind: &'static str,
+    ) -> Result<Self, DiscardSubtitlesError> {
         Self::prepare_in(
             db,
             SidecarLocation::Stored {
@@ -182,6 +253,7 @@ impl SubtitleDiscard {
                 root: root.to_owned(),
                 root_folder_id,
                 roots: roots.to_vec(),
+                media_kind,
             },
             video,
             history,

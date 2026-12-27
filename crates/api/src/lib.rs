@@ -758,6 +758,12 @@ pub fn routes() -> ApiRouter {
             Permission::LibraryDelete,
             routes!(shows::remove_show_profile),
         )
+        .require(Permission::LibraryRead, routes!(shows::list_episode_files))
+        .require(Permission::LibraryEdit, routes!(shows::update_episode_file))
+        .require(
+            Permission::LibraryDelete,
+            routes!(shows::delete_episode_file),
+        )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
             Permission::SearchRun,

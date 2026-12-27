@@ -637,6 +637,21 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/shows/{id}/files",
+                Permission::LibraryRead
+            ),
+            profiles(
+                Method::PATCH,
+                "/api/v1/shows/{id}/files/{fid}",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/files/{fid}",
+                Permission::LibraryDelete
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/movies/{id}/releases",
                 Permission::SearchRun
             ),

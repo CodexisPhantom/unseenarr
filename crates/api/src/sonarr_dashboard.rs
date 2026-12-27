@@ -413,6 +413,7 @@ async fn history(
             EpisodeHistoryEventType::Grabbed => "grabbed".to_owned(),
             EpisodeHistoryEventType::DownloadFolderImported => "imported".to_owned(),
             EpisodeHistoryEventType::DownloadFailed => "failed".to_owned(),
+            EpisodeHistoryEventType::EpisodeFileDeleted => "deleted".to_owned(),
             other => other.wire().to_owned(),
         });
     }

@@ -368,8 +368,8 @@ default true), sorted by sort title unless `sortKey` names `year` or a
 release date. `GET /history` pages movie history newest first
 (`sortDirection=ascending` reverses): stored `grabbed`, `imported` and
 `failed` read `grabbed`, `downloadFolderImported` and `downloadFailed`;
-`blocklisted` has no Radarr name and reads `unknown` with its payload kept
-in `data`. `sourceTitle` and `quality` come from the payload, `downloadId`
+`deleted` reads `movieFileDeleted`; `blocklisted` has no Radarr name and
+reads `unknown` with its payload kept in `data`. `sourceTitle` and `quality` come from the payload, `downloadId`
 is the download client's id (read from the download row when the payload
 kept only the internal id), and `languages`, `customFormats`,
 `customFormatScore` and `qualityCutoffNotMet` take their defaults (not
@@ -553,8 +553,8 @@ Notes:
   stay in the Sonarr history with the ids the payload resolves or 0; episode
   and series ids come from the payload, then from the download and its
   episodes, else 0; `includeEpisode`/`includeSeries` embed them; `seriesIds`,
-  `episodeId`, `eventType` and `downloadId` filter. The Radarr history filter
-  is unchanged. The ICS feed at `/sonarr/feed/v3/calendar/sonarr.ics`
+  `episodeId`, `eventType` and `downloadId` filter. Stored `deleted` reads
+  `episodeFileDeleted`. The Radarr history filter is unchanged. The ICS feed at `/sonarr/feed/v3/calendar/sonarr.ics`
   (`pastDays`/`futureDays` 7/28, `unmonitored`, `premieresOnly`,
   `asAllDay`) carries one event per episode in the window, tentative
   until the episode has a file.

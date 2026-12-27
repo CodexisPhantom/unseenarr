@@ -1217,6 +1217,7 @@ pub fn history_event_type(event: &str) -> MovieHistoryEventType {
         "grabbed" => MovieHistoryEventType::Grabbed,
         "imported" => MovieHistoryEventType::DownloadFolderImported,
         "failed" => MovieHistoryEventType::DownloadFailed,
+        "deleted" => MovieHistoryEventType::MovieFileDeleted,
         _ => MovieHistoryEventType::Unknown,
     }
 }
@@ -1958,6 +1959,10 @@ mod tests {
         assert_eq!(
             history_event_type("failed"),
             MovieHistoryEventType::DownloadFailed
+        );
+        assert_eq!(
+            history_event_type("deleted"),
+            MovieHistoryEventType::MovieFileDeleted
         );
         assert_eq!(
             history_event_type("blocklisted"),

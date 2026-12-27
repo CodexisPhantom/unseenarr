@@ -1560,6 +1560,7 @@ pub fn history_event_type(event: &str) -> EpisodeHistoryEventType {
         "grabbed" => EpisodeHistoryEventType::Grabbed,
         "imported" => EpisodeHistoryEventType::DownloadFolderImported,
         "failed" => EpisodeHistoryEventType::DownloadFailed,
+        "deleted" => EpisodeHistoryEventType::EpisodeFileDeleted,
         _ => EpisodeHistoryEventType::Unknown,
     }
 }
@@ -2435,6 +2436,10 @@ mod tests {
         assert_eq!(
             history_event_type("failed"),
             EpisodeHistoryEventType::DownloadFailed
+        );
+        assert_eq!(
+            history_event_type("deleted"),
+            EpisodeHistoryEventType::EpisodeFileDeleted
         );
         assert_eq!(
             history_event_type("blocklisted"),

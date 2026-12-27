@@ -359,6 +359,7 @@ async fn history(
             MovieHistoryEventType::Grabbed => "grabbed".to_owned(),
             MovieHistoryEventType::DownloadFolderImported => "imported".to_owned(),
             MovieHistoryEventType::DownloadFailed => "failed".to_owned(),
+            MovieHistoryEventType::MovieFileDeleted => "deleted".to_owned(),
             other => other.wire().to_owned(),
         });
     }
