@@ -8,9 +8,11 @@ RUST_ICU_MAJOR_VERSION_NUMBER = "78"
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
 
-# parallel frontend
-# on by default in nightly since 2026-11-14. With 8 threads, clean single-crate
-# builds took about 44% less time for check, 36% for debug and 28% for optimized;
-# incremental rebuilds gained only 3–5%.
-[build]
-rustflags = ["-Zunstable-options", "--jobs-frontend=8"]
+# `cargo +nightly` compiles with 8 frontend threads; the nightly default is 2.
+# Only nightly sets target_thread_local, so the pinned stable compiler in
+# rust-toolchain.toml never sees the flag, which it would reject.
+# Use -Zthreads, not --jobs-frontend: a worktree inside this checkout
+# (.claude/worktrees) merges both config files, and rustc refuses a repeated
+# --jobs-frontend.
+[target.'cfg(target_thread_local)']
+rustflags = ["-Zthreads=8"]
