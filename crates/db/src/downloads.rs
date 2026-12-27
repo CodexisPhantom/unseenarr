@@ -2450,7 +2450,9 @@ mod tests {
         assert_eq!(stored.show_id, Some(show_id));
         assert_eq!(stored.show_profile_id, None);
         assert!(stored.import_plan.is_none());
-        let linked = crate::shows::episodes_of_download(&db, download.id).await.unwrap();
+        let linked = crate::shows::episodes_of_download(&db, download.id)
+            .await
+            .unwrap();
         assert_eq!(
             linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
             vec![episode_ids[0]]
@@ -2505,7 +2507,9 @@ mod tests {
         assert_eq!(after.state, "importing");
         assert_eq!(after.show_profile_id, Some(profile_id));
         assert_eq!(after.import_plan, Some(plan));
-        let linked = crate::shows::episodes_of_download(&db, download.id).await.unwrap();
+        let linked = crate::shows::episodes_of_download(&db, download.id)
+            .await
+            .unwrap();
         assert_eq!(
             linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
             vec![episode_ids[1]]

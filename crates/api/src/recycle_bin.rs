@@ -321,7 +321,10 @@ fn copy_file_synced(source: &Path, target: &Path) -> io::Result<()> {
     ensure_parent(target)?;
     let mut input = File::open(source)?;
     let permissions = input.metadata()?.permissions();
-    let mut output = OpenOptions::new().write(true).create_new(true).open(target)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
     io::copy(&mut input, &mut output)?;
     output.set_permissions(permissions)?;
     output.sync_all()?;
@@ -388,11 +391,7 @@ fn copy_tree_with(source: &Path, target: &Path, move_root: Option<&Path>) -> io:
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        copy_tree_with(
-            &entry.path(),
-            &target.join(entry.file_name()),
-            move_root,
-        )?;
+        copy_tree_with(&entry.path(), &target.join(entry.file_name()), move_root)?;
     }
     Ok(())
 }

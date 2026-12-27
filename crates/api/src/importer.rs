@@ -2687,7 +2687,9 @@ async fn import_tv_plan_locked(
                     .collect();
             }
             ids
-        } else if let Some(mapping) = mapping_lookup[video_index].and_then(|index| manual_mappings.get(index)) {
+        } else if let Some(mapping) =
+            mapping_lookup[video_index].and_then(|index| manual_mappings.get(index))
+        {
             mapping.episode_ids.clone()
         } else {
             skipped.push(format!("{source_name}: not selected for import"));
@@ -5276,9 +5278,7 @@ impl SourceIdentity {
         };
         #[cfg(not(unix))]
         let file = {
-            if std::fs::symlink_metadata(path)
-                .is_ok_and(|meta| meta.file_type().is_symlink())
-            {
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("the source {} is a symbolic link", path.display()),
@@ -5475,8 +5475,10 @@ fn move_cross_device_over(
     if !skip_free_space {
         check_free_space(target.parent().unwrap_or(target), size)?;
     }
-    write_temp_file(target, |temp| copy_file_with_identity(source, temp, expected))
-        .map_err(ImportError::Io)?;
+    write_temp_file(target, |temp| {
+        copy_file_with_identity(source, temp, expected)
+    })
+    .map_err(ImportError::Io)?;
     swap_failpoint("remove_source", target)?;
     if let Some(identity) = expected {
         identity.verify(source)?;
@@ -5496,6 +5498,7 @@ fn move_cross_device_over(
 /// Puts `source` over `target`, keeping the target present until the new
 /// content is renamed over it. Path, source and free-space checks run before
 /// the old target is copied into the recycle bin.
+#[allow(clippy::too_many_arguments)]
 fn replace_video_file(
     source: &Path,
     target: &Path,
@@ -5595,8 +5598,10 @@ fn replace_video_file(
         if !skip_free_space {
             check_free_space(target.parent().unwrap_or(target), size)?;
         }
-        write_temp_file(target, |temp| copy_file_with_identity(source, temp, expected))
-            .map_err(ImportError::Io)?;
+        write_temp_file(target, |temp| {
+            copy_file_with_identity(source, temp, expected)
+        })
+        .map_err(ImportError::Io)?;
         return Ok(Placement {
             hardlinked: false,
             cross_device: true,
@@ -5607,8 +5612,10 @@ fn replace_video_file(
         check_free_space(target.parent().unwrap_or(target), size)?;
     }
     ensure_backup(&mut backed_up, bin, target, relative)?;
-    write_temp_file(target, |temp| copy_file_with_identity(source, temp, expected))
-        .map_err(ImportError::Io)?;
+    write_temp_file(target, |temp| {
+        copy_file_with_identity(source, temp, expected)
+    })
+    .map_err(ImportError::Io)?;
     Ok(Placement {
         hardlinked: false,
         cross_device: true,
@@ -5786,6 +5793,7 @@ pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placem
 
 /// Places the file, checking free space on the target folder only when a copy
 /// is written: a hardlink takes no space of its own, and so does a rename.
+#[allow(clippy::too_many_arguments)]
 fn place_checked(
     source: &Path,
     target: &Path,
@@ -5935,7 +5943,13 @@ fn copy_then_remove(
     remove_source: impl FnOnce(&Path) -> io::Result<()>,
     expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
-    copy_then_remove_with(source, target, remove_source, copy_file_with_identity, expected)
+    copy_then_remove_with(
+        source,
+        target,
+        remove_source,
+        copy_file_with_identity,
+        expected,
+    )
 }
 
 fn copy_then_remove_with(
@@ -6070,7 +6084,8 @@ mod tests {
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
+        let placement =
+            copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
         assert!(placement.cross_device);
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
@@ -6123,7 +6138,8 @@ mod tests {
         fs::write(&source, b"movie").unwrap();
         fs::write(dir.path().join(".library.mkv.unseenarr.tmp"), b"partial").unwrap();
 
-        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
+        let placement =
+            copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
 
         assert!(placement.cross_device);
         assert!(!source.exists());
@@ -6301,7 +6317,8 @@ mod tests {
         assert!(source.exists());
         assert!(!target.exists(), "rollback must remove a read-only target");
 
-        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
+        let placement =
+            copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
         assert!(placement.cross_device);
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
@@ -6426,10 +6443,28 @@ mod tests {
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false, false, None);
+        let linked = place_checked(
+            &source,
+            &target,
+            dir.path(),
+            u64::MAX,
+            true,
+            false,
+            false,
+            None,
+        );
         assert!(linked.unwrap().hardlinked);
         let other = dir.path().join("copy.mkv");
-        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false, false, None);
+        let copied = place_checked(
+            &source,
+            &other,
+            dir.path(),
+            u64::MAX,
+            false,
+            false,
+            false,
+            None,
+        );
         assert!(matches!(copied, Err(ImportError::Invalid(_))));
         assert!(!other.exists());
     }

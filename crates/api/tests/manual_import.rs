@@ -98,7 +98,12 @@ impl App {
         self.member_with_libraries(email, permissions, None).await
     }
 
-    async fn member_in_library(&self, email: &str, permissions: &[&str], library_id: i32) -> String {
+    async fn member_in_library(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_id: i32,
+    ) -> String {
         self.member_with_libraries(email, permissions, Some(library_id))
             .await
     }
@@ -844,7 +849,12 @@ async fn manual_import_rejects_unknown_quality_when_the_profile_does_not_allow_i
             .contains("not allowed by the quality profile"),
         "{reply}"
     );
-    assert!(db::movies::files_of(&app.state.db, movie_id).await.unwrap().is_empty());
+    assert!(
+        db::movies::files_of(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -895,14 +905,20 @@ async fn manual_import_refuses_replacing_a_known_quality_file_with_unknown() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert!(
-        reply["detail"]
-            .as_str()
-            .unwrap()
-            .contains("with Unknown"),
+        reply["detail"].as_str().unwrap().contains("with Unknown"),
         "{reply}"
     );
-    assert_eq!(std::fs::read(folder.join("existing.mkv")).unwrap(), b"old video");
-    assert_eq!(db::shows::files_of(&app.state.db, show_id).await.unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read(folder.join("existing.mkv")).unwrap(),
+        b"old video"
+    );
+    assert_eq!(
+        db::shows::files_of(&app.state.db, show_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1007,13 +1023,9 @@ async fn a_failed_mapped_show_import_keeps_the_manual_mapping() {
     )
     .await
     .unwrap();
-    db::downloads::set_content_path(
-        &app.state.db,
-        download.id,
-        &source.path().to_string_lossy(),
-    )
-    .await
-    .unwrap();
+    db::downloads::set_content_path(&app.state.db, download.id, &source.path().to_string_lossy())
+        .await
+        .unwrap();
 
     let (status, reply) = app
         .owner(
@@ -1032,15 +1044,14 @@ async fn a_failed_mapped_show_import_keeps_the_manual_mapping() {
         .await
         .unwrap()
         .unwrap();
-    let plan = stored.import_plan.expect("the manual mapping stays on the row");
+    let plan = stored
+        .import_plan
+        .expect("the manual mapping stays on the row");
     let manual = plan["manual"].as_array().expect("manual mapping array");
     assert_eq!(manual.len(), 1, "{plan}");
     assert_eq!(manual[0]["episode_ids"], json!([episode_ids[0]]), "{plan}");
     assert!(
-        manual[0]["source"]
-            .as_str()
-            .unwrap()
-            .ends_with("first.mkv"),
+        manual[0]["source"].as_str().unwrap().ends_with("first.mkv"),
         "{plan}"
     );
 }
@@ -1103,7 +1114,11 @@ async fn queue_source_refuses_a_content_path_outside_the_clients_local_path() {
     .unwrap();
 
     let (status, reply) = app
-        .owner(Method::GET, &format!("/api/v1/queue/{}/files", download.id), None)
+        .owner(
+            Method::GET,
+            &format!("/api/v1/queue/{}/files", download.id),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "path_outside", "{reply}");
@@ -1118,7 +1133,11 @@ async fn queue_source_refuses_a_content_path_outside_the_clients_local_path() {
     .await
     .unwrap();
     let (status, reply) = app
-        .owner(Method::GET, &format!("/api/v1/queue/{}/files", download.id), None)
+        .owner(
+            Method::GET,
+            &format!("/api/v1/queue/{}/files", download.id),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["files"].as_array().unwrap().len(), 1, "{reply}");

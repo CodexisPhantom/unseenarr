@@ -712,10 +712,7 @@ pub(crate) async fn queue_quality_check(
 
 /// Rechecks the target against the current rows while the caller holds the
 /// title lock, before the import places or replaces anything.
-async fn recheck_prepared_quality(
-    state: &AppState,
-    item: &PreparedImport,
-) -> Result<(), Problem> {
+async fn recheck_prepared_quality(state: &AppState, item: &PreparedImport) -> Result<(), Problem> {
     match &item.target {
         PreparedTarget::Movie {
             movie_id,
@@ -723,8 +720,7 @@ async fn recheck_prepared_quality(
             quality_id,
             ..
         } => {
-            let quality =
-                Quality::from_id(*quality_id).unwrap_or(Quality::Unknown);
+            let quality = Quality::from_id(*quality_id).unwrap_or(Quality::Unknown);
             let movie = db::movies::find(&state.db, *movie_id)
                 .await
                 .map_err(failed)?
@@ -746,8 +742,7 @@ async fn recheck_prepared_quality(
             episode_ids,
             ..
         } => {
-            let quality =
-                Quality::from_id(*quality_id).unwrap_or(Quality::Unknown);
+            let quality = Quality::from_id(*quality_id).unwrap_or(Quality::Unknown);
             if db::shows::find(&state.db, *show_id)
                 .await
                 .map_err(failed)?
@@ -811,10 +806,7 @@ async fn revalidate_source(folder: &FsPath, item: &PreparedImport) -> Result<(),
         match std::fs::canonicalize(&joined) {
             Ok(canonical) if canonical == source => {}
             Ok(_) => {
-                return Err(Problem::validation(
-                    "path",
-                    "changed during the import",
-                ));
+                return Err(Problem::validation("path", "changed during the import"));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Problem::validation("path", "does not exist"));
@@ -1649,13 +1641,10 @@ mod tests {
     }
 
     async fn seed_movie(state: &AppState, root_path: &str) -> (i32, i32) {
-        let root = db::root_folders::create_for_kind(
-            &state.db,
-            root_path.to_owned(),
-            db::profiles::MOVIE,
-        )
-        .await
-        .unwrap();
+        let root =
+            db::root_folders::create_for_kind(&state.db, root_path.to_owned(), db::profiles::MOVIE)
+                .await
+                .unwrap();
         let profile = db::profiles::list_for_kind(&state.db, db::profiles::MOVIE)
             .await
             .unwrap()
@@ -1716,8 +1705,7 @@ mod tests {
         let (db, _dir) = db::testing::temp_db().await;
         let state = AppState::new(db, "test secret", None).await.unwrap();
         let library = tempfile::tempdir().unwrap();
-        let (movie_id, profile_id) =
-            seed_movie(&state, &library.path().to_string_lossy()).await;
+        let (movie_id, profile_id) = seed_movie(&state, &library.path().to_string_lossy()).await;
         let incoming = library.path().join("incoming");
         std::fs::create_dir_all(&incoming).unwrap();
         std::fs::write(incoming.join("lower.mkv"), b"low video").unwrap();
@@ -1777,12 +1765,7 @@ mod tests {
         let files = db::movies::files_of(&state.db, movie_id).await.unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].quality_id, 7);
-        assert!(
-            !library
-                .path()
-                .join("The Matrix (1999)/lower.mkv")
-                .exists()
-        );
+        assert!(!library.path().join("The Matrix (1999)/lower.mkv").exists());
     }
 
     #[tokio::test]
@@ -1790,8 +1773,7 @@ mod tests {
         let (db, _dir) = db::testing::temp_db().await;
         let state = AppState::new(db, "test secret", None).await.unwrap();
         let library = tempfile::tempdir().unwrap();
-        let (movie_id, _profile_id) =
-            seed_movie(&state, &library.path().to_string_lossy()).await;
+        let (movie_id, _profile_id) = seed_movie(&state, &library.path().to_string_lossy()).await;
         let incoming = library.path().join("incoming");
         std::fs::create_dir_all(&incoming).unwrap();
         let source = incoming.join("movie.mkv");
@@ -1844,8 +1826,7 @@ mod tests {
         let (db, _dir) = db::testing::temp_db().await;
         let state = AppState::new(db, "test secret", None).await.unwrap();
         let library = tempfile::tempdir().unwrap();
-        let (movie_id, _profile_id) =
-            seed_movie(&state, &library.path().to_string_lossy()).await;
+        let (movie_id, _profile_id) = seed_movie(&state, &library.path().to_string_lossy()).await;
         let incoming = library.path().join("incoming");
         std::fs::create_dir_all(&incoming).unwrap();
         let source = incoming.join("movie.mkv");

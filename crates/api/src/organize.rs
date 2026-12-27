@@ -594,8 +594,8 @@ async fn attach_sidecars(
             };
             let mut names = Vec::new();
             for entry in entries {
-                let entry = entry
-                    .map_err(|error| io_problem("could not read the video folder", error))?;
+                let entry =
+                    entry.map_err(|error| io_problem("could not read the video folder", error))?;
                 let file_type = entry
                     .file_type()
                     .map_err(|error| io_problem("could not read a sidecar", error))?;
@@ -625,8 +625,7 @@ async fn attach_sidecars(
             claimed.insert(key);
             let new_side = format!("{new_stem}{suffix}");
             let new_side_relative = join_relative(new_folder, &new_side);
-            let subtitle =
-                unseenarr_core::subtitle::parse_sidecar(old_name, &file_name).is_some();
+            let subtitle = unseenarr_core::subtitle::parse_sidecar(old_name, &file_name).is_some();
             found.push(SidecarPlan {
                 old_relative: candidate,
                 new_relative: new_side_relative,
@@ -984,11 +983,7 @@ async fn build_title_plan(
         let target_folder = new_folder.to_owned();
         let old_target = old_dir_exists.then(|| old_dir.clone());
         let new_dir = blocking(move || {
-            check_folder_target(
-                &target_root,
-                &target_folder,
-                old_target.as_deref(),
-            )
+            check_folder_target(&target_root, &target_folder, old_target.as_deref())
         })
         .await??;
         if kind == TitleKind::Movie {
@@ -1015,8 +1010,7 @@ async fn build_title_plan(
         }
         let parent_root = new_root.path.clone();
         let parent_folder = new_folder.to_owned();
-        blocking(move || check_parent_parts(Path::new(&parent_root), &parent_folder))
-            .await??;
+        blocking(move || check_parent_parts(Path::new(&parent_root), &parent_folder)).await??;
         new_dir
     } else {
         old_dir.clone()
@@ -1348,8 +1342,7 @@ impl MoveCommit {
                 }
             }
             Self::CopiedDir { tombstone, .. } => {
-                if let Err(error) =
-                    crate::importer::remove_dir_all_clearing_readonly(&tombstone)
+                if let Err(error) = crate::importer::remove_dir_all_clearing_readonly(&tombstone)
                     && error.kind() != io::ErrorKind::NotFound
                 {
                     failures.push(format!(
@@ -1640,29 +1633,24 @@ async fn set_location(
     plan: &TitlePlan,
 ) -> Result<(), Problem> {
     match kind {
-        TitleKind::Movie => match db::movies::set_location(
-            db,
-            title_id,
-            plan.new_root_id,
-            &plan.new_folder,
-        )
-        .await
-        {
-            Ok(()) => Ok(()),
-            Err(db::movies::MovieError::FolderTaken) => Err(folder_taken()),
-            Err(db::movies::MovieError::NotFound) => Err(Problem::not_found()),
-            Err(db::movies::MovieError::Db(error)) => Err(failed(error)),
-            Err(error) => Err(failed(format!("{error:?}"))),
-        },
-        TitleKind::Show => match db::shows::set_location(db, title_id, plan.new_root_id, &plan.new_folder)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(db::shows::ShowError::FolderTaken) => Err(folder_taken()),
-            Err(db::shows::ShowError::NotFound) => Err(Problem::not_found()),
-            Err(db::shows::ShowError::Db(error)) => Err(failed(error)),
-            Err(error) => Err(failed(format!("{error:?}"))),
-        },
+        TitleKind::Movie => {
+            match db::movies::set_location(db, title_id, plan.new_root_id, &plan.new_folder).await {
+                Ok(()) => Ok(()),
+                Err(db::movies::MovieError::FolderTaken) => Err(folder_taken()),
+                Err(db::movies::MovieError::NotFound) => Err(Problem::not_found()),
+                Err(db::movies::MovieError::Db(error)) => Err(failed(error)),
+                Err(error) => Err(failed(format!("{error:?}"))),
+            }
+        }
+        TitleKind::Show => {
+            match db::shows::set_location(db, title_id, plan.new_root_id, &plan.new_folder).await {
+                Ok(()) => Ok(()),
+                Err(db::shows::ShowError::FolderTaken) => Err(folder_taken()),
+                Err(db::shows::ShowError::NotFound) => Err(Problem::not_found()),
+                Err(db::shows::ShowError::Db(error)) => Err(failed(error)),
+                Err(error) => Err(failed(format!("{error:?}"))),
+            }
+        }
     }
 }
 

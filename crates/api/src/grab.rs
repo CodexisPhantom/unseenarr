@@ -173,10 +173,7 @@ impl ProfileLocks {
     /// both an ancestor and a target is locked for writing. All keys are
     /// taken in one sorted order so two moves that touch the same folders
     /// cannot deadlock.
-    pub(crate) async fn acquire_folders(
-        &self,
-        folders: &[(i32, String)],
-    ) -> FolderLockGuard {
+    pub(crate) async fn acquire_folders(&self, folders: &[(i32, String)]) -> FolderLockGuard {
         let mut modes: BTreeMap<String, bool> = BTreeMap::new();
         for (root_folder_id, folder_name) in folders {
             let keys = folder_lock_keys(*root_folder_id, folder_name);
@@ -1096,6 +1093,30 @@ mod tests {
         assert_ne!(inner.last(), sibling.last());
         assert!(unrelated.iter().all(|key| !inner.contains(key)));
         assert!(unrelated.iter().all(|key| !outer.contains(key)));
+    }
+
+    #[tokio::test]
+    async fn acquire_folders_locks_both_folders_in_one_fixed_order() {
+        let locks = super::ProfileLocks::default();
+        let held = locks
+            .acquire_folders(&[(1, "A".to_owned()), (2, "B".to_owned())])
+            .await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                locks.acquire_folders(&[(2, "B".to_owned()), (1, "A".to_owned())])
+            )
+            .await
+            .is_err(),
+            "the opposite order still waits for both folders"
+        );
+        drop(held);
+        let _both = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.acquire_folders(&[(2, "B".to_owned()), (1, "A".to_owned())]),
+        )
+        .await
+        .expect("a fixed key order cannot deadlock with itself");
     }
 
     #[tokio::test]
