@@ -1116,6 +1116,21 @@ pub async fn delete_movie(
         let root = root_path(&state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+        let shared = db::movies::folder_holds_other(
+            &state.db,
+            movie.root_folder_id,
+            &movie.folder_name,
+            Some(movie.id),
+        )
+        .await
+        .map_err(failed)?;
+        if shared {
+            tracing::info!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "movie folder holds another title; keeping it on disk"
+            );
+        }
         let outside = outside_movie_files_to_discard(
             &state,
             &root,
@@ -1132,11 +1147,15 @@ pub async fn delete_movie(
                     .await?;
             }
         }
-        crate::recycle_bin::ensure_root_for_source(&root, &dir).await?;
+        if !shared {
+            crate::recycle_bin::ensure_root_for_source(&root, &dir).await?;
+        }
         for file in &outside {
             crate::recycle_bin::ensure_root_for_source(&file.root, &file.path).await?;
         }
-        crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await?;
+        if !shared {
+            crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await?;
+        }
         for file in outside {
             let prune_path = file.path.clone();
             crate::recycle_bin::discard_in_root(&state, &file.root, file.path, &file.relative_path)

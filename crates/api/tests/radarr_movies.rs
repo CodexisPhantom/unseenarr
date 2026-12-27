@@ -2410,6 +2410,86 @@ async fn delete_movie_respects_delete_files_and_permissions() {
 }
 
 #[tokio::test]
+async fn delete_movie_keeps_or_removes_a_nested_folder() {
+    let (lib, _server) = write_lib(&["library:delete", "library:read"]).await;
+    let outer = movies::ActiveModel {
+        tmdb_id: Set(911),
+        title: Set("Outer".into()),
+        sort_title: Set("outer".into()),
+        year: Set(2020),
+        status: Set("released".into()),
+        genres: Set(json!([])),
+        root_folder_id: Set(lib.root_id),
+        folder_name: Set("Outer (2020)".into()),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    let inner = movies::ActiveModel {
+        tmdb_id: Set(912),
+        title: Set("Inner".into()),
+        sort_title: Set("inner".into()),
+        year: Set(2021),
+        status: Set("released".into()),
+        genres: Set(json!([])),
+        root_folder_id: Set(lib.root_id),
+        folder_name: Set("Outer (2020)/Inner (2021)".into()),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    let outer_dir = std::path::Path::new(&lib.root_path).join("Outer (2020)");
+    let inner_dir = outer_dir.join("Inner (2021)");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::write(outer_dir.join("outer.mkv"), b"video").unwrap();
+    std::fs::write(inner_dir.join("inner.mkv"), b"video").unwrap();
+
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{}?deleteFiles=true", outer.id),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert!(outer_dir.exists());
+    assert!(inner_dir.join("inner.mkv").exists());
+    assert!(
+        db::movies::find(&lib.app.state.db, inner.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{}?deleteFiles=true", inner.id),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert!(!inner_dir.exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    assert!(
+        db::movies::find(&lib.app.state.db, inner.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn delete_movie_with_files_discards_an_outside_file_and_checks_its_library() {
     let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
     let created = lib

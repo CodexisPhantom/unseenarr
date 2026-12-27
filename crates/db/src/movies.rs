@@ -8,8 +8,11 @@ use sea_orm::{
 };
 use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieDetails};
 use unseenarr_core::naming;
+use unseenarr_core::root_folder;
 
-use crate::entities::{movie_files, movie_profiles, movie_tags, movies, quality_profiles, tags};
+use crate::entities::{
+    movie_files, movie_profiles, movie_tags, movies, quality_profiles, shows, tags,
+};
 
 pub async fn find_by_tmdb_id(
     db: &impl ConnectionTrait,
@@ -486,14 +489,7 @@ pub async fn create_with_files(
     if crate::import_exclusions::is_movie_excluded(&txn, new.metadata.tmdb_id).await? {
         return Err(MovieError::Excluded);
     }
-    let wanted = new.folder_name.to_lowercase();
-    let clash = movies::Entity::find()
-        .filter(movies::Column::RootFolderId.eq(new.root_folder_id))
-        .all(&txn)
-        .await?
-        .iter()
-        .any(|other| other.folder_name.to_lowercase() == wanted);
-    if clash {
+    if folder_taken(&txn, new.root_folder_id, &new.folder_name, None).await? {
         return Err(MovieError::FolderTaken);
     }
 
@@ -563,6 +559,77 @@ pub async fn create_with_files(
     set_tags(&txn, movie.id, tag_ids).await?;
     txn.commit().await?;
     find(db, movie.id).await?.ok_or(MovieError::NotFound)
+}
+
+/// Whether a movie other than `except_movie_id` has `folder_name` or a folder
+/// inside or around it in `root_folder_id`, ignoring case and path separator.
+/// Shows in a legacy mixed root folder count too.
+pub async fn folder_taken(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_movie_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let movie_rows = movies::Entity::find()
+        .select_only()
+        .column(movies::Column::Id)
+        .column(movies::Column::FolderName)
+        .filter(movies::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    if movie_rows.into_iter().any(|(id, name)| {
+        Some(id) != except_movie_id && root_folder::folders_nested(folder_name, &name)
+    }) {
+        return Ok(true);
+    }
+    let show_rows = shows::Entity::find()
+        .select_only()
+        .column(shows::Column::Id)
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(show_rows
+        .into_iter()
+        .any(|(_, name)| root_folder::folders_nested(folder_name, &name)))
+}
+
+/// Whether a movie other than `except_movie_id` lives at `folder_name` or in
+/// a folder inside it in `root_folder_id`, ignoring case and path separator.
+/// Deleting `folder_name` would remove its files. Shows in a legacy mixed root
+/// folder count too.
+pub async fn folder_holds_other(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_movie_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let movie_rows = movies::Entity::find()
+        .select_only()
+        .column(movies::Column::Id)
+        .column(movies::Column::FolderName)
+        .filter(movies::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    if movie_rows.into_iter().any(|(id, name)| {
+        Some(id) != except_movie_id && root_folder::folder_contains(folder_name, &name)
+    }) {
+        return Ok(true);
+    }
+    let show_rows = shows::Entity::find()
+        .select_only()
+        .column(shows::Column::Id)
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(show_rows
+        .into_iter()
+        .any(|(_, name)| root_folder::folder_contains(folder_name, &name)))
 }
 
 /// Stores `files` of an existing movie as unmanaged files and returns the ids
@@ -1874,6 +1941,69 @@ mod lifecycle_tests {
         assert!(
             find_by_tmdb_id(&db, 700).await.unwrap().is_none(),
             "nothing stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_nested_folders_in_both_directions() {
+        let (db, _dir) = temp_db().await;
+        let hd = profile(&db, "HD").await;
+        let root_a = root_folders::ActiveModel {
+            path: Set("/movies-a".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        let mut outer = new_movie(701, "Outer", root_a);
+        outer.folder_name = "Outer".into();
+        create(&db, outer, &[hd], &[]).await.unwrap();
+        let mut inner = new_movie(702, "Inner", root_a);
+        inner.folder_name = "outer/Inner".into();
+        assert!(matches!(
+            create(&db, inner, &[hd], &[]).await,
+            Err(MovieError::FolderTaken)
+        ));
+        assert!(
+            folder_holds_other(&db, root_a, "Outer", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !folder_holds_other(&db, root_a, "Outer/Inner", None)
+                .await
+                .unwrap()
+        );
+
+        let root_b = root_folders::ActiveModel {
+            path: Set("/movies-b".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        let mut inner = new_movie(703, "Inner", root_b);
+        inner.folder_name = "Outer/Child".into();
+        let inner = create(&db, inner, &[hd], &[]).await.unwrap();
+        let mut outer = new_movie(704, "Outer", root_b);
+        outer.folder_name = "OUTER".into();
+        assert!(matches!(
+            create(&db, outer, &[hd], &[]).await,
+            Err(MovieError::FolderTaken)
+        ));
+        assert!(
+            folder_holds_other(&db, root_b, "Outer", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !folder_holds_other(&db, root_b, "Outer/Child", Some(inner.model.id))
+                .await
+                .unwrap()
         );
     }
 

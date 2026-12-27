@@ -1258,16 +1258,34 @@ pub async fn delete_movie(
             tracing::error!("radarr compat movie delete: unsafe folder name");
             CompatError::internal()
         })?;
-        crate::recycle_bin::check_root_for_source(&root, &dir)
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    root = %root,
-                    %error,
-                    "radarr compat movie delete: root folder is not available"
-                );
-                CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(error))
-            })?;
+        let shared = db::movies::folder_holds_other(
+            &state.db,
+            movie.root_folder_id,
+            &movie.folder_name,
+            Some(id),
+        )
+        .await
+        .map_err(db_failed)?;
+        if shared {
+            tracing::info!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "radarr compat movie delete: folder holds another title; keeping it"
+            );
+        } else {
+            crate::recycle_bin::check_root_for_source(&root, &dir)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        root = %root,
+                        %error,
+                        "radarr compat movie delete: root folder is not available"
+                    );
+                    CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(
+                        error,
+                    ))
+                })?;
+        }
         outside_files = crate::movies::outside_movie_files_to_discard(
             &state,
             &root,
@@ -1308,7 +1326,7 @@ pub async fn delete_movie(
                     ))
                 })?;
         }
-        Some((root, dir))
+        Some((root, dir, shared))
     } else {
         None
     };
@@ -1353,10 +1371,11 @@ pub async fn delete_movie(
             .map_err(db_failed)?;
     }
     let mut discard_failed = false;
-    if let Some((root, dir)) = target {
+    if let Some((root, dir, shared)) = target {
         let path = dir.display().to_string();
-        if let Err(problem) =
-            crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await
+        if !shared
+            && let Err(problem) =
+                crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await
         {
             tracing::error!(
                 movie_id = id,
