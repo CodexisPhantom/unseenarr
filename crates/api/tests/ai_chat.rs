@@ -750,6 +750,76 @@ async fn an_orphaned_turn_is_downgraded_and_reconciled() {
 }
 
 #[tokio::test]
+async fn an_orphaned_user_message_is_closed_on_start() {
+    let app = App::new().await;
+    let id = app.add_thread(json!({})).await;
+    let thread_id = id as i32;
+    db::ai_chat::append_part(
+        &app.state.db,
+        thread_id,
+        db::ai_chat::ROLE_USER,
+        db::ai_chat::KIND_MESSAGE,
+        "hello",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        db::ai_chat::close_orphaned_turns(&app.state.db)
+            .await
+            .unwrap(),
+        1
+    );
+    let (status, detail) = app
+        .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["lastSeq"], 2);
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["messages"][1]["role"], "assistant");
+    assert_eq!(detail["messages"][1]["state"], "error");
+    assert_eq!(
+        detail["messages"][1]["error"],
+        db::ai_chat::INTERRUPTED_REPLY
+    );
+}
+
+#[tokio::test]
+async fn an_orphaned_turn_waiting_for_approval_is_left_alone() {
+    let app = App::new().await;
+    let id = app.add_thread(json!({})).await;
+    let thread_id = id as i32;
+    db::ai_chat::append_part(
+        &app.state.db,
+        thread_id,
+        db::ai_chat::ROLE_USER,
+        db::ai_chat::KIND_MESSAGE,
+        "delete it",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::ai_approvals::create_pending(&app.state.db, thread_id, "delete_movie", json!({ "id": 1 }))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        db::ai_chat::close_orphaned_turns(&app.state.db)
+            .await
+            .unwrap(),
+        0
+    );
+    let (status, detail) = app
+        .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["lastSeq"], 1);
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["messages"][0]["role"], "user");
+}
+
+#[tokio::test]
 async fn a_new_message_closes_an_orphaned_turn_before_the_user_part() {
     let app = App::new().await;
     let chunks = vec![sse_chunk("ok"), "data: [DONE]\n\n".to_owned()];
