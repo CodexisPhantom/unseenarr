@@ -567,7 +567,9 @@ pub async fn test_indexer(
             return Err(test_error(CoreIndexerError::Unsupported(error.message())));
         }
     };
-    let caps = match client.test().await {
+    let tested = client.test().await;
+    state.indexer_caps.invalidate(id);
+    let caps = match tested {
         Ok(caps) => caps,
         Err(error) => {
             let failure = IndexerFailure::from_indexer(&error);
