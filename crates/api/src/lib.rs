@@ -592,6 +592,8 @@ struct ApiDoc;
 
 /// Every API route is registered here once with its access rule, so the
 /// router, runtime enforcement and `x-permission` in OpenAPI cannot disagree.
+// main.rs runs the app on a 16 MiB thread stack so this frame fits.
+#[expect(clippy::large_unopt_stack_frames)]
 pub fn routes() -> ApiRouter {
     ApiRouter::with_openapi(ApiDoc::openapi())
         .public(routes!(health::health))

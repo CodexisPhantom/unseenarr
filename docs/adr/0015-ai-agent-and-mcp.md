@@ -115,9 +115,9 @@ names and provider text are written by strangers.
 ### MCP server
 
 - The SDK is `rmcp`, pinned to an exact version (3.16.0 when written; MSRV
-  1.88, the workspace pins 1.100.1). It implements the 2026-07-28 revision and
-  stays compatible with 2025-11-25. We wrap it behind our own handler so the
-  SDK stays replaceable.
+  1.88, the workspace builds on nightly-2026-12-26). It implements the
+  2026-07-28 revision and stays compatible with 2025-11-25. We wrap it behind
+  our own handler so the SDK stays replaceable.
 - One endpoint, `POST /mcp`, Streamable HTTP, on the existing port. Setting
   `mcp.enabled`, on by default; every call still needs a key.
 - **Bearer API key only.** `Authorization: Bearer <key>`. Cookies and

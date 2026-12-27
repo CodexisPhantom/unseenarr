@@ -4,9 +4,11 @@ Run the commands below from the repository root unless a step says otherwise.
 
 ## Requirements
 
-- Rust 1.100.1 (edition 2024). The version is pinned in `rust-toolchain.toml`
-  at the repository root, so rustup installs it on the first `cargo` command.
-  `rust-version` in `Cargo.toml` states the same version as the minimum.
+- Rust nightly-2026-12-26 (edition 2024). The version is pinned in
+  `rust-toolchain.toml` at the repository root, so rustup installs it on the
+  first `cargo` command. `.cargo/config.toml` needs this nightly for the
+  parallel frontend. `rust-version` in `Cargo.toml` records the minimum
+  language version, 1.100.1.
   `just`, [`cargo-nextest`](https://nexte.st)
 - Bun. `bun install` in `web/` also installs [Vite+](https://viteplus.dev)
   (`vp`), which runs the dev server, build, lint and unit tests.
