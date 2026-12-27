@@ -1,6 +1,6 @@
 # 01 Product brief
 
-Status: reviewed (2026-11-16).
+Status: reviewed (2026-11-16), amended 2026-12-27.
 
 ## Problem
 
@@ -36,7 +36,9 @@ multi-user permissions.
   add a media type (ADR 0016).
 - Public sign-up or multi-tenant hosting.
 
-Confirmed in the review of 2026-11-16.
+Confirmed in the review of 2026-11-16. Amended 2026-12-27 by ADR 0016 to add
+Prowlarr replacement, its narrow exceptions and the open definition source
+and licence decision.
 
 ## Target user
 
@@ -128,7 +130,8 @@ import lists (design: ADR 0014, #462).
   indexers from an uploaded Prowlarr backup or database. Music, book and
   other categories can be served to other apps without adding a media type.
   The definition source and licence decision is proposed and open until the
-  Prowlarr maintainers answer. No definitions are bundled.
+  Prowlarr maintainers answer. The remote source stays off until then and no
+  deadline turns it on. No definitions are bundled.
 
 ## Open questions
 
