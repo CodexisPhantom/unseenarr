@@ -4,7 +4,7 @@
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 
 use crate::entities::{ai_approvals, ai_messages, ai_threads};
@@ -158,7 +158,7 @@ pub async fn parts(
 
 /// The latest stored part of a thread, if any.
 pub async fn last_part(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     thread_id: i32,
 ) -> Result<Option<ai_messages::Model>, DbErr> {
     ai_messages::Entity::find()
@@ -172,7 +172,11 @@ pub async fn last_part(
 /// an assistant delta with no terminal `done` or `error` after it, unless that
 /// turn waits for an approval. Returns whether one was added.
 pub async fn close_orphaned_turn(db: &DatabaseConnection, thread_id: i32) -> Result<bool, DbErr> {
-    let Some(last) = last_part(db, thread_id).await? else {
+    let txn = crate::begin_immediate(db).await?;
+    let Some(thread) = ai_threads::Entity::find_by_id(thread_id).one(&txn).await? else {
+        return Ok(false);
+    };
+    let Some(last) = last_part(&txn, thread_id).await? else {
         return Ok(false);
     };
     let unclosed = (last.role == ROLE_USER && last.kind == KIND_MESSAGE)
@@ -180,42 +184,68 @@ pub async fn close_orphaned_turn(db: &DatabaseConnection, thread_id: i32) -> Res
     if !unclosed {
         return Ok(false);
     }
-    // Only an unexpired approval of the cut-off turn counts: an older one must
-    // not hide that a later message got no reply.
-    let Some(asked) = ai_messages::Entity::find()
-        .filter(ai_messages::Column::ThreadId.eq(thread_id))
-        .filter(ai_messages::Column::Role.eq(ROLE_USER))
-        .order_by_desc(ai_messages::Column::Seq)
-        .one(db)
-        .await?
-    else {
-        return Ok(false);
+    let seq = last.seq + 1;
+    let asked_at = if last.role == ROLE_USER && last.kind == KIND_MESSAGE {
+        Some(last.created_at)
+    } else {
+        ai_messages::Entity::find()
+            .filter(ai_messages::Column::ThreadId.eq(thread_id))
+            .filter(ai_messages::Column::Role.eq(ROLE_USER))
+            .filter(ai_messages::Column::Kind.eq(KIND_MESSAGE))
+            .order_by_desc(ai_messages::Column::Seq)
+            .one(&txn)
+            .await?
+            .map(|asked| asked.created_at)
     };
-    let waiting = ai_approvals::Entity::find()
+    // Only an unexpired pending approval of the cut-off turn counts: an older
+    // one must not hide that a later message got no reply. A rule thread has
+    // no user message, so any pending unexpired approval keeps it waiting.
+    let mut waiting = ai_approvals::Entity::find()
         .filter(ai_approvals::Column::ThreadId.eq(thread_id))
         .filter(ai_approvals::Column::Status.eq(crate::ai_approvals::STATUS_PENDING))
-        .filter(ai_approvals::Column::CreatedAt.gte(asked.created_at))
-        .filter(ai_approvals::Column::ExpiresAt.gt(crate::now()))
-        .one(db)
-        .await?
-        .is_some();
-    if waiting {
+        .filter(ai_approvals::Column::ExpiresAt.gt(crate::now()));
+    if let Some(asked_at) = asked_at {
+        // Timestamps have millisecond precision, so an approval created in the
+        // same millisecond as the user message counts as part of this turn.
+        waiting = waiting.filter(ai_approvals::Column::CreatedAt.gte(asked_at));
+    }
+    if waiting.one(&txn).await?.is_some() {
         return Ok(false);
     }
-    Ok(
-        append_part(db, thread_id, ROLE_ASSISTANT, KIND_ERROR, INTERRUPTED_REPLY)
-            .await?
-            .is_some(),
+    insert_part(
+        &txn,
+        thread,
+        seq,
+        ROLE_ASSISTANT,
+        KIND_ERROR,
+        INTERRUPTED_REPLY,
     )
+    .await?;
+    txn.commit().await?;
+    Ok(true)
 }
 
 /// Closes every orphaned turn left by a previous process. Returns how many
 /// threads got an `error` part.
 pub async fn close_orphaned_turns(db: &DatabaseConnection) -> Result<usize, DbErr> {
-    let threads = ai_threads::Entity::find().all(db).await?;
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT m.thread_id AS thread_id FROM ai_messages m \
+             WHERE m.seq = (SELECT MAX(l.seq) FROM ai_messages l WHERE l.thread_id = m.thread_id) \
+               AND ((m.role = ? AND m.kind = ?) OR (m.role = ? AND m.kind = ?))",
+            [
+                ROLE_USER.into(),
+                KIND_MESSAGE.into(),
+                ROLE_ASSISTANT.into(),
+                KIND_DELTA.into(),
+            ],
+        ))
+        .await?;
     let mut closed = 0;
-    for thread in threads {
-        if close_orphaned_turn(db, thread.id).await? {
+    for row in rows {
+        let thread_id: i32 = row.try_get("", "thread_id")?;
+        if close_orphaned_turn(db, thread_id).await? {
             closed += 1;
         }
     }
@@ -258,9 +288,22 @@ pub async fn append_part(
         .one(&txn)
         .await?;
     let seq = last.map_or(1, |row| row.seq + 1);
+    let inserted = insert_part(&txn, thread, seq, role, kind, content).await?;
+    txn.commit().await?;
+    Ok(Some(inserted))
+}
+
+async fn insert_part(
+    db: &impl ConnectionTrait,
+    thread: ai_threads::Model,
+    seq: i64,
+    role: &str,
+    kind: &str,
+    content: &str,
+) -> Result<ai_messages::Model, DbErr> {
     let now = crate::now();
     let inserted = ai_messages::ActiveModel {
-        thread_id: Set(thread_id),
+        thread_id: Set(thread.id),
         seq: Set(seq),
         role: Set(role.to_owned()),
         kind: Set(kind.to_owned()),
@@ -268,13 +311,12 @@ pub async fn append_part(
         created_at: Set(now.clone()),
         ..Default::default()
     }
-    .insert(&txn)
+    .insert(db)
     .await?;
     let mut active: ai_threads::ActiveModel = thread.into();
     active.updated_at = Set(now);
-    active.update(&txn).await?;
-    txn.commit().await?;
-    Ok(Some(inserted))
+    active.update(db).await?;
+    Ok(inserted)
 }
 
 #[cfg(test)]
@@ -402,6 +444,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_orphaned_delta_waiting_for_approval_is_left_alone() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "delete it")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "I will")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::ai_approvals::create_pending(
+            &db,
+            thread.id,
+            "delete_movie",
+            serde_json::json!({ "id": 1 }),
+        )
+        .await
+        .unwrap();
+        assert!(!close_orphaned_turn(&db, thread.id).await.unwrap());
+        assert_eq!(close_orphaned_turns(&db).await.unwrap(), 0);
+        let parts = parts(&db, thread.id).await.unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].kind, KIND_DELTA);
+    }
+
+    #[tokio::test]
+    async fn a_pending_approval_from_the_previous_turn_does_not_hide_a_cut_off_turn() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "first")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "waiting")
+            .await
+            .unwrap()
+            .unwrap();
+        let approval = crate::ai_approvals::create_pending(
+            &db,
+            thread.id,
+            "delete_movie",
+            serde_json::json!({ "id": 1 }),
+        )
+        .await
+        .unwrap();
+        let approval_id = approval.id;
+        assert!(!close_orphaned_turn(&db, thread.id).await.unwrap());
+
+        let mut row: ai_approvals::ActiveModel = approval.into();
+        row.created_at = Set("2000-01-01T00:00:00.000Z".into());
+        row.update(&db).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "second")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "half")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(close_orphaned_turn(&db, thread.id).await.unwrap());
+        let parts = parts(&db, thread.id).await.unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[4].seq, 5);
+        assert_eq!(parts[4].kind, KIND_ERROR);
+        assert_eq!(parts[4].content, INTERRUPTED_REPLY);
+        let stored = crate::ai_approvals::find(&db, approval_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, crate::ai_approvals::STATUS_PENDING);
+    }
+
+    #[tokio::test]
+    async fn a_rule_thread_closes_an_orphaned_delta_without_an_approval() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", "Rule", None).await.unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "partial")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(close_orphaned_turn(&db, thread.id).await.unwrap());
+        let parts = parts(&db, thread.id).await.unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].kind, KIND_ERROR);
+        assert_eq!(parts[1].content, INTERRUPTED_REPLY);
+    }
+
+    #[tokio::test]
+    async fn a_rule_thread_waits_for_a_pending_approval_without_a_user_message() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", "Rule", None).await.unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "partial")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::ai_approvals::create_pending(
+            &db,
+            thread.id,
+            "delete_movie",
+            serde_json::json!({ "id": 1 }),
+        )
+        .await
+        .unwrap();
+        assert!(!close_orphaned_turn(&db, thread.id).await.unwrap());
+        assert_eq!(close_orphaned_turns(&db).await.unwrap(), 0);
+        let parts = parts(&db, thread.id).await.unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].kind, KIND_DELTA);
+    }
+
+    #[tokio::test]
+    async fn denied_and_expired_approvals_do_not_hide_an_interrupted_turn() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        for status in [
+            crate::ai_approvals::STATUS_DENIED,
+            crate::ai_approvals::STATUS_EXPIRED,
+        ] {
+            let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+            append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "delete it")
+                .await
+                .unwrap()
+                .unwrap();
+            let approval = crate::ai_approvals::create_pending(
+                &db,
+                thread.id,
+                "delete_movie",
+                serde_json::json!({ "id": 1 }),
+            )
+            .await
+            .unwrap();
+            let mut row: ai_approvals::ActiveModel = approval.into();
+            row.status = Set(status.to_owned());
+            row.update(&db).await.unwrap();
+            assert!(
+                close_orphaned_turn(&db, thread.id).await.unwrap(),
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn an_older_or_expired_approval_does_not_hide_an_interrupted_turn() {
         const PAST: &str = "2000-01-01T00:00:00.000Z";
         let (db, _dir) = temp_db().await;
@@ -463,6 +653,70 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[1].kind, KIND_ERROR);
         assert_eq!(parts[1].content, INTERRUPTED_REPLY);
+    }
+
+    #[tokio::test]
+    async fn concurrent_closes_add_one_error_part() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "hello")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "Hel")
+            .await
+            .unwrap()
+            .unwrap();
+        let (first, second) = tokio::join!(
+            close_orphaned_turn(&db, thread.id),
+            close_orphaned_turn(&db, thread.id)
+        );
+        let results = [first.unwrap(), second.unwrap()];
+        assert_eq!(results.iter().filter(|closed| **closed).count(), 1);
+        let parts = parts(&db, thread.id).await.unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            parts.iter().filter(|part| part.kind == KIND_ERROR).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_approval_insert_is_seen_before_closing() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "delete it")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "I will")
+            .await
+            .unwrap()
+            .unwrap();
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        ai_approvals::ActiveModel {
+            thread_id: Set(thread.id),
+            tool: Set("delete_movie".into()),
+            arguments: Set(serde_json::json!({ "id": 1 })),
+            status: Set(crate::ai_approvals::STATUS_PENDING.into()),
+            created_at: Set(crate::now()),
+            expires_at: Set(crate::notifications::later(
+                crate::ai_approvals::TTL_SECONDS,
+            )),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        let task_db = db.clone();
+        let thread_id = thread.id;
+        let closing = tokio::spawn(async move { close_orphaned_turn(&task_db, thread_id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        hold.commit().await.unwrap();
+        assert!(!closing.await.unwrap().unwrap());
+        assert_eq!(parts(&db, thread.id).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
