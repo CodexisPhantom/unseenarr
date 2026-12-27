@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vite-plus/test';
 import {
+	AI_NUMBER_FIELDS,
 	EMPTY_NUMBER_MESSAGE,
 	SEARCH_NUMBER_FIELDS,
+	aiChanges,
+	aiDraftOf,
 	changedNumber,
 	downloadChanges,
 	downloadDraftOf,
@@ -17,6 +20,7 @@ import {
 	syncDraft,
 	taskChanges,
 	taskDraftOf,
+	type AiSettings,
 	type DownloadSettings,
 	type ImportSettings,
 	type RequestSettings,
@@ -69,6 +73,15 @@ const retention: RetentionSettings = {
 	auditLogRetentionDays: 0,
 	historyRetentionDays: 0,
 	chatRetentionDays: 90,
+	overridden: []
+};
+
+const ai: AiSettings = {
+	dailyTokenCap: 1_000_000,
+	providerTimeoutSeconds: 60,
+	maxToolIterations: 8,
+	maxToolCallsPerTurn: 16,
+	maxTokensPerTurn: 100_000,
 	overridden: []
 };
 
@@ -176,6 +189,34 @@ describe('retentionChanges', () => {
 				settings
 			)
 		).toEqual({ auditLogRetentionDays: 30, chatRetentionDays: 14 });
+	});
+});
+
+describe('aiChanges', () => {
+	it('sends nothing for an untouched form', () => {
+		expect(aiChanges(aiDraftOf(ai), ai)).toEqual({});
+	});
+
+	it('sends only changed non-overridden fields', () => {
+		const settings = { ...ai, overridden: ['providerTimeoutSeconds'] };
+		expect(
+			aiChanges(
+				{
+					dailyTokenCap: 5000,
+					providerTimeoutSeconds: 30,
+					maxToolIterations: 4,
+					maxToolCallsPerTurn: 6,
+					maxTokensPerTurn: 2000
+				},
+				settings
+			)
+		).toEqual({ dailyTokenCap: 5000, maxToolIterations: 4, maxToolCallsPerTurn: 6, maxTokensPerTurn: 2000 });
+	});
+
+	it('reports empty AI number fields', () => {
+		expect(
+			numberFieldErrors({ ...aiDraftOf(ai), dailyTokenCap: null }, AI_NUMBER_FIELDS)
+		).toEqual({ dailyTokenCap: EMPTY_NUMBER_MESSAGE });
 	});
 });
 

@@ -733,7 +733,8 @@ approval. Tools outside the rule's list stay forbidden, and a creator without
 never trigger rules, which prevents loops.
 
 Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
-`settings:read` and `settings:manage`. The defaults are a global daily cap of
+`settings:read` and `settings:manage`. Change them under Settings, AI limits.
+The defaults are a global daily cap of
 1,000,000 tokens (`ai.daily_token_cap`, zero is unlimited), a 60 second
 provider timeout, 8 tool iterations, 16 tool calls and 100,000 tokens per
 turn. Each rule also has a daily token cap (`maxTokensPerDay`, default
