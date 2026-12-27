@@ -17,6 +17,7 @@
 	import { session } from '#lib/session.svelte.js';
 
 	type RootFolder = components['schemas']['RootFolder'];
+	type RescanSummary = components['schemas']['RescanSummary'];
 
 	const manage = $derived(session.can('settings:manage'));
 
@@ -44,6 +45,16 @@
 	let removing = $state<RootFolder | null>(null);
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+	let rescanning = $state<number | null>(null);
+	let rescanResults = $state<Record<number, RescanSummary>>({});
+
+	const canRescan = (folder: RootFolder) =>
+		folder.mediaKind === 'movie' && session.canInLibrary('import:run', folder.libraryId);
+	const showActions = $derived(manage || (folders.data ?? []).some(canRescan));
+
+	function rescanSummaryText(summary: RescanSummary): string {
+		return `Movies: ${summary.moviesScanned} scanned, ${summary.moviesSkipped} skipped. Files: ${summary.filesRemoved} removed, ${summary.filesUpdated} updated, ${summary.filesAdded} added, ${summary.filesMatched} matched.`;
+	}
 
 	const pathSchema = z.object({
 		path: z.string().trim().min(1, 'Enter a folder path')
@@ -121,14 +132,44 @@
 		},
 		onSettled: () => invalidate()
 	}));
+	const rescan = createMutation(() => ({
+		mutationFn: async (folder: RootFolder) => {
+			const { data, error } = await api.POST('/api/v1/library/rescan', {
+				body: { rootFolderId: folder.id }
+			});
+			if (!data) throw problemError(error, 'The rescan failed.');
+			return { folder, summary: data };
+		},
+		onMutate: (folder) => {
+			failure = '';
+			rescanning = folder.id;
+			delete rescanResults[folder.id];
+		},
+		onSuccess: ({ folder, summary }) => {
+			rescanResults[folder.id] = summary;
+		},
+		onError: (error) => {
+			fieldErrors = {};
+			failure = error.message || 'The rescan failed.';
+		},
+		onSettled: (_data, _error, folder) => {
+			if (rescanning === folder.id) rescanning = null;
+			void Promise.all([
+				queryClient.invalidateQueries({ queryKey: ['movies'] }),
+				queryClient.invalidateQueries({ queryKey: ['movie'] }),
+				queryClient.invalidateQueries({ queryKey: ['root-folders'] })
+			]);
+		}
+	}));
 </script>
 
 <section aria-labelledby="root-folders-title">
 	<h2 id="root-folders-title" class="text-lg font-semibold">Root folders</h2>
 	<p class="mt-1 text-sm text-muted-foreground">
 		Movies and TV shows live in root folders, one kind per folder. Use the same paths as in
-		Radarr or Sonarr to adopt an existing library. Removing a root folder never touches the
-		files on disk.
+		Radarr or Sonarr to adopt an existing library. Rescan checks a movie root folder for files
+		added, changed or removed outside Unseenarr. Removing a root folder never touches the files
+		on disk.
 	</p>
 
 	{#if failure}
@@ -150,7 +191,7 @@
 					<Table.Head>Library</Table.Head>
 					<Table.Head>Free space</Table.Head>
 					<Table.Head>Unmapped folders</Table.Head>
-					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
+					{#if showActions}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
@@ -160,6 +201,15 @@
 							{folder.path}
 							{#if !folder.accessible}
 								<Badge variant="destructive" class="ms-2">Not accessible</Badge>
+							{/if}
+							{#if rescanning === folder.id}
+								<p role="status" class="mt-1 whitespace-normal font-sans text-muted-foreground">
+									Rescanning files on disk…
+								</p>
+							{:else if rescanResults[folder.id]}
+								<p role="status" class="mt-1 whitespace-normal font-sans text-muted-foreground">
+									{rescanSummaryText(rescanResults[folder.id])}
+								</p>
 							{/if}
 						</Table.Cell>
 						<Table.Cell>{mediaKindLabel(folder.mediaKind)}</Table.Cell>
@@ -192,11 +242,25 @@
 						<Table.Cell title={folder.unmappedFolders.join('\n')}>
 							{folder.unmappedFolders.length}
 						</Table.Cell>
-						{#if manage}
+						{#if showActions}
 							<Table.Cell class="text-end">
-								<Button variant="outline" size="sm" onclick={() => (removing = folder)}>
-									Remove
-								</Button>
+								<div class="flex justify-end gap-2">
+									{#if canRescan(folder)}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={rescanning !== null}
+											onclick={() => rescan.mutate(folder)}
+										>
+											{rescanning === folder.id ? 'Rescanning…' : 'Rescan'}
+										</Button>
+									{/if}
+									{#if manage}
+										<Button variant="outline" size="sm" onclick={() => (removing = folder)}>
+											Remove
+										</Button>
+									{/if}
+								</div>
 							</Table.Cell>
 						{/if}
 					</Table.Row>
