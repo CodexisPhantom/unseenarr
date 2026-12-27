@@ -3902,6 +3902,130 @@
         "x-permission": "import:run"
       }
     },
+    "/api/v1/import/manual": {
+      "post": {
+        "tags": [
+          "import"
+        ],
+        "summary": "Imports the mapped files from a server folder into the library. The source\nfiles stay where they are. Placement, sidecars, quality recording and\noverwrite rules are the download importer's.",
+        "operationId": "import_manual",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was imported and what failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManualImportResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A movie or show was not found, or is outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The target title has no quality profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path or mapping is not valid, or the quality is not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
+      }
+    },
+    "/api/v1/import/manual/scan": {
+      "post": {
+        "tags": [
+          "import"
+        ],
+        "summary": "Lists the video files of a folder the server can read. Paths outside the\nallowed folders are refused.",
+        "operationId": "scan_manual",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The video files in the folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManualScanResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path is not an allowed readable folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
+      }
+    },
     "/api/v1/indexers": {
       "get": {
         "tags": [
@@ -7617,6 +7741,70 @@
           },
           "502": {
             "description": "The download client refused or failed the delete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/queue/{id}/files": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Lists the video files of a failed download so the Activity page can map\neach one to episodes.",
+        "operationId": "queue_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Download id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The video files of the download",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueFiles"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such download or show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download is not in `importFailed`, or its source path is missing",
             "content": {
               "application/json": {
                 "schema": {
@@ -16539,16 +16727,265 @@
           }
         }
       },
-      "MatchQueueItem": {
+      "ManualImportFailure": {
         "type": "object",
         "required": [
-          "movieId"
+          "path",
+          "code",
+          "message"
         ],
         "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "ManualImportFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "targetKind"
+        ],
+        "properties": {
+          "episodeIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Episodes a show file covers."
+          },
           "movieId": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "path": {
+            "type": "string",
+            "description": "Video file path relative to the folder named by the request."
+          },
+          "profileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
-            "description": "Movie the download's files belong to."
+            "description": "Movie or show profile attachment id. Defaults to the primary profile."
+          },
+          "qualityId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Quality override; parsed from the file name when omitted."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "targetKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          }
+        }
+      },
+      "ManualImportRequest": {
+        "type": "object",
+        "required": [
+          "path",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManualImportFile"
+            }
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path of a folder on the server, inside a root folder or a\ndownload client's local path."
+          }
+        }
+      },
+      "ManualImportResult": {
+        "type": "object",
+        "required": [
+          "imported",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManualImportFailure"
+            }
+          },
+          "imported": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManualImported"
+            }
+          }
+        }
+      },
+      "ManualImported": {
+        "type": "object",
+        "required": [
+          "path",
+          "targetKind",
+          "targetId",
+          "fileIds",
+          "targets",
+          "already",
+          "isUpgrade"
+        ],
+        "properties": {
+          "already": {
+            "type": "boolean"
+          },
+          "fileIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "isUpgrade": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "targetId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "targetKind": {
+            "type": "string"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ManualScanFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "name",
+          "size",
+          "qualityId",
+          "qualityName"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Relative to the scanned folder, with `/` between the parts."
+          },
+          "qualityId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "qualityName": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ManualScanRequest": {
+        "type": "object",
+        "description": "Request to list the importable video files of a server folder.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` or `show`; chooses the quality parser. Defaults to `movie`."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path of a folder on the server, inside a root folder or a\ndownload client's local path."
+          }
+        }
+      },
+      "ManualScanResult": {
+        "type": "object",
+        "required": [
+          "path",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManualScanFile"
+            }
+          },
+          "path": {
+            "type": "string",
+            "description": "The canonical folder on the server."
+          }
+        }
+      },
+      "MatchQueueItem": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/QueueMatchFile"
+            },
+            "description": "Episodes each file of a failed show import covers."
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Movie the download's files belong to. Omit when matching a show."
+          },
+          "profileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Show profile attachment. Defaults to the show's primary profile."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Show the download's files belong to, for a failed show import."
           }
         }
       },
@@ -19217,6 +19654,79 @@
           }
         }
       },
+      "QueueFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "name",
+          "size",
+          "episodeIds"
+        ],
+        "properties": {
+          "episodeIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Episodes chosen for this file by an earlier match attempt."
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Relative to the download's content folder, with `/` between the parts."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "QueueFiles": {
+        "type": "object",
+        "required": [
+          "downloadId",
+          "releaseTitle",
+          "files"
+        ],
+        "properties": {
+          "downloadId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueFile"
+            }
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "releaseTitle": {
+            "type": "string"
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "QueueItem": {
         "type": "object",
         "required": [
@@ -19351,6 +19861,27 @@
           "state": {
             "type": "string",
             "description": "`queued`, `downloading`, `paused`, `completed`, `importing`, `importFailed`."
+          }
+        }
+      },
+      "QueueMatchFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "episodeIds"
+        ],
+        "properties": {
+          "episodeIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Episodes the file covers."
+          },
+          "path": {
+            "type": "string",
+            "description": "Video file path relative to the download's content folder."
           }
         }
       },

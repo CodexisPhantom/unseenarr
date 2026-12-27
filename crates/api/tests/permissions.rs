@@ -510,6 +510,12 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/library/rescan",
                 Permission::ImportRun
             ),
+            profiles(
+                Method::POST,
+                "/api/v1/import/manual/scan",
+                Permission::ImportRun
+            ),
+            profiles(Method::POST, "/api/v1/import/manual", Permission::ImportRun),
             profiles(Method::GET, "/api/v1/import-sources", Permission::ImportRun),
             profiles(
                 Method::POST,
@@ -1119,6 +1125,11 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::POST,
                 "/api/v1/queue/{id}/match",
+                Permission::QueueManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/queue/{id}/files",
                 Permission::QueueManage
             ),
             profiles(Method::GET, "/api/v1/blocklist", Permission::QueueManage),

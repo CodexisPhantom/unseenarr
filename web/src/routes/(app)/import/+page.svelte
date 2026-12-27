@@ -194,6 +194,7 @@
 	<p class="mt-1 text-sm text-muted-foreground">
 		Import from a running instance instead: <a class="underline underline-offset-4" href={resolve('import/radarr')}>Radarr</a>
 		· <a class="underline underline-offset-4" href={resolve('import/sonarr')}>Sonarr</a>.
+		Or <a class="underline underline-offset-4" href={resolve('import/manual')}>import files from a folder</a>.
 	</p>
 	{#if kind === 'show'}
 		<p class="mt-1 max-w-2xl text-sm text-muted-foreground">

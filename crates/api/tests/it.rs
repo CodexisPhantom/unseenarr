@@ -32,6 +32,7 @@ mod library;
 mod library_access_scope;
 mod logs;
 mod lookup;
+mod manual_import;
 mod mcp;
 mod me;
 mod metrics;

@@ -26,6 +26,7 @@ This document explains the conventions. The compat APIs are in
 | Logs | `/logs` | M5 |
 | Metrics | `/metrics` (Prometheus text, `system:metrics`) | #382 |
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
+| Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
@@ -212,6 +213,15 @@ those libraries.
 (`imported`, `failed`, `removed`), newest grabbed first, with live progress,
 speed and ETA from the client. Rows are scoped to the caller's libraries.
 
+`GET /api/v1/queue/{id}/files` (`queue:manage`, scoped to the download's
+library) lists the video files of a failed download so each can be mapped to
+episodes. `POST /api/v1/queue/{id}/match` takes `{ movieId }` for a failed
+movie download, or `{ showId, files: [{ path, episodeIds }] }` for a failed
+show download, where each path is relative to the download's content folder.
+The show match stores the mapping on the download, points it at the chosen
+show and profile, and runs the normal import. `queue:manage` applies; the
+Activity UI also needs `library:read` for its pickers.
+
 `DELETE /api/v1/queue/{id}` (`queue:manage`, scoped to the download's
 library) removes one active download. `removeFromClient` defaults to true and
 deletes the item and its files from the download client. The client item is
@@ -231,6 +241,26 @@ cannot show that difference without an API change. The `queue.removed` audit
 event records `removeFromClient` as whether the item was deleted,
 `removeFromClientRequested` as the request value, and `clientItemKept` when a
 requested delete left the item in the client.
+
+## Manual import from a server folder
+
+`POST /api/v1/import/manual/scan` and `POST /api/v1/import/manual`
+(`import:run`) import files that no download client knows. `scan` takes
+`{ path, mediaKind }` (`movie` or `show`) and lists the video files with their
+parsed quality. `import` takes `{ path, files }` and imports each file into an
+existing movie, or a show and its episodes. Source files stay where they are.
+
+The folder and every file must resolve inside an allowed folder: a root
+folder the caller can access with `import:run`, or a download client's
+configured local path. Paths are canonicalized before the check, so `..` and
+symlinks cannot leave the allowed folders. A file outside them answers 422.
+Target titles need `import:run` in their library, and a movie or show outside
+the caller's libraries answers 404. The normal quality checks apply: a known
+quality must be allowed by the target profile, and an existing managed file
+must be upgradable under the profile's rules (an equal quality may be replaced
+by hand). Placement, sidecars and overwrite checks are the download
+importer's. Each file reports its outcome; a failed file does not stop the
+others. Uploads from the browser are not supported.
 
 ## Permissions per route
 
