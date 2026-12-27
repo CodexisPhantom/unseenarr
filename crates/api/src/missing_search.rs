@@ -539,7 +539,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                             episodes,
                             TvTarget::Season(season),
                             search_profile_id,
-                            false,
+                            db::indexers::SearchKind::Automatic,
                             crate::events::SYSTEM_ACTOR,
                         )
                         .await;
@@ -624,7 +624,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                     episodes,
                     TvTarget::Episode(episode_id),
                     search_profile_id,
-                    false,
+                    db::indexers::SearchKind::Automatic,
                     crate::events::SYSTEM_ACTOR,
                 )
                 .await
@@ -753,7 +753,7 @@ pub(crate) async fn search_show_missing(
                     episodes.clone(),
                     TvTarget::Season(*season),
                     profile_param(input.quality_profile_id),
-                    false,
+                    db::indexers::SearchKind::Automatic,
                     actor,
                 )
                 .await
@@ -817,7 +817,7 @@ pub(crate) async fn search_show_missing(
                     episodes.clone(),
                     TvTarget::Episode(episode.id),
                     profile_param(input.quality_profile_id),
-                    false,
+                    db::indexers::SearchKind::Automatic,
                     actor,
                 )
                 .await
@@ -968,7 +968,7 @@ pub(crate) async fn search_tv_episodes(
                         episodes.clone(),
                         TvTarget::Season(season),
                         quality_profile_id,
-                        false,
+                        db::indexers::SearchKind::Automatic,
                         actor,
                     )
                     .await
@@ -1028,7 +1028,7 @@ pub(crate) async fn search_tv_episodes(
                 episodes.clone(),
                 TvTarget::Episode(episode.id),
                 quality_profile_id,
-                false,
+                db::indexers::SearchKind::Automatic,
                 actor,
             )
             .await
