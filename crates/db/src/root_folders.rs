@@ -29,7 +29,7 @@ impl From<DbErr> for RootFolderError {
 }
 
 /// Every root folder, by path.
-pub async fn list(db: &DatabaseConnection) -> Result<Vec<root_folders::Model>, DbErr> {
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<root_folders::Model>, DbErr> {
     root_folders::Entity::find()
         .order_by_asc(root_folders::Column::Path)
         .all(db)
@@ -81,7 +81,7 @@ pub async fn create_in_library(
 
 /// Creates a root folder for `media_kind` (`movie` or `show`) in a library.
 pub async fn create_with_kind(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     path: String,
     library_id: i32,
     media_kind: &str,

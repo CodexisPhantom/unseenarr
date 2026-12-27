@@ -215,6 +215,37 @@ async fn a_nested_folder_and_a_duplicate_are_rejected() {
 }
 
 #[tokio::test]
+async fn two_overlapping_creates_at_once_refuse_one() {
+    let app = App::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let movies = dir.path().join("movies");
+    let inner = movies.join("4k");
+    std::fs::create_dir_all(&inner).unwrap();
+
+    let (first, second) = tokio::join!(
+        app.owner(Method::POST, PATH, Some(add(&movies))),
+        app.owner(Method::POST, PATH, Some(add(&inner))),
+    );
+    let created = [&first, &second]
+        .into_iter()
+        .filter(|(status, _)| *status == StatusCode::CREATED)
+        .count();
+    assert_eq!(created, 1, "{first:?} {second:?}");
+    let refused = [first, second]
+        .into_iter()
+        .find(|(status, _)| *status != StatusCode::CREATED)
+        .unwrap();
+    assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{refused:?}");
+    let message = refused.1["errors"][0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("is inside") || message.starts_with("contains"),
+        "{refused:?}"
+    );
+    let (_, reply) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(reply.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn the_list_shows_free_space_and_unmapped_folders() {
     let app = App::new().await;
     let dir = tempfile::tempdir().unwrap();

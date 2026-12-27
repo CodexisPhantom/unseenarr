@@ -379,7 +379,12 @@ pub async fn create_root_folder(
         }
     };
     let path = clean(&body.path)?;
-    let existing = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let shown = path
+        .to_str()
+        .ok_or_else(|| Problem::validation("path", "must be valid text"))?
+        .to_owned();
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let existing = db::root_folders::list(&txn).await.map_err(failed)?;
     let checked = {
         let path = path.clone();
         blocking(move || {
@@ -426,17 +431,10 @@ pub async fn create_root_folder(
         Ok(Err(Some(message))) => return Err(Problem::validation("path", &message)),
         Ok(Ok(())) => {}
     }
-    let shown = path
-        .to_str()
-        .ok_or_else(|| Problem::validation("path", "must be valid text"))?;
-    let created = db::root_folders::create_with_kind(
-        &state.db,
-        shown.to_owned(),
-        library_id,
-        &body.media_kind,
-    )
-    .await
-    .map_err(root_folder_error)?;
+    let created = db::root_folders::create_with_kind(&txn, shown, library_id, &body.media_kind)
+        .await
+        .map_err(root_folder_error)?;
+    txn.commit().await.map_err(failed)?;
     let event = Event::new("root_folder.created")
         .target("root_folder", created.id)
         .data(json!({ "path": created.path, "libraryId": created.library_id, "mediaKind": created.media_kind }));
