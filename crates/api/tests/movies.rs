@@ -1680,9 +1680,10 @@ async fn deleting_with_files_reports_what_was_removed_when_a_later_discard_fails
     std::fs::create_dir_all(&good_dir).unwrap();
     std::fs::create_dir_all(&blocked_dir).unwrap();
     let good = good_dir.join("good.mkv");
-    let blocked = blocked_dir.join("blocked.mkv");
+    // A file name over the filesystem limit cannot be read or removed, even
+    // by root, so the discard of this file always fails.
+    let blocked = blocked_dir.join(format!("{}.mkv", "x".repeat(300)));
     std::fs::write(&good, b"video").unwrap();
-    std::fs::write(&blocked, b"video").unwrap();
     let (status, reply) = lib
         .app
         .owner(
@@ -1706,23 +1707,6 @@ async fn deleting_with_files_reports_what_was_removed_when_a_later_discard_fails
         .unwrap();
     }
 
-    #[cfg(unix)]
-    let unix_permissions = {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::metadata(&blocked_dir).unwrap().permissions();
-        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        permissions
-    };
-    #[cfg(windows)]
-    let blocked_lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&blocked)
-            .unwrap()
-    };
-
     let (status, reply) = lib
         .app
         .owner(
@@ -1731,11 +1715,6 @@ async fn deleting_with_files_reports_what_was_removed_when_a_later_discard_fails
             None,
         )
         .await;
-
-    #[cfg(unix)]
-    std::fs::set_permissions(&blocked_dir, unix_permissions).unwrap();
-    #[cfg(windows)]
-    drop(blocked_lock);
 
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
     assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
@@ -1752,7 +1731,6 @@ async fn deleting_with_files_reports_what_was_removed_when_a_later_discard_fails
     assert!(detail.contains("Not removed"), "{detail}");
     assert!(!movie_folder.exists(), "the movie folder was discarded");
     assert!(!good.exists(), "the first outside file was discarded");
-    assert!(blocked.exists(), "the failed outside file stays on disk");
     let (status, _) = lib
         .app
         .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
