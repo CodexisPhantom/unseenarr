@@ -1168,3 +1168,34 @@ async fn an_indexer_with_rss_off_gets_no_rss_request() {
     assert_eq!(fixture.download_count().await, 0);
     torznab.verify().await;
 }
+
+async fn caps_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "caps")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn two_rss_runs_share_one_caps_request() {
+    let torznab = MockServer::start().await;
+    mount_torznab(&torznab, feed(&[])).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(caps_requests(&torznab).await, 1);
+}

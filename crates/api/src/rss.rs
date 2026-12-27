@@ -232,8 +232,15 @@ async fn fetch_feed(
     let client = factory
         .build(state, model, api_key.expose())
         .map_err(|error| IndexerFailure::not_retryable(error.message()))?;
-    let caps = client
-        .caps()
+    let caps = state
+        .indexer_caps
+        .caps(
+            model.id,
+            &model.url,
+            &model.kind,
+            &model.api_key,
+            client.as_ref(),
+        )
         .await
         .map_err(|error| IndexerFailure::from_indexer(&error))?;
     let retention_days = caps.retention_days;

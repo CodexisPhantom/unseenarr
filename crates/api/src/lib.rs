@@ -31,6 +31,7 @@ mod import_settings;
 pub mod import_sources;
 pub mod importer;
 mod indexer_backoff;
+mod indexer_caps;
 mod indexer_factory;
 mod indexers;
 mod libraries;
@@ -173,6 +174,8 @@ pub struct AppState {
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
+    /// Parsed indexer capabilities cached between searches (issue #702).
+    pub(crate) indexer_caps: crate::indexer_caps::IndexerCapsCache,
     /// Wakes open AI chat stream followers when a part is stored.
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
@@ -459,6 +462,7 @@ impl AppState {
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
+            indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),

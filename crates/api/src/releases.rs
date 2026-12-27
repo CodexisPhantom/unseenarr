@@ -594,12 +594,16 @@ pub(crate) async fn search_movie_profile(
 
         let indexer_id = model.id;
         let indexer_name = model.name;
+        let indexer_url = model.url;
+        let indexer_kind = model.kind;
+        let stored_key = model.api_key;
         let indexer_priority = model.priority;
         let indexer_tags = indexer.tags;
         let tmdb_id = Some(movie.model.tmdb_id);
         let imdb_id = movie.model.imdb_id.clone();
         let title = movie.model.title.clone();
         let year = Some(movie.model.year);
+        let caps_cache = state.indexer_caps.clone();
 
         join_set.spawn(async move {
             let query = MovieQuery {
@@ -610,7 +614,15 @@ pub(crate) async fn search_movie_profile(
                 categories,
             };
             let result = async {
-                let caps = client.caps().await?;
+                let caps = caps_cache
+                    .caps(
+                        indexer_id,
+                        &indexer_url,
+                        &indexer_kind,
+                        &stored_key,
+                        client.as_ref(),
+                    )
+                    .await?;
                 let retention_days = caps.retention_days;
                 let items = client.search_movie(&caps, &query).await?;
                 Ok::<_, IndexerError>((items, retention_days))
