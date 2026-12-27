@@ -1568,6 +1568,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/{id}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Moves a movie folder to another root folder of the same kind. Needs
+         *     `library:edit` in both libraries. `dryRun: true` lists the paths.
+         */
+        post: operations["move_movie"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/{id}/profiles": {
         parameters: {
             query?: never;
@@ -1643,6 +1663,26 @@ export interface paths {
         get: operations["search_movie"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/movies/{id}/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renames the movie folder and its files to the stored naming templates.
+         *     `dryRun: true` lists every old and new path without writing anything.
+         */
+        post: operations["rename_movie"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2210,6 +2250,26 @@ export interface paths {
         put?: never;
         /** Adds a root folder after checking the path on disk. */
         post: operations["create_root_folder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/root-folders/move-targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Root folders of one kind in the libraries where the caller holds
+         *     `library:edit`, for choosing a move target. No disk access.
+         */
+        get: operations["list_move_targets"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2897,6 +2957,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/shows/{id}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Moves a show folder to another root folder of the same kind. Needs
+         *     `library:edit` in both libraries. `dryRun: true` lists the paths.
+         */
+        post: operations["move_show"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/{id}/profiles": {
         parameters: {
             query?: never;
@@ -2932,6 +3012,26 @@ export interface paths {
          *     finished download rows keep their history.
          */
         delete: operations["remove_show_profile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renames the show folder, season folders and episode files to the stored
+         *     naming templates. `dryRun: true` lists every old and new path.
+         */
+        post: operations["rename_show"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3973,6 +4073,11 @@ export interface components {
             field: string;
             message: string;
         };
+        /** @description The paths an action changes. With `dryRun: true` nothing was written. */
+        FileChanges: {
+            changes: components["schemas"]["PathChange"][];
+            dryRun: boolean;
+        };
         FolderListing: {
             /** @description The sub-folders, by name. */
             folders: components["schemas"]["BrowserFolder"][];
@@ -4635,6 +4740,25 @@ export interface components {
              */
             year?: number | null;
         };
+        /**
+         * @description Moves the title folder to another root folder of the same kind when
+         *     `dryRun` is false. With `dryRun: true` it only lists the changes.
+         */
+        MoveRequest: {
+            dryRun?: boolean;
+            /** Format: int32 */
+            rootFolderId: number;
+        };
+        /** @description A root folder offered as the target of a title move. */
+        MoveTarget: {
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            libraryId: number;
+            /** @description `movie` or `show`. */
+            mediaKind: string;
+            path: string;
+        };
         Movie: {
             addedAt: string;
             /**
@@ -5270,6 +5394,19 @@ export interface components {
             /** @description The new password: 10 to 128 characters. */
             newPassword: string;
         };
+        /** @description One old and new path in the preview or the applied result. */
+        PathChange: {
+            kind: components["schemas"]["PathChangeKind"];
+            /** @description Absolute path after the action. */
+            newPath: string;
+            /** @description Absolute path before the action. */
+            oldPath: string;
+        };
+        /**
+         * @description One path a rename or move changes.
+         * @enum {string}
+         */
+        PathChangeKind: "folder" | "video" | "subtitle" | "sidecar";
         /**
          * @description One entry of the permission catalog, `resource:action`.
          * @enum {string}
@@ -5675,6 +5812,13 @@ export interface components {
              * @description Seeders on a log10 scale (`round(log10(seeders + 1))`).
              */
             seederScore: number;
+        };
+        /**
+         * @description Renames the title and its files to the stored naming templates when
+         *     `dryRun` is false. With `dryRun: true` it only lists the changes.
+         */
+        RenameRequest: {
+            dryRun?: boolean;
         };
         /** @description What an import run did, or would do when it is a preview. */
         Report: {
@@ -11898,6 +12042,69 @@ export interface operations {
             };
         };
     };
+    move_movie: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Movie id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveRequest"];
+            };
+        };
+        responses: {
+            /** @description The old and new paths */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChanges"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie, or it is outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The destination exists (`path_exists`) or another movie uses the folder (`folder_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The target root folder is not a movie root folder */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     add_profile: {
         parameters: {
             query?: never;
@@ -12110,6 +12317,60 @@ export interface operations {
             };
             /** @description Invalid profileId */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rename_movie: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Movie id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameRequest"];
+            };
+        };
+        responses: {
+            /** @description The old and new paths */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChanges"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie, or it is outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A destination exists (`path_exists`), another movie uses the folder (`folder_taken`), or a stored path is unavailable */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13782,6 +14043,47 @@ export interface operations {
                 };
             };
             /** @description The path is not usable */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_move_targets: {
+        parameters: {
+            query?: {
+                /** @description `movie` (the default) or `show`. */
+                mediaKind?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The root folders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MoveTarget"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -16456,6 +16758,69 @@ export interface operations {
             };
         };
     };
+    move_show: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveRequest"];
+            };
+        };
+        responses: {
+            /** @description The old and new paths */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChanges"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show, or it is outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The destination exists (`path_exists`) or another show uses the folder (`folder_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The target root folder is not a show root folder */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     add_show_profile: {
         parameters: {
             query?: never;
@@ -16559,6 +16924,60 @@ export interface operations {
                 };
             };
             /** @description The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rename_show: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameRequest"];
+            };
+        };
+        responses: {
+            /** @description The old and new paths */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChanges"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show, or it is outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A destination exists (`path_exists`), another show uses the folder (`folder_taken`), or a stored path is unavailable */
             409: {
                 headers: {
                     [name: string]: unknown;

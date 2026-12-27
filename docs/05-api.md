@@ -14,10 +14,10 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5, #354 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354, #683 |
+| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688 |
 | Collections | `/collections` | M2 |
-| Root folders, tags | `/root-folders`, `/tags` | M2 |
+| Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
 | Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
 | Quality profiles | `/quality-profiles` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
@@ -402,10 +402,33 @@ published per item.
 
 The root folder is not a bulk field. It is set when a movie or show is
 added (the same limitation as the compat `PUT /movie`,
-docs/14-compatibility.md), and changing it for an item whose folder is on
-disk would also need the folder moved. Moving folders on a root folder
-change is a separate feature, so no edit route, single or bulk, changes
-`rootFolderId` today.
+docs/14-compatibility.md). Moving a title folder to another root folder is
+the separate `POST /movies/{id}/move` and `POST /shows/{id}/move` action, so
+no edit route, single or bulk, changes `rootFolderId`.
+
+## Renaming files and moving titles
+
+`POST /movies/{id}/rename` and `POST /shows/{id}/rename` (`library:edit`)
+apply the stored naming templates to existing files. The body is
+`{ "dryRun": true }` for a preview or `{ "dryRun": false }` to apply. The
+response is `{ dryRun, changes }`, where each change has `kind` (`folder`,
+`video`, `subtitle` or `sidecar`), `oldPath` and `newPath`, both absolute.
+A preview writes nothing. Subtitles and other side files next to a video
+move with it, and stored subtitle paths follow. A destination that exists
+is refused with 409 `path_exists`; a folder another title uses is refused
+with 409 `folder_taken`. A failure partway leaves every stored path equal
+to the disk. Changing a naming template never renames files by itself.
+
+`POST /movies/{id}/move` and `POST /shows/{id}/move` (`library:edit` in the
+source and the target library) move the title folder to another root folder
+of the same kind. The body is `{ "rootFolderId": <id>, "dryRun": true }`
+for a preview or `{ "rootFolderId": <id>, "dryRun": false }` to apply. A
+root folder of the other kind is 422 on `rootFolderId`; a target in a
+library outside the caller's scope is 404. The response has the same shape
+as rename. An existing target folder is refused with 409 `path_exists` and a
+shared folder name with 409 `folder_taken`. `GET /root-folders/move-targets`
+(`library:edit`, query `mediaKind=movie` or `show`) lists the root folders of
+that kind in libraries where the caller holds `library:edit`.
 
 ## Release search and grab
 

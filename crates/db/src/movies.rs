@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
@@ -1101,6 +1102,66 @@ pub async fn set_file_size(db: &DatabaseConnection, file_id: i32, size: i64) -> 
         .col_expr(
             movie_files::Column::Size,
             sea_orm::sea_query::Expr::value(size),
+        )
+        .filter(movie_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether another movie in the root folder uses `folder_name`, ignoring
+/// case and path separator.
+pub async fn folder_taken(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_movie_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let wanted = unseenarr_core::root_folder::folder_key(folder_name);
+    let rows = movies::Entity::find()
+        .select_only()
+        .column(movies::Column::Id)
+        .column(movies::Column::FolderName)
+        .filter(movies::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().any(|(id, name)| {
+        Some(id) != except_movie_id && unseenarr_core::root_folder::folder_key(&name) == wanted
+    }))
+}
+
+/// Stores the root folder and folder name of a movie after its folder moved.
+pub async fn set_location(
+    db: &DatabaseConnection,
+    id: i32,
+    root_folder_id: i32,
+    folder_name: &str,
+) -> Result<(), DbErr> {
+    movies::Entity::update_many()
+        .col_expr(movies::Column::RootFolderId, Expr::value(root_folder_id))
+        .col_expr(
+            movies::Column::FolderName,
+            Expr::value(folder_name.to_owned()),
+        )
+        .col_expr(movies::Column::UpdatedAt, Expr::value(crate::now()))
+        .filter(movies::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Stores the new path of a movie file after it was renamed or moved inside
+/// the movie folder.
+pub async fn set_file_relative_path(
+    db: &DatabaseConnection,
+    file_id: i32,
+    relative_path: &str,
+) -> Result<(), DbErr> {
+    movie_files::Entity::update_many()
+        .col_expr(
+            movie_files::Column::RelativePath,
+            Expr::value(relative_path.to_owned()),
         )
         .filter(movie_files::Column::Id.eq(file_id))
         .exec(db)

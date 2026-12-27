@@ -238,7 +238,12 @@ search, once a day by default. Settings under
 
 Naming templates live under Settings, Naming. The defaults match
 Radarr's. Rename a movie to the file template on import is off by default,
-so existing files keep their names until you turn it on. See
+so existing files keep their names until you turn it on. A template change
+never renames existing files. Open a movie or show and press Rename to
+preview every old and new path and then apply the templates. Subtitles and
+side files move with their video. The Move button moves the folder to
+another root folder of the same kind, needs `library:edit` in both
+libraries, and refuses an existing destination. See
 [09-filesystem.md](09-filesystem.md).
 
 If the search finds nothing, or the grab fails, work through

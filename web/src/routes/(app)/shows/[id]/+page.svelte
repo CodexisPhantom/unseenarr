@@ -8,6 +8,7 @@
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ShowDeleteDialog from '#lib/components/show-delete-dialog.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
+	import TitleFilesDialog from '#lib/components/title-files-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -96,6 +97,13 @@
 
 	let failure = $state('');
 	let deleteOpen = $state(false);
+	let filesOpen = $state(false);
+	let filesMode = $state<'rename' | 'move'>('rename');
+
+	function openFiles(mode: 'rename' | 'move') {
+		filesMode = mode;
+		filesOpen = true;
+	}
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
 	let removingFile = $state<EpisodeFile | null>(null);
@@ -352,9 +360,15 @@
 					<h1 class="text-2xl font-semibold">
 						{s.title} <span class="font-normal text-muted-foreground">({s.year})</span>
 					</h1>
-					{#if remove}
-						<Button variant="outline" size="sm" onclick={() => (deleteOpen = true)}>Delete</Button>
-					{/if}
+					<div class="flex gap-2">
+						{#if edit}
+							<Button variant="outline" size="sm" onclick={() => openFiles('rename')}>Rename</Button>
+							<Button variant="outline" size="sm" onclick={() => openFiles('move')}>Move</Button>
+						{/if}
+						{#if remove}
+							<Button variant="outline" size="sm" onclick={() => (deleteOpen = true)}>Delete</Button>
+						{/if}
+					</div>
 				</div>
 				{#if s.originalTitle && s.originalTitle !== s.title}
 					<p class="text-sm text-muted-foreground">{s.originalTitle}</p>
@@ -651,6 +665,16 @@
 					</section>
 				{/each}
 			</div>
+		{/if}
+		{#if edit}
+			<TitleFilesDialog
+				bind:open={filesOpen}
+				mode={filesMode}
+				kind="show"
+				id={id}
+				title={s.title}
+				rootFolderId={s.rootFolderId}
+			/>
 		{/if}
 		{#if remove}
 			<ShowDeleteDialog bind:open={deleteOpen} show={s} />

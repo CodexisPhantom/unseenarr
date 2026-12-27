@@ -607,6 +607,16 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/movies/{id}/files/{fid}",
                 Permission::LibraryDelete
             ),
+            profiles(
+                Method::POST,
+                "/api/v1/movies/{id}/rename",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/movies/{id}/move",
+                Permission::LibraryEdit
+            ),
             profiles(Method::GET, "/api/v1/shows", Permission::LibraryRead),
             profiles(Method::POST, "/api/v1/shows", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/shows/{id}", Permission::LibraryRead),
@@ -614,6 +624,16 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::POST,
                 "/api/v1/shows/bulk-edit",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/rename",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/move",
                 Permission::LibraryEdit
             ),
             profiles(
@@ -1042,6 +1062,11 @@ fn app_router_passes_route_coverage() {
                 Method::GET,
                 "/api/v1/root-folders",
                 Permission::SettingsRead
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/root-folders/move-targets",
+                Permission::LibraryEdit
             ),
             profiles(
                 Method::POST,

@@ -233,7 +233,6 @@ describe('ShowPage', () => {
 		await screen.findByRole('heading', { name: /Pilot Show/ });
 		expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
 	});
-
 	const episodeShow: Show = {
 		...show,
 		seasons: [
@@ -343,5 +342,22 @@ describe('ShowPage', () => {
 				params: { path: { id: 7, fid: 55 } }
 			})
 		);
+	});
+
+	it('shows Rename and Move with library:edit and hides them without it', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'library:edit'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /Pilot Show/ });
+		expect(screen.getByRole('button', { name: 'Rename' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Move' })).toBeTruthy();
+
+		cleanup();
+		answerGets();
+		session.me!.permissions = ['library:read'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /Pilot Show/ });
+		expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Move' })).toBeNull();
 	});
 });

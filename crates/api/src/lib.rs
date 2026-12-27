@@ -47,6 +47,7 @@ pub mod missing_search;
 mod movies;
 mod naming_settings;
 pub mod notifications;
+mod organize;
 mod owner;
 mod profiles;
 mod proxy;
@@ -747,11 +748,15 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryDelete, routes!(movies::remove_profile))
         .require(Permission::LibraryRead, routes!(movies::list_files))
         .require(Permission::LibraryDelete, routes!(movies::delete_file))
+        .require(Permission::LibraryEdit, routes!(organize::rename_movie))
+        .require(Permission::LibraryEdit, routes!(organize::move_movie))
         .require(Permission::LibraryRead, routes!(shows::list_shows))
         .require(Permission::LibraryAdd, routes!(shows::create_show))
         .require(Permission::LibraryRead, routes!(shows::get_show))
         .require(Permission::LibraryEdit, routes!(shows::update_show))
         .require(Permission::LibraryEdit, routes!(shows::bulk_update_shows))
+        .require(Permission::LibraryEdit, routes!(organize::rename_show))
+        .require(Permission::LibraryEdit, routes!(organize::move_show))
         .require(
             Permission::LibraryEdit,
             routes!(shows::set_season_monitored),
@@ -1009,6 +1014,10 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsRead,
             routes!(root_folders::list_root_folders),
+        )
+        .require(
+            Permission::LibraryEdit,
+            routes!(root_folders::list_move_targets),
         )
         .require(
             Permission::SettingsManage,

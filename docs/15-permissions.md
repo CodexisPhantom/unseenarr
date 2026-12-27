@@ -23,7 +23,7 @@ in `crates/core` compares this table with the enum.
 |---|---|
 | `library:read` | See movies, collections, files and tags |
 | `library:add` | Add a movie; add a profile to a movie |
-| `library:edit` | Edit a movie, its tags, monitored state; monitor a collection; create, rename and delete tags |
+| `library:edit` | Edit a movie or show, its tags and monitored state; rename its files; move it to another root folder in a library the user may edit; monitor a collection; create, rename and delete tags |
 | `library:delete` | Remove a movie, with or without files |
 | `search:run` | Start a manual or automatic search |
 | `release:grab` | Send a chosen release to a download client |
@@ -287,7 +287,8 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /language-profiles`, `GET /movies/{id}/subtitles`, `GET /shows/{id}/subtitles`, `GET /settings/subtitles` | `library:read` |
 | `POST /language-profiles`, `PUT /language-profiles/{id}`, `DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `GET /movies/{id}/files/{fid}/subtitles/search`, `POST /movies/{id}/files/{fid}/subtitles/download`, `DELETE /movies/{id}/subtitles/{sid}`, `PUT /shows/{id}/language-profile`, `POST /shows/{id}/subtitles/scan`, `GET /shows/{id}/files/{fid}/subtitles/search`, `POST /shows/{id}/files/{fid}/subtitles/download`, `DELETE /shows/{id}/subtitles/{sid}`, `PUT /settings/subtitles` | `subtitles:manage` |
 | `GET /movies/lookup`, `POST /movies`, `POST /movies/{id}/profiles`, `GET /shows/lookup`, `POST /shows`, `POST /shows/{id}/profiles` | `library:add` |
-| `PATCH /movies/{id}`, `POST /movies/bulk-edit`, `POST /movies/{id}/profiles/{pid}/primary`, `PATCH /collections/{id}`, `POST /tags`, `PATCH /tags/{id}`, `DELETE /tags/{id}`, `PATCH /shows/{id}`, `POST /shows/bulk-edit`, `PATCH /shows/{id}/seasons/{season_number}`, `PATCH /shows/{id}/episodes/{episode_id}` | `library:edit`; bulk edit also needs `library:add` in the item's library to attach a quality profile the item does not have yet |
+| `PATCH /movies/{id}`, `POST /movies/bulk-edit`, `POST /movies/{id}/profiles/{pid}/primary`, `POST /movies/{id}/rename`, `POST /shows/{id}/rename`, `PATCH /collections/{id}`, `POST /tags`, `PATCH /tags/{id}`, `DELETE /tags/{id}`, `PATCH /shows/{id}`, `POST /shows/bulk-edit`, `PATCH /shows/{id}/seasons/{season_number}`, `PATCH /shows/{id}/episodes/{episode_id}` | `library:edit`; bulk edit also needs `library:add` in the item's library to attach a quality profile the item does not have yet. Renaming needs `library:edit` in the title's library |
+| `POST /movies/{id}/move`, `POST /shows/{id}/move`, `GET /root-folders/move-targets` | `library:edit`; moving needs `library:edit` in both the source and the target library; move targets lists only libraries where the caller holds `library:edit` |
 | `DELETE /movies/{id}`, `DELETE /movies/{id}/profiles/{pid}`, `DELETE /movies/{id}/files/{fid}`, `DELETE /shows/{id}`, `DELETE /shows/{id}/profiles/{pid}`, `DELETE /import-exclusions/{id}` | `library:delete` |
 | `GET /quality-profiles`, `GET /quality-profiles/{id}`, `GET /quality-definitions`, `GET /custom-formats`, `GET /custom-formats/{id}`, `GET /custom-formats/export`, `GET /custom-formats/{id}/export`, `GET /trash-guides`, `POST /custom-formats/test` | `profiles:read` |
 | `POST /quality-profiles`, `PATCH /quality-profiles/{id}`, `DELETE /quality-profiles/{id}`, `POST /custom-formats`, `PATCH /custom-formats/{id}`, `DELETE /custom-formats/{id}`, `POST /custom-formats/import`, `PATCH /quality-definitions/{qualityId}`, `PATCH /quality-definitions/{mediaKind}/{qualityId}`, `POST /trash-guides/apply` | `profiles:manage` |

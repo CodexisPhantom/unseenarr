@@ -322,7 +322,7 @@ fn copy_symlink(source: &Path, _target: &Path) -> io::Result<()> {
 /// make the recursion loop. A dangling symlink copies like any other,
 /// because `read_link` does not need its target to exist. The caller
 /// removes the source only after this copy has fully succeeded.
-fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
     let file_type = std::fs::symlink_metadata(source)?.file_type();
     if file_type.is_symlink() {
         return copy_symlink(source, target);
