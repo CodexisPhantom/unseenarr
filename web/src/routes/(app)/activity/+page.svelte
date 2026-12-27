@@ -295,7 +295,7 @@
 			{/if}
 		</h2>
 		<p class="mt-1 text-sm text-muted-foreground">
-			Grabbed, imported, failed and blocklisted releases, newest first.
+			Grabbed, imported, failed, blocklisted and deleted files, newest first.
 		</p>
 
 		<div class="mt-4 flex flex-wrap items-end gap-3">
@@ -313,6 +313,7 @@
 				<option value="imported">Imported</option>
 				<option value="failed">Failed</option>
 				<option value="blocklisted">Blocklisted</option>
+				<option value="deleted">Deleted</option>
 			</select>
 		</div>
 

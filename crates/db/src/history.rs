@@ -91,6 +91,27 @@ pub async fn record_blocklisted_show(
     record_target(db, None, show_id, episode_id, "show", "blocklisted", data).await
 }
 
+/// Records that a movie file was deleted from the library.
+pub async fn record_file_deleted(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    data: String,
+) -> Result<history::Model, DbErr> {
+    record(db, Some(movie_id), "deleted", data).await
+}
+
+/// Records that one episode file was deleted. A multi-episode file is one
+/// row; `episode_id` is its first covered episode and the payload lists all
+/// covered episodes.
+pub async fn record_file_deleted_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+    episode_id: Option<i32>,
+    data: String,
+) -> Result<history::Model, DbErr> {
+    record_target(db, None, Some(show_id), episode_id, "show", "deleted", data).await
+}
+
 /// The imported entries of a movie, oldest first.
 pub async fn imported(
     db: &DatabaseConnection,

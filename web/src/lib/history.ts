@@ -17,7 +17,8 @@ const EVENT_LABELS: Record<string, string> = {
 	grabbed: 'Grabbed',
 	imported: 'Imported',
 	failed: 'Failed',
-	blocklisted: 'Blocklisted'
+	blocklisted: 'Blocklisted',
+	deleted: 'Deleted'
 };
 
 /** Human-readable label for a history event. */

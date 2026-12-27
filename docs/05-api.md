@@ -15,7 +15,7 @@ This document explains the conventions. The compat APIs are in
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5, #354 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354, #683 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
@@ -135,6 +135,27 @@ referencing the profile answers 409 (`active_downloads`). Finished downloads
 do not block the detach and keep their rows with `showProfileId` null.
 Detaching leaves the episode files as unmanaged files.
 
+## Episode files
+
+`GET /shows/{id}/files` (`library:read`) lists the managed and unmanaged
+files of a show. A file that covers several episodes is one item, with
+`episodeIds` listing every episode it covers in season and episode order.
+Files have the same managed fields as movie files: `showProfileId` is null
+for an unmanaged file.
+
+`PATCH /shows/{id}/files/{fid}` (`library:edit`) changes `qualityId`. The id
+must be a TV quality; a movie-only or unknown id is refused with 422.
+
+`DELETE /shows/{id}/files/{fid}` (`library:delete`) deletes the file once,
+even when it covers several episodes. Its subtitle files are discarded with
+it. The delete uses the recycle bin when one is set and refuses a file
+outside the library folders with 409 `file_outside_library`. It writes a
+history row with event `deleted`, the file id, its path and the covered
+episode ids. The Sonarr-compatible episode resource then reports
+`hasFile: false`, and the compat history reports `episodeFileDeleted`.
+Deleting a movie file writes the same `deleted` row, and the compatible
+history reports `movieFileDeleted`.
+
 ## Deleting movies and shows
 
 `DELETE /api/v1/movies/{id}` and `DELETE /api/v1/shows/{id}`
@@ -175,7 +196,7 @@ do not block the delete and keep their rows as history, with
 newest first: `{ items, page, pageSize, total }` with the same paging as
 the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
 `?movieId=` narrows to one movie and `?event=` to one event (`grabbed`,
-`imported`, `failed`, `blocklisted`). Each item carries the row id, the
+`imported`, `failed`, `blocklisted`, `deleted`). Each item carries the row id, the
 movie (or show) it belongs to with its title and year, the episode id for
 an episode event, the event, the JSON payload as written, and `createdAt`.
 `?showId=` narrows to one show and `?episodeId=` to one episode; TV rows

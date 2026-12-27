@@ -1175,6 +1175,34 @@ pub async fn claim_episode_file_with_flags(
     Ok(target)
 }
 
+/// Loads one file of a show.
+pub async fn find_file(
+    db: &DatabaseConnection,
+    show_id: i32,
+    file_id: i32,
+) -> Result<Option<episode_files::Model>, DbErr> {
+    episode_files::Entity::find_by_id(file_id)
+        .filter(episode_files::Column::ShowId.eq(show_id))
+        .one(db)
+        .await
+}
+
+/// Sets the quality stored on an episode file of a show. Returns `None`
+/// when the show has no such file.
+pub async fn set_file_quality(
+    db: &DatabaseConnection,
+    show_id: i32,
+    file_id: i32,
+    quality_id: i32,
+) -> Result<Option<episode_files::Model>, DbErr> {
+    let Some(current) = find_file(db, show_id, file_id).await? else {
+        return Ok(None);
+    };
+    let mut file: episode_files::ActiveModel = current.into();
+    file.quality_id = Set(quality_id);
+    Ok(Some(file.update(db).await?))
+}
+
 /// Forgets one episode file; its episode links go with it.
 pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
     episode_files::Entity::delete_by_id(file_id)

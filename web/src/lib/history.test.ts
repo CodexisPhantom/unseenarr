@@ -40,6 +40,7 @@ describe('history helpers', () => {
 		expect(eventLabel('imported')).toBe('Imported');
 		expect(eventLabel('failed')).toBe('Failed');
 		expect(eventLabel('blocklisted')).toBe('Blocklisted');
+		expect(eventLabel('deleted')).toBe('Deleted');
 		expect(eventLabel('queue.removed')).toBe('Queue removed');
 	});
 
@@ -48,6 +49,7 @@ describe('history helpers', () => {
 		expect(eventBadgeVariant('blocklisted')).toBe('destructive');
 		expect(eventBadgeVariant('imported')).toBe('default');
 		expect(eventBadgeVariant('grabbed')).toBe('secondary');
+		expect(eventBadgeVariant('deleted')).toBe('outline');
 		expect(eventBadgeVariant('other')).toBe('outline');
 	});
 

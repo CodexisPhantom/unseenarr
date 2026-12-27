@@ -1456,7 +1456,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Deletes a file of a movie from disk and from the library. */
+        /**
+         * Deletes a file of a movie from disk and from the library. Its subtitle
+         *     files are discarded and a `deleted` history row is recorded.
+         */
         delete: operations["delete_file"];
         options?: never;
         head?: never;
@@ -2731,6 +2734,51 @@ export interface paths {
         patch: operations["set_episode_monitored"];
         trace?: never;
     };
+    "/api/v1/shows/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The files of a show, managed and unmanaged. A multi-episode file is one
+         *     entry whose `episodeIds` lists every episode it covers.
+         */
+        get: operations["list_episode_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/files/{fid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes one episode file from disk and from the library. A file covering
+         *     several episodes is deleted once; the subtitle files of the file go with
+         *     it and the recycle bin receives them when one is set.
+         */
+        delete: operations["delete_episode_file"];
+        options?: never;
+        head?: never;
+        /**
+         * Corrects the quality stored on one episode file. Only a TV quality id is
+         *     accepted.
+         */
+        patch: operations["update_episode_file"];
+        trace?: never;
+    };
     "/api/v1/shows/{id}/files/{fid}/subtitles/download": {
         parameters: {
             query?: never;
@@ -3821,6 +3869,42 @@ export interface components {
             seasonNumber: number;
             title: string;
         };
+        EpisodeFile: {
+            addedAt: string;
+            /** @description Every episode the file covers, in season and episode order. */
+            episodeIds: number[];
+            /** Format: int32 */
+            id: number;
+            /** @description Lowercase ISO 639-1 language codes (or `"multi"`) stored on the file. */
+            languages: string[];
+            managed: boolean;
+            /** Format: int32 */
+            qualityId: number;
+            /**
+             * @description Relative to the show's folder, or the absolute path of a file kept
+             *     outside the show folder.
+             */
+            relativePath: string;
+            releaseGroup?: string | null;
+            sceneName?: string | null;
+            /**
+             * Format: int32
+             * @description The profile this file belongs to. Absent for an unmanaged file.
+             */
+            showProfileId?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes.
+             */
+            size: number;
+        };
+        EpisodeFilePatch: {
+            /**
+             * Format: int32
+             * @description A TV quality id from `crates/core/src/quality.rs`.
+             */
+            qualityId: number;
+        };
         EpisodePatch: {
             monitored: boolean;
         };
@@ -3937,7 +4021,7 @@ export interface components {
              * @description Set for an episode event: the episode the row names.
              */
             episodeId?: number | null;
-            /** @description `grabbed`, `imported`, `failed` or `blocklisted`. */
+            /** @description `grabbed`, `imported`, `failed`, `blocklisted` or `deleted`. */
             event: string;
             /** Format: int32 */
             id: number;
@@ -9079,7 +9163,7 @@ export interface operations {
                 showId?: number;
                 /** @description Only rows of this episode. */
                 episodeId?: number;
-                /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`. */
+                /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`, `deleted`. */
                 event?: string;
                 /** @description Starts at 1. */
                 page?: number;
@@ -15680,6 +15764,153 @@ export interface operations {
             };
             /** @description No such show or episode */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_episode_files: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EpisodeFile"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_episode_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description File id */
+                fid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The file is outside the library folders (`file_outside_library`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_episode_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description File id */
+                fid: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EpisodeFilePatch"];
+            };
+        };
+        responses: {
+            /** @description The changed file */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EpisodeFile"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

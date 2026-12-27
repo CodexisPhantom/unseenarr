@@ -3277,7 +3277,7 @@
           {
             "name": "event",
             "in": "query",
-            "description": "For example `grabbed`, `imported`, `failed`, `blocklisted`.",
+            "description": "For example `grabbed`, `imported`, `failed`, `blocklisted`, `deleted`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -6017,7 +6017,7 @@
         "tags": [
           "movies"
         ],
-        "summary": "Deletes a file of a movie from disk and from the library.",
+        "summary": "Deletes a file of a movie from disk and from the library. Its subtitle\nfiles are discarded and a `deleted` history row is recorded.",
         "operationId": "delete_file",
         "parameters": [
           {
@@ -11498,6 +11498,212 @@
         "x-permission": "library:edit"
       }
     },
+    "/api/v1/shows/{id}/files": {
+      "get": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "The files of a show, managed and unmanaged. A multi-episode file is one\nentry whose `episodeIds` lists every episode it covers.",
+        "operationId": "list_episode_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The files",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EpisodeFile"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      }
+    },
+    "/api/v1/shows/{id}/files/{fid}": {
+      "delete": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Deletes one episode file from disk and from the library. A file covering\nseveral episodes is deleted once; the subtitle files of the file go with\nit and the recycle bin receives them when one is set.",
+        "operationId": "delete_episode_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "File id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The file is outside the library folders (`file_outside_library`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      },
+      "patch": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Corrects the quality stored on one episode file. Only a TV quality id is\naccepted.",
+        "operationId": "update_episode_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "File id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EpisodeFilePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EpisodeFile"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/shows/{id}/files/{fid}/subtitles/download": {
       "post": {
         "tags": [
@@ -15116,6 +15322,92 @@
           }
         }
       },
+      "EpisodeFile": {
+        "type": "object",
+        "required": [
+          "id",
+          "relativePath",
+          "size",
+          "qualityId",
+          "languages",
+          "managed",
+          "episodeIds",
+          "addedAt"
+        ],
+        "properties": {
+          "addedAt": {
+            "type": "string"
+          },
+          "episodeIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Every episode the file covers, in season and episode order."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lowercase ISO 639-1 language codes (or `\"multi\"`) stored on the file."
+          },
+          "managed": {
+            "type": "boolean"
+          },
+          "qualityId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "relativePath": {
+            "type": "string",
+            "description": "Relative to the show's folder, or the absolute path of a file kept\noutside the show folder."
+          },
+          "releaseGroup": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sceneName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "showProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The profile this file belongs to. Absent for an unmanaged file."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes."
+          }
+        }
+      },
+      "EpisodeFilePatch": {
+        "type": "object",
+        "required": [
+          "qualityId"
+        ],
+        "properties": {
+          "qualityId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A TV quality id from `crates/core/src/quality.rs`."
+          }
+        }
+      },
       "EpisodePatch": {
         "type": "object",
         "required": [
@@ -15403,7 +15695,7 @@
           },
           "event": {
             "type": "string",
-            "description": "`grabbed`, `imported`, `failed` or `blocklisted`."
+            "description": "`grabbed`, `imported`, `failed`, `blocklisted` or `deleted`."
           },
           "id": {
             "type": "integer",

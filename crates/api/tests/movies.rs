@@ -1149,6 +1149,19 @@ async fn deleting_a_movie_file_stored_with_an_absolute_path_removes_it_and_its_r
             .unwrap()
             .is_empty()
     );
+    let (status, history) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/history?movieId={movie_id}&event=deleted"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1, "{history}");
+    assert_eq!(history["items"][0]["event"], "deleted", "{history}");
+    assert_eq!(history["items"][0]["movieTitle"], "The Matrix", "{history}");
+    assert_eq!(history["items"][0]["data"]["fileId"], row.id, "{history}");
 }
 
 #[tokio::test]

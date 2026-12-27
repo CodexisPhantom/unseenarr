@@ -736,13 +736,20 @@ async fn radarr_history_maps_native_events_and_enriches_downloads() {
     )
     .await
     .unwrap();
+    db::history::record_file_deleted(
+        &app.state.db,
+        movie,
+        json!({ "fileId": 12, "relativePath": "m.mkv", "qualityId": 7 }).to_string(),
+    )
+    .await
+    .unwrap();
     let key = app.create_key(&app.owner, &["queue:read"]).await;
 
     let (status, body) = app
         .with_key(Method::GET, "/radarr/api/v3/history", &key)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["totalRecords"], 4, "{body}");
+    assert_eq!(body["totalRecords"], 5, "{body}");
     let records = body["records"].as_array().unwrap();
     let kinds: Vec<&str> = records
         .iter()
@@ -751,6 +758,7 @@ async fn radarr_history_maps_native_events_and_enriches_downloads() {
     assert_eq!(
         kinds,
         vec![
+            "movieFileDeleted",
             "unknown",
             "downloadFailed",
             "downloadFolderImported",
@@ -758,6 +766,8 @@ async fn radarr_history_maps_native_events_and_enriches_downloads() {
         ],
         "{body}"
     );
+    assert_eq!(records[0]["data"]["relativePath"], "m.mkv", "{body}");
+    assert_eq!(records[0]["quality"]["quality"]["id"], 7, "{body}");
     let grabbed = records.last().unwrap();
     assert_eq!(grabbed["downloadId"], "hash123", "{grabbed}");
     assert_eq!(grabbed["sourceTitle"], "History.Movie-GRP", "{grabbed}");
@@ -782,6 +792,16 @@ async fn radarr_history_maps_native_events_and_enriches_downloads() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["totalRecords"], 1, "{body}");
+
+    let (status, body) = app
+        .with_key(Method::GET, "/radarr/api/v3/history?eventType=4", &key)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 1, "{body}");
+    assert_eq!(
+        body["records"][0]["eventType"], "movieFileDeleted",
+        "{body}"
+    );
 
     let (status, body) = app
         .with_key(
