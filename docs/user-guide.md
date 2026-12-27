@@ -245,10 +245,13 @@ If the search finds nothing, or the grab fails, work through
 
 Shows follow the same shape as movies. Add a show from the Add page with
 the TV shows button, or adopt a folder from disk under Import, TV shows.
-The seeded `Any` profile allows every TV quality. Enter a TVDB key under
-Settings if TMDB lookups miss titles you add. Seerr talks to shows through
-the `/sonarr` compatibility base. See [Migrate from Sonarr](#migrate-from-sonarr)
-and [Seerr setup](#seerr-setup).
+Turn on Search when added in the add dialog to search the monitored, aired
+episodes at once. The search runs in the background and respects the
+missing-search run limit and delay. It needs `search:run` in the show's
+library. The seeded `Any` profile allows every TV quality. Enter a TVDB key
+under Settings if TMDB lookups miss titles you add. Seerr talks to shows
+through the `/sonarr` compatibility base. See
+[Migrate from Sonarr](#migrate-from-sonarr) and [Seerr setup](#seerr-setup).
 
 ## Migrate from Radarr
 
