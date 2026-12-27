@@ -720,7 +720,7 @@ async fn rerun_import(
 ) -> Result<Json<RetryResult>, Problem> {
     let id = download.id;
     // The conditional update arbitrates retries against one another.
-    let Some((before, _)) = db::downloads::claim_import_retry(&state.db, id)
+    let Some((before, after)) = db::downloads::claim_import_retry(&state.db, id)
         .await
         .map_err(failed)?
     else {
@@ -729,11 +729,24 @@ async fn rerun_import(
             "The download is no longer waiting to be imported",
         ));
     };
+    finish_rerun(state, before, after, movie_title, library_id).await
+}
+
+/// Runs an import already claimed by [`rerun_import`] or one of the atomic
+/// match claims, and reads the outcome back from the row.
+async fn finish_rerun(
+    state: &AppState,
+    before: db::entities::downloads::Model,
+    after: db::entities::downloads::Model,
+    movie_title: &str,
+    library_id: i32,
+) -> Result<Json<RetryResult>, Problem> {
+    let id = after.id;
     state.publish_download_state_changed_in_library(id, &before.state, "importing", library_id);
-    crate::downloads::refresh_content_path(state, download).await;
+    crate::downloads::refresh_content_path(state, &after).await;
 
     let plan = crate::importer::Plan::load(state).await;
-    crate::importer::attempt(state, &plan, download, movie_title, Some(library_id)).await;
+    crate::importer::attempt(state, &plan, &after, movie_title, Some(library_id)).await;
 
     let after = db::downloads::find(&state.db, id)
         .await
@@ -848,10 +861,16 @@ pub async fn match_queue_item(
         )
     })?;
 
-    db::downloads::set_movie(&state.db, id, movie.model.id, profile_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
+    let Some((before, after)) =
+        db::downloads::claim_import_retry_for_movie(&state.db, id, movie.model.id, profile_id)
+            .await
+            .map_err(failed)?
+    else {
+        return Err(Problem::conflict(
+            "not_import_failed",
+            "The download is no longer waiting to be imported",
+        ));
+    };
     let event = Event::new("queue.matched")
         .target("download", id)
         .data(json!({
@@ -861,11 +880,7 @@ pub async fn match_queue_item(
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
 
-    let matched = db::downloads::find(&state.db, id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    rerun_import(&state, &matched, &movie.model.title, library_id).await
+    finish_rerun(&state, before, after, &movie.model.title, library_id).await
 }
 
 /// Points a failed show download at a show and maps each of its files to
@@ -968,16 +983,26 @@ async fn match_show_download(
             "The download import is already in progress",
         )
     })?;
-    crate::importer::save_tv_mapping(&state.db, download.id, &mappings)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "queue show match: could not store the file mapping");
-            Problem::internal()
-        })?;
-    db::downloads::set_show(&state.db, download.id, show.id, profile_id, &episode_ids)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
+    let plan = crate::importer::tv_mapping_plan(&mappings).map_err(|error| {
+        tracing::error!(%error, "queue show match: could not build the file mapping");
+        Problem::internal()
+    })?;
+    let Some((before, after)) = db::downloads::claim_import_retry_for_show(
+        &state.db,
+        download.id,
+        show.id,
+        profile_id,
+        &episode_ids,
+        Some(plan),
+    )
+    .await
+    .map_err(failed)?
+    else {
+        return Err(Problem::conflict(
+            "not_import_failed",
+            "The download is no longer waiting to be imported",
+        ));
+    };
     let event = Event::new("queue.matched")
         .target("download", download.id)
         .data(json!({
@@ -987,11 +1012,7 @@ async fn match_show_download(
             "fileCount": files.len(),
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    let matched = db::downloads::find(&state.db, download.id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    rerun_import(&state, &matched, &show.title, library_id).await
+    finish_rerun(&state, before, after, &show.title, library_id).await
 }
 
 #[cfg(test)]

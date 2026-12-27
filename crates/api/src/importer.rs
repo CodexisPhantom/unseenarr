@@ -402,19 +402,16 @@ async fn clear_import_plan(db: &DatabaseConnection, download_id: i32) -> Result<
         .map_err(failed)
 }
 
-/// Stores the user's per-file episode mapping on a failed show download before
-/// its import is retried. Earlier planned placements are cleared because the
-/// mapping replaces them.
-pub(crate) async fn save_tv_mapping(
-    db: &DatabaseConnection,
-    download_id: i32,
+/// The stored import plan value for a manual show file mapping. Earlier
+/// planned placements are cleared because the mapping replaces them.
+pub(crate) fn tv_mapping_plan(
     mappings: &[TvManualMapping],
-) -> Result<(), ImportError> {
+) -> Result<serde_json::Value, ImportError> {
     let plan = ImportPlan {
         files: Vec::new(),
         manual: mappings.to_vec(),
     };
-    save_import_plan(db, download_id, &plan).await
+    serde_json::to_value(plan).map_err(failed)
 }
 
 /// Whether a failed placement lost its source. Only a missing path says the
