@@ -1098,6 +1098,7 @@ async fn qualityprofile_by_id_hides_show_profiles_from_get_and_put() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: vec![db::profiles::FormatScore {
                 custom_format_id: show_format.id,
                 score: 50,

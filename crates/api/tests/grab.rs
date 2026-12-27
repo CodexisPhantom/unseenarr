@@ -1793,3 +1793,49 @@ async fn a_delete_during_a_grab_waits_then_refuses_with_active_downloads() {
     );
     server.verify().await;
 }
+
+#[tokio::test]
+async fn a_release_outside_the_profiles_sizes_is_refused_at_grab() {
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let link = movie_profiles::Entity::find_by_id(movie_profile_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(link.quality_profile_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 7,
+        "minSize": 50.0,
+        "preferredSize": null,
+        "maxSize": null
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+
+    // 4 GB over 136 minutes is 28.7 MiB/min, below the profile's 50.
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("minimum size"),
+        "{reply}"
+    );
+    assert!(
+        app.state.search_cache.get("rel1").is_some(),
+        "the refused grab keeps the cached release"
+    );
+}

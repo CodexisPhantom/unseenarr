@@ -724,6 +724,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -1398,6 +1399,7 @@ async fn adopt_episode_files_assigns_largest_files_to_the_given_profile_only() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )

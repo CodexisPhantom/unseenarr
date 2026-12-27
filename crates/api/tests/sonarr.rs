@@ -1052,6 +1052,7 @@ async fn quality_profiles_translate_tv_quality_ids_and_match_case_insensitively(
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: vec![db::profiles::FormatScore {
                 custom_format_id: format.id,
                 score: 50,
@@ -2894,6 +2895,7 @@ async fn episode_files_report_custom_formats_cutoff_and_release_type() {
             cutoff_format_score: 10,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: vec![db::profiles::FormatScore {
                 custom_format_id: format.id,
                 score: 50,
@@ -3054,6 +3056,7 @@ async fn episode_files_score_stored_indexer_flags_and_ignore_unknown_flags() {
             cutoff_format_score: 200,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: vec![db::profiles::FormatScore {
                 custom_format_id: format.id,
                 score: 100,

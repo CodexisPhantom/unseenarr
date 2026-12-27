@@ -731,6 +731,7 @@ mod tests {
                 cutoff_format_score: 0,
                 min_upgrade_format_score: 1,
                 protocol_preference: None,
+                quality_sizes: None,
                 format_scores: Vec::new(),
             },
         )
@@ -2992,5 +2993,69 @@ mod tests {
             .try_get("", "count")
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn m0059_profile_quality_sizes_defaults_existing_profiles_to_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0059_profile_quality_sizes")
+            .expect("the profile quality sizes migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        assert!(
+            !table_columns(&db, "quality_profiles")
+                .await
+                .contains(&"quality_sizes".to_owned())
+        );
+        let existing: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM quality_profiles".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "count")
+            .unwrap();
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "quality_profiles")
+                .await
+                .contains(&"quality_sizes".to_owned())
+        );
+        let nulls: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM quality_profiles WHERE quality_sizes IS NULL"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "count")
+            .unwrap();
+        assert_eq!(nulls, existing);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "quality_profiles")
+                .await
+                .contains(&"quality_sizes".to_owned())
+        );
+        let remaining: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM quality_profiles".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "count")
+            .unwrap();
+        assert_eq!(remaining, existing);
     }
 }

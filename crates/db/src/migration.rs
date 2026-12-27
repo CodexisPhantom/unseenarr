@@ -70,6 +70,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0056AiBudgets),
             Box::new(M0057AiRuleSchedules),
             Box::new(M0058IndexerSearchSwitches),
+            Box::new(M0059ProfileQualitySizes),
         ]
     }
 }
@@ -4115,5 +4116,36 @@ impl MigrationTrait for M0058IndexerSearchSwitches {
         drop_column_if_exists(manager, "indexers", "enable_interactive_search").await?;
         drop_column_if_exists(manager, "indexers", "enable_automatic_search").await?;
         drop_column_if_exists(manager, "indexers", "enable_rss").await
+    }
+}
+
+struct M0059ProfileQualitySizes;
+
+impl MigrationName for M0059ProfileQualitySizes {
+    fn name(&self) -> &str {
+        "m0059_profile_quality_sizes"
+    }
+}
+
+/// Optional per-profile quality sizes (issue #698, docs/04-database.md,
+/// "Library tables"). A null column uses the shared quality definitions.
+#[async_trait::async_trait]
+impl MigrationTrait for M0059ProfileQualitySizes {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "quality_profiles",
+            "quality_sizes",
+            "ALTER TABLE quality_profiles ADD COLUMN quality_sizes json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "quality_profiles", "quality_sizes").await
     }
 }

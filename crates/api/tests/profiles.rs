@@ -642,3 +642,77 @@ async fn concurrent_patches_keep_both_changes() {
     assert_eq!(stored.min_format_score, 10);
     assert_eq!(stored.cutoff_format_score, 20);
 }
+
+#[tokio::test]
+async fn quality_sizes_round_trip_validate_and_clear_to_shared() {
+    let app = App::new().await;
+    let (_, seeded) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(seeded[0]["qualitySizes"], json!([]));
+
+    let mut payload = body("Sized");
+    payload["qualitySizes"] = json!([
+        { "qualityId": 7, "minSize": 5.0, "preferredSize": 20.0, "maxSize": 50.0 },
+        { "qualityId": 3, "minSize": 2.0, "preferredSize": null, "maxSize": 10.0 }
+    ]);
+    let (status, created) = app.owner(Method::POST, PATH, Some(payload)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["qualitySizes"],
+        json!([
+            { "qualityId": 3, "minSize": 2.0, "preferredSize": null, "maxSize": 10.0 },
+            { "qualityId": 7, "minSize": 5.0, "preferredSize": 20.0, "maxSize": 50.0 }
+        ])
+    );
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+
+    // An absent field keeps the stored sizes; null clears them.
+    let (status, kept) = app
+        .owner(Method::PATCH, &path, Some(json!({ "language": "any" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["qualitySizes"].as_array().unwrap().len(), 2);
+    let (status, cleared) = app
+        .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["qualitySizes"], json!([]));
+
+    // Invalid quality sizes are refused and leave the profile without sizes.
+    for sizes in [
+        json!([{ "qualityId": 999, "minSize": 1.0 }]),
+        json!([
+            { "qualityId": 7, "minSize": 1.0 },
+            { "qualityId": 7, "minSize": 2.0 }
+        ]),
+        json!([{ "qualityId": 7, "minSize": -1.0 }]),
+        json!([{ "qualityId": 7, "minSize": 10.0, "maxSize": 5.0 }]),
+        json!([{ "qualityId": 7, "minSize": 10.0, "preferredSize": 5.0 }]),
+    ] {
+        let (status, reply) = app
+            .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": sizes })))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], "qualitySizes", "{reply}");
+    }
+    let (_, stored) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(stored["qualitySizes"], json!([]));
+
+    // A show profile may not set sizes for a movie-only quality even when its
+    // items are valid TV qualities.
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Bad TV sizes",
+                "mediaKind": "show",
+                "cutoff": 7,
+                "items": [{ "type": "quality", "qualityId": 7, "allowed": true }],
+                "qualitySizes": [{ "qualityId": 25, "minSize": 1.0 }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "qualitySizes");
+}

@@ -199,6 +199,10 @@ pub struct GuideProfile {
     pub items: Vec<GuideProfileItem>,
     #[serde(default, rename = "formatItems")]
     pub format_items: BTreeMap<String, String>,
+    /// Quality size sets the guide names, by set type (`series` in the
+    /// Sonarr tree), with each set's quality size trash id.
+    #[serde(default, rename = "trash_quality_definition")]
+    pub trash_quality_definition: BTreeMap<String, String>,
 }
 
 fn default_min_upgrade() -> i32 {

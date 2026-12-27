@@ -158,7 +158,8 @@ pub(crate) struct TvScoringGlobals {
     models: Vec<db::entities::quality_profiles::Model>,
     global_protocol: ProtocolPreference,
     retention_days: Option<u32>,
-    size_limits: HashMap<Quality, SizeLimits>,
+    shared_size_limits: HashMap<Quality, SizeLimits>,
+    profile_size_limits: HashMap<i32, HashMap<Quality, SizeLimits>>,
     minimum_seeders: u32,
 }
 
@@ -169,30 +170,28 @@ impl TvScoringGlobals {
             .map_err(failed)?;
         let global_protocol = crate::scoring_settings::protocol_preference(state).await;
         let retention_days = crate::scoring_settings::retention_days(state).await;
-        let size_limits: HashMap<Quality, SizeLimits> =
+        let shared_rows =
             db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
                 .await
-                .map_err(failed)?
-                .into_iter()
-                .filter_map(|row| {
-                    Quality::from_id(row.quality_id).map(|quality| {
-                        (
-                            quality,
-                            SizeLimits {
-                                min: row.min_size,
-                                preferred: row.preferred_size,
-                                max: row.max_size,
-                            },
-                        )
-                    })
-                })
-                .collect();
+                .map_err(failed)?;
+        let shared_size_limits = crate::profiles::effective_size_limits(shared_rows.clone(), &[]);
+        let profile_size_limits = models
+            .iter()
+            .map(|model| {
+                let overrides = crate::profiles::stored_quality_sizes(model.quality_sizes.as_ref());
+                (
+                    model.id,
+                    crate::profiles::effective_size_limits(shared_rows.clone(), &overrides),
+                )
+            })
+            .collect();
         let minimum_seeders = crate::releases::minimum_seeders(state).await;
         Ok(Self {
             models,
             global_protocol,
             retention_days,
-            size_limits,
+            shared_size_limits,
+            profile_size_limits,
             minimum_seeders,
         })
     }
@@ -251,6 +250,11 @@ impl TvScoringGlobals {
         } else {
             Vec::new()
         };
+        let size_limits = self
+            .profile_size_limits
+            .get(&quality_profile_id)
+            .cloned()
+            .unwrap_or_else(|| self.shared_size_limits.clone());
         Ok(self.build_input(
             quality_profile_id,
             show_profile_id,
@@ -258,9 +262,11 @@ impl TvScoringGlobals {
             upgrade_allowed,
             stored_preference,
             scored_formats,
+            size_limits,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_input(
         &self,
         quality_profile_id: i32,
@@ -269,6 +275,7 @@ impl TvScoringGlobals {
         upgrade_allowed: bool,
         stored_preference: Option<String>,
         scored_formats: Vec<ScoredFormat>,
+        size_limits: HashMap<Quality, SizeLimits>,
     ) -> TvScoringInput {
         let profile_preference = match stored_preference.as_deref() {
             Some(raw) => match ProtocolPreference::parse(raw) {
@@ -292,7 +299,7 @@ impl TvScoringGlobals {
             profile,
             upgrade_allowed,
             scored_formats,
-            size_limits: self.size_limits.clone(),
+            size_limits,
             minimum_seeders: self.minimum_seeders,
             protocol_preference,
             retention_days: self.retention_days,
@@ -358,7 +365,16 @@ pub(crate) async fn tv_scoring_input(
 /// profile even when stored show profiles were added since.
 pub(crate) async fn default_tv_scoring_input(state: &AppState) -> Result<TvScoringInput, Problem> {
     let globals = TvScoringGlobals::load(state).await?;
-    Ok(globals.build_input(0, None, default_tv_profile(), true, None, Vec::new()))
+    let size_limits = globals.shared_size_limits.clone();
+    Ok(globals.build_input(
+        0,
+        None,
+        default_tv_profile(),
+        true,
+        None,
+        Vec::new(),
+        size_limits,
+    ))
 }
 
 /// The scoring view of episode rows.

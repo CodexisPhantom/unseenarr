@@ -416,6 +416,7 @@ async fn create_show_profile(
             cutoff_format_score,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -7359,6 +7360,97 @@ async fn caps_requests(server: &MockServer) -> usize {
                 .any(|(key, value)| key == "t" && value == "caps")
         })
         .count()
+}
+
+#[tokio::test]
+async fn tv_search_and_grab_use_the_profile_sizes() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-tv-sized",
+            5_000_000_000,
+        ),
+        2,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_, episode_ids) = seed_show(&app.state, "/shows-sized").await;
+    add_indexer(&app.state, &torznab).await;
+    let quality_profile_id = show_profile_id_by_name(&app.state, "Any").await;
+    let path = format!("/api/v1/quality-profiles/{quality_profile_id}");
+    let episode_id = episode_ids[1];
+    let search = format!("/api/v1/episodes/{episode_id}/releases");
+
+    // 5 GB over 60 minutes is 83.3 MiB/min, below this profile's 100 minimum.
+    let (status, patched) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "qualitySizes": [{
+                    "qualityId": 3,
+                    "minSize": 100.0,
+                    "preferredSize": null,
+                    "maxSize": null
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (status, reply) = app.owner(Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"][0]["accepted"], false, "{reply}");
+    assert_eq!(
+        reply["releases"][0]["rejections"][0]["code"], "size_too_small",
+        "{reply}"
+    );
+
+    // Clearing the profile sizes uses the shared show definition, which
+    // accepts the release.
+    let (status, cleared) = app
+        .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    let (status, reply) = app.owner(Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"][0]["accepted"], true, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+
+    // A grab rechecks the profile sizes, so a size change after the search
+    // refuses the cached release.
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "qualitySizes": [{
+                    "qualityId": 3,
+                    "minSize": 100.0,
+                    "preferredSize": null,
+                    "maxSize": null
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("minimum size"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]

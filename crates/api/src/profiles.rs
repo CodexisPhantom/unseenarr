@@ -1,6 +1,6 @@
 //! Quality profiles (docs/07-release-scoring.md, "Quality profile").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -11,6 +11,7 @@ use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use unseenarr_core::profile::{self, Item, Profile};
+use unseenarr_core::quality::{Quality, SizeLimits};
 use unseenarr_core::scoring::ProtocolPreference;
 use utoipa::ToSchema;
 
@@ -112,6 +113,17 @@ pub struct FormatScoreInput {
     score: i32,
 }
 
+/// Size limits a profile sets for one quality. A quality without an entry
+/// uses the shared limits of its media kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProfileQualitySize {
+    pub(crate) quality_id: i32,
+    pub(crate) min_size: f64,
+    pub(crate) preferred_size: Option<f64>,
+    pub(crate) max_size: Option<f64>,
+}
+
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityProfile {
@@ -135,6 +147,9 @@ pub struct QualityProfile {
     protocol_preference: Option<String>,
     /// Every custom format, ordered by name, with its score for this profile.
     format_scores: Vec<ProfileFormatScore>,
+    /// Size limits this profile sets. A quality absent from this list uses
+    /// the shared limits of the profile's media kind.
+    quality_sizes: Vec<ProfileQualitySize>,
     created_at: String,
     updated_at: String,
 }
@@ -143,6 +158,7 @@ fn into_response(
     model: quality_profiles::Model,
     format_scores: Vec<StoredFormatScore>,
 ) -> Result<QualityProfile, Problem> {
+    let quality_sizes = stored_quality_sizes(model.quality_sizes.as_ref());
     let items: Vec<Item> = serde_json::from_value(model.items).map_err(failed)?;
     Ok(QualityProfile {
         id: model.id,
@@ -157,6 +173,7 @@ fn into_response(
         min_upgrade_format_score: model.min_upgrade_format_score,
         protocol_preference: model.protocol_preference,
         format_scores: format_scores.into_iter().map(Into::into).collect(),
+        quality_sizes,
         created_at: model.created_at,
         updated_at: model.updated_at,
     })
@@ -203,6 +220,9 @@ pub struct NewQualityProfile {
     protocol_preference: Option<String>,
     #[serde(default)]
     format_scores: Vec<FormatScoreInput>,
+    /// Size limits this profile sets. Absent or empty uses the shared limits.
+    #[serde(default)]
+    quality_sizes: Vec<ProfileQualitySize>,
 }
 
 impl NewQualityProfile {
@@ -237,6 +257,7 @@ impl NewQualityProfile {
                     score,
                 })
                 .collect(),
+            quality_sizes: Vec::new(),
         }
     }
 }
@@ -259,6 +280,11 @@ pub struct QualityProfilePatch {
     protocol_preference: Option<Option<String>>,
     /// Replaces all custom format scores on this profile when provided.
     format_scores: Option<Vec<FormatScoreInput>>,
+    /// Size limits this profile sets. Absent keeps the stored sizes; `null`
+    /// or an empty list clears them back to the shared limits.
+    #[serde(default, deserialize_with = "nullable_quality_sizes")]
+    #[schema(value_type = Option<Vec<ProfileQualitySize>>, nullable = true)]
+    quality_sizes: Option<Option<Vec<ProfileQualitySize>>>,
 }
 
 /// Tells an absent field (`None`) from a `null` one (`Some(None)`).
@@ -266,6 +292,13 @@ fn nullable_preference<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Tells an absent size list from a `null` one.
+fn nullable_quality_sizes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<ProfileQualitySize>>>, D::Error> {
+    Option::<Vec<ProfileQualitySize>>::deserialize(deserializer).map(Some)
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -294,6 +327,106 @@ fn profile_error(error: ProfileError) -> Problem {
     }
 }
 
+fn checked_quality_sizes(
+    media_kind: &str,
+    sizes: Vec<ProfileQualitySize>,
+) -> Result<Option<serde_json::Value>, Problem> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(sizes.len());
+    for entry in sizes {
+        let Some(quality) = Quality::from_id(entry.quality_id) else {
+            return Err(Problem::validation(
+                "qualitySizes",
+                &format!("contains an unknown quality {}", entry.quality_id),
+            ));
+        };
+        if media_kind == db::profiles::SHOW && !quality.is_tv() {
+            return Err(Problem::validation(
+                "qualitySizes",
+                &format!(
+                    "a show profile may not set sizes for the movie-only quality {}",
+                    quality.name()
+                ),
+            ));
+        }
+        if !seen.insert(entry.quality_id) {
+            return Err(Problem::validation(
+                "qualitySizes",
+                &format!("quality {} appears twice", quality.name()),
+            ));
+        }
+        let limits = SizeLimits {
+            min: entry.min_size,
+            preferred: entry.preferred_size,
+            max: entry.max_size,
+        };
+        if let Err(error) = limits.validate() {
+            return Err(Problem::validation(
+                "qualitySizes",
+                &format!("{}: {}", quality.name(), error.message),
+            ));
+        }
+        normalized.push(entry);
+    }
+    normalized.sort_by_key(|entry| Quality::from_id(entry.quality_id));
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_value(normalized).map(Some).map_err(failed)
+}
+
+/// Size limits stored on a profile, or an empty list when the profile uses
+/// the shared limits or the stored value is unreadable.
+pub(crate) fn stored_quality_sizes(value: Option<&serde_json::Value>) -> Vec<ProfileQualitySize> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match serde_json::from_value::<Vec<ProfileQualitySize>>(value.clone()) {
+        Ok(sizes) => sizes,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "stored profile quality sizes are unreadable; using shared sizes"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The shared limits with the profile's own sizes laid over them.
+pub(crate) fn effective_size_limits(
+    shared: Vec<db::entities::quality_definitions::Model>,
+    overrides: &[ProfileQualitySize],
+) -> HashMap<Quality, SizeLimits> {
+    let mut limits: HashMap<Quality, SizeLimits> = shared
+        .into_iter()
+        .filter_map(|row| {
+            let quality = Quality::from_id(row.quality_id)?;
+            Some((
+                quality,
+                SizeLimits {
+                    min: row.min_size,
+                    preferred: row.preferred_size,
+                    max: row.max_size,
+                },
+            ))
+        })
+        .collect();
+    for entry in overrides {
+        if let Some(quality) = Quality::from_id(entry.quality_id) {
+            limits.insert(
+                quality,
+                SizeLimits {
+                    min: entry.min_size,
+                    preferred: entry.preferred_size,
+                    max: entry.max_size,
+                },
+            );
+        }
+    }
+    limits
+}
+
 /// Checks the rules and turns the profile into what the database stores.
 pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem> {
     profile.name = profile.name.trim().to_owned();
@@ -305,7 +438,6 @@ pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem>
             "must be one of none, prefer_usenet, prefer_torrent, only_usenet, only_torrent",
         ));
     }
-    let items: Vec<Item> = profile.items.into_iter().map(Into::into).collect();
     if !matches!(
         profile.media_kind.as_str(),
         db::profiles::MOVIE | db::profiles::SHOW
@@ -315,6 +447,11 @@ pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem>
             "must be `movie` or `show`",
         ));
     }
+    let quality_sizes = checked_quality_sizes(
+        &profile.media_kind,
+        std::mem::take(&mut profile.quality_sizes),
+    )?;
+    let items: Vec<Item> = profile.items.into_iter().map(Into::into).collect();
     if profile.media_kind == db::profiles::SHOW {
         let tv_only = items.iter().all(|item| match item {
             Item::Quality { quality_id, .. } => {
@@ -368,6 +505,7 @@ pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem>
         cutoff_format_score: profile.cutoff_format_score,
         min_upgrade_format_score: profile.min_upgrade_format_score,
         protocol_preference: profile.protocol_preference,
+        quality_sizes,
         format_scores,
     })
 }
@@ -525,6 +663,11 @@ pub async fn update_profile(
                 Some(preference) => preference,
                 None => before.protocol_preference.clone(),
             },
+            quality_sizes: match body.quality_sizes {
+                Some(Some(sizes)) => sizes,
+                Some(None) => Vec::new(),
+                None => before.quality_sizes.clone(),
+            },
             format_scores: body.format_scores.unwrap_or_else(|| {
                 before
                     .format_scores
@@ -586,7 +729,8 @@ pub async fn update_profile(
             &before.protocol_preference,
             &after.protocol_preference,
         )
-        .field("formatScores", &before.format_scores, &after.format_scores);
+        .field("formatScores", &before.format_scores, &after.format_scores)
+        .field("qualitySizes", &before.quality_sizes, &after.quality_sizes);
     let event = Event::new("quality_profile.updated")
         .target("quality_profile", id)
         .data(changed.into_data());

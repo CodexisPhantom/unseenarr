@@ -19,6 +19,9 @@ pub struct Model {
     /// `prefer_torrent`, `only_usenet`, `only_torrent`), or `None` to
     /// inherit the global `scoring.protocol_preference` setting.
     pub protocol_preference: Option<String>,
+    /// Size limits this profile sets per quality. `None` uses the shared
+    /// `quality_definitions` rows for every quality.
+    pub quality_sizes: Option<Json>,
     pub trash_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,

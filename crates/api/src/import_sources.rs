@@ -985,6 +985,7 @@ impl Run<'_> {
                                 cutoff_format_score: item.cutoff_format_score,
                                 min_upgrade_format_score: min_upgrade,
                                 protocol_preference: None,
+                                quality_sizes: None,
                                 format_scores: scores,
                             },
                         )
@@ -2142,6 +2143,7 @@ impl SonarrRun<'_> {
                                 cutoff_format_score: item.cutoff_format_score,
                                 min_upgrade_format_score: min_upgrade,
                                 protocol_preference: None,
+                                quality_sizes: None,
                                 format_scores: Vec::new(),
                             },
                         )

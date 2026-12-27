@@ -1886,6 +1886,7 @@ async fn show_profiles_attach_move_primary_and_detach_by_the_movie_rules() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -2050,6 +2051,7 @@ async fn detaching_a_show_profile_with_an_active_download_is_a_409_and_keeps_it(
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
