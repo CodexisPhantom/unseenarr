@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, setup, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import { session } from '#lib/session.svelte.js';
 import type { Show } from '#lib/shows.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 import ShowPage from './+page.svelte';
 
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)
 }));
@@ -115,5 +117,50 @@ describe('ShowPage', () => {
 				params: { path: { id: 7, pid: 9 } }
 			})
 		);
+	});
+
+	function answerGets() {
+		get.mockImplementation((async (path: string) =>
+			path === '/api/v1/shows/{id}'
+				? { data: show, error: undefined, response: { status: 200 } }
+				: { data: [], error: undefined }) as never);
+	}
+
+	async function openDelete() {
+		answerGets();
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+		return screen.findByRole('alertdialog');
+	}
+
+	it.each([false, true])('deletes the show with deleteFiles=%s', async (deleteFiles) => {
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		const dialog = await openDelete();
+		expect(del).not.toHaveBeenCalled();
+		if (deleteFiles) await fireEvent.click(within(dialog).getByRole('checkbox'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/shows'));
+		expect(del).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}', {
+			params: { path: { id: 7 }, query: { deleteFiles } }
+		});
+	});
+
+	it('keeps the dialog open when the delete is refused', async () => {
+		del.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The show has active downloads.' }
+		} as never);
+		const dialog = await openDelete();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		expect(await within(dialog).findByText('The show has active downloads.')).toBeTruthy();
+		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('hides Delete without library:delete', async () => {
+		answerGets();
+		if (session.me) session.me.permissions = ['library:read'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /Pilot Show/ });
+		expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
 	});
 });
