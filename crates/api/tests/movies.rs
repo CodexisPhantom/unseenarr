@@ -1774,6 +1774,87 @@ async fn deleting_with_files_reports_what_was_removed_when_a_later_discard_fails
 }
 
 #[tokio::test]
+async fn deleting_a_shared_movie_folder_reports_only_discarded_files_when_a_later_discard_fails() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let outer_id =
+        seed_movie_in_root(&lib.app.state.db, lib.root as i32, 921, "Outer (2020)").await;
+    seed_movie_in_root(
+        &lib.app.state.db,
+        lib.root as i32,
+        922,
+        "Outer (2020)/Inner (2021)",
+    )
+    .await;
+    let outer_dir = lib.dir.path().join("Outer (2020)");
+    let inner_dir = outer_dir.join("Inner (2021)");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::write(outer_dir.join("outer.mkv"), b"video").unwrap();
+    std::fs::write(inner_dir.join("inner.mkv"), b"video").unwrap();
+    let second_root = tempfile::tempdir().unwrap();
+    let good_dir = second_root.path().join("a-good");
+    let blocked_dir = second_root.path().join("z-blocked");
+    std::fs::create_dir_all(&good_dir).unwrap();
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let good = good_dir.join("good.mkv");
+    let blocked = blocked_dir.join(format!("{}.mkv", "x".repeat(300)));
+    std::fs::write(&good, b"video").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": second_root.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    for path in [&good, &blocked] {
+        movie_files::ActiveModel {
+            movie_id: Set(outer_id),
+            relative_path: Set(path.to_string_lossy().to_string()),
+            size: Set(5),
+            quality_id: Set(7),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&lib.app.state.db)
+        .await
+        .unwrap();
+    }
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{outer_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("Some files were already removed"),
+        "{detail}"
+    );
+    assert!(!detail.contains("Outer (2020)"), "{detail}");
+    let good_text = good.to_string_lossy().into_owned();
+    let blocked_text = blocked.to_string_lossy().into_owned();
+    assert!(detail.contains(&good_text), "{detail}");
+    assert!(detail.contains(&blocked_text), "{detail}");
+    assert!(!good.exists(), "the first outside file was discarded");
+    assert!(inner_dir.join("inner.mkv").exists());
+    assert!(outer_dir.join("outer.mkv").exists());
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{outer_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the movie stays in the library");
+}
+
+#[tokio::test]
 async fn deleting_a_movie_with_files_checks_delete_permission_on_an_outside_library() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;

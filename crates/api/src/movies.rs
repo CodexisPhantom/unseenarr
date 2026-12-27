@@ -1175,7 +1175,7 @@ pub async fn delete_movie(
                     "movie delete stopped after discarding some files"
                 );
                 let partial =
-                    reconcile_partial_delete(&state, &movie, &root, &dir, problem).await?;
+                    reconcile_partial_delete(&state, &movie, &root, &dir, !shared, problem).await?;
                 return Err(partial);
             }
             if let Some(subtitles) = file.subtitles
@@ -1231,6 +1231,7 @@ async fn reconcile_partial_delete(
     movie: &movies::Model,
     root: &str,
     dir: &FsPath,
+    folder_discarded: bool,
     mut problem: Problem,
 ) -> Result<Problem, Problem> {
     let files = db::movies::files_of(&state.db, movie.id)
@@ -1270,9 +1271,15 @@ async fn reconcile_partial_delete(
             .await
             .map_err(failed)?;
     }
-    let mut removed = vec![movie.folder_name.clone()];
+    let mut removed = Vec::new();
+    if folder_discarded {
+        removed.push(movie.folder_name.clone());
+    }
     removed.extend(gone.iter().map(|(_, path)| path.clone()));
     let list = |paths: &[String]| {
+        if paths.is_empty() {
+            return "none".to_owned();
+        }
         paths
             .iter()
             .map(|path| format!("\"{path}\""))
