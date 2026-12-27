@@ -36,6 +36,12 @@ pub struct Values {
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
+    /// Use this indexer for RSS sync (issue #722).
+    pub enable_rss: bool,
+    /// Use this indexer for automatic searches (issue #722).
+    pub enable_automatic_search: bool,
+    /// Use this indexer for interactive searches (issue #722).
+    pub enable_interactive_search: bool,
     /// Minimum seconds between requests to this indexer, and floor under
     /// every back-off wait (issue #336). The API validates the range;
     /// imports pass 0.
@@ -56,9 +62,34 @@ impl fmt::Debug for Values {
             .field("priority", &self.priority)
             .field("use_proxy", &self.use_proxy)
             .field("enabled", &self.enabled)
+            .field("enable_rss", &self.enable_rss)
+            .field("enable_automatic_search", &self.enable_automatic_search)
+            .field("enable_interactive_search", &self.enable_interactive_search)
             .field("minimum_delay_seconds", &self.minimum_delay_seconds)
             .field("tags", &self.tags)
             .finish()
+    }
+}
+
+/// What Unseenarr is asking an indexer for (issue #722). Each kind has its
+/// own switch on the indexer; the overall `enabled` switch still gates all
+/// of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchKind {
+    Rss,
+    Automatic,
+    Interactive,
+}
+
+impl SearchKind {
+    /// Whether `model` may be used for this kind of request.
+    pub fn allowed(self, model: &indexers::Model) -> bool {
+        model.enabled
+            && match self {
+                Self::Rss => model.enable_rss,
+                Self::Automatic => model.enable_automatic_search,
+                Self::Interactive => model.enable_interactive_search,
+            }
     }
 }
 
@@ -166,6 +197,9 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         priority: Set(values.priority),
         use_proxy: Set(values.use_proxy),
         enabled: Set(values.enabled),
+        enable_rss: Set(values.enable_rss),
+        enable_automatic_search: Set(values.enable_automatic_search),
+        enable_interactive_search: Set(values.enable_interactive_search),
         minimum_delay_seconds: Set(checked_minimum_delay(values.minimum_delay_seconds)),
         created_at: Set(crate::now()),
         ..Default::default()
@@ -215,6 +249,9 @@ pub async fn update_in(
     indexer.priority = Set(values.priority);
     indexer.use_proxy = Set(values.use_proxy);
     indexer.enabled = Set(values.enabled);
+    indexer.enable_rss = Set(values.enable_rss);
+    indexer.enable_automatic_search = Set(values.enable_automatic_search);
+    indexer.enable_interactive_search = Set(values.enable_interactive_search);
     indexer.minimum_delay_seconds = Set(checked_minimum_delay(values.minimum_delay_seconds));
     if identity_changed {
         indexer.consecutive_failures = Set(0);
@@ -429,6 +466,9 @@ mod tests {
             priority: 25,
             use_proxy: true,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             minimum_delay_seconds: 0,
             tags: vec![],
         }
@@ -550,6 +590,52 @@ mod tests {
         let mut unset = values("Unset");
         unset.api_key = String::new();
         create(&db, unset).await.unwrap();
+    }
+
+    #[test]
+    fn each_search_kind_needs_the_indexer_enabled_and_its_own_switch() {
+        let mut model = create_model(Values {
+            enable_rss: true,
+            enable_automatic_search: false,
+            enable_interactive_search: true,
+            ..values("Switch")
+        });
+        assert!(SearchKind::Rss.allowed(&model));
+        assert!(!SearchKind::Automatic.allowed(&model));
+        assert!(SearchKind::Interactive.allowed(&model));
+
+        model.enabled = false;
+        assert!(!SearchKind::Rss.allowed(&model));
+        assert!(!SearchKind::Interactive.allowed(&model));
+
+        model.enabled = true;
+        model.enable_rss = false;
+        assert!(!SearchKind::Rss.allowed(&model));
+        assert!(SearchKind::Interactive.allowed(&model));
+    }
+
+    fn create_model(values: Values) -> indexers::Model {
+        indexers::Model {
+            id: 1,
+            name: values.name,
+            kind: values.kind,
+            url: values.url,
+            api_key: values.api_key,
+            categories: values.categories,
+            tv_categories: values.tv_categories,
+            priority: values.priority,
+            use_proxy: values.use_proxy,
+            enabled: values.enabled,
+            enable_rss: values.enable_rss,
+            enable_automatic_search: values.enable_automatic_search,
+            enable_interactive_search: values.enable_interactive_search,
+            created_at: String::new(),
+            rss_last_seen_guid: None,
+            rss_last_seen_at: None,
+            consecutive_failures: 0,
+            backoff_until: None,
+            minimum_delay_seconds: values.minimum_delay_seconds,
+        }
     }
 
     #[test]

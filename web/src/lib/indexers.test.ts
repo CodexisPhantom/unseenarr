@@ -29,6 +29,9 @@ const indexer: Indexer = {
   consecutiveFailures: 0,
   backoffUntil: null,
   enabled: false,
+  enableRss: true,
+  enableAutomaticSearch: true,
+  enableInteractiveSearch: true,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
 };
@@ -68,6 +71,9 @@ describe('draftOf', () => {
       priority: 25,
       minimumDelaySeconds: 0,
       enabled: true,
+      enableRss: true,
+      enableAutomaticSearch: true,
+      enableInteractiveSearch: true,
       apiKey: ''
     });
   });
@@ -83,7 +89,10 @@ describe('draftOf', () => {
       tags: [],
       priority: 10,
       minimumDelaySeconds: 0,
-      enabled: false
+      enabled: false,
+      enableRss: true,
+      enableAutomaticSearch: true,
+      enableInteractiveSearch: true
     });
     expect(draftOf(usenetIndexer)).toEqual({
       name: 'NZBgeek',
@@ -95,7 +104,10 @@ describe('draftOf', () => {
       tags: [],
       priority: 15,
       minimumDelaySeconds: 0,
-      enabled: true
+      enabled: true,
+      enableRss: true,
+      enableAutomaticSearch: true,
+      enableInteractiveSearch: true
     });
     expect(draftOf({ ...indexer, kind: 'unknown' }).kind).toBe('torznab');
   });
@@ -165,7 +177,10 @@ describe('requestBody and createRequestBody', () => {
       priority: 5,
       minimumDelaySeconds: 300,
       categories: [2000, 2040],
-      enabled: false
+      enabled: false,
+      enableRss: true,
+      enableAutomaticSearch: true,
+      enableInteractiveSearch: true
     });
     expect(
       createRequestBody({ ...draftOf(usenetIndexer), name: ' Geek ', apiKey: ' nzb-token ' })
@@ -179,8 +194,22 @@ describe('requestBody and createRequestBody', () => {
       tags: [],
       priority: 15,
       minimumDelaySeconds: 0,
-      enabled: true
+      enabled: true,
+      enableRss: true,
+      enableAutomaticSearch: true,
+      enableInteractiveSearch: true
     });
+  });
+
+  it('sends the search switches and defaults them on', () => {
+    const draft = draftOf(indexer);
+    expect(requestBody({ ...draft, enableRss: false }).enableRss).toBe(false);
+    expect(requestBody({ ...draft, enableAutomaticSearch: false }).enableAutomaticSearch).toBe(
+      false
+    );
+    expect(requestBody({ ...draft, enableInteractiveSearch: false }).enableInteractiveSearch).toBe(
+      false
+    );
   });
 });
 

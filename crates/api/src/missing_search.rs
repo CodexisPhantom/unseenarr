@@ -450,6 +450,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                     state.clone(),
                     movie.clone(),
                     Some(item.profile.id),
+                    db::indexers::SearchKind::Automatic,
                     crate::events::SYSTEM_ACTOR,
                 )
                 .await
@@ -538,7 +539,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                             episodes,
                             TvTarget::Season(season),
                             search_profile_id,
-                            false,
+                            db::indexers::SearchKind::Automatic,
                             crate::events::SYSTEM_ACTOR,
                         )
                         .await;
@@ -623,7 +624,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                     episodes,
                     TvTarget::Episode(episode_id),
                     search_profile_id,
-                    false,
+                    db::indexers::SearchKind::Automatic,
                     crate::events::SYSTEM_ACTOR,
                 )
                 .await
@@ -752,7 +753,7 @@ pub(crate) async fn search_show_missing(
                     episodes.clone(),
                     TvTarget::Season(*season),
                     profile_param(input.quality_profile_id),
-                    false,
+                    db::indexers::SearchKind::Automatic,
                     actor,
                 )
                 .await
@@ -816,7 +817,7 @@ pub(crate) async fn search_show_missing(
                     episodes.clone(),
                     TvTarget::Episode(episode.id),
                     profile_param(input.quality_profile_id),
-                    false,
+                    db::indexers::SearchKind::Automatic,
                     actor,
                 )
                 .await
@@ -967,7 +968,7 @@ pub(crate) async fn search_tv_episodes(
                         episodes.clone(),
                         TvTarget::Season(season),
                         quality_profile_id,
-                        false,
+                        db::indexers::SearchKind::Automatic,
                         actor,
                     )
                     .await
@@ -1027,7 +1028,7 @@ pub(crate) async fn search_tv_episodes(
                 episodes.clone(),
                 TvTarget::Episode(episode.id),
                 quality_profile_id,
-                false,
+                db::indexers::SearchKind::Automatic,
                 actor,
             )
             .await
@@ -1150,8 +1151,14 @@ pub(crate) async fn search_movie(
             continue;
         }
         summary.searched += 1;
-        let found =
-            search_movie_profile(state.clone(), movie.clone(), Some(profile.id), actor).await?;
+        let found = search_movie_profile(
+            state.clone(),
+            movie.clone(),
+            Some(profile.id),
+            db::indexers::SearchKind::Automatic,
+            actor,
+        )
+        .await?;
         summary.grabbed += grab_best(state, &found.releases, actor).await;
     }
     Ok(summary)

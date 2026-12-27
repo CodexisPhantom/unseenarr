@@ -6,6 +6,7 @@ export type TaskSettings = components['schemas']['TaskSettings'];
 export type RequestSettings = components['schemas']['RequestSettings'];
 export type ImportSettings = components['schemas']['ImportSettings'];
 export type RetentionSettings = components['schemas']['RetentionSettings'];
+export type AiSettings = components['schemas']['AiSettings'];
 
 export type NumberInput = number | null;
 
@@ -291,6 +292,50 @@ export function retentionChanges(draft: RetentionDraft, settings: RetentionSetti
 		chatRetentionDays?: number;
 	} = {};
 	for (const field of RETENTION_NUMBER_FIELDS) {
+		const value = draft[field];
+		if (changedNumber(value, settings[field]) && !settings.overridden.includes(field)) {
+			body[field] = value;
+		}
+	}
+	return body;
+}
+
+export interface AiDraft {
+	dailyTokenCap: NumberInput;
+	providerTimeoutSeconds: NumberInput;
+	maxToolIterations: NumberInput;
+	maxToolCallsPerTurn: NumberInput;
+	maxTokensPerTurn: NumberInput;
+}
+
+export const AI_NUMBER_FIELDS = [
+	'dailyTokenCap',
+	'providerTimeoutSeconds',
+	'maxToolIterations',
+	'maxToolCallsPerTurn',
+	'maxTokensPerTurn'
+] as const;
+
+export function aiDraftOf(settings: AiSettings): AiDraft {
+	return {
+		dailyTokenCap: settings.dailyTokenCap,
+		providerTimeoutSeconds: settings.providerTimeoutSeconds,
+		maxToolIterations: settings.maxToolIterations,
+		maxToolCallsPerTurn: settings.maxToolCallsPerTurn,
+		maxTokensPerTurn: settings.maxTokensPerTurn
+	};
+}
+
+/** Only the changed fields, leaving out fields that the environment sets. */
+export function aiChanges(draft: AiDraft, settings: AiSettings) {
+	const body: {
+		dailyTokenCap?: number;
+		providerTimeoutSeconds?: number;
+		maxToolIterations?: number;
+		maxToolCallsPerTurn?: number;
+		maxTokensPerTurn?: number;
+	} = {};
+	for (const field of AI_NUMBER_FIELDS) {
 		const value = draft[field];
 		if (changedNumber(value, settings[field]) && !settings.overridden.includes(field)) {
 			body[field] = value;

@@ -32,8 +32,9 @@ One app cannot serve both at the same prefix.
 - Ids of core entities are integers, and TMDB, IMDb and TVDB ids are stored
   on every item, because the compat layer needs them.
 
-Not goals: 100% of the v3 API, writing back to Sonarr/Radarr, reading their
-SQLite databases, running their plugins or custom scripts.
+Not goals: 100% of the v3 API, writing back to Sonarr/Radarr beyond the
+indexer sync in ADR 0016, reading their SQLite databases, running their
+plugins or custom scripts.
 
 ## Consequences
 
@@ -47,4 +48,7 @@ SQLite databases, running their plugins or custom scripts.
   compat write endpoints and comes after V1.
 - Amended 2026-11-15: a movie can have several quality profiles and files
   (ADR 0010). The compat API shows the primary one.
+- Amended 2026-12-27: indexer sync in ADR 0016 is the one exception to
+  writing to Sonarr and Radarr. It writes only indexer endpoints, and only
+  feeds that Unseenarr created or the user took over after a preview.
 - DTOs and mapping live in `crates/arr-compat`, away from the core types.

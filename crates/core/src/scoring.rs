@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use crate::custom_format::{
     self, ScoredFormat, release_info_from_parsed, release_info_from_parsed_tv, release_language_ids,
 };
+use crate::indexer::IndexerRelease;
 use crate::naming::normalize_title;
 use crate::newznab::NzbRelease;
 use crate::profile::{Item, LANGUAGE_ANY, LANGUAGE_ORIGINAL, Profile};
@@ -114,6 +115,7 @@ impl ProtocolPreference {
 pub enum ReleaseRef<'a> {
     Torrent(&'a TorznabRelease),
     Usenet(&'a NzbRelease),
+    Indexer(&'a IndexerRelease),
 }
 
 impl<'a> ReleaseRef<'a> {
@@ -122,6 +124,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(_) => Protocol::Torrent,
             Self::Usenet(_) => Protocol::Usenet,
+            Self::Indexer(r) => r.protocol,
         }
     }
 
@@ -130,6 +133,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(r) => &r.title,
             Self::Usenet(r) => &r.title,
+            Self::Indexer(r) => &r.title,
         }
     }
 
@@ -138,6 +142,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(r) => &r.guid,
             Self::Usenet(r) => &r.guid,
+            Self::Indexer(r) => &r.guid,
         }
     }
 
@@ -146,6 +151,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(r) => r.size,
             Self::Usenet(r) => r.size,
+            Self::Indexer(r) => r.size,
         }
     }
 
@@ -154,6 +160,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(r) => r.seeders,
             Self::Usenet(_) => None,
+            Self::Indexer(r) => r.seeders,
         }
     }
 
@@ -166,6 +173,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(_) => None,
             Self::Usenet(r) => r.password_protected,
+            Self::Indexer(r) => r.password_protected,
         }
     }
 
@@ -177,6 +185,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(r) => &r.indexer_flags,
             Self::Usenet(r) => &r.indexer_flags,
+            Self::Indexer(r) => &r.indexer_flags,
         }
     }
 
@@ -187,6 +196,7 @@ impl<'a> ReleaseRef<'a> {
         match self {
             Self::Torrent(r) => r.published,
             Self::Usenet(r) => r.posted_at(),
+            Self::Indexer(r) => r.posted_at(),
         }
     }
 
@@ -214,6 +224,12 @@ impl<'a> From<&'a TorznabRelease> for ReleaseRef<'a> {
 impl<'a> From<&'a NzbRelease> for ReleaseRef<'a> {
     fn from(release: &'a NzbRelease) -> Self {
         Self::Usenet(release)
+    }
+}
+
+impl<'a> From<&'a IndexerRelease> for ReleaseRef<'a> {
+    fn from(release: &'a IndexerRelease) -> Self {
+        Self::Indexer(release)
     }
 }
 

@@ -201,9 +201,12 @@ Under Settings, Indexers, add an indexer:
 
 Set the movie categories, such as 2000, and the TV categories, such as
 5000. Empty TV categories use the movie categories for shows. Tags limit
-the indexer to movies and shows that share a tag. Save, then Test. The test
-reads the indexer's capabilities and one result feed. A failed test means
-the URL, the key, or the feed kind is wrong.
+the indexer to movies and shows that share a tag. Each indexer has separate
+RSS sync, automatic search and interactive search switches; turn one off to
+keep that indexer out of that flow. The overall Enabled switch stops all
+use. Save, then Test. The test reads the indexer's capabilities and one
+result feed. A failed test means the URL, the key, or the feed kind is
+wrong.
 
 Indexer traffic can go through one proxy. Set it under Settings, Proxy
 for indexers. The proxy applies to indexer traffic only, never to TMDB,
@@ -733,7 +736,8 @@ approval. Tools outside the rule's list stay forbidden, and a creator without
 never trigger rules, which prevents loops.
 
 Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
-`settings:read` and `settings:manage`. The defaults are a global daily cap of
+`settings:read` and `settings:manage`. Change them in the AI limits section on
+Settings. The defaults are a global daily cap of
 1,000,000 tokens (`ai.daily_token_cap`, zero is unlimited), a 60 second
 provider timeout, 8 tool iterations, 16 tool calls and 100,000 tokens per
 turn. Each rule also has a daily token cap (`maxTokensPerDay`, default

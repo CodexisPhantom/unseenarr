@@ -4,6 +4,7 @@
 	import CaptionsIcon from '@lucide/svelte/icons/captions';
 	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import ClipboardListIcon from '@lucide/svelte/icons/clipboard-list';
+	import CircleCheckIcon from '@lucide/svelte/icons/circle-check';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
 	import ImportIcon from '@lucide/svelte/icons/folder-input';
@@ -39,6 +40,7 @@
 		add: PlusIcon,
 		assistant: MessageCircleIcon,
 		automations: WorkflowIcon,
+		approvals: CircleCheckIcon,
 		'my-requests': ClipboardListIcon,
 		requests: InboxIcon,
 		import: ImportIcon,

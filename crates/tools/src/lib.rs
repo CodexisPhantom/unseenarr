@@ -1157,6 +1157,12 @@ pub struct UpdateIndexerInput {
     pub minimum_delay_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_rss: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_automatic_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_interactive_search: Option<bool>,
     /// Replaces the current tags, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<i32>>,

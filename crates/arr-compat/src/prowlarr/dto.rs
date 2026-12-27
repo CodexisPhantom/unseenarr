@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::{default_true, null_as_true};
+
 /// One named setting of a Prowlarr indexer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -21,8 +23,11 @@ pub struct IndexerResource {
     pub config_contract: String,
     pub info_link: String,
     pub tags: Vec<i32>,
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub enable_rss: bool,
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub enable_automatic_search: bool,
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub enable_interactive_search: bool,
     pub supports_rss: bool,
     pub supports_search: bool,
@@ -93,5 +98,29 @@ mod tests {
             vec![2000, 5000, 5040]
         );
         assert_eq!(resource(None).categories(), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn indexer_switches_default_true_when_missing_or_null() {
+        let missing: IndexerResource = serde_json::from_value(json!({})).unwrap();
+        assert!(
+            missing.enable_rss
+                && missing.enable_automatic_search
+                && missing.enable_interactive_search
+        );
+        let null: IndexerResource = serde_json::from_value(json!({
+            "enableRss": null,
+            "enableAutomaticSearch": null,
+            "enableInteractiveSearch": null,
+        }))
+        .unwrap();
+        assert!(null.enable_rss && null.enable_automatic_search && null.enable_interactive_search);
+        let off: IndexerResource = serde_json::from_value(json!({
+            "enableRss": false,
+            "enableAutomaticSearch": false,
+            "enableInteractiveSearch": false,
+        }))
+        .unwrap();
+        assert!(!off.enable_rss && !off.enable_automatic_search && !off.enable_interactive_search);
     }
 }

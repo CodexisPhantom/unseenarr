@@ -9,6 +9,7 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { indexerKindLabel, testSummary, type Indexer } from '#lib/indexers.js';
 	import { session } from '#lib/session.svelte.js';
+	import { cn } from '#lib/utils.js';
 
 	const read = $derived(session.can('indexers:read'));
 	const manage = $derived(session.can('indexers:manage'));
@@ -114,6 +115,7 @@
 					<Table.Head>TV categories</Table.Head>
 					<Table.Head>Tags</Table.Head>
 					<Table.Head>Priority</Table.Head>
+					<Table.Head>Uses</Table.Head>
 					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
 			</Table.Header>
@@ -157,6 +159,16 @@
 								.join(', ')}
 						</Table.Cell>
 						<Table.Cell>{indexer.priority}</Table.Cell>
+						<Table.Cell>
+							<div class={cn('flex flex-wrap gap-1', !indexer.enabled && 'opacity-50')}>
+								{#if indexer.enableRss}<Badge variant="outline">RSS</Badge>{/if}
+								{#if indexer.enableAutomaticSearch}<Badge variant="outline">Automatic</Badge>{/if}
+								{#if indexer.enableInteractiveSearch}<Badge variant="outline">Interactive</Badge>{/if}
+								{#if !indexer.enableRss && !indexer.enableAutomaticSearch && !indexer.enableInteractiveSearch}
+									<span class="text-xs text-muted-foreground">None</span>
+								{/if}
+							</div>
+						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">
 								<Button

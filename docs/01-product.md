@@ -1,6 +1,6 @@
 # 01 Product brief
 
-Status: reviewed (2026-11-16).
+Status: reviewed (2026-11-16), amended 2026-12-27.
 
 ## Problem
 
@@ -11,9 +11,10 @@ multi-user permissions.
 
 ## Goals
 
-- One app replaces Sonarr, Radarr and Bazarr. It replaces Prowlarr's role
-  for Torznab and Newznab feeds, but not Prowlarr's indexer definitions.
-  A Prowlarr indexer becomes a feed that still goes through Prowlarr.
+- One app replaces Sonarr, Radarr and Bazarr. It replaces Prowlarr,
+  including its indexer definitions and the trackers Prowlarr implements in
+  code (ADR 0016, #701): indexers, search, RSS, Torznab and Newznab feeds,
+  migration from Prowlarr and indexer sync to companion apps.
 - A quality profile on each item replaces multiple instances.
 - Existing Sonarr/Radarr users can switch without moving files or
   reconfiguring download clients and companion tools.
@@ -26,12 +27,18 @@ multi-user permissions.
 - VPN management.
 - Media playback or transcoding.
 - A 100% drop-in Sonarr/Radarr v3 API.
-- Writing back to Sonarr/Radarr, or reading their SQLite databases.
+- Writing to Sonarr, Radarr or other apps beyond the indexer sync of
+  ADR 0016, or reading an app's SQLite database. The Prowlarr migration of
+  ADR 0016 reads only an uploaded Prowlarr backup or database.
 - Running Sonarr/Radarr plugins or custom scripts.
-- Music, books or other media types.
+- Managing music, books or other media types in Unseenarr. Serving their
+  categories to other apps through feeds, search or indexer sync does not
+  add a media type (ADR 0016).
 - Public sign-up or multi-tenant hosting.
 
-Confirmed in the review of 2026-11-16.
+Confirmed in the review of 2026-11-16. Amended 2026-12-27 by ADR 0016 to add
+Prowlarr replacement, its narrow exceptions and the open definition source
+and licence decision.
 
 ## Target user
 
@@ -117,6 +124,14 @@ import lists (design: ADR 0014, #462).
   TMDB, IMDb and TVDB ids keep their own columns because the compat API
   needs them. Ids from further providers go in a child table added with that
   provider.
+- Prowlarr replacement is designed in ADR 0016 (#701, 2026-12-27).
+  Unseenarr runs Cardigann definitions and coded tracker clients, serves
+  Torznab and Newznab feeds, syncs indexers to companion apps and migrates
+  indexers from an uploaded Prowlarr backup or database. Music, book and
+  other categories can be served to other apps without adding a media type.
+  The definition source and licence decision is proposed and open until the
+  Prowlarr maintainers answer. The remote source stays off until then and no
+  deadline turns it on. No definitions are bundled.
 
 ## Open questions
 

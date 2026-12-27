@@ -13,23 +13,20 @@ use chrono::{DateTime, Utc};
 use db::entities::movies;
 use db::secret::decrypt;
 use unseenarr_core::availability::is_available;
+use unseenarr_core::indexer::IndexerRelease;
 use unseenarr_core::naming::normalize_title;
-use unseenarr_core::newznab::{NewznabClient, NzbRelease};
 use unseenarr_core::release;
 use unseenarr_core::scoring::{
     self, Candidate as ScoringCandidate, ReleaseRef, TvContext, TvShow, TvTarget,
 };
 use unseenarr_core::search::{CachedRelease, CachedTarget};
-use unseenarr_core::torznab::{Release as TorznabRelease, TorznabClient};
 
 use crate::AppState;
 use crate::download_clients::connect;
 use crate::error::Problem;
 use crate::grab::{active_download, choose_client, download_link, send_to_client};
-use crate::indexer_backoff::{
-    IndexerFailure, pace, record_failure, record_success, skipped_message,
-};
-use crate::proxy::indexer_client;
+use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
+use crate::indexer_factory::IndexerFactory;
 use crate::releases::scoring_input;
 use crate::tv_releases::{existing_episode_files, tv_episode_refs, tv_scoring_input};
 
@@ -38,45 +35,13 @@ pub const RSS_SYNC_KEY: &str = "tasks.rss_sync_interval_minutes";
 /// Default RSS sync interval, in minutes.
 pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
 
-/// Supported indexer kinds.
-const TORZNAB: &str = "torznab";
-const NEWZNAB: &str = "newznab";
-
 /// One item of an indexer's latest-releases feed.
-#[derive(Debug, Clone)]
-enum Payload {
-    Torrent(TorznabRelease),
-    Usenet(NzbRelease),
-}
+type Payload = IndexerRelease;
 
-impl Payload {
-    fn release_ref(&self) -> ReleaseRef<'_> {
-        match self {
-            Self::Torrent(release) => release.into(),
-            Self::Usenet(release) => release.into(),
-        }
-    }
-
-    fn guid(&self) -> &str {
-        match self {
-            Self::Torrent(release) => &release.guid,
-            Self::Usenet(release) => &release.guid,
-        }
-    }
-
-    fn title(&self) -> &str {
-        match self {
-            Self::Torrent(release) => &release.title,
-            Self::Usenet(release) => &release.title,
-        }
-    }
-
-    fn published(&self) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Torrent(release) => release.published,
-            Self::Usenet(release) => release.posted_at(),
-        }
-    }
+trait PayloadExt {
+    fn release_ref(&self) -> ReleaseRef<'_>;
+    fn guid(&self) -> &str;
+    fn title(&self) -> &str;
 
     /// The cache entry a grab needs.
     fn cached(
@@ -87,43 +52,7 @@ impl Payload {
         indexer_name: &str,
         quality_id: i32,
         custom_format_score: i32,
-    ) -> CachedRelease {
-        let (download_url, magnet_url, info_hash, size, protocol) = match self {
-            Self::Torrent(release) => (
-                release.download_url.clone(),
-                release.magnet_url.clone(),
-                release.info_hash.clone(),
-                release.size,
-                "torrent",
-            ),
-            Self::Usenet(release) => (
-                Some(release.download_url.clone()),
-                None,
-                None,
-                release.size,
-                "usenet",
-            ),
-        };
-        CachedRelease {
-            target: CachedTarget::Movie {
-                movie_id,
-                movie_profile_id,
-            },
-            indexer_id,
-            indexer_name: indexer_name.to_owned(),
-            guid: self.guid().to_owned(),
-            title: self.title().to_owned(),
-            indexer_flags: self.release_ref().indexer_flags().to_vec(),
-            download_url,
-            magnet_url,
-            info_hash,
-            size,
-            quality_id,
-            custom_format_score,
-            protocol: protocol.to_owned(),
-            accepted: true,
-        }
-    }
+    ) -> CachedRelease;
 
     /// The cache entry a show grab needs.
     fn cached_tv(
@@ -133,37 +62,74 @@ impl Payload {
         indexer_name: &str,
         quality_id: i32,
         custom_format_score: i32,
+    ) -> CachedRelease;
+}
+
+impl PayloadExt for IndexerRelease {
+    fn release_ref(&self) -> ReleaseRef<'_> {
+        self.into()
+    }
+
+    fn guid(&self) -> &str {
+        &self.guid
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn cached(
+        &self,
+        movie_id: i32,
+        movie_profile_id: i32,
+        indexer_id: i32,
+        indexer_name: &str,
+        quality_id: i32,
+        custom_format_score: i32,
     ) -> CachedRelease {
-        let (download_url, magnet_url, info_hash, size, protocol) = match self {
-            Self::Torrent(release) => (
-                release.download_url.clone(),
-                release.magnet_url.clone(),
-                release.info_hash.clone(),
-                release.size,
-                "torrent",
-            ),
-            Self::Usenet(release) => (
-                Some(release.download_url.clone()),
-                None,
-                None,
-                release.size,
-                "usenet",
-            ),
-        };
+        CachedRelease {
+            target: CachedTarget::Movie {
+                movie_id,
+                movie_profile_id,
+            },
+            indexer_id,
+            indexer_name: indexer_name.to_owned(),
+            guid: self.guid.clone(),
+            title: self.title.clone(),
+            indexer_flags: self.indexer_flags.clone(),
+            download_url: self.download_url.clone(),
+            magnet_url: self.magnet_url.clone(),
+            info_hash: self.info_hash.clone(),
+            size: self.size,
+            quality_id,
+            custom_format_score,
+            protocol: self.protocol.as_str().to_owned(),
+            accepted: true,
+        }
+    }
+
+    fn cached_tv(
+        &self,
+        target: CachedTarget,
+        indexer_id: i32,
+        indexer_name: &str,
+        quality_id: i32,
+        custom_format_score: i32,
+    ) -> CachedRelease {
         CachedRelease {
             target,
             indexer_id,
             indexer_name: indexer_name.to_owned(),
-            guid: self.guid().to_owned(),
-            title: self.title().to_owned(),
-            indexer_flags: self.release_ref().indexer_flags().to_vec(),
-            download_url,
-            magnet_url,
-            info_hash,
-            size,
+            guid: self.guid.clone(),
+            title: self.title.clone(),
+            indexer_flags: self.indexer_flags.clone(),
+            download_url: self.download_url.clone(),
+            magnet_url: self.magnet_url.clone(),
+            info_hash: self.info_hash.clone(),
+            size: self.size,
             quality_id,
             custom_format_score,
-            protocol: protocol.to_owned(),
+            protocol: self.protocol.as_str().to_owned(),
             accepted: true,
         }
     }
@@ -226,17 +192,17 @@ fn new_items(items: Vec<Payload>, last_guid: Option<&str>, last_at: Option<&str>
     };
     items
         .into_iter()
-        .filter(|item| item.published().is_none_or(|published| published > last_at))
+        .filter(|item| item.posted_at().is_none_or(|published| published > last_at))
         .collect()
 }
 
 /// The item that becomes the new last seen marker: the newest by timestamp,
 /// or the first one when the feed has no timestamps.
 fn newest(items: &[Payload]) -> Option<&Payload> {
-    if items.iter().all(|item| item.published().is_none()) {
+    if items.iter().all(|item| item.posted_at().is_none()) {
         return items.first();
     }
-    items.iter().max_by_key(|item| item.published())
+    items.iter().max_by_key(|item| item.posted_at())
 }
 
 async fn fetch_feed(
@@ -244,11 +210,8 @@ async fn fetch_feed(
     indexer: &db::indexers::Indexer,
 ) -> Result<(Vec<Payload>, Option<u32>), IndexerFailure> {
     let model = &indexer.model;
-    let kind = model.kind.as_str();
-    if !matches!(kind, TORZNAB | NEWZNAB) {
-        return Err(IndexerFailure::not_retryable(format!(
-            "unsupported indexer kind `{kind}`"
-        )));
+    if let Err(error) = IndexerFactory::check_kind(&model.kind) {
+        return Err(IndexerFailure::not_retryable(error.message()));
     }
     let api_key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
         IndexerFailure::not_retryable("The stored API key cannot be read; enter it again")
@@ -265,46 +228,20 @@ async fn fetch_feed(
             categories.push(id);
         }
     }
-    let http = indexer_client(state, model.use_proxy)
+    let factory = IndexerFactory::new(state, [model.use_proxy]).await;
+    let client = factory
+        .build(state, model, api_key.expose())
+        .map_err(|error| IndexerFailure::not_retryable(error.message()))?;
+    let caps = client
+        .caps()
         .await
-        .map_err(|problem| {
-            IndexerFailure::not_retryable(problem.detail.unwrap_or(problem.title))
-        })?;
-    let (min_delay, pacer) = pace(state, model.id, model.minimum_delay_seconds);
-    match kind {
-        NEWZNAB => {
-            let client = NewznabClient::new(http, &model.url, api_key.expose())
-                .with_min_delay(min_delay, pacer.clone());
-            let caps = client
-                .caps()
-                .await
-                .map_err(|error| IndexerFailure::from_newznab(&error))?;
-            let retention_days = caps.retention_days;
-            client
-                .rss(&caps, &categories)
-                .await
-                .map_err(|error| IndexerFailure::from_newznab(&error))
-                .map(|items| {
-                    (
-                        items.into_iter().map(Payload::Usenet).collect(),
-                        retention_days,
-                    )
-                })
-        }
-        _ => {
-            let client = TorznabClient::new(http, &model.url, api_key.expose())
-                .with_min_delay(min_delay, pacer);
-            let caps = client
-                .caps()
-                .await
-                .map_err(|error| IndexerFailure::from_torznab(&error))?;
-            client
-                .latest(&caps, &categories)
-                .await
-                .map_err(|error| IndexerFailure::from_torznab(&error))
-                .map(|items| (items.into_iter().map(Payload::Torrent).collect(), None))
-        }
-    }
+        .map_err(|error| IndexerFailure::from_indexer(&error))?;
+    let retention_days = caps.retention_days;
+    let items = client
+        .latest(&caps, &categories)
+        .await
+        .map_err(|error| IndexerFailure::from_indexer(&error))?;
+    Ok((items, retention_days))
 }
 
 /// Fetches one indexer and keeps only the items newer than its last seen one.
@@ -331,7 +268,7 @@ async fn fetch_indexer(
     };
     let marker = (
         newest.guid().to_owned(),
-        newest.published().map(format_timestamp),
+        newest.posted_at().map(format_timestamp),
     );
     let payloads = new_items(
         items,
@@ -848,7 +785,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?
         .into_iter()
-        .filter(|indexer| indexer.model.enabled)
+        .filter(|indexer| db::indexers::SearchKind::Rss.allowed(&indexer.model))
         .collect();
     if indexers.is_empty() {
         return Ok(());
@@ -1137,11 +1074,14 @@ mod tests {
 <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aabb"/>
 </item></channel></rss>"#
         );
-        Payload::Torrent(unseenarr_core::torznab::parse_feed(&xml).unwrap().remove(0))
+        unseenarr_core::torznab::parse_feed(&xml)
+            .unwrap()
+            .remove(0)
+            .into()
     }
 
     fn guids(items: &[Payload]) -> Vec<&str> {
-        items.iter().map(Payload::guid).collect()
+        items.iter().map(|item| item.guid()).collect()
     }
 
     #[test]

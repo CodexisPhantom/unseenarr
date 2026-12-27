@@ -2901,4 +2901,96 @@ mod tests {
         let runs: i64 = counts.try_get("", "runs").unwrap();
         assert_eq!((rules, runs), (1, 1));
     }
+
+    #[tokio::test]
+    async fn m0058_indexer_search_switches_default_existing_indexers_to_all_three_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0058_indexer_search_switches")
+            .expect("the indexer search switches migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO indexers \
+             (id, name, kind, url, api_key, categories, priority, use_proxy, enabled, created_at) \
+             VALUES (1, 'Existing', 'torznab', 'http://indexer.test/api', '', '[]', 25, 1, 1, \
+             '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        for column in [
+            "enable_rss",
+            "enable_automatic_search",
+            "enable_interactive_search",
+        ] {
+            assert!(
+                !table_columns(&db, "indexers")
+                    .await
+                    .contains(&column.to_owned()),
+                "indexers has no {column} before m0058"
+            );
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        for column in [
+            "enable_rss",
+            "enable_automatic_search",
+            "enable_interactive_search",
+        ] {
+            assert!(
+                columns.contains(&column.to_owned()),
+                "indexers has {column}"
+            );
+        }
+        let row = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT enable_rss, enable_automatic_search, enable_interactive_search \
+                 FROM indexers WHERE id = 1"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("the existing indexer");
+        for column in [
+            "enable_rss",
+            "enable_automatic_search",
+            "enable_interactive_search",
+        ] {
+            assert_eq!(
+                row.try_get::<i32>("", column).unwrap(),
+                1,
+                "existing indexer gets {column} on"
+            );
+        }
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        for column in [
+            "enable_rss",
+            "enable_automatic_search",
+            "enable_interactive_search",
+        ] {
+            assert!(
+                !columns.contains(&column.to_owned()),
+                "m0058 down drops {column}"
+            );
+        }
+        let count: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("count")
+            .try_get("", "count")
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }
