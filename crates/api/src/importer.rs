@@ -3586,12 +3586,10 @@ async fn import_tv_plan(
         if !not_moved.is_empty() {
             plan.files
                 .retain(|entry| !not_moved.contains(&entry.source));
-            if plan.files.is_empty() {
-                if persist_plan {
+            if persist_plan {
+                if plan.files.is_empty() && plan.manual.is_empty() {
                     clear_import_plan(context.db, download.id).await?;
-                }
-            } else {
-                if persist_plan {
+                } else {
                     save_import_plan(context.db, download.id, &plan).await?;
                 }
             }

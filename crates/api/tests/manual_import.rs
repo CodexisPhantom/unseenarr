@@ -7,8 +7,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::downloads::NewShowDownload;
 use db::entities::{
-    episodes, quality_profiles, role_permissions, roles, root_folders, seasons, shows,
-    user_role_libraries, user_roles,
+    episode_file_episodes, episode_files, episodes, quality_profiles, role_permissions, roles,
+    root_folders, seasons, shows, user_role_libraries, user_roles,
 };
 use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
@@ -794,4 +794,253 @@ async fn download_client_paths_need_import_run_in_every_library() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["files"].as_array().unwrap().len(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn manual_import_rejects_unknown_quality_when_the_profile_does_not_allow_it() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, _profile_id, _root_id) =
+        seed_movie(&app.state, &library.path().to_string_lossy()).await;
+    let stored = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = quality_profiles::Entity::find_by_id(stored.profiles[0].quality_profile_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: quality_profiles::ActiveModel = profile.into();
+    active.items = Set(json!([
+        { "type": "quality", "qualityId": 0, "allowed": false },
+        { "type": "quality", "qualityId": 7, "allowed": true }
+    ]));
+    active.update(&app.state.db).await.unwrap();
+    let incoming = library.path().join("incoming");
+    write(&incoming.join("No.Quality.mkv"), "video");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import/manual",
+            Some(json!({
+                "path": incoming.to_string_lossy(),
+                "files": [{
+                    "path": "No.Quality.mkv",
+                    "targetKind": "movie",
+                    "movieId": movie_id,
+                    "qualityId": 0,
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation", "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed by the quality profile"),
+        "{reply}"
+    );
+    assert!(db::movies::files_of(&app.state.db, movie_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manual_import_refuses_replacing_a_known_quality_file_with_unknown() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&app.state, &library.path().to_string_lossy()).await;
+    let show_profile_id = attach_show_profile(&app.state, show_id).await;
+    let folder = library.path().join("Example Show/Season 1");
+    write(&folder.join("existing.mkv"), "old video");
+    let file = episode_files::ActiveModel {
+        show_id: Set(show_id),
+        show_profile_id: Set(Some(show_profile_id)),
+        relative_path: Set("Season 1/existing.mkv".into()),
+        size: Set(9),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    episode_file_episodes::ActiveModel {
+        episode_file_id: Set(file.id),
+        episode_id: Set(episode_ids[0]),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let incoming = library.path().join("incoming");
+    write(&incoming.join("replacement.mkv"), "new video");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import/manual",
+            Some(json!({
+                "path": incoming.to_string_lossy(),
+                "files": [{
+                    "path": "replacement.mkv",
+                    "targetKind": "show",
+                    "showId": show_id,
+                    "episodeIds": [episode_ids[0]],
+                    "qualityId": 0,
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("with Unknown"),
+        "{reply}"
+    );
+    assert_eq!(std::fs::read(folder.join("existing.mkv")).unwrap(), b"old video");
+    assert_eq!(db::shows::files_of(&app.state.db, show_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn manual_import_rejects_an_unrecognised_quality_id() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, _profile_id, _root_id) =
+        seed_movie(&app.state, &library.path().to_string_lossy()).await;
+    let incoming = library.path().join("incoming");
+    write(&incoming.join("movie.mkv"), "video");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import/manual",
+            Some(json!({
+                "path": incoming.to_string_lossy(),
+                "files": [{
+                    "path": "movie.mkv",
+                    "targetKind": "movie",
+                    "movieId": movie_id,
+                    "qualityId": 99999,
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "qualityId", "{reply}");
+}
+
+#[tokio::test]
+async fn manual_import_refuses_two_files_for_the_same_movie_and_profile() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, _profile_id, _root_id) =
+        seed_movie(&app.state, &library.path().to_string_lossy()).await;
+    let incoming = library.path().join("incoming");
+    write(&incoming.join("First.Movie.2020.1080p.BluRay.mkv"), "one");
+    write(&incoming.join("Second.Movie.2020.1080p.BluRay.mkv"), "two");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import/manual",
+            Some(json!({
+                "path": incoming.to_string_lossy(),
+                "files": [
+                    {
+                        "path": "First.Movie.2020.1080p.BluRay.mkv",
+                        "targetKind": "movie",
+                        "movieId": movie_id,
+                    },
+                    {
+                        "path": "Second.Movie.2020.1080p.BluRay.mkv",
+                        "targetKind": "movie",
+                        "movieId": movie_id,
+                    },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "files", "{reply}");
+    assert!(
+        db::movies::files_of(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_mapped_show_import_keeps_the_manual_mapping() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let root = library.path().join("tv");
+    std::fs::create_dir_all(&root).unwrap();
+    let (show_id, episode_ids) = seed_show(&app.state, &root.to_string_lossy()).await;
+    let show_profile_id = attach_show_profile(&app.state, show_id).await;
+    let source = tempfile::tempdir().unwrap();
+    write(&source.path().join("first.mkv"), "new bytes");
+    // A foreign file at the target path makes the mapped import fail.
+    write(
+        &root.join("Example Show/Season 1/first.mkv"),
+        "already here",
+    );
+    let download = db::downloads::create_for_show(
+        &app.state.db,
+        NewShowDownload {
+            show_id,
+            show_profile_id: Some(show_profile_id),
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-tv-mapping-retained".into(),
+            release_title: "unparseable.release.name".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 9,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &app.state.db,
+        download.id,
+        &source.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/match", download.id),
+            Some(json!({
+                "showId": show_id,
+                "files": [{ "path": "first.mkv", "episodeIds": [episode_ids[0]] }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "importFailed", "{reply}");
+
+    let stored = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let plan = stored.import_plan.expect("the manual mapping stays on the row");
+    let manual = plan["manual"].as_array().expect("manual mapping array");
+    assert_eq!(manual.len(), 1, "{plan}");
+    assert_eq!(manual[0]["episode_ids"], json!([episode_ids[0]]), "{plan}");
+    assert!(
+        manual[0]["source"]
+            .as_str()
+            .unwrap()
+            .ends_with("first.mkv"),
+        "{plan}"
+    );
 }

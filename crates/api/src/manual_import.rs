@@ -477,7 +477,19 @@ fn movie_quality_check(
     incoming_version: u8,
 ) -> Result<(), Problem> {
     let existing_quality = Quality::from_id(existing.quality_id).unwrap_or(Quality::Unknown);
-    if incoming == Quality::Unknown || existing_quality == Quality::Unknown {
+    if incoming == Quality::Unknown {
+        if existing_quality == Quality::Unknown {
+            return Ok(());
+        }
+        return Err(Problem::validation(
+            "qualityId",
+            &format!(
+                "cannot replace the existing movie file quality `{}` with Unknown",
+                existing_quality.name()
+            ),
+        ));
+    }
+    if existing_quality == Quality::Unknown {
         return Ok(());
     }
     match incoming.cmp(&existing_quality) {
@@ -529,7 +541,19 @@ fn show_quality_check(
     incoming_version: u8,
 ) -> Result<(), Problem> {
     let existing_quality = Quality::from_id(existing.quality_id).unwrap_or(Quality::Unknown);
-    if incoming == Quality::Unknown || existing_quality == Quality::Unknown {
+    if incoming == Quality::Unknown {
+        if existing_quality == Quality::Unknown {
+            return Ok(());
+        }
+        return Err(Problem::validation(
+            "qualityId",
+            &format!(
+                "cannot replace the existing episode file quality `{}` with Unknown",
+                existing_quality.name()
+            ),
+        ));
+    }
+    if existing_quality == Quality::Unknown {
         return Ok(());
     }
     match incoming.cmp(&existing_quality) {
@@ -588,9 +612,6 @@ async fn prepare_quality_check(
     quality: Quality,
     incoming_version: u8,
 ) -> Result<(), Problem> {
-    if quality == Quality::Unknown {
-        return Ok(());
-    }
     let quality_profile_id = match &target {
         QualityTarget::Movie(movie) => movie
             .profiles
@@ -950,6 +971,21 @@ pub async fn import_manual(
             ));
         }
         prepared.push(item);
+    }
+    let mut movie_profiles = HashSet::new();
+    for item in &prepared {
+        if let PreparedTarget::Movie {
+            movie_id,
+            profile_id,
+            ..
+        } = &item.target
+            && !movie_profiles.insert((*movie_id, *profile_id))
+        {
+            return Err(Problem::validation(
+                "files",
+                "must not list two files for the same movie and quality profile",
+            ));
+        }
     }
 
     let plan = Plan::load(&state).await;
