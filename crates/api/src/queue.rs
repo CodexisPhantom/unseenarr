@@ -755,8 +755,18 @@ async fn rerun_import(
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchQueueItem {
-    /// Movie the download's files belong to.
-    pub movie_id: i32,
+    /// Movie the download's files belong to. Omit when matching a show.
+    #[serde(default)]
+    pub movie_id: Option<i32>,
+    /// Show the download's files belong to, for a failed show import.
+    #[serde(default)]
+    pub show_id: Option<i32>,
+    /// Episodes each file of a failed show import covers.
+    #[serde(default)]
+    pub files: Option<Vec<crate::manual_import::QueueMatchFile>>,
+    /// Show profile attachment. Defaults to the show's primary profile.
+    #[serde(default)]
+    pub profile_id: Option<i32>,
 }
 
 /// Points a failed download at another movie and retries the import. Only
@@ -793,6 +803,12 @@ pub async fn match_queue_item(
             "Only a download whose import failed can be matched",
         ));
     }
+    if body.show_id.is_some() || body.files.is_some() || body.profile_id.is_some() {
+        return match_show_download(caller, state, ip, download, body).await;
+    }
+    let movie_id = body
+        .movie_id
+        .ok_or_else(|| Problem::validation("movieId", "is required to match a movie download"))?;
     let current_movie_id = download.movie_id.ok_or_else(Problem::not_found)?;
     let current = db::movies::find(&state.db, current_movie_id)
         .await
@@ -805,7 +821,7 @@ pub async fn match_queue_item(
         current.model.root_folder_id,
     )
     .await?;
-    let movie = db::movies::find(&state.db, body.movie_id)
+    let movie = db::movies::find(&state.db, movie_id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
@@ -850,6 +866,132 @@ pub async fn match_queue_item(
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
     rerun_import(&state, &matched, &movie.model.title, library_id).await
+}
+
+/// Points a failed show download at a show and maps each of its files to
+/// episodes, then reruns the import with the stored mapping.
+async fn match_show_download(
+    caller: Require<QueueManage>,
+    state: AppState,
+    ip: ClientIp,
+    download: db::entities::downloads::Model,
+    body: MatchQueueItem,
+) -> Result<Json<RetryResult>, Problem> {
+    if body.movie_id.is_some() {
+        return Err(Problem::validation(
+            "movieId",
+            "must be omitted when matching a show download",
+        ));
+    }
+    let old_show_id = download.show_id.ok_or_else(|| {
+        Problem::conflict(
+            "not_show_download",
+            "Only a show download can be matched to a show",
+        )
+    })?;
+    let show_id = body
+        .show_id
+        .ok_or_else(|| Problem::validation("showId", "is required to match a show download"))?;
+    let files = body
+        .files
+        .ok_or_else(|| Problem::validation("files", "is required to match a show download"))?;
+    let old_show = db::shows::find(&state.db, old_show_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::QueueManage,
+        old_show.root_folder_id,
+    )
+    .await?;
+    let show = db::shows::find(&state.db, show_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::QueueManage,
+        show.root_folder_id,
+    )
+    .await?;
+    let profiles = db::shows::profiles_of(&state.db, show_id)
+        .await
+        .map_err(failed)?;
+    let profile_id = match body.profile_id {
+        Some(id) => profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.id)
+            .ok_or_else(|| Problem::validation("profileId", "must be a profile of this show"))?,
+        None => profiles
+            .iter()
+            .find(|profile| profile.is_primary)
+            .or_else(|| profiles.first())
+            .map(|profile| profile.id)
+            .ok_or_else(|| Problem::conflict("no_profile", "The show has no quality profile"))?,
+    };
+    let mappings = crate::manual_import::validate_queue_files(&state, &download, &files).await?;
+    let mut episode_ids = Vec::new();
+    for mapping in &mappings {
+        for id in &mapping.episode_ids {
+            if !episode_ids.contains(id) {
+                episode_ids.push(*id);
+            }
+        }
+    }
+    let episodes = db::shows::episodes_by_ids(&state.db, &episode_ids)
+        .await
+        .map_err(failed)?;
+    if episodes.len() != episode_ids.len()
+        || episodes.iter().any(|episode| episode.show_id != show_id)
+    {
+        return Err(Problem::validation(
+            "episodeIds",
+            "must be episodes of the show",
+        ));
+    }
+    crate::manual_import::queue_quality_check(
+        &state,
+        show_id,
+        profile_id,
+        &episode_ids,
+        download.quality_id,
+        &download.release_title,
+    )
+    .await?;
+    let _claim = crate::importer::ImportClaim::try_new(&state, download.id).ok_or_else(|| {
+        Problem::conflict(
+            "not_import_failed",
+            "The download import is already in progress",
+        )
+    })?;
+    crate::importer::save_tv_mapping(&state.db, download.id, &mappings)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "queue show match: could not store the file mapping");
+            Problem::internal()
+        })?;
+    db::downloads::set_show(&state.db, download.id, show.id, profile_id, &episode_ids)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let event = Event::new("queue.matched")
+        .target("download", download.id)
+        .data(json!({
+            "releaseTitle": download.release_title,
+            "fromShowId": old_show_id,
+            "showId": show.id,
+            "fileCount": files.len(),
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    let matched = db::downloads::find(&state.db, download.id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    rerun_import(&state, &matched, &show.title, library_id).await
 }
 
 #[cfg(test)]

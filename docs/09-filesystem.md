@@ -543,6 +543,30 @@ profile stays unmanaged, and re-importing the source assigns it. Each show
 profile then keeps the selection above among its files, and the others stay
 unmanaged.
 
+### Importing files by hand
+
+`POST /api/v1/import/manual/scan` and `POST /api/v1/import/manual`
+(`import:run`) import video files from a folder on the server that no
+download client knows. The folder must be a root folder the caller can read
+with `import:run` or a download client's local path. Both the folder and every
+file are canonicalized before the check, so `..` and symlinks cannot escape
+the allowed folders. A path outside them is refused with 422.
+
+The scan lists the video files with the quality parsed from their names (movie
+or TV parser chosen by `mediaKind`). The import maps each file to an existing
+movie, or to a show and its episodes. It then uses the download importer's
+placement, sidecars, naming, quality and overwrite rules: a known quality
+must be allowed by the target profile, an existing managed file must be
+upgradable under the profile (equal quality may be replaced), and a target
+that belongs to another profile or other episodes fails instead of being
+overwritten. Source files stay in place. A file that fails does not stop the
+others.
+
+A failed TV import is finished from Activity: `GET /api/v1/queue/{id}/files`
+lists its files and `POST /api/v1/queue/{id}/match` stores the chosen show and
+per-file episodes before retrying the import with `queue:manage`. The files
+must resolve inside the download's own content folder.
+
 ### TV decisions (2026-11-25)
 
 - A root folder has a kind. Mixed folders are not supported.

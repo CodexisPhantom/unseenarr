@@ -28,8 +28,8 @@ in `crates/core` compares this table with the enum.
 | `search:run` | Start a manual or automatic search |
 | `release:grab` | Send a chosen release to a download client |
 | `queue:read` | See downloads and their progress |
-| `queue:manage` | Remove, retry or blocklist downloads; match a failed import to another movie |
-| `import:run` | Adopt a library folder; run an import from Radarr/Sonarr/Prowlarr. An import adds new root folders only with `settings:manage` |
+| `queue:manage` | Remove, retry or blocklist downloads; match a failed import to a movie or show, and map a failed TV import's files to episodes |
+| `import:run` | Adopt a library folder; import files from a folder on the server; run an import from Radarr/Sonarr/Prowlarr. An import adds new root folders only with `settings:manage` |
 | `subtitles:manage` | Create, edit and delete language profiles; set the language profile of a movie and the default profile; scan for, search, download and delete subtitles (M10) |
 | `indexers:read` | See indexers without secrets |
 | `indexers:manage` | Create, edit, delete and test indexers |
@@ -296,7 +296,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /settings/auth`, `GET /settings/import`, `GET /settings/naming`, `POST /settings/naming/preview`, `GET /settings/proxy`, `GET /settings/recycle-bin`, `GET /settings/scoring`, `GET /settings/search`, `GET /settings/downloads`, `GET /settings/tasks`, `GET /settings/ai`, `GET /settings/requests`, `GET /settings/tmdb`, `GET /settings/tvdb`, `GET /settings/backup`, `GET /settings/logs`, `GET /settings/retention` | `settings:read` |
 | `POST /root-folders`, `PATCH /root-folders/{id}`, `DELETE /root-folders/{id}`, `POST /libraries`, `PATCH /libraries/{id}`, `DELETE /libraries/{id}`, `GET /filesystem` | `settings:manage` |
 | `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `PUT /settings/proxy`, `POST /settings/proxy/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/ai`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
-| `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
+| `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `POST /import/manual/scan`, `POST /import/manual`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |
 | `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test` | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search` | `search:run` |
@@ -304,8 +304,8 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /download-clients` | `clients:read` |
 | `POST /download-clients`, `PATCH /download-clients/{id}`, `DELETE /download-clients/{id}`, `POST /download-clients/{id}/test` | `clients:manage` |
 | `GET /queue`, `GET /history` | `queue:read` |
-| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `GET /blocklist`, `DELETE /blocklist/{id}` | `queue:manage` |
-| `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie picker |
+| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `GET /queue/{id}/files`, `GET /blocklist`, `DELETE /blocklist/{id}` | `queue:manage` |
+| `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie and show pickers |
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /metrics` | `system:metrics` |

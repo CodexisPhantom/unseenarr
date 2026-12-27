@@ -27,6 +27,7 @@
 	} from '#lib/history.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import QueueMatchDialog from '#lib/components/queue-match-dialog.svelte';
+	import QueueMatchShowDialog from '#lib/components/queue-match-show-dialog.svelte';
 	import QueueRemoveDialog from '#lib/components/queue-remove-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -35,6 +36,7 @@
 	import { qualityName } from '#lib/profiles.js';
 	import {
 		canMatchToMovie,
+		canMatchToShow,
 		canShowMatchAction,
 		formatEta,
 		formatSpeed,
@@ -137,6 +139,8 @@
 	let removeOpen = $state(false);
 	let matching = $state<QueueItem | null>(null);
 	let matchOpen = $state(false);
+	let matchingShow = $state<QueueItem | null>(null);
+	let matchShowOpen = $state(false);
 	let unblocking = $state<BlocklistItem | null>(null);
 
 	function openRemove(item: QueueItem) {
@@ -147,6 +151,11 @@
 	function openMatch(item: QueueItem) {
 		matching = item;
 		matchOpen = true;
+	}
+
+	function openShowMatch(item: QueueItem) {
+		matchingShow = item;
+		matchShowOpen = true;
 	}
 </script>
 
@@ -271,6 +280,11 @@
 									{#if canMatch && canMatchToMovie(item)}
 										<Button variant="outline" size="sm" onclick={() => openMatch(item)}>
 											Match to movie
+										</Button>
+									{/if}
+									{#if canMatch && canMatchToShow(item)}
+										<Button variant="outline" size="sm" onclick={() => openShowMatch(item)}>
+											Match files
 										</Button>
 									{/if}
 									<Button variant="outline" size="sm" onclick={() => openRemove(item)}>
@@ -494,6 +508,7 @@
 		<QueueRemoveDialog bind:open={removeOpen} item={removing} />
 		{#if canMatch}
 			<QueueMatchDialog bind:open={matchOpen} item={matching} />
+			<QueueMatchShowDialog bind:open={matchShowOpen} item={matchingShow} />
 		{/if}
 		<AlertDialog.Root
 			open={unblocking !== null}

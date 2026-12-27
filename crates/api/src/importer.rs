@@ -331,6 +331,18 @@ pub struct Placement {
 struct ImportPlan {
     #[serde(default)]
     files: Vec<PlannedFile>,
+    /// Episode choices for a failed show import matched by hand. They stay on
+    /// the download row so a retry keeps the user's mapping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manual: Vec<TvManualMapping>,
+}
+
+/// One video file of a show download and the episodes the user chose for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvManualMapping {
+    /// Absolute path of the source video file.
+    pub source: String,
+    pub episode_ids: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +380,11 @@ impl ImportPlan {
     }
 }
 
+/// The per-file episode mapping stored by a failed show match.
+pub(crate) fn saved_tv_mappings(download: &downloads::Model) -> Vec<TvManualMapping> {
+    ImportPlan::of(download).manual
+}
+
 async fn save_import_plan(
     db: &DatabaseConnection,
     download_id: i32,
@@ -383,6 +400,21 @@ async fn clear_import_plan(db: &DatabaseConnection, download_id: i32) -> Result<
     db::downloads::set_import_plan(db, download_id, None)
         .await
         .map_err(failed)
+}
+
+/// Stores the user's per-file episode mapping on a failed show download before
+/// its import is retried. Earlier planned placements are cleared because the
+/// mapping replaces them.
+pub(crate) async fn save_tv_mapping(
+    db: &DatabaseConnection,
+    download_id: i32,
+    mappings: &[TvManualMapping],
+) -> Result<(), ImportError> {
+    let plan = ImportPlan {
+        files: Vec::new(),
+        manual: mappings.to_vec(),
+    };
+    save_import_plan(db, download_id, &plan).await
 }
 
 /// Whether a failed placement lost its source. Only a missing path says the
@@ -597,6 +629,19 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The import context for a manual import, or `None` when the naming
+    /// settings cannot be read.
+    pub(crate) fn context<'a>(&'a self, state: &'a AppState) -> Option<Context<'a>> {
+        Some(Context {
+            db: &state.db,
+            naming: self.naming.clone()?,
+            use_hardlinks: self.use_hardlinks,
+            skip_free_space: self.skip_free_space,
+            extra_file_extensions: self.extra_file_extensions.clone(),
+            recycle_bin: self.recycle_bin.clone(),
+        })
+    }
+
     pub(crate) async fn load(state: &AppState) -> Self {
         Self {
             naming: crate::naming_settings::config(state).await.ok(),
@@ -1399,6 +1444,23 @@ pub(crate) async fn import_with(
         .await
         .map_err(failed)?
         .ok_or_else(|| ImportError::NotFound(format!("download {download_id} does not exist")))?;
+    import_movie(context, &download, true).await
+}
+
+/// Imports a movie file from a download row or from the synthetic row of a
+/// manual folder import. A manual import keeps its plan in memory only.
+pub(crate) async fn import_manual_movie(
+    context: &Context<'_>,
+    download: &downloads::Model,
+) -> Result<Outcome, ImportError> {
+    import_movie(context, download, false).await
+}
+
+async fn import_movie(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    persist_plan: bool,
+) -> Result<Outcome, ImportError> {
     if download.state == "imported" {
         return Ok(Outcome {
             movie_id: download.movie_id.unwrap_or(0),
@@ -1412,7 +1474,7 @@ pub(crate) async fn import_with(
             skipped_sidecars: Vec::new(),
         });
     }
-    let stored_plan = ImportPlan::of(&download);
+    let stored_plan = ImportPlan::of(download);
     let movie_id = download
         .movie_id
         .ok_or_else(|| ImportError::Invalid("the download is not a movie download".to_owned()))?;
@@ -1433,7 +1495,7 @@ pub(crate) async fn import_with(
         )));
     }
     let target_facts = if context.naming.rename_movies {
-        target_facts(context.db, &movie, &download).await?
+        target_facts(context.db, &movie, download).await?
     } else {
         TargetFacts::default()
     };
@@ -1495,7 +1557,7 @@ pub(crate) async fn import_with(
                     .unwrap_or(0);
                 let outcome = repair_movie_target(
                     context,
-                    &download,
+                    download,
                     MovieRepair {
                         movie: &movie,
                         profile_id,
@@ -1508,7 +1570,9 @@ pub(crate) async fn import_with(
                     },
                 )
                 .await?;
-                clear_import_plan(context.db, download.id).await?;
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
                 return Ok(outcome);
             }
             // A Usenet import moves its file. When an earlier attempt placed
@@ -1534,7 +1598,7 @@ pub(crate) async fn import_with(
                 target_name_with(
                     &context.naming,
                     &movie.model,
-                    &download,
+                    download,
                     Path::new(&content),
                     &target_facts,
                 )
@@ -1570,7 +1634,7 @@ pub(crate) async fn import_with(
                 promote_movie_file(
                     context,
                     profile_id,
-                    &download,
+                    download,
                     Path::new(&content),
                     candidate,
                 )
@@ -1593,14 +1657,16 @@ pub(crate) async fn import_with(
                 record_movie_warnings(
                     context,
                     movie_id,
-                    &download,
+                    download,
                     candidate,
                     Some(&content),
                     &skipped,
                 )
                 .await?;
             }
-            clear_import_plan(context.db, download.id).await?;
+            if persist_plan {
+                clear_import_plan(context.db, download.id).await?;
+            }
             return Ok(Outcome {
                 movie_id,
                 file_id: Some(candidate.id),
@@ -1617,7 +1683,7 @@ pub(crate) async fn import_with(
     let name = target_name_with(
         &context.naming,
         &movie.model,
-        &download,
+        download,
         &source,
         &target_facts,
     );
@@ -1653,7 +1719,9 @@ pub(crate) async fn import_with(
                     .and_then(|entry| entry.old_file_id);
                 let pending_upgrade = stored_old_id == Some(existing.id);
                 if same_placement_off_thread(&source, &target).await && !pending_upgrade {
-                    clear_import_plan(context.db, download.id).await?;
+                    if persist_plan {
+                        clear_import_plan(context.db, download.id).await?;
+                    }
                     return Ok(Outcome {
                         movie_id,
                         file_id: Some(existing.id),
@@ -1668,7 +1736,7 @@ pub(crate) async fn import_with(
                 }
                 upgrade_old = Some(existing.clone());
             } else if existing.movie_profile_id.is_none() {
-                promote_movie_file(context, profile_id, &download, &source, existing).await?;
+                promote_movie_file(context, profile_id, download, &source, existing).await?;
                 let deleted = files
                     .iter()
                     .find(|file| {
@@ -1687,13 +1755,15 @@ pub(crate) async fn import_with(
                 record_movie_warnings(
                     context,
                     movie_id,
-                    &download,
+                    download,
                     existing,
                     Some(&content),
                     &skipped,
                 )
                 .await?;
-                clear_import_plan(context.db, download.id).await?;
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
                 return Ok(Outcome {
                     movie_id,
                     file_id: Some(existing.id),
@@ -1742,8 +1812,11 @@ pub(crate) async fn import_with(
             scene_name: None,
             old_file_id: upgrade_old.as_ref().map(|old| old.id),
         }],
+        manual: Vec::new(),
     };
-    save_import_plan(context.db, download.id, &plan).await?;
+    if persist_plan {
+        save_import_plan(context.db, download.id, &plan).await?;
+    }
     // Usenet clients keep the release in their own folder and never seed, so
     // the import moves it. Torrents keep seeding: hardlink or copy.
     let move_source = client
@@ -1757,7 +1830,7 @@ pub(crate) async fn import_with(
         let outcome = import_movie_upgrade(
             context,
             MovieUpgrade {
-                download: &download,
+                download,
                 movie: &movie,
                 profile_id,
                 movie_dir: &movie_dir,
@@ -1770,7 +1843,9 @@ pub(crate) async fn import_with(
             },
         )
         .await?;
-        clear_import_plan(context.db, download.id).await?;
+        if persist_plan {
+            clear_import_plan(context.db, download.id).await?;
+        }
         return Ok(outcome);
     }
     let source_for_placement = source.clone();
@@ -1852,11 +1927,15 @@ pub(crate) async fn import_with(
         Ok(Err(error)) => {
             // The source is still there, so nothing was moved. A plan left
             // behind could later claim a file that was already at the target.
-            clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            if persist_plan {
+                clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            }
             return Err(error);
         }
         Err(error) => {
-            clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            if persist_plan {
+                clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            }
             return Err(join_failed(error));
         }
     };
@@ -1886,7 +1965,7 @@ pub(crate) async fn import_with(
         context.db,
         movie_id,
         &[movie_new_file(
-            &download,
+            download,
             &source,
             relative.clone(),
             i64::try_from(size).unwrap_or(i64::MAX),
@@ -1958,7 +2037,9 @@ pub(crate) async fn import_with(
     db::history::record_imported(context.db, movie_id, history.to_string())
         .await
         .map_err(failed)?;
-    clear_import_plan(context.db, download.id).await?;
+    if persist_plan {
+        clear_import_plan(context.db, download.id).await?;
+    }
 
     Ok(Outcome {
         movie_id,
@@ -2035,6 +2116,18 @@ fn walk_all_videos(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), ImportErr
         }
     }
     Ok(())
+}
+
+/// Whether a stored manual mapping path names the source file the scan found.
+fn same_manual_source(stored: &str, source: &Path) -> bool {
+    let stored_path = Path::new(stored);
+    match (
+        std::fs::canonicalize(stored_path),
+        std::fs::canonicalize(source),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => same_name(&stored_path.to_string_lossy(), &source.to_string_lossy()),
+    }
 }
 
 struct TvPlaced {
@@ -2289,36 +2382,7 @@ pub(crate) async fn import_tv_with(
         .await
         .map_err(failed)?
         .ok_or_else(|| ImportError::NotFound(format!("download {download_id} does not exist")))?;
-    let show_id = download
-        .show_id
-        .ok_or_else(|| ImportError::Invalid("the download is not a show download".to_owned()))?;
-    let profile_id = download
-        .show_profile_id
-        .ok_or_else(|| ImportError::Invalid("the download has no show profile".to_owned()))?;
     let stored_plan = ImportPlan::of(&download);
-    let show = db::shows::find(context.db, show_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| ImportError::NotFound(format!("show {show_id} does not exist")))?;
-    let target_episodes = db::shows::episodes_of_download(context.db, download_id)
-        .await
-        .map_err(failed)?;
-    if target_episodes.is_empty() {
-        return Err(ImportError::Invalid(
-            "no match: the download lists no episodes".to_owned(),
-        ));
-    }
-    let target_ids: std::collections::HashSet<i32> =
-        target_episodes.iter().map(|episode| episode.id).collect();
-    let root = db::root_folders::find(context.db, show.root_folder_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| {
-            ImportError::NotFound(format!(
-                "root folder {} does not exist",
-                show.root_folder_id
-            ))
-        })?;
     let client = match download.download_client_id {
         Some(id) => db::download_clients::find(context.db, id)
             .await
@@ -2338,6 +2402,82 @@ pub(crate) async fn import_tv_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
+    let move_source = client
+        .as_ref()
+        .is_some_and(|client| client.model.kind == "sabnzbd");
+    let manual = stored_plan.manual.clone();
+    import_tv_plan(context, &download, true, content, move_source, &manual).await
+}
+
+/// Imports one show file chosen by hand from a server folder. The source is
+/// left in place; the normal hardlink-or-copy placement applies.
+pub(crate) async fn import_manual_tv(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    mappings: &[TvManualMapping],
+) -> Result<TvOutcome, ImportError> {
+    let content = download
+        .content_path
+        .clone()
+        .ok_or_else(|| ImportError::Invalid("the manual import has no source path".to_owned()))?;
+    import_tv_plan(context, download, false, content, false, mappings).await
+}
+
+async fn import_tv_plan(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    persist_plan: bool,
+    content: String,
+    move_source: bool,
+    manual_mappings: &[TvManualMapping],
+) -> Result<TvOutcome, ImportError> {
+    let show_id = download
+        .show_id
+        .ok_or_else(|| ImportError::Invalid("the download is not a show download".to_owned()))?;
+    let profile_id = download
+        .show_profile_id
+        .ok_or_else(|| ImportError::Invalid("the download has no show profile".to_owned()))?;
+    let stored_plan = ImportPlan::of(download);
+    let show = db::shows::find(context.db, show_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| ImportError::NotFound(format!("show {show_id} does not exist")))?;
+    let target_episodes = if manual_mappings.is_empty() {
+        db::shows::episodes_of_download(context.db, download.id)
+            .await
+            .map_err(failed)?
+    } else {
+        let mut ids: Vec<i32> = Vec::new();
+        for mapping in manual_mappings {
+            for id in &mapping.episode_ids {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        db::shows::episodes_by_ids(context.db, &ids)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .filter(|episode| episode.show_id == show_id)
+            .collect()
+    };
+    if target_episodes.is_empty() {
+        return Err(ImportError::Invalid(
+            "no match: the download lists no episodes".to_owned(),
+        ));
+    }
+    let target_ids: std::collections::HashSet<i32> =
+        target_episodes.iter().map(|episode| episode.id).collect();
+    let root = db::root_folders::find(context.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| {
+            ImportError::NotFound(format!(
+                "root folder {} does not exist",
+                show.root_folder_id
+            ))
+        })?;
     let show_dir = library_dir(&root.path, &show.folder_name)?;
     let scan = content.clone();
     let scanned = tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
@@ -2381,9 +2521,6 @@ pub(crate) async fn import_tv_with(
         .map(|episode| (episode.id, episode))
         .collect();
 
-    let move_source = client
-        .as_ref()
-        .is_some_and(|client| client.model.kind == "sabnzbd");
     let quality_title =
         Quality::from_id(download.quality_id).map(|quality| quality.name().to_owned());
     let download_parsed = unseenarr_core::tv_release::parse(&download.release_title);
@@ -2428,21 +2565,32 @@ pub(crate) async fn import_tv_with(
             season_folder,
             Some(&show.title),
         );
-        let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
-        if ids.is_empty()
-            && parsed.seasons.is_empty()
-            && !parsed.episodes.is_empty()
-            && let Some(season) = season_folder
+        let ids = if manual_mappings.is_empty() {
+            let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
+            if ids.is_empty()
+                && parsed.seasons.is_empty()
+                && !parsed.episodes.is_empty()
+                && let Some(season) = season_folder
+            {
+                ids = all_episodes
+                    .iter()
+                    .filter(|episode| {
+                        episode.season_number == season
+                            && parsed.episodes.contains(&(episode.episode_number as u16))
+                    })
+                    .map(|episode| episode.id)
+                    .collect();
+            }
+            ids
+        } else if let Some(mapping) = manual_mappings
+            .iter()
+            .find(|mapping| same_manual_source(&mapping.source, source))
         {
-            ids = all_episodes
-                .iter()
-                .filter(|episode| {
-                    episode.season_number == season
-                        && parsed.episodes.contains(&(episode.episode_number as u16))
-                })
-                .map(|episode| episode.id)
-                .collect();
-        }
+            mapping.episode_ids.clone()
+        } else {
+            skipped.push(format!("{source_name}: not selected for import"));
+            continue;
+        };
         if ids.is_empty() {
             skipped.push(format!("{source_name}: no episode matched"));
             continue;
@@ -2616,20 +2764,26 @@ pub(crate) async fn import_tv_with(
             plan_files.push(entry.clone());
         }
     }
-    let mut plan = ImportPlan { files: plan_files };
-    if !plan.files.is_empty() {
+    let mut plan = ImportPlan {
+        files: plan_files,
+        manual: stored_plan.manual.clone(),
+    };
+    if persist_plan && !plan.files.is_empty() {
         save_import_plan(context.db, download.id, &plan).await?;
     }
-    let recovered: Vec<PlannedFile> = plan
-        .files
-        .iter()
-        .filter(|entry| {
-            !prepared
-                .iter()
-                .any(|item| item.source.to_string_lossy() == entry.source)
-        })
-        .cloned()
-        .collect();
+    let recovered: Vec<PlannedFile> = if persist_plan {
+        plan.files
+            .iter()
+            .filter(|entry| {
+                !prepared
+                    .iter()
+                    .any(|item| item.source.to_string_lossy() == entry.source)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut not_moved: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for item in &prepared {
@@ -2691,7 +2845,7 @@ pub(crate) async fn import_tv_with(
                     let size = std::fs::metadata(&target)
                         .map(|meta| meta.len())
                         .unwrap_or(existing.size.max(0) as u64);
-                    let indexer_flags = download_indexer_flags(&download);
+                    let indexer_flags = download_indexer_flags(download);
                     let claimed = match db::shows::claim_episode_file_with_flags(
                         context.db,
                         db::shows::ClaimEpisodeFile {
@@ -2800,7 +2954,7 @@ pub(crate) async fn import_tv_with(
                 match import_tv_upgrade(
                     context,
                     TvUpgrade {
-                        download: &download,
+                        download,
                         show_id,
                         profile_id,
                         show_dir: &show_dir,
@@ -2970,7 +3124,7 @@ pub(crate) async fn import_tv_with(
                 quality_id: download.quality_id,
                 release_group: item.release_group.clone(),
                 scene_name: Some(download.release_title.clone()),
-                indexer_flags: download_indexer_flags(&download),
+                indexer_flags: download_indexer_flags(download),
                 episode_ids: ids.clone(),
             },
         )
@@ -3118,7 +3272,7 @@ pub(crate) async fn import_tv_with(
                         .scene_name
                         .clone()
                         .or_else(|| Some(download.release_title.clone()));
-                    let indexer_flags = download_indexer_flags(&download);
+                    let indexer_flags = download_indexer_flags(download);
                     let claimed = match db::shows::claim_episode_file_with_flags(
                         context.db,
                         db::shows::ClaimEpisodeFile {
@@ -3181,7 +3335,7 @@ pub(crate) async fn import_tv_with(
                     match import_tv_upgrade(
                         context,
                         TvUpgrade {
-                            download: &download,
+                            download,
                             show_id,
                             profile_id,
                             show_dir: &show_dir,
@@ -3310,7 +3464,7 @@ pub(crate) async fn import_tv_with(
                     .scene_name
                     .clone()
                     .or_else(|| Some(download.release_title.clone())),
-                indexer_flags: download_indexer_flags(&download),
+                indexer_flags: download_indexer_flags(download),
                 episode_ids: entry.episode_ids.clone(),
             },
         )
@@ -3427,9 +3581,13 @@ pub(crate) async fn import_tv_with(
             plan.files
                 .retain(|entry| !not_moved.contains(&entry.source));
             if plan.files.is_empty() {
-                clear_import_plan(context.db, download.id).await?;
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
             } else {
-                save_import_plan(context.db, download.id, &plan).await?;
+                if persist_plan {
+                    save_import_plan(context.db, download.id, &plan).await?;
+                }
             }
         }
         return Err(error);
@@ -3438,12 +3596,16 @@ pub(crate) async fn import_tv_with(
         // Every file left in a pack folder can be a skipped one (an episode
         // this download does not list) after a move import already placed
         // the rest. Recorded files for this download count as placed.
-        let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
-        if let Some(outcome) =
-            already_imported_tv(context, &download, show_id, &wanted_ids, &show_dir).await?
-        {
-            clear_import_plan(context.db, download.id).await?;
-            return Ok(outcome);
+        if persist_plan {
+            let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
+            if let Some(outcome) =
+                already_imported_tv(context, download, show_id, &wanted_ids, &show_dir).await?
+            {
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
+                return Ok(outcome);
+            }
         }
         if let Some(error) = source_error {
             return Err(error);
@@ -3454,7 +3616,9 @@ pub(crate) async fn import_tv_with(
             skipped.join("; ")
         )));
     }
-    clear_import_plan(context.db, download.id).await?;
+    if persist_plan {
+        clear_import_plan(context.db, download.id).await?;
+    }
     let mut outcome_skipped = skipped;
     outcome_skipped.extend(all_warnings);
     Ok(TvOutcome {

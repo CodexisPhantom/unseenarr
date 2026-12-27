@@ -694,6 +694,55 @@ pub async fn set_movie(
     find(db, id).await
 }
 
+/// Points a download at another show and one of its profiles, replacing the
+/// episodes it targets. `movie_id` is cleared so the one-of movie/show
+/// constraint still holds. The episode links change in the same transaction.
+pub async fn set_show(
+    db: &DatabaseConnection,
+    id: i32,
+    show_id: i32,
+    show_profile_id: i32,
+    episode_ids: &[i32],
+) -> Result<Option<downloads::Model>, DbErr> {
+    let txn = crate::begin_immediate(db).await?;
+    if downloads::Entity::find_by_id(id).one(&txn).await?.is_none() {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::MovieId, Expr::value(Option::<i32>::None))
+        .col_expr(
+            downloads::Column::MovieProfileId,
+            Expr::value(Option::<i32>::None),
+        )
+        .col_expr(downloads::Column::ShowId, Expr::value(Some(show_id)))
+        .col_expr(
+            downloads::Column::ShowProfileId,
+            Expr::value(Some(show_profile_id)),
+        )
+        .filter(downloads::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    download_episodes::Entity::delete_many()
+        .filter(download_episodes::Column::DownloadId.eq(id))
+        .exec(&txn)
+        .await?;
+    let mut seen = HashSet::new();
+    for episode_id in episode_ids {
+        if seen.insert(*episode_id) {
+            download_episodes::ActiveModel {
+                download_id: Set(id),
+                episode_id: Set(*episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    let updated = downloads::Entity::find_by_id(id).one(&txn).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
 /// Adds a release to the blocklist of one movie or show unless it is already
 /// listed. The key is (target id, normalized `release_title`,
 /// docs/06-state-machines.md, "Blocklist"), so a case or separator variant of

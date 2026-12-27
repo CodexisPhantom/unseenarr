@@ -1,15 +1,20 @@
 import { describe, expect, it } from 'vite-plus/test';
 import type { Movie } from './library.js';
+import type { Show } from './shows.js';
 import {
 	canMatchToMovie,
+	canMatchToShow,
 	canShowMatchAction,
+	hasEpisodeMapping,
 	downloadBadgeLabel,
 	downloadsForMovie,
 	failureReasonLabel,
 	formatEta,
 	formatSpeed,
 	matchableMovies,
+	matchableShows,
 	movieOptionLabel,
+	showOptionLabel,
 	patchQueueProgress,
 	progressPercent,
 	stateBadgeVariant,
@@ -145,6 +150,18 @@ describe('queue helpers', () => {
 		expect(canMatchToMovie(sampleItem({ state: 'completed' }))).toBe(false);
 	});
 
+	it('offers the show match for a failed TV import', () => {
+		expect(
+			canMatchToShow(
+				sampleItem({ state: 'importFailed', movieId: null, showId: 9, showTitle: 'A Show' })
+			)
+		).toBe(true);
+		expect(canMatchToShow(sampleItem({ state: 'importFailed' }))).toBe(false);
+		expect(
+			canMatchToShow(sampleItem({ state: 'downloading', movieId: null, showId: 9 }))
+		).toBe(false);
+	});
+
 	it('filters downloads for a movie and builds badge labels', () => {
 		const a = sampleItem({ id: 1, movieId: 42, progress: 0.64, state: 'downloading' });
 		const b = sampleItem({ id: 2, movieId: 99, state: 'importing' });
@@ -214,5 +231,60 @@ describe('matchableMovies', () => {
 
 	it('labels a picker row with title and year', () => {
 		expect(movieOptionLabel(matrix)).toBe('The Matrix (1999)');
+	});
+});
+
+function sampleShow(overrides: Partial<Show> = {}): Show {
+	return {
+		id: 7,
+		tmdbId: 1399,
+		tvdbId: 78804,
+		title: 'Example Show',
+		originalTitle: null,
+		sortTitle: 'example show',
+		year: 2026,
+		overview: null,
+		runtime: 60,
+		status: 'continuing',
+		seriesType: 'standard',
+		network: null,
+		posterPath: null,
+		folderName: 'Example Show',
+		rootFolderId: 1,
+		seasonFolder: true,
+		monitored: true,
+		monitorNewItems: 'all',
+		tags: [],
+		profiles: [],
+		aliases: [],
+		seasons: [],
+		addedAt: '2026-01-01T00:00:00.000Z',
+		updatedAt: '2026-01-01T00:00:00.000Z',
+		...overrides
+	};
+}
+
+describe('show match helpers', () => {
+	const example = sampleShow({ id: 7, title: 'Example Show', year: 2026 });
+	const other = sampleShow({ id: 8, title: 'Another Show', originalTitle: 'Alt', year: 2020 });
+
+	it('lists shows in library order and filters by title, original title and year', () => {
+		expect(matchableShows([example, other], '')).toEqual([example, other]);
+		expect(matchableShows([example, other], '  example ')).toEqual([example]);
+		expect(matchableShows([example, other], 'alt')).toEqual([other]);
+		expect(matchableShows([example, other], '2020')).toEqual([other]);
+		expect(matchableShows([example, other], 'missing')).toEqual([]);
+	});
+
+	it('labels a show picker row with title and year', () => {
+		expect(showOptionLabel(example)).toBe('Example Show (2026)');
+	});
+
+	it('needs at least one episode for every file', () => {
+		const files = [{ path: 'a.mkv' }, { path: 'b.mkv' }];
+		expect(hasEpisodeMapping(files, {})).toBe(false);
+		expect(hasEpisodeMapping([], {})).toBe(false);
+		expect(hasEpisodeMapping(files, { 'a.mkv': [1], 'b.mkv': [] })).toBe(false);
+		expect(hasEpisodeMapping(files, { 'a.mkv': [1], 'b.mkv': [2, 3] })).toBe(true);
 	});
 });

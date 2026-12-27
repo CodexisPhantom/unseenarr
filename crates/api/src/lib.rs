@@ -36,6 +36,7 @@ mod libraries;
 mod library;
 pub mod logs;
 mod lookup;
+mod manual_import;
 pub mod mcp;
 mod mcp_confirm;
 mod me;
@@ -698,6 +699,8 @@ pub fn routes() -> ApiRouter {
         .require(Permission::ImportRun, routes!(library::scan_shows))
         .require(Permission::ImportRun, routes!(library::adopt_shows))
         .require(Permission::ImportRun, routes!(library::rescan))
+        .require(Permission::ImportRun, routes!(manual_import::scan_manual))
+        .require(Permission::ImportRun, routes!(manual_import::import_manual))
         .require(
             Permission::ImportRun,
             routes!(import_sources::list_sources, import_sources::create_source),
@@ -1045,6 +1048,7 @@ pub fn routes() -> ApiRouter {
             routes!(queue::remove_queue_item, queue::retry_queue_item),
         )
         .require(Permission::QueueManage, routes!(queue::match_queue_item))
+        .require(Permission::QueueManage, routes!(manual_import::queue_files))
         .require(
             Permission::QueueManage,
             routes!(blocklist::list_blocklist, blocklist::remove_blocklist_item),

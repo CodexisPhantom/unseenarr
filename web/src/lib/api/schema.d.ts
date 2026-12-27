@@ -918,6 +918,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/import/manual": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Imports the mapped files from a server folder into the library. The source
+         *     files stay where they are. Placement, sidecars, quality recording and
+         *     overwrite rules are the download importer's.
+         */
+        post: operations["import_manual"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import/manual/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lists the video files of a folder the server can read. Paths outside the
+         *     allowed folders are refused.
+         */
+        post: operations["scan_manual"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers": {
         parameters: {
             query?: never;
@@ -1853,6 +1894,26 @@ export interface paths {
          *     shared with an imported download is left in the client.
          */
         delete: operations["remove_queue_item"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/queue/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the video files of a failed download so the Activity page can map
+         *     each one to episodes.
+         */
+        get: operations["queue_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4250,12 +4311,98 @@ export interface components {
              */
             retentionDays: number;
         };
-        MatchQueueItem: {
+        ManualImportFailure: {
+            code: string;
+            message: string;
+            path: string;
+        };
+        ManualImportFile: {
+            /** @description Episodes a show file covers. */
+            episodeIds?: number[];
+            /** Format: int32 */
+            movieId?: number | null;
+            /** @description Video file path relative to the folder named by the request. */
+            path: string;
             /**
              * Format: int32
-             * @description Movie the download's files belong to.
+             * @description Movie or show profile attachment id. Defaults to the primary profile.
              */
-            movieId: number;
+            profileId?: number | null;
+            /**
+             * Format: int32
+             * @description Quality override; parsed from the file name when omitted.
+             */
+            qualityId?: number | null;
+            /** Format: int32 */
+            showId?: number | null;
+            /** @description `movie` or `show`. */
+            targetKind: string;
+        };
+        ManualImportRequest: {
+            files: components["schemas"]["ManualImportFile"][];
+            /**
+             * @description Absolute path of a folder on the server, inside a root folder or a
+             *     download client's local path.
+             */
+            path: string;
+        };
+        ManualImportResult: {
+            failed: components["schemas"]["ManualImportFailure"][];
+            imported: components["schemas"]["ManualImported"][];
+        };
+        ManualImported: {
+            already: boolean;
+            fileIds: number[];
+            isUpgrade: boolean;
+            path: string;
+            /** Format: int32 */
+            targetId: number;
+            targetKind: string;
+            targets: string[];
+        };
+        ManualScanFile: {
+            name: string;
+            /** @description Relative to the scanned folder, with `/` between the parts. */
+            path: string;
+            /** Format: int32 */
+            qualityId: number;
+            qualityName: string;
+            /** Format: int64 */
+            size: number;
+        };
+        /** @description Request to list the importable video files of a server folder. */
+        ManualScanRequest: {
+            /** @description `movie` or `show`; chooses the quality parser. Defaults to `movie`. */
+            mediaKind?: string;
+            /**
+             * @description Absolute path of a folder on the server, inside a root folder or a
+             *     download client's local path.
+             */
+            path: string;
+        };
+        ManualScanResult: {
+            files: components["schemas"]["ManualScanFile"][];
+            /** @description The canonical folder on the server. */
+            path: string;
+        };
+        MatchQueueItem: {
+            /** @description Episodes each file of a failed show import covers. */
+            files?: components["schemas"]["QueueMatchFile"][] | null;
+            /**
+             * Format: int32
+             * @description Movie the download's files belong to. Omit when matching a show.
+             */
+            movieId?: number | null;
+            /**
+             * Format: int32
+             * @description Show profile attachment. Defaults to the show's primary profile.
+             */
+            profileId?: number | null;
+            /**
+             * Format: int32
+             * @description Show the download's files belong to, for a failed show import.
+             */
+            showId?: number | null;
         };
         MatchedCustomFormat: {
             /** Format: int32 */
@@ -5209,6 +5356,26 @@ export interface components {
             protocolPreference?: string | null;
             upgradeAllowed?: boolean | null;
         };
+        QueueFile: {
+            /** @description Episodes chosen for this file by an earlier match attempt. */
+            episodeIds: number[];
+            name: string;
+            /** @description Relative to the download's content folder, with `/` between the parts. */
+            path: string;
+            /** Format: int64 */
+            size: number;
+        };
+        QueueFiles: {
+            /** Format: int32 */
+            downloadId: number;
+            files: components["schemas"]["QueueFile"][];
+            /** Format: int32 */
+            movieId?: number | null;
+            releaseTitle: string;
+            /** Format: int32 */
+            showId?: number | null;
+            showTitle?: string | null;
+        };
         QueueItem: {
             /** Format: int32 */
             customFormatScore: number;
@@ -5264,6 +5431,12 @@ export interface components {
             speed: number;
             /** @description `queued`, `downloading`, `paused`, `completed`, `importing`, `importFailed`. */
             state: string;
+        };
+        QueueMatchFile: {
+            /** @description Episodes the file covers. */
+            episodeIds: number[];
+            /** @description Video file path relative to the download's content folder. */
+            path: string;
         };
         /** @description Custom format in Radarr's import/export JSON shape (without database ids). */
         RadarrCustomFormat: {
@@ -9562,6 +9735,108 @@ export interface operations {
             };
         };
     };
+    import_manual: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualImportRequest"];
+            };
+        };
+        responses: {
+            /** @description What was imported and what failed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualImportResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A movie or show was not found, or is outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The target title has no quality profile */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The path or mapping is not valid, or the quality is not allowed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    scan_manual: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualScanRequest"];
+            };
+        };
+        responses: {
+            /** @description The video files in the folder */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualScanResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The path is not an allowed readable folder */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_indexers: {
         parameters: {
             query?: never;
@@ -12467,6 +12742,56 @@ export interface operations {
             };
             /** @description The download client refused or failed the delete */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    queue_files: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The video files of the download */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueFiles"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such download or show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The download is not in `importFailed`, or its source path is missing */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
