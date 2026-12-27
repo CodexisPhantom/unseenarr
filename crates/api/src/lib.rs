@@ -31,6 +31,7 @@ mod import_settings;
 pub mod import_sources;
 pub mod importer;
 mod indexer_backoff;
+mod indexer_factory;
 mod indexers;
 mod libraries;
 mod library;

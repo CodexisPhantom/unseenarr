@@ -17,7 +17,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use unseenarr_core::http::RequestPacer;
+use unseenarr_core::indexer::IndexerError;
+#[cfg(test)]
 use unseenarr_core::newznab::NewznabError;
+#[cfg(test)]
 use unseenarr_core::torznab::TorznabError;
 
 use crate::AppState;
@@ -76,62 +79,43 @@ impl IndexerFailure {
         }
     }
 
+    pub(crate) fn from_indexer(error: &IndexerError) -> Self {
+        let (retry_after, retryable) = match error {
+            IndexerError::RateLimited { retry_after } => (*retry_after, true),
+            IndexerError::Unavailable(_) => (None, true),
+            IndexerError::Indexer {
+                code, retry_after, ..
+            } => (*retry_after, *code >= 500),
+            IndexerError::HttpStatus {
+                status,
+                retry_after,
+                ..
+            } => (*retry_after, *status >= 500),
+            IndexerError::Url(_) | IndexerError::ApiKey | IndexerError::Unsupported(_) => {
+                (None, false)
+            }
+        };
+        Self {
+            message: error.to_string(),
+            retry_after,
+            retryable,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_torznab(error: &TorznabError) -> Self {
-        let (retry_after, retryable) = match error {
-            TorznabError::RateLimited { retry_after } => (*retry_after, true),
-            TorznabError::Unavailable(_) => (None, true),
-            TorznabError::Indexer {
-                code, retry_after, ..
-            } => (*retry_after, *code >= 500),
-            TorznabError::HttpStatus {
-                status,
-                retry_after,
-                ..
-            } => (*retry_after, *status >= 500),
-            TorznabError::Url(_) | TorznabError::ApiKey | TorznabError::Unsupported(_) => {
-                (None, false)
-            }
-        };
-        Self {
-            message: error.to_string(),
-            retry_after,
-            retryable,
-        }
+        Self::from_indexer(error)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_newznab(error: &NewznabError) -> Self {
-        let (retry_after, retryable) = match error {
-            NewznabError::RateLimited { retry_after } => (*retry_after, true),
-            NewznabError::Unavailable(_) => (None, true),
-            NewznabError::Indexer {
-                code, retry_after, ..
-            } => (*retry_after, *code >= 500),
-            NewznabError::HttpStatus {
-                status,
-                retry_after,
-                ..
-            } => (*retry_after, *status >= 500),
-            NewznabError::Url(_) | NewznabError::ApiKey | NewznabError::Unsupported(_) => {
-                (None, false)
-            }
-        };
-        Self {
-            message: error.to_string(),
-            retry_after,
-            retryable,
-        }
+        Self::from_indexer(error)
     }
 }
 
-impl From<TorznabError> for IndexerFailure {
-    fn from(error: TorznabError) -> Self {
-        Self::from_torznab(&error)
-    }
-}
-
-impl From<NewznabError> for IndexerFailure {
-    fn from(error: NewznabError) -> Self {
-        Self::from_newznab(&error)
+impl From<IndexerError> for IndexerFailure {
+    fn from(error: IndexerError) -> Self {
+        Self::from_indexer(&error)
     }
 }
 
