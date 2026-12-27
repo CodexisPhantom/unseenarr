@@ -282,9 +282,7 @@ describe('automation form dialog', () => {
 
 		await fireEvent.input(debounce, { target: { value: '1.5' } });
 		expect((await screen.findByRole('alert')).textContent).toBe('Enter a whole number.');
-		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
-			true
-		);
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
 
 		await fireEvent.input(debounce, { target: { value: '86401' } });
 		expect(await screen.findByText('Must be at most 86400.')).toBeTruthy();
@@ -297,9 +295,7 @@ describe('automation form dialog', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 		await fireEvent.submit(formOf());
 		expect((await screen.findByRole('alert')).textContent).toBe('Enter a name.');
-		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
-			true
-		);
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
 		expect(post).not.toHaveBeenCalled();
 	});
 

@@ -179,8 +179,7 @@ describe('automations page', () => {
 		await fireEvent.click(screen.getByRole('switch', { name: 'Enable Event watcher' }));
 		await vi.waitFor(() =>
 			expect(
-				(screen.getByRole('switch', { name: 'Enable Event watcher' }) as HTMLButtonElement)
-					.disabled
+				(screen.getByRole('switch', { name: 'Enable Event watcher' }) as HTMLButtonElement).disabled
 			).toBe(true)
 		);
 		expect(

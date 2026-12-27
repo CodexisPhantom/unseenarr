@@ -146,9 +146,7 @@ describe('rule drafts', () => {
 		);
 		expect(ruleDraftProblem(draft({ trigger: 'schedule', schedule: '* * * * *' }))).toBe('');
 		expect(
-			ruleDraftProblem(
-				draft({ trigger: 'schedule', schedule: '* * * * *', debounceSeconds: 5 })
-			)
+			ruleDraftProblem(draft({ trigger: 'schedule', schedule: '* * * * *', debounceSeconds: 5 }))
 		).toBe('Scheduled rules have no debounce.');
 		expect(ruleDraftProblem(draft({ maxRunsPerHour: null }))).toBe('Enter a number.');
 		expect(ruleDraftProblem(draft({ cooldownSeconds: -1 }))).toBe('Must be 0 or more.');
@@ -261,10 +259,7 @@ describe('rule drafts', () => {
 			)
 		).toEqual(['set_monitored']);
 		expect(
-			allowedAutoApprove(
-				draft({ tools: ['set_monitored'], autoApprove: ['set_monitored'] }),
-				[]
-			)
+			allowedAutoApprove(draft({ tools: ['set_monitored'], autoApprove: ['set_monitored'] }), [])
 		).toEqual(['set_monitored']);
 	});
 

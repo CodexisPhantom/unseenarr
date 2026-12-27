@@ -336,102 +336,102 @@
 				<Field.FieldSet>
 					<Field.FieldLegend variant="label">Tools</Field.FieldLegend>
 					<Field.Field data-invalid={Boolean(fieldErrors.tools)}>
-					{#if tools.isPending}
-						<p class="text-sm text-muted-foreground">Loading tools…</p>
-					{:else if tools.isError}
-						<p role="alert" class="text-sm text-destructive">{tools.error.message}</p>
-					{:else if toolGroups.length === 0}
-						<p class="text-sm text-muted-foreground">No tools are available to this account.</p>
-					{:else}
-						<div class="flex flex-col gap-4">
-							{#each toolGroups as group (group.risk)}
-								<div class="flex flex-col gap-2">
-									<h3 class="text-sm font-medium">{group.label}</h3>
-									{#each group.tools as tool (tool.name)}
-										<label class="flex items-start gap-2 text-sm">
-											<Checkbox
-												aria-label={tool.name}
-												checked={draft.tools.includes(tool.name)}
-												disabled={readOnly}
-												onCheckedChange={(checked) => toggleTool(tool.name, checked === true)}
-											/>
-											<span class="flex min-w-0 flex-col gap-1">
-												<span class="flex flex-wrap items-center gap-2">
-													<span class="font-mono text-xs">{tool.name}</span>
-													{#if tool.requiresApproval}
-														<Badge variant="outline">Needs approval</Badge>
-													{/if}
-													{#if tool.mayAutoApprove}
-														<Badge variant="secondary">May auto-approve</Badge>
-													{/if}
-													{#if tool.permission}
-														<Badge variant="ghost">{tool.permission}</Badge>
-													{/if}
+						{#if tools.isPending}
+							<p class="text-sm text-muted-foreground">Loading tools…</p>
+						{:else if tools.isError}
+							<p role="alert" class="text-sm text-destructive">{tools.error.message}</p>
+						{:else if toolGroups.length === 0}
+							<p class="text-sm text-muted-foreground">No tools are available to this account.</p>
+						{:else}
+							<div class="flex flex-col gap-4">
+								{#each toolGroups as group (group.risk)}
+									<div class="flex flex-col gap-2">
+										<h3 class="text-sm font-medium">{group.label}</h3>
+										{#each group.tools as tool (tool.name)}
+											<label class="flex items-start gap-2 text-sm">
+												<Checkbox
+													aria-label={tool.name}
+													checked={draft.tools.includes(tool.name)}
+													disabled={readOnly}
+													onCheckedChange={(checked) => toggleTool(tool.name, checked === true)}
+												/>
+												<span class="flex min-w-0 flex-col gap-1">
+													<span class="flex flex-wrap items-center gap-2">
+														<span class="font-mono text-xs">{tool.name}</span>
+														{#if tool.requiresApproval}
+															<Badge variant="outline">Needs approval</Badge>
+														{/if}
+														{#if tool.mayAutoApprove}
+															<Badge variant="secondary">May auto-approve</Badge>
+														{/if}
+														{#if tool.permission}
+															<Badge variant="ghost">{tool.permission}</Badge>
+														{/if}
+													</span>
+													<span class="text-xs text-muted-foreground">{tool.description}</span>
 												</span>
-												<span class="text-xs text-muted-foreground">{tool.description}</span>
-											</span>
-										</label>
-									{/each}
-								</div>
-							{/each}
-						</div>
-					{/if}
-					{#if hiddenTools.length > 0}
-						<div class="flex flex-col gap-2">
-							<p class="text-sm font-medium">Other configured tools</p>
-							{#each hiddenTools as name (name)}
-								<label class="flex items-start gap-2 text-sm">
-									<Checkbox aria-label={name} checked disabled />
-									<span class="font-mono text-xs">{name}</span>
-								</label>
-							{/each}
-						</div>
-					{/if}
-					<FieldError message={fieldErrors.tools} />
+											</label>
+										{/each}
+									</div>
+								{/each}
+							</div>
+						{/if}
+						{#if hiddenTools.length > 0}
+							<div class="flex flex-col gap-2">
+								<p class="text-sm font-medium">Other configured tools</p>
+								{#each hiddenTools as name (name)}
+									<label class="flex items-start gap-2 text-sm">
+										<Checkbox aria-label={name} checked disabled />
+										<span class="font-mono text-xs">{name}</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+						<FieldError message={fieldErrors.tools} />
 					</Field.Field>
 				</Field.FieldSet>
 
 				<Field.FieldSet>
 					<Field.FieldLegend variant="label">Auto-approve</Field.FieldLegend>
 					<Field.Field data-invalid={Boolean(fieldErrors.autoApprove)}>
-					{#if autoOptions.length === 0 && !readOnly}
-						<p class="text-sm text-muted-foreground">
-							Select a mutate tool above to let the rule run it without waiting for approval.
-						</p>
-					{:else if autoOptions.length > 0}
-						<div class="flex flex-col gap-2">
-							{#each autoOptions as tool (tool.name)}
-								<label class="flex items-start gap-2 text-sm">
-									<Checkbox
-										aria-label={`Auto-approve ${tool.name}`}
-										checked={draft.autoApprove.includes(tool.name)}
-										disabled={readOnly}
-										onCheckedChange={(checked) => toggleAutoApprove(tool.name, checked === true)}
-									/>
-									<span class="flex flex-col gap-1">
-										<span class="font-mono text-xs">{tool.name}</span>
-										<span class="text-xs text-muted-foreground">{tool.description}</span>
-									</span>
-								</label>
-							{/each}
-						</div>
-					{/if}
-					{#if hiddenAutoApprove.length > 0}
-						<div class="flex flex-col gap-2">
-							<p class="text-sm font-medium">Other configured auto-approvals</p>
-							{#each hiddenAutoApprove as name (name)}
-								<label class="flex items-start gap-2 text-sm">
-									<Checkbox aria-label={`Auto-approve ${name}`} checked disabled />
-									<span class="font-mono text-xs">{name}</span>
-								</label>
-							{/each}
-						</div>
-					{/if}
-					<FieldError message={fieldErrors.autoApprove} />
-					<Field.Description>
-						Only selected mutate tools can be auto-approved. Destructive tools always wait for a
-						person.
-					</Field.Description>
+						{#if autoOptions.length === 0 && !readOnly}
+							<p class="text-sm text-muted-foreground">
+								Select a mutate tool above to let the rule run it without waiting for approval.
+							</p>
+						{:else if autoOptions.length > 0}
+							<div class="flex flex-col gap-2">
+								{#each autoOptions as tool (tool.name)}
+									<label class="flex items-start gap-2 text-sm">
+										<Checkbox
+											aria-label={`Auto-approve ${tool.name}`}
+											checked={draft.autoApprove.includes(tool.name)}
+											disabled={readOnly}
+											onCheckedChange={(checked) => toggleAutoApprove(tool.name, checked === true)}
+										/>
+										<span class="flex flex-col gap-1">
+											<span class="font-mono text-xs">{tool.name}</span>
+											<span class="text-xs text-muted-foreground">{tool.description}</span>
+										</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+						{#if hiddenAutoApprove.length > 0}
+							<div class="flex flex-col gap-2">
+								<p class="text-sm font-medium">Other configured auto-approvals</p>
+								{#each hiddenAutoApprove as name (name)}
+									<label class="flex items-start gap-2 text-sm">
+										<Checkbox aria-label={`Auto-approve ${name}`} checked disabled />
+										<span class="font-mono text-xs">{name}</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+						<FieldError message={fieldErrors.autoApprove} />
+						<Field.Description>
+							Only selected mutate tools can be auto-approved. Destructive tools always wait for a
+							person.
+						</Field.Description>
 					</Field.Field>
 				</Field.FieldSet>
 
@@ -444,7 +444,7 @@
 								type="number"
 								min="0"
 								max="86400"
-							step="1"
+								step="1"
 								disabled={readOnly}
 								bind:value={draft.debounceSeconds}
 							/>

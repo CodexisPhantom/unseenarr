@@ -87,11 +87,7 @@ describe('automation runs dialog', () => {
 			],
 			error: undefined
 		} as never);
-		render(
-			AutomationRunsDialog,
-			{ props: { open: true, rule } },
-			{ wrapper: QueryWrapper }
-		);
+		render(AutomationRunsDialog, { props: { open: true, rule } }, { wrapper: QueryWrapper });
 
 		expect(await screen.findByText('Plain <b>output</b>.')).toBeTruthy();
 		expect(screen.getByText('The provider failed.')).toBeTruthy();
@@ -108,11 +104,7 @@ describe('automation runs dialog', () => {
 
 	it('shows an empty state when the rule has no runs', async () => {
 		get.mockResolvedValue({ data: [], error: undefined } as never);
-		render(
-			AutomationRunsDialog,
-			{ props: { open: true, rule } },
-			{ wrapper: QueryWrapper }
-		);
+		render(AutomationRunsDialog, { props: { open: true, rule } }, { wrapper: QueryWrapper });
 		expect(await screen.findByText('No runs yet.')).toBeTruthy();
 	});
 
@@ -122,21 +114,13 @@ describe('automation runs dialog', () => {
 			error: undefined
 		} as never);
 		signIn('u2', ['ai:chat']);
-		render(
-			AutomationRunsDialog,
-			{ props: { open: true, rule } },
-			{ wrapper: QueryWrapper }
-		);
+		render(AutomationRunsDialog, { props: { open: true, rule } }, { wrapper: QueryWrapper });
 		expect(await screen.findByText('Ok')).toBeTruthy();
 		expect(screen.queryByRole('link', { name: 'Open Assistant thread' })).toBeNull();
 
 		cleanup();
 		signIn('u1', []);
-		render(
-			AutomationRunsDialog,
-			{ props: { open: true, rule } },
-			{ wrapper: QueryWrapper }
-		);
+		render(AutomationRunsDialog, { props: { open: true, rule } }, { wrapper: QueryWrapper });
 		expect(await screen.findByText('Ok')).toBeTruthy();
 		expect(screen.queryByRole('link', { name: 'Open Assistant thread' })).toBeNull();
 	});

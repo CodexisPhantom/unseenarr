@@ -237,9 +237,7 @@ describe('assistant page', () => {
 			...emptyDetail,
 			lastSeq: 1,
 			inProgress: true,
-			messages: [
-				{ role: 'user', content: 'hello', state: 'complete', createdAt: iso }
-			]
+			messages: [{ role: 'user', content: 'hello', state: 'complete', createdAt: iso }]
 		});
 		const source = await openThread();
 		const textarea = screen.getByLabelText('Message') as HTMLTextAreaElement;
@@ -493,7 +491,10 @@ describe('assistant page', () => {
 			{ ...pendingApproval, id: 6, arguments: { target: 'movie', id: 43, monitored: true } }
 		];
 		mockApi(emptyDetail, 200, () => approvals);
-		post.mockImplementation((async (path: string, options: { params?: { path?: { id?: number } } }) => {
+		post.mockImplementation((async (
+			path: string,
+			options: { params?: { path?: { id?: number } } }
+		) => {
 			if (path === '/api/v1/ai/approvals/{id}/approve') {
 				const id = options.params?.path?.id;
 				const updated = approvals.find((approval) => approval.id === id)!;
@@ -571,17 +572,13 @@ describe('assistant page', () => {
 		const firstDetail: AiThreadDetail = {
 			...emptyDetail,
 			lastSeq: 1,
-			messages: [
-				{ role: 'assistant', content: 'First reply', state: 'complete', createdAt: iso }
-			]
+			messages: [{ role: 'assistant', content: 'First reply', state: 'complete', createdAt: iso }]
 		};
 		const secondDetail: AiThreadDetail = {
 			...emptyDetail,
 			...secondThread,
 			lastSeq: 1,
-			messages: [
-				{ role: 'assistant', content: 'Second reply', state: 'complete', createdAt: iso }
-			]
+			messages: [{ role: 'assistant', content: 'Second reply', state: 'complete', createdAt: iso }]
 		};
 		get.mockImplementation((async (
 			path: string,
