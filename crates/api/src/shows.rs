@@ -316,7 +316,7 @@ fn show_error(error: ShowError) -> Problem {
         }
         ShowError::FolderTaken => Problem::conflict(
             "folder_taken",
-            "Another show in this root folder has the same folder name",
+            "Another show or movie in this root folder has the same folder name or a nested folder",
         ),
         ShowError::UnknownReference => Problem::validation(
             "primaryProfileId",
@@ -605,10 +605,7 @@ pub async fn create_show(
     };
     let folder_name = crate::naming_settings::show_folder(&state, &series_facts).await?;
     let created = {
-        let _folder_guard = state
-            .grabs
-            .acquire(&crate::grab::show_folder_lock_key(root.id, &folder_name))
-            .await;
+        let _folder_guard = state.grabs.acquire_folder(root.id, &folder_name).await;
         db::shows::create(
             &state.db,
             StoredNew {
@@ -1055,6 +1052,10 @@ pub async fn delete_show(
     }
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
+        let _folder_guard = state
+            .grabs
+            .acquire_folder(show.root_folder_id, &show.folder_name)
+            .await;
         let shared = db::shows::folder_holds_other(
             &state.db,
             show.root_folder_id,
@@ -1073,6 +1074,17 @@ pub async fn delete_show(
             let root = root_path(&state, &show).await?;
             let dir = crate::movies::movie_dir(&root, &show.folder_name)
                 .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
+            if crate::movies::folder_parent_has_symlink(&root, &show.folder_name) {
+                tracing::error!(
+                    show_id = id,
+                    folder = %show.folder_name,
+                    "show delete refused: folder passes through a symlinked folder"
+                );
+                return Err(failed(format!(
+                    "show folder {:?} passes through a symlinked folder",
+                    show.folder_name
+                )));
+            }
             crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await?;
         }
     }

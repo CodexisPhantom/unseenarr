@@ -1354,7 +1354,7 @@ pub enum ShowError {
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
     Excluded,
-    /// Another show of the root folder has this folder name, ignoring case.
+    /// Another show or movie of the root folder uses this folder or a nested folder, ignoring case.
     FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
     UnknownReference,

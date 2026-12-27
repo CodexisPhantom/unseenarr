@@ -2043,6 +2043,47 @@ async fn deleting_with_files_reconciles_rows_when_the_movie_delete_fails() {
     assert_eq!(status, StatusCode::OK, "the movie stays in the library");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_with_files_refuses_a_folder_through_a_symlinked_parent() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let real = lib.dir.path().join("Real");
+    let child = real.join("Child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(child.join("film.mkv"), b"video").unwrap();
+    symlink(&real, lib.dir.path().join("Alias")).unwrap();
+    let mut stored: movies::ActiveModel = movies::Entity::find_by_id(movie_id)
+        .one(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    stored.folder_name = Set("Alias/Child".into());
+    stored.update(&lib.app.state.db).await.unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "internal", "{reply}");
+    assert!(
+        child.join("film.mkv").exists(),
+        "the folder behind the symlink must stay"
+    );
+}
+
 #[tokio::test]
 async fn deleting_a_movie_with_files_checks_delete_permission_on_an_outside_library() {
     let server = MockServer::start().await;

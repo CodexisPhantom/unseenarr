@@ -1170,7 +1170,10 @@ impl Run<'_> {
             .await
             .map_err(failed)?
         {
-            self.skip_movie(movie, "its folder name is already used in the root folder");
+            self.skip_movie(
+                movie,
+                "its folder name is already used in the root folder or nested with another title",
+            );
             return Ok(());
         }
         if !self.apply {
@@ -1212,7 +1215,7 @@ impl Run<'_> {
                 self.skip_movie(movie, "it is on the import exclusion list");
             }
             Err(MovieError::TmdbTaken | MovieError::FolderTaken) => {
-                self.skip_movie(movie, "its folder name is already used in the root folder");
+                self.skip_movie(movie, "its folder name is already used in the root folder or nested with another title");
             }
             Err(error) => return Err(failed(error)),
         }
@@ -1889,6 +1892,13 @@ impl SonarrRun<'_> {
                 self.taken_show_folders
                     .insert((root_id, root_folder::folder_key(&name)));
             }
+            for name in root_folders::movie_folder_names(&self.state.db, root_id)
+                .await
+                .map_err(failed)?
+            {
+                self.taken_show_folders
+                    .insert((root_id, root_folder::folder_key(&name)));
+            }
         }
         Ok(())
     }
@@ -2476,7 +2486,10 @@ impl SonarrRun<'_> {
         if self.taken_show_folders.iter().any(|(taken_root, taken)| {
             *taken_root == root_id && root_folder::folders_nested(taken, &folder_key)
         }) {
-            self.skip_series(series, "its folder name is already used in the root folder");
+            self.skip_series(
+                series,
+                "its folder name is already used in the root folder or nested with another title",
+            );
             return Ok(());
         }
         // Sonarr numbers seasons and episodes by TVDB. A show with no TVDB id
@@ -2551,11 +2564,7 @@ impl SonarrRun<'_> {
             tag_ids: tag_ids.to_vec(),
         };
         let created = {
-            let _folder_guard = self
-                .state
-                .grabs
-                .acquire(&crate::grab::show_folder_lock_key(root_id, &folder_name))
-                .await;
+            let _folder_guard = self.state.grabs.acquire_folder(root_id, &folder_name).await;
             shows::create_with_episode_files_and_flags(
                 &self.state.db,
                 new_show,
@@ -2582,7 +2591,7 @@ impl SonarrRun<'_> {
                 self.skip_series(series, "it is already in the library");
             }
             Err(shows::ShowError::FolderTaken) => {
-                self.skip_series(series, "its folder name is already used in the root folder");
+                self.skip_series(series, "its folder name is already used in the root folder or nested with another title");
             }
             Err(error) => return Err(failed(error)),
         }

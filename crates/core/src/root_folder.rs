@@ -42,7 +42,7 @@ pub fn folder_key(name: &str) -> String {
 fn folder_parts(name: &str) -> Vec<String> {
     folder_key(name)
         .split('/')
-        .filter(|part| !part.is_empty())
+        .filter(|part| !part.is_empty() && *part != ".")
         .map(str::to_owned)
         .collect()
 }
@@ -115,6 +115,9 @@ mod tests {
         assert!(folder_contains("Foo", "foo/bar"));
         assert!(folder_contains(r"Foo\Bar", "foo/bar/baz"));
         assert!(folder_contains("Foo", "FOO"));
+        assert!(folder_contains("Foo", "Foo/./Bar"));
+        assert!(folder_contains("Foo/.", "Foo"));
+        assert_eq!(folder_parts("Foo/./Bar/."), ["foo", "bar"]);
         assert!(!folder_contains("Foo", "FooBar"));
         assert!(!folder_contains("Foo/Bar", "Foo"));
         assert!(folders_nested("Foo", "Foo/Bar"));

@@ -1134,7 +1134,8 @@ async fn add_movie(
             AddResult::Failed("the movie is on the import exclusion list".to_owned())
         }
         Err(db::movies::MovieError::FolderTaken) => AddResult::Failed(
-            "another movie in this root folder has the same folder name".to_owned(),
+            "another movie or show in this root folder has the same or a nested folder name"
+                .to_owned(),
         ),
         Err(error) => {
             tracing::error!(error = ?error, "requests fulfilment: add movie");
@@ -1218,10 +1219,7 @@ async fn add_show(
     let created = {
         let _folder_guard = state
             .grabs
-            .acquire(&crate::grab::show_folder_lock_key(
-                root_folder_id,
-                &folder_name,
-            ))
+            .acquire_folder(root_folder_id, &folder_name)
             .await;
         db::shows::create(
             &state.db,
@@ -1264,7 +1262,8 @@ async fn add_show(
             AddResult::Failed("the show is on the import exclusion list".to_owned())
         }
         Err(db::shows::ShowError::FolderTaken) => AddResult::Failed(
-            "another show in this root folder has the same folder name".to_owned(),
+            "another show or movie in this root folder has the same or a nested folder name"
+                .to_owned(),
         ),
         Err(error) => {
             tracing::error!(error = ?error, "requests fulfilment: add show");

@@ -160,7 +160,7 @@ pub enum MovieError {
     TmdbTaken,
     /// The movie is on the import exclusion list.
     Excluded,
-    /// Another movie of the root folder has this folder name, ignoring case.
+    /// Another movie or show of the root folder uses this folder or a nested folder, ignoring case.
     FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
     UnknownReference,

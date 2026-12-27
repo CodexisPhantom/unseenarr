@@ -16,7 +16,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::{QbClient, QbError};
 use unseenarr_core::quality::Quality;
@@ -86,13 +88,37 @@ pub(crate) fn show_title_lock_key(id: i32) -> String {
     format!("title:show:{id}")
 }
 
-/// Lock key for one show folder in a root folder, shared by show adds and
-/// the compat delete that discards the folder.
-pub(crate) fn show_folder_lock_key(root_folder_id: i32, folder_name: &str) -> String {
-    format!(
-        "folder:show:{root_folder_id}:{}",
-        unseenarr_core::root_folder::folder_key(folder_name)
-    )
+/// Lock keys for one folder and its ancestors in a root folder, shared by
+/// create checks and the compat deletes that discard folders. Every ancestor
+/// is locked for reading and the folder itself for writing, so equal or
+/// nested folders exclude each other while sibling folders do not.
+pub(crate) fn folder_lock_keys(root_folder_id: i32, folder_name: &str) -> Vec<String> {
+    let key = unseenarr_core::root_folder::folder_key(folder_name);
+    let parts: Vec<&str> = key.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return vec![format!("folder:{root_folder_id}:{key}")];
+    }
+    let mut keys = Vec::with_capacity(parts.len());
+    let mut prefix = String::new();
+    for part in parts {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        keys.push(format!("folder:{root_folder_id}:{prefix}"));
+    }
+    keys
+}
+
+enum FolderLockGuardKind {
+    Read(OwnedRwLockReadGuard<()>),
+    Write(OwnedRwLockWriteGuard<()>),
+}
+
+/// Holds the shared ancestor locks and the exclusive folder lock of one
+/// [`ProfileLocks::acquire_folder`] call until dropped.
+pub(crate) struct FolderLockGuard {
+    _guards: Vec<FolderLockGuardKind>,
 }
 
 /// One lock per title, movie profile, show, show folder or download client,
@@ -105,6 +131,7 @@ pub(crate) fn show_folder_lock_key(root_folder_id: i32, folder_name: &str) -> St
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    folder_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
 }
 
 impl ProfileLocks {
@@ -127,6 +154,31 @@ impl ProfileLocks {
             Arc::clone(locks.entry(key.to_owned()).or_default())
         };
         lock.try_lock_owned().ok()
+    }
+
+    /// Locks one folder against equal or nested folders in the same root
+    /// folder. Ancestors are locked for reading, the folder itself for
+    /// writing, from the top down.
+    pub(crate) async fn acquire_folder(
+        &self,
+        root_folder_id: i32,
+        folder_name: &str,
+    ) -> FolderLockGuard {
+        let keys = folder_lock_keys(root_folder_id, folder_name);
+        let last = keys.len() - 1;
+        let mut guards = Vec::with_capacity(keys.len());
+        for (index, key) in keys.into_iter().enumerate() {
+            let lock = {
+                let mut locks = self.folder_locks.lock().expect("folder locks");
+                Arc::clone(locks.entry(key).or_default())
+            };
+            if index == last {
+                guards.push(FolderLockGuardKind::Write(lock.write_owned().await));
+            } else {
+                guards.push(FolderLockGuardKind::Read(lock.read_owned().await));
+            }
+        }
+        FolderLockGuard { _guards: guards }
     }
 }
 
@@ -992,7 +1044,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        AddedByGrab, choose_client, find_added_torrent, settle_insert_failure, show_folder_lock_key,
+        AddedByGrab, choose_client, find_added_torrent, folder_lock_keys, settle_insert_failure,
     };
     use crate::download_clients::ConnectedClient;
     use sea_orm::ConnectionTrait as _;
@@ -1000,13 +1052,60 @@ mod tests {
     #[test]
     fn folder_lock_keys_ignore_case_and_separators() {
         assert_eq!(
-            show_folder_lock_key(1, r"Show\Sub"),
-            show_folder_lock_key(1, "show/sub")
+            folder_lock_keys(1, r"Show\Sub"),
+            folder_lock_keys(1, "show/sub")
         );
-        assert_ne!(
-            show_folder_lock_key(1, "Show"),
-            show_folder_lock_key(2, "Show")
+        assert_ne!(folder_lock_keys(1, "Show"), folder_lock_keys(2, "Show"));
+    }
+
+    #[test]
+    fn nested_folders_share_an_ancestor_key_but_siblings_do_not() {
+        let outer = folder_lock_keys(1, "Outer");
+        let inner = folder_lock_keys(1, "Outer/Inner");
+        let sibling = folder_lock_keys(1, "Outer/Other");
+        let unrelated = folder_lock_keys(1, "Different");
+        assert_eq!(outer, vec!["folder:1:outer"]);
+        assert_eq!(inner, vec!["folder:1:outer", "folder:1:outer/inner"]);
+        assert_eq!(inner[0], outer[0]);
+        assert!(sibling.contains(&outer[0]));
+        assert_ne!(inner.last(), sibling.last());
+        assert!(unrelated.iter().all(|key| !inner.contains(key)));
+        assert!(unrelated.iter().all(|key| !outer.contains(key)));
+    }
+
+    #[tokio::test]
+    async fn nested_folder_locks_wait_and_sibling_folders_do_not() {
+        let locks = super::ProfileLocks::default();
+        let outer = locks.acquire_folder(1, "Outer").await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                locks.acquire_folder(1, "Outer/Inner")
+            )
+            .await
+            .is_err(),
+            "a folder inside a locked folder waits"
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), locks.acquire_folder(1, "Outer"))
+                .await
+                .is_err(),
+            "the same folder waits"
+        );
+        drop(outer);
+        let _first = locks.acquire_folder(1, "Outer/A").await;
+        let _second = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.acquire_folder(1, "Outer/B"),
+        )
+        .await
+        .expect("sibling folders do not wait for each other");
+        let _unrelated = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.acquire_folder(1, "Different"),
+        )
+        .await
+        .expect("folders outside the parent do not wait");
     }
 
     fn stored_client(

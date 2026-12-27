@@ -816,10 +816,7 @@ pub async fn create_series(
     // refresh asks the numbering provider only.
     let metadata_provider = metadata.numbering_provider("tvdb").to_owned();
     let created = {
-        let _folder_guard = state
-            .grabs
-            .acquire(&crate::grab::show_folder_lock_key(folder.id, &folder_name))
-            .await;
+        let _folder_guard = state.grabs.acquire_folder(folder.id, &folder_name).await;
         db::shows::create_with_season_flags(
             &state.db,
             db::shows::NewShow {
@@ -844,7 +841,7 @@ pub async fn create_series(
             db::shows::ShowError::Excluded => excluded_tvdb(fetched_tvdb_id),
             db::shows::ShowError::FolderTaken => CompatError::validation(
                 "folderName",
-                "Another show in this root folder has the same folder name",
+                "Another show or movie in this root folder has the same folder name or a nested folder",
             ),
             db::shows::ShowError::UnknownReference => {
                 CompatError::validation("tags", "must be ids of existing tags")
@@ -1318,10 +1315,7 @@ async fn discard_series_folder(
 ) {
     let _folder_guard = state
         .grabs
-        .acquire(&crate::grab::show_folder_lock_key(
-            root_folder_id,
-            folder_name,
-        ))
+        .acquire_folder(root_folder_id, folder_name)
         .await;
     let path = dir.display().to_string();
     let still_shared =
@@ -1425,6 +1419,14 @@ pub async fn delete_series(
             tracing::error!("sonarr compat series delete: unsafe folder name");
             CompatError::internal()
         })?;
+        if crate::movies::folder_parent_has_symlink(&root, &show.folder_name) {
+            tracing::error!(
+                series_id = id,
+                folder = %show.folder_name,
+                "sonarr compat series delete: folder passes through a symlinked folder"
+            );
+            return Err(CompatError::internal());
+        }
         crate::recycle_bin::check_root_for_source(&root, &dir)
             .await
             .map_err(|error| {
@@ -1542,10 +1544,7 @@ mod tests {
         std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
         let state = AppState::new(db, "test secret", None).await.unwrap();
 
-        let held = state
-            .grabs
-            .acquire(&crate::grab::show_folder_lock_key(root.id, "Shared Show"))
-            .await;
+        let held = state.grabs.acquire_folder(root.id, "Shared Show").await;
         let task_state = state.clone();
         let task_root = root_path.clone();
         let task_dir = folder.clone();

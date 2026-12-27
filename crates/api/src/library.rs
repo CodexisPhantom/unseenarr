@@ -686,7 +686,7 @@ pub async fn adopt(
             Err(MovieError::FolderTaken) => failed_items.push(failure(
                 &item.folder_name,
                 "folder_taken",
-                "Another movie in this root folder has this folder name",
+                "Another movie or show in this root folder has the same or a nested folder name",
             )),
             Err(MovieError::Excluded) => failed_items.push(failure(
                 &item.folder_name,
@@ -1118,7 +1118,7 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
         ShowError::Excluded => ("show_excluded", "The show is on the import exclusion list"),
         ShowError::FolderTaken => (
             "folder_taken",
-            "Another show in this root folder has the same folder name",
+            "Another show or movie in this root folder has the same or a nested folder name",
         ),
         ShowError::NoYear => ("no_year", "The show has no first air date yet, so no year"),
         ShowError::Provider(MetadataError::NotFound) => {
@@ -1261,7 +1261,7 @@ pub async fn adopt_shows(
                 failed_items.push(failure(
                     &item.folder_name,
                     "folder_taken",
-                    "Another show in this root folder has the same folder name",
+                    "Another show or movie in this root folder has the same or a nested folder name",
                 ));
             }
             Some(files) => ready.push((item, files)),
@@ -1359,10 +1359,7 @@ pub async fn adopt_shows(
         let show = {
             let _folder_guard = state
                 .grabs
-                .acquire(&crate::grab::show_folder_lock_key(
-                    body.root_folder_id,
-                    &item.folder_name,
-                ))
+                .acquire_folder(body.root_folder_id, &item.folder_name)
                 .await;
             db::shows::create_with_episode_files(
                 &state.db,

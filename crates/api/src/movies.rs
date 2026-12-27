@@ -229,7 +229,7 @@ fn movie_error(error: MovieError) -> Problem {
         ),
         MovieError::FolderTaken => Problem::conflict(
             "folder_taken",
-            "Another movie in this root folder has the same folder name",
+            "Another movie or show in this root folder has the same folder name or a nested folder",
         ),
         MovieError::UnknownReference => {
             Problem::validation("primaryProfileId", "must be a profile of this movie")
@@ -309,6 +309,33 @@ pub(crate) async fn check_profile_for_kind(
 /// several parts, so any number of normal parts is accepted here.
 pub(crate) fn movie_dir(root: &str, folder_name: &str) -> Option<PathBuf> {
     path_inside(FsPath::new(root), folder_name)
+}
+
+/// Whether a parent folder of `folder_name` below `root` is a symlink. A
+/// delete with files refuses such a folder so it cannot discard a folder
+/// outside the root through the link.
+pub(crate) fn folder_parent_has_symlink(root: &str, folder_name: &str) -> bool {
+    let mut parts = Vec::new();
+    for component in FsPath::new(folder_name).components() {
+        let Component::Normal(part) = component else {
+            return true;
+        };
+        parts.push(part.to_string_lossy().into_owned());
+    }
+    if parts.len() <= 1 {
+        return false;
+    }
+    let mut current = PathBuf::from(root);
+    for part in &parts[..parts.len() - 1] {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// A file below the movie's folder, or `None` for a path that is absolute,
@@ -1117,6 +1144,17 @@ pub async fn delete_movie(
         let root = root_path(&state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+        if folder_parent_has_symlink(&root, &movie.folder_name) {
+            tracing::error!(
+                movie_id = id,
+                folder = %movie.folder_name,
+                "movie delete refused: folder passes through a symlinked folder"
+            );
+            return Err(failed(format!(
+                "movie folder {:?} passes through a symlinked folder",
+                movie.folder_name
+            )));
+        }
         let shared = db::movies::folder_holds_other(
             &state.db,
             movie.root_folder_id,
