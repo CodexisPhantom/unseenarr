@@ -1864,7 +1864,9 @@ mod tests {
         assert!(result.imported.is_empty(), "nothing must be imported");
         assert_eq!(result.failed.len(), 1);
         assert!(
-            result.failed[0].message.contains("symbolic link"),
+            result.failed[0]
+                .message
+                .contains("changed during the import"),
             "{}",
             result.failed[0].message
         );
