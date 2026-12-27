@@ -249,6 +249,12 @@ pub struct NewShow {
     quality_profile_ids: Vec<i32>,
     #[serde(default)]
     tags: Vec<i32>,
+    /// Search for missing episodes at once after adding the show. Default
+    /// `false`. Needs `search:run` in the root folder's library: without it
+    /// the show is added without searching. Only monitored, aired episodes
+    /// are searched, up to the missing-search run limit and pause.
+    #[serde(default)]
+    search_on_add: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -627,6 +633,45 @@ pub async fn create_show(
     );
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(created.id, root.library_id);
+    if body.search_on_add && created.monitored {
+        // Searching needs `search:run` for the show's library, on top of
+        // the `library:add` this route already required. Without it the
+        // show stays added and no search runs.
+        if caller.allows_in_library(Permission::SearchRun, root.library_id) {
+            // Indexers can be slow or down. The response must not wait for them.
+            let state = state.clone();
+            let created = created.clone();
+            let search_actor = crate::events::actor_of(&caller);
+            tokio::spawn(async move {
+                if crate::automation::paused(&state).await {
+                    tracing::info!(
+                        show_id = created.id,
+                        "search on add skipped because automation is paused"
+                    );
+                    return;
+                }
+                let limit = crate::missing_search::run_limit(&state).await;
+                if limit == 0 {
+                    return;
+                }
+                let delay = crate::missing_search::indexer_delay_ms(&state).await;
+                crate::missing_search::search_show_missing(
+                    &state,
+                    &created,
+                    limit,
+                    delay,
+                    false,
+                    &search_actor,
+                )
+                .await;
+            });
+        } else {
+            tracing::warn!(
+                show_id = created.id,
+                "search on add skipped, caller lacks `search:run` in the show's library"
+            );
+        }
+    }
     Ok((StatusCode::CREATED, Json(full(&state, created).await?)))
 }
 

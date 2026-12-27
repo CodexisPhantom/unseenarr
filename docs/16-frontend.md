@@ -141,11 +141,11 @@ session.can('library:add')
 
 - The `Permission` type is generated from the OpenAPI document.
 - Navigation entries and buttons are hidden when `can()` is false.
-- Side-effect options follow the same rule: the movie add dialog checks
-  `session.canInLibrary('search:run', selectedRootFolder.libraryId)`, shows
-  "Search when added" only when that holds, and sends `searchOnAdd` as
-  `true` only then (`effectiveSearchOnAdd` in `src/lib/add.ts`). The
-  server enforces `search:run` per library regardless.
+- Side-effect options follow the same rule: the movie and show add dialogs
+  check `session.canInLibrary('search:run', selectedRootFolder.libraryId)`,
+  show "Search when added" only when that holds, and send `searchOnAdd` as
+  `true` only then (`effectiveSearchOnAdd` in `src/lib/add.ts`). The server
+  enforces `search:run` per library regardless.
 - A route the user may not see shows a "no access" page.
 - On `permissions.changed` (SSE) the session reloads `/me`, and after a successful reload the client resets all cached queries.
 - This is presentation only. The server enforces.

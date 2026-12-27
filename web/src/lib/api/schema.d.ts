@@ -4875,6 +4875,13 @@ export interface components {
             qualityProfileIds?: number[];
             /** Format: int32 */
             rootFolderId: number;
+            /**
+             * @description Search for missing episodes at once after adding the show. Default
+             *     `false`. Needs `search:run` in the root folder's library: without it
+             *     the show is added without searching. Only monitored, aired episodes
+             *     are searched, up to the missing-search run limit and pause.
+             */
+            searchOnAdd?: boolean;
             /** @description Episode files sit in season folders. Default `true`. */
             seasonFolder?: boolean;
             /**
