@@ -361,7 +361,7 @@ async fn fake_provider(
     let handler_chunks = Arc::clone(&chunks);
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        post(move |_body: Bytes| {
             let chunks = Arc::clone(&handler_chunks);
             async move {
                 let body = futures_util::stream::unfold(
@@ -665,7 +665,7 @@ async fn a_provider_failure_is_stored_as_an_error_part() {
     let server = tokio::spawn(async move {
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            post(|_body: Bytes| async { StatusCode::TOO_MANY_REQUESTS }),
         );
         let _ = axum::serve(listener, app).await;
     });
