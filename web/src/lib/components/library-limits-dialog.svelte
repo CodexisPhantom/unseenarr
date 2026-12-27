@@ -60,17 +60,29 @@
 			shownId = id;
 			loaded = null;
 		}
-		if (!data || loaded !== null) return;
+		if (!data || loaded === data) return;
 		untrack(() => {
-			useDefaultMax = data.maxOpenPerUser === null;
-			useDefaultExpiry = data.expiryDays === null;
-			maxOpenPerUser = data.maxOpenPerUser ?? data.globalMaxOpenPerUser;
-			expiryDays = data.expiryDays ?? data.globalExpiryDays;
+			if (loaded === null) {
+				useDefaultMax = data.maxOpenPerUser === null;
+				useDefaultExpiry = data.expiryDays === null;
+				maxOpenPerUser = data.maxOpenPerUser ?? data.globalMaxOpenPerUser;
+				expiryDays = data.expiryDays ?? data.globalExpiryDays;
+				failure = '';
+				fieldErrors = {};
+			} else {
+				if (useDefaultMax) maxOpenPerUser = data.globalMaxOpenPerUser;
+				if (useDefaultExpiry) expiryDays = data.globalExpiryDays;
+			}
 			loaded = data;
-			failure = '';
-			fieldErrors = {};
 		});
 	});
+
+	function clearFieldError(field: 'maxOpenPerUser' | 'expiryDays') {
+		if (fieldErrors[field] === undefined) return;
+		const next = { ...fieldErrors };
+		delete next[field];
+		fieldErrors = next;
+	}
 
 	const invalidMax = $derived(
 		!useDefaultMax && (typeof maxOpenPerUser !== 'number' || !Number.isFinite(maxOpenPerUser))
@@ -108,22 +120,21 @@
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
-		mutationFn: async (body: Patch) => {
-			if (!library) throw new Error('No library selected.');
+		mutationFn: async ({ id, body }: { id: number; body: Patch }) => {
 			const { data, error } = await api.PUT('/api/v1/libraries/{id}/request-limits', {
-				params: { path: { id: library.id } },
+				params: { path: { id } },
 				body
 			});
 			if (error) throw problemError(error);
 			return data;
 		},
-		onSuccess: async () => {
+		onSuccess: async (_data, variables) => {
 			failure = '';
 			fieldErrors = {};
 			await queryClient.invalidateQueries({
-				queryKey: ['library-request-limits', library?.id]
+				queryKey: ['library-request-limits', variables.id]
 			});
-			open = false;
+			if (library?.id === variables.id) open = false;
 		},
 		onError: (error) => {
 			const applied = applyError(error, { fields: ['maxOpenPerUser', 'expiryDays'] });
@@ -153,8 +164,8 @@
 				class="grid gap-4"
 				onsubmit={(event) => {
 					event.preventDefault();
-					if (!dirty || hasInvalidNumber || save.isPending) return;
-					save.mutate(patch);
+					if (!dirty || hasInvalidNumber || save.isPending || !library) return;
+					save.mutate({ id: library.id, body: patch });
 				}}
 			>
 				<Field.FieldGroup class="gap-4">
@@ -184,6 +195,7 @@
 								class="w-32 tabular-nums"
 								aria-invalid={invalidMax}
 								bind:value={maxOpenPerUser}
+								oninput={() => clearFieldError('maxOpenPerUser')}
 							/>
 						{/if}
 						<FieldError
@@ -192,7 +204,11 @@
 						<Label class="gap-2 font-normal">
 							<Checkbox
 								aria-label="Use the global default for open requests"
-								bind:checked={useDefaultMax}
+								checked={useDefaultMax}
+								onCheckedChange={(on) => {
+									useDefaultMax = on === true;
+									clearFieldError('maxOpenPerUser');
+								}}
 								disabled={save.isPending}
 							/>
 							Use the global default
@@ -226,6 +242,7 @@
 								class="w-32 tabular-nums"
 								aria-invalid={invalidExpiry}
 								bind:value={expiryDays}
+								oninput={() => clearFieldError('expiryDays')}
 							/>
 						{/if}
 						<FieldError
@@ -234,7 +251,11 @@
 						<Label class="gap-2 font-normal">
 							<Checkbox
 								aria-label="Use the global default for request expiry"
-								bind:checked={useDefaultExpiry}
+								checked={useDefaultExpiry}
+								onCheckedChange={(on) => {
+									useDefaultExpiry = on === true;
+									clearFieldError('expiryDays');
+								}}
 								disabled={save.isPending}
 							/>
 							Use the global default

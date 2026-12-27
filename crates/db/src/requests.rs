@@ -30,7 +30,7 @@ pub const MAX_EXPIRY_DAYS_FOR_SECONDS: i64 = (u64::MAX / 86_400) as i64;
 /// The per-library override row for `library_id`, if one exists. A `None`
 /// column in the row means the global setting applies.
 pub async fn limit_for_library(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     library_id: i32,
 ) -> Result<Option<request_limits::Model>, DbErr> {
     request_limits::Entity::find_by_id(library_id).one(db).await
@@ -39,7 +39,7 @@ pub async fn limit_for_library(
 /// Writes the per-library override row, replacing any existing one. A
 /// negative value is refused by the table check.
 pub async fn set_limit(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     library_id: i32,
     max_open_per_user: Option<i32>,
     expiry_days: Option<i32>,

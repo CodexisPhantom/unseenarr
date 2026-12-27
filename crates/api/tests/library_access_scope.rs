@@ -1208,6 +1208,14 @@ async fn library_request_limits_can_be_set_changed_and_removed_and_audited() {
         .owner(Method::GET, "/api/v1/libraries/999999/request-limits", None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/libraries/999999/request-limits",
+            Some(json!({ "maxOpenPerUser": -1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
 }
 
 #[tokio::test]

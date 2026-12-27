@@ -282,10 +282,15 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-async fn ensure_library_manage(state: &AppState, caller: &Caller, id: i32) -> Result<(), Problem> {
+fn ensure_library_manage_permission(caller: &Caller, id: i32) -> Result<(), Problem> {
     if !caller.allows_in_library(Permission::SettingsManage, id) {
         return Err(Problem::not_found());
     }
+    Ok(())
+}
+
+async fn ensure_library_manage(state: &AppState, caller: &Caller, id: i32) -> Result<(), Problem> {
+    ensure_library_manage_permission(caller, id)?;
     db::libraries::find(&state.db, id)
         .await
         .map_err(failed)?
@@ -358,7 +363,11 @@ pub async fn update_library_request_limits(
     Path(id): Path<i32>,
     Json(body): Json<LibraryRequestLimitsPatch>,
 ) -> Result<Json<LibraryRequestLimits>, Problem> {
-    ensure_library_manage(&state, &caller, id).await?;
+    ensure_library_manage_permission(&caller, id)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    if !db::libraries::exists(&txn, id).await.map_err(failed)? {
+        return Err(Problem::not_found());
+    }
     if let Some(Some(value)) = body.max_open_per_user
         && !(0..=MAX_OPEN_PER_USER).contains(&i64::from(value))
     {
@@ -376,18 +385,21 @@ pub async fn update_library_request_limits(
         ));
     }
 
-    let before = db::requests::limit_for_library(&state.db, id)
+    let before = db::requests::limit_for_library(&txn, id)
         .await
         .map_err(failed)?;
     let before_max = before.as_ref().and_then(|row| row.max_open_per_user);
     let before_expiry = before.as_ref().and_then(|row| row.expiry_days);
     let after_max = body.max_open_per_user.unwrap_or(before_max);
     let after_expiry = body.expiry_days.unwrap_or(before_expiry);
-
-    if before_max != after_max || before_expiry != after_expiry {
-        db::requests::set_limit(&state.db, id, after_max, after_expiry)
+    let changed = before_max != after_max || before_expiry != after_expiry;
+    if changed {
+        db::requests::set_limit(&txn, id, after_max, after_expiry)
             .await
             .map_err(failed)?;
+    }
+    txn.commit().await.map_err(failed)?;
+    if changed {
         let event = Event::new("library.updated").target("library", id).data(
             Changes::new()
                 .field("maxOpenPerUser", before_max, after_max)
