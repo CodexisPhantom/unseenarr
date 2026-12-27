@@ -562,12 +562,14 @@ unmanaged.
   a folder recursively, with everything in it, sidecar subtitles included —
   and the original is removed only after the copy. Symlinks in the tree are
   recreated as links and are not followed, so a link that points at the tree
-  or at one of its ancestors cannot loop the copy. When a discard fails,
-  the delete that asked for it deletes nothing: no file is discarded and
-  no library row is removed, and the response is 500
+  or at one of its ancestors cannot loop the copy. When the folder discard fails,
+  the delete that asked for it removes nothing, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
-  record is not a silently lost delete. Retrying after fixing the bin path
-  or permissions completes it. A title folder, movie file or episode file
+  record is not a silently lost delete. When an outside file discard fails
+  after the folder or an earlier outside file was discarded, the request
+  still fails with 500, the stored file rows whose files are gone are
+  removed, and the detail lists what was removed and what was not.
+  Retrying after fixing the bin path or permissions completes it. A title folder, movie file or episode file
   that is already gone from disk counts as discarded. The discard succeeds
   and creates no timestamp folder in the bin. Before a delete with files
   changes the library it checks the root folder. The delete fails with 500
