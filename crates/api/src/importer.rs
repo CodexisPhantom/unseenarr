@@ -550,7 +550,16 @@ pub async fn run_pending(state: &AppState) -> Summary {
             };
         }
     };
-    let plan = Plan::load(state).await;
+    let plan = match Plan::load(state).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the import settings");
+            return Summary {
+                imported: 0,
+                failed: 0,
+            };
+        }
+    };
     let mut summary = Summary {
         imported: 0,
         failed: 0,
@@ -641,14 +650,14 @@ impl Plan {
         })
     }
 
-    pub(crate) async fn load(state: &AppState) -> Self {
-        Self {
+    pub(crate) async fn load(state: &AppState) -> io::Result<Self> {
+        Ok(Self {
             naming: crate::naming_settings::config(state).await.ok(),
             use_hardlinks: setting(state, USE_HARDLINKS, true).await,
             skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
             extra_file_extensions: extra_file_extensions(state).await,
-            recycle_bin: crate::recycle_bin::path(state).await,
-        }
+            recycle_bin: crate::recycle_bin::path(state).await?,
+        })
     }
 }
 
@@ -1026,7 +1035,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         naming,
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
-        recycle_bin: crate::recycle_bin::path(state).await,
+        recycle_bin: crate::recycle_bin::path(state).await?,
         extra_file_extensions: extra_file_extensions(state).await,
         locks: state.grabs.clone(),
     };
