@@ -791,6 +791,7 @@ pub struct UpdateQualityProfileInput {
     pub upgrade_allowed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutoff: Option<i32>,
+    /// Replaces the profile's ordered quality list, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<ProfileItemInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -808,6 +809,7 @@ pub struct UpdateQualityProfileInput {
         deserialize_with = "nullable"
     )]
     pub protocol_preference: Option<Option<String>>,
+    /// Replaces the profile's current format scores, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_scores: Option<Vec<FormatScoreInput>>,
 }
@@ -904,6 +906,7 @@ pub struct UpdateCustomFormatInput {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_custom_format_when_renaming: Option<bool>,
+    /// Replaces the current specifications, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub specifications: Option<Vec<CustomFormatSpecificationInput>>,
 }
@@ -992,6 +995,7 @@ pub struct CreateLanguageProfileInput {
 pub struct UpdateLanguageProfileInput {
     pub id: i32,
     pub name: String,
+    /// Replaces the current items, so send every entry.
     pub items: Vec<LanguageItemInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutoff: Option<i32>,
@@ -1026,16 +1030,83 @@ impl UpdateTagInput {
     }
 }
 
+/// The kind of a TRaSH guide item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashGuideKind {
+    CustomFormat,
+    CfGroup,
+    QualityProfile,
+    QualitySize,
+}
+
+impl TrashGuideKind {
+    /// The wire value stored by the route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CustomFormat => "custom_format",
+            Self::CfGroup => "cf_group",
+            Self::QualityProfile => "quality_profile",
+            Self::QualitySize => "quality_size",
+        }
+    }
+}
+
+/// Which TRaSH guide tree an item belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashGuideMediaKind {
+    Movie,
+    Show,
+}
+
+impl TrashGuideMediaKind {
+    /// The wire value stored by the route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Show => "show",
+        }
+    }
+}
+
+/// The apply state of a TRaSH guide item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashGuideState {
+    NotApplied,
+    Applied,
+    Synced,
+    UpdateAvailable,
+    ChangedLocally,
+}
+
+impl TrashGuideState {
+    /// The wire value stored by the route.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotApplied => "not_applied",
+            Self::Applied => "applied",
+            Self::Synced => "synced",
+            Self::UpdateAvailable => "update_available",
+            Self::ChangedLocally => "changed_locally",
+        }
+    }
+}
+
 /// Input of `list_trash_guides`.
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListTrashGuidesInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    pub kind: Option<TrashGuideKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_kind: Option<String>,
+    pub media_kind: Option<TrashGuideMediaKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<TrashGuideState>,
     /// Case-insensitive part of the guide item name.
     #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1048,16 +1119,14 @@ pub struct ListTrashGuidesInput {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApplyItemInput {
-    pub kind: String,
+    pub kind: TrashGuideKind,
     pub trash_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_in_sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_profile_id: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub force: Option<bool>,
+    pub media_kind: Option<TrashGuideMediaKind>,
 }
 
 /// Input of `preview_trash_guides` and `apply_trash_guides`.
@@ -1074,8 +1143,10 @@ pub struct UpdateIndexerInput {
     pub id: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Replaces the current categories, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub categories: Option<Vec<i32>>,
+    /// Replaces the current show categories, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tv_categories: Option<Vec<i32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1086,6 +1157,7 @@ pub struct UpdateIndexerInput {
     pub minimum_delay_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Replaces the current tags, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<i32>>,
 }
@@ -1112,6 +1184,7 @@ pub struct UpdateDownloadClientInput {
     pub remove_completed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// Replaces the current tags, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<i32>>,
 }
@@ -1130,6 +1203,7 @@ pub struct UpdateNotificationInput {
     pub id: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Replaces the current events, so send every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1549,7 +1623,7 @@ impl Catalog {
                 },
                 ToolDef {
                     name: "apply_trash_guides",
-                    description: "Apply TRaSH guide items. Needs approval before it runs.",
+                    description: "Apply TRaSH guide items. Items the user changed locally are skipped; a person can overwrite them in the web interface. Needs approval before it runs.",
                     permission: Some(Permission::ProfilesManage),
                     risk: Risk::Mutate,
                     input_schema: schema_of::<ApplyTrashGuidesInput>(),
@@ -1633,9 +1707,9 @@ impl Catalog {
                 },
                 ToolDef {
                     name: "run_task",
-                    description: "Start a scheduled task now. Needs approval before it runs.",
+                    description: "Start a scheduled task now. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
                     permission: Some(Permission::SystemTasks),
-                    risk: Risk::Mutate,
+                    risk: Risk::Destructive,
                     input_schema: schema_of::<RunTaskInput>(),
                 },
             ],
@@ -1924,6 +1998,7 @@ mod tests {
             "delete_download_client",
             "update_notification",
             "delete_notification",
+            "run_task",
         ] {
             let schema = &catalog().get(name).unwrap().input_schema;
             let properties = schema["properties"].as_object().expect("properties");
@@ -2267,7 +2342,7 @@ mod tests {
             ),
             ("list_root_folders", Permission::SettingsRead, Risk::Read),
             ("list_tasks", Permission::SystemTasks, Risk::Read),
-            ("run_task", Permission::SystemTasks, Risk::Mutate),
+            ("run_task", Permission::SystemTasks, Risk::Destructive),
         ];
         for (name, permission, risk) in expected {
             let tool = catalog()
@@ -2276,6 +2351,83 @@ mod tests {
             assert_eq!(tool.permission, Some(permission), "{name}");
             assert_eq!(tool.risk, risk, "{name}");
         }
+    }
+
+    #[test]
+    fn trash_guide_inputs_use_the_route_enums_and_refuse_force() {
+        let resolved = |input: Value| serde_json::from_value::<ListTrashGuidesInput>(input).is_ok();
+        assert!(resolved(json!({})));
+        assert!(resolved(json!({
+            "kind": "custom_format",
+            "mediaKind": "movie",
+            "state": "not_applied"
+        })));
+        for invalid in [
+            json!({ "kind": "wrong" }),
+            json!({ "mediaKind": "wrong" }),
+            json!({ "state": "wrong" }),
+        ] {
+            assert!(!resolved(invalid.clone()), "{invalid}");
+        }
+
+        let apply = |input: Value| serde_json::from_value::<ApplyTrashGuidesInput>(input).is_ok();
+        assert!(apply(json!({
+            "items": [{ "kind": "quality_profile", "trashId": "x", "mediaKind": "show" }]
+        })));
+        for invalid in [
+            json!({ "items": [{ "kind": "wrong", "trashId": "x" }] }),
+            json!({ "items": [{ "kind": "custom_format", "trashId": "x", "mediaKind": "wrong" }] }),
+            json!({ "items": [{ "kind": "custom_format", "trashId": "x", "force": true }] }),
+        ] {
+            assert!(!apply(invalid.clone()), "{invalid}");
+        }
+
+        let schema = &catalog().get("list_trash_guides").unwrap().input_schema;
+        fn enum_values(field: &Value, schema: &Value) -> Vec<String> {
+            if let Some(values) = field["enum"].as_array() {
+                return values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect();
+            }
+            if let Some(reference) = field["$ref"].as_str() {
+                let name = reference.rsplit('/').next().expect("definition name");
+                return enum_values(&schema["$defs"][name], schema);
+            }
+            for key in ["anyOf", "oneOf"] {
+                if let Some(alternatives) = field[key].as_array() {
+                    return alternatives
+                        .iter()
+                        .flat_map(|alternative| enum_values(alternative, schema))
+                        .collect();
+                }
+            }
+            Vec::new()
+        }
+        let properties = &schema["properties"];
+        assert_eq!(
+            enum_values(&properties["kind"], schema),
+            vec![
+                "custom_format",
+                "cf_group",
+                "quality_profile",
+                "quality_size"
+            ]
+        );
+        assert_eq!(
+            enum_values(&properties["mediaKind"], schema),
+            vec!["movie", "show"]
+        );
+        assert_eq!(
+            enum_values(&properties["state"], schema),
+            vec![
+                "not_applied",
+                "applied",
+                "synced",
+                "update_available",
+                "changed_locally"
+            ]
+        );
     }
 
     #[test]

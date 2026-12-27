@@ -536,8 +536,8 @@ notification targets, root folders and tasks. Mutating tools include
 `update_quality_profile`, `create_custom_format`, `update_custom_format`,
 `update_quality_definition`, `create_language_profile`,
 `update_language_profile`, `create_tag`, `update_tag`,
-`apply_trash_guides`, `sync_trash_guides` and `run_task`. Destructive or
-security relevant tools include
+`apply_trash_guides` and `sync_trash_guides`. Destructive or
+security relevant tools include `run_task`,
 `remove_queue_item`, `delete_movie`, `delete_show`, `delete_file`,
 `delete_quality_profile`, `delete_custom_format`, `delete_language_profile`,
 `delete_tag`,
@@ -545,9 +545,10 @@ security relevant tools include
 `update_indexer`, `delete_download_client`, `update_download_client`,
 `delete_notification` and `update_notification`. `remove_queue_item` deletes
 the item and its files from the download client because `removeFromClient`
-defaults to true, and `delete_file` deletes a movie file from disk. Every
-settings write, indexer, download client and notification write, and every
-delete is destructive or security relevant; they wait for approval and never
+defaults to true, `delete_file` deletes a movie file from disk, and `run_task`
+can start recycle bin cleanup, prune tasks and backups. Every settings write,
+task run, indexer, download client and notification write, and every delete
+is destructive or security relevant; they wait for approval and never
 auto-approve, and MCP clients must confirm them. No tool input accepts a
 secret, connection URL, username or host path, and no tool result returns
 them. `update_settings` names exactly one settings section with at least one
@@ -729,8 +730,9 @@ next background event, bounded by `cooldownSeconds` and `maxRunsPerHour`.
 `/mcp` is Streamable HTTP with bearer API keys. Tools come from the shared
 catalog and are listed and callable only when the key holds their backing
 permission. Write tools run with the key's permissions. Destructive tools,
-including settings, indexer, download client and notification writes and every
-delete, are listed only for clients that declare form elicitation, and a
+including settings, task runs, indexer, download client and notification
+writes and every delete, are listed only for clients that declare form
+elicitation, and a
 direct call from another client is refused. A destructive call asks the
 client to confirm. The
 confirmation is sealed to the API key and exact arguments with an HMAC-SHA256

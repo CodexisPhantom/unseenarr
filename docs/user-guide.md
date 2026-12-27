@@ -699,11 +699,11 @@ settings. Users, roles, API keys, ownership, backups, proxy settings, AI
 providers, AI rules, libraries and root folder writes stay out. No tool asks
 for or returns a secret, connection URL, username or host path; enter those
 in the web interface. Root folders show only the id, media kind, library id
-and last path component. Settings writes, indexer, download client and
-notification writes, and every delete are destructive or security relevant:
-a person approves each call and rules cannot auto-approve it. Quality
-profiles, custom formats, quality sizes, language profiles, tags and TRaSH
-apply are mutate, so they can be listed in `autoApprove`.
+and last path component. Settings writes, task runs, indexer, download client
+and notification writes, and every delete are destructive or security
+relevant: a person approves each call and rules cannot auto-approve it.
+Quality profiles, custom formats, quality sizes, language profiles, tags and
+TRaSH apply and sync are mutate, so they can be listed in `autoApprove`.
 
 Open Automations (`ai:manage`) to create, edit, enable, delete and run AI
 rules, and to read their runs. A rule fires on a persisted domain event
@@ -786,8 +786,8 @@ MCP lists the read and write tools the key's permissions allow, resources
 (`unseenarr://movies`, `unseenarr://movie/{id}`, `unseenarr://queue` and
 similar) and prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
 Read and write tools run with the key's permissions. Destructive or security
-relevant tools, including settings, indexer, download client and notification
-writes and every delete, are listed only for clients that support
+relevant tools, including settings, task runs, indexer, download client and
+notification writes and every delete, are listed only for clients that support
 elicitation, and each destructive call asks the client to confirm the exact
 tool and arguments; a `confirm` argument in tool input is refused. No tool
 takes or returns a secret, connection URL, username or host path. Each tool

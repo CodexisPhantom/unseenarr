@@ -55,12 +55,12 @@ names and provider text are written by strangers.
   language profiles, tags, TRaSH guides, indexers, download clients,
   notification targets, root folders, tasks and the subtitle settings. No
   tool accepts or returns a secret, connection URL, username or host path;
-  people enter those in the web interface. Settings writes, indexer, download
-  client and notification writes, and every delete are destructive or
-  security relevant: they wait for a person, never auto-approve and MCP
-  clients must confirm them. Quality profile, custom format, quality size,
-  language profile, tag and TRaSH apply writes are mutate. This changes the
-  earlier exclusion of settings writes.
+  people enter those in the web interface. Settings writes, task runs,
+  indexer, download client and notification writes, and every delete are
+  destructive or security relevant: they wait for a person, never
+  auto-approve and MCP clients must confirm them. Quality profile, custom
+  format, quality size, language profile, tag and TRaSH apply and sync writes
+  are mutate. This changes the earlier exclusion of settings writes.
 
 ### AI agent
 
@@ -84,7 +84,8 @@ names and provider text are written by strangers.
   again. A rule may auto-approve named `mutate` tools; `destructive` tools
   never auto-approve. `remove_queue_item` is destructive because
   `removeFromClient` defaults to true and deletes files from the download
-  client.
+  client. `run_task` is destructive because it can start recycle bin cleanup,
+  prune tasks and backups.
 - **Rules.** A rule is a trigger (event kind plus declarative field filters, no
   expressions), a prompt template, a provider and the tools it may use. Rules
   run as the user who created them and stop when that user is disabled or

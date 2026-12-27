@@ -1809,7 +1809,13 @@ async fn trash_guide_tools_list_filter_preview_apply_and_sync() {
         .unwrap();
     assert_eq!(limited["total"], 3);
     assert_eq!(limited["items"].as_array().unwrap().len(), 1);
-    for bad in [json!({ "limit": 0 }), json!({ "limit": 101 })] {
+    for bad in [
+        json!({ "limit": 0 }),
+        json!({ "limit": 101 }),
+        json!({ "kind": "wrong" }),
+        json!({ "mediaKind": "wrong" }),
+        json!({ "state": "wrong" }),
+    ] {
         assert!(
             matches!(
                 executor
@@ -1856,6 +1862,26 @@ async fn trash_guide_tools_list_filter_preview_apply_and_sync() {
         ),
         "dryRun must not be accepted from the model"
     );
+    assert!(
+        matches!(
+            validate_arguments("apply_trash_guides", &json!({ "items": [] })),
+            Err(ToolError::InvalidArguments(_))
+        ),
+        "an empty items list must be refused"
+    );
+    for invalid in [
+        json!({ "items": [{ "kind": "custom_format", "trashId": hdr_id, "force": true }] }),
+        json!({ "items": [{ "kind": "wrong", "trashId": hdr_id }] }),
+        json!({ "items": [{ "kind": "custom_format", "trashId": hdr_id, "mediaKind": "wrong" }] }),
+    ] {
+        assert!(
+            matches!(
+                validate_arguments("apply_trash_guides", &invalid),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{invalid}"
+        );
+    }
 
     let synced = executor
         .execute("sync_trash_guides", json!({}), &tasks)
@@ -2128,6 +2154,18 @@ async fn indexer_client_and_notification_tools_omit_secrets_urls_and_paths() {
             ),
             "{tool}: {args}"
         );
+        let manager = match tool {
+            "update_indexer" => &indexers_manager,
+            "update_download_client" => &clients_manager,
+            _ => &settings_manager,
+        };
+        assert!(
+            matches!(
+                executor.execute(tool, args.clone(), manager).await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "executor {tool}: {args}"
+        );
     }
 }
 
@@ -2258,25 +2296,27 @@ fn every_approval_tool_has_argument_validation_and_effective_arguments() {
             "cutoff": 7,
             "items": [{ "type": "quality", "qualityId": 7, "allowed": true }]
         }),
-        "update_quality_profile" => json!({ "id": 1 }),
+        "update_quality_profile" => json!({ "id": 1, "name": "Profile" }),
         "delete_quality_profile" => json!({ "id": 1 }),
         "create_custom_format" => json!({ "name": "Format" }),
-        "update_custom_format" => json!({ "id": 1 }),
+        "update_custom_format" => json!({ "id": 1, "name": "Format" }),
         "delete_custom_format" => json!({ "id": 1 }),
-        "update_quality_definition" => json!({ "qualityId": 7 }),
+        "update_quality_definition" => json!({ "qualityId": 7, "minSize": 1.0 }),
         "create_language_profile" => json!({ "name": "English", "items": [] }),
         "update_language_profile" => json!({ "id": 1, "name": "English", "items": [] }),
         "delete_language_profile" => json!({ "id": 1 }),
         "create_tag" => json!({ "label": "tag" }),
         "update_tag" => json!({ "id": 1, "label": "tag" }),
         "delete_tag" => json!({ "id": 1 }),
-        "apply_trash_guides" => json!({ "items": [] }),
+        "apply_trash_guides" => json!({
+            "items": [{ "kind": "custom_format", "trashId": "x" }]
+        }),
         "sync_trash_guides" => json!({}),
-        "update_indexer" => json!({ "id": 1 }),
+        "update_indexer" => json!({ "id": 1, "name": "Indexer" }),
         "delete_indexer" => json!({ "id": 1 }),
-        "update_download_client" => json!({ "id": 1 }),
+        "update_download_client" => json!({ "id": 1, "name": "Client" }),
         "delete_download_client" => json!({ "id": 1 }),
-        "update_notification" => json!({ "id": 1 }),
+        "update_notification" => json!({ "id": 1, "name": "Target" }),
         "delete_notification" => json!({ "id": 1 }),
         "run_task" => json!({ "name": "test.task" }),
         other => panic!("no minimal arguments for approval tool `{other}`"),
@@ -2297,5 +2337,51 @@ fn every_approval_tool_has_argument_validation_and_effective_arguments() {
             "{} has no effective arguments entry",
             tool.name
         );
+    }
+}
+
+#[test]
+fn update_tools_must_change_at_least_one_field() {
+    let empty = [
+        ("update_subtitle_settings", json!({})),
+        ("update_quality_profile", json!({ "id": 1 })),
+        ("update_custom_format", json!({ "id": 1 })),
+        ("update_quality_definition", json!({ "qualityId": 7 })),
+        (
+            "update_quality_definition",
+            json!({ "qualityId": 7, "mediaKind": "movie" }),
+        ),
+        ("update_indexer", json!({ "id": 1 })),
+        ("update_download_client", json!({ "id": 1 })),
+        ("update_notification", json!({ "id": 1 })),
+    ];
+    for (tool, args) in empty {
+        assert!(
+            matches!(
+                validate_arguments(tool, &args),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{tool}: {args}"
+        );
+    }
+    for (tool, args) in [
+        (
+            "update_subtitle_settings",
+            json!({ "defaultProfileId": null }),
+        ),
+        (
+            "update_quality_profile",
+            json!({ "id": 1, "protocolPreference": null }),
+        ),
+        (
+            "update_quality_definition",
+            json!({ "qualityId": 7, "preferredSize": null }),
+        ),
+        ("update_custom_format", json!({ "id": 1, "name": "Format" })),
+        ("update_indexer", json!({ "id": 1, "tags": [] })),
+        ("update_download_client", json!({ "id": 1, "tags": [] })),
+        ("update_notification", json!({ "id": 1, "events": [] })),
+    ] {
+        assert!(validate_arguments(tool, &args).is_ok(), "{tool}: {args}");
     }
 }

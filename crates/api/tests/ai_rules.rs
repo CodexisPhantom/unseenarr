@@ -2729,30 +2729,34 @@ async fn rule_final_answer_at_the_daily_token_cap_succeeds_and_stops_the_next_ru
 #[tokio::test]
 async fn settings_and_delete_tools_never_auto_approve_but_trash_apply_can() {
     let app = App::new().await;
-    for tool in [
-        "update_settings",
-        "update_indexer",
-        "delete_quality_profile",
-    ] {
+    let mut destructive = 0;
+    for tool in tools::catalog()
+        .tools()
+        .iter()
+        .filter(|tool| tool.risk == tools::Risk::Destructive)
+    {
+        destructive += 1;
+        let name = tool.name;
         let (status, reply) = app
             .owner(
                 Method::POST,
                 RULES,
                 Some(json!({
-                    "name": format!("Cannot auto {tool}"),
+                    "name": format!("Cannot auto {name}"),
                     "eventKind": "movie.added",
                     "promptTemplate": "x",
-                    "tools": [tool],
-                    "autoApprove": [tool]
+                    "tools": [name],
+                    "autoApprove": [name]
                 })),
             )
             .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{tool}: {reply}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {reply}");
         assert_eq!(
             reply["errors"][0]["field"], "autoApprove",
-            "{tool}: {reply}"
+            "{name}: {reply}"
         );
     }
+    assert!(destructive > 0, "the catalog lists destructive tools");
 
     let rule = app
         .add_rule(

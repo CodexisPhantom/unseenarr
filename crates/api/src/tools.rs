@@ -209,6 +209,9 @@ impl ToolExecutor for ApiToolExecutor {
         {
             return Err(ToolError::Forbidden);
         }
+        if tool.risk.requires_approval() {
+            validate_arguments(name, &args)?;
+        }
         let (method, template) =
             backing_route(name).ok_or_else(|| ToolError::UnknownTool(name.to_owned()))?;
         let original_args = args.clone();
@@ -654,30 +657,63 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
             let input = parse_stored::<UpdateSettingsInput>(args)?;
             input.selected().map(|_| ())
         }
-        "update_subtitle_settings" => parse_stored::<UpdateSubtitleSettingsInput>(args).map(|_| ()),
+        "update_subtitle_settings" => {
+            let input = parse_stored::<UpdateSubtitleSettingsInput>(args)?;
+            require_update_change(&input, &[])
+        }
         "create_quality_profile" => parse_stored::<CreateQualityProfileInput>(args).map(|_| ()),
-        "update_quality_profile" => parse_stored::<UpdateQualityProfileInput>(args).map(|_| ()),
+        "update_quality_profile" => {
+            let input = parse_stored::<UpdateQualityProfileInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_quality_profile" => parse_stored::<IdInput>(args).map(|_| ()),
         "create_custom_format" => parse_stored::<CreateCustomFormatInput>(args).map(|_| ()),
-        "update_custom_format" => parse_stored::<UpdateCustomFormatInput>(args).map(|_| ()),
+        "update_custom_format" => {
+            let input = parse_stored::<UpdateCustomFormatInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_custom_format" => parse_stored::<IdInput>(args).map(|_| ()),
         "update_quality_definition" => {
             let input = parse_stored::<UpdateQualityDefinitionInput>(args)?;
-            checked_media_kind(input.media_kind.as_deref()).map(|_| ())
+            checked_media_kind(input.media_kind.as_deref())?;
+            require_update_change(&input, &["qualityId", "mediaKind"])
         }
         "create_language_profile" => parse_stored::<CreateLanguageProfileInput>(args).map(|_| ()),
-        "update_language_profile" => parse_stored::<UpdateLanguageProfileInput>(args).map(|_| ()),
+        "update_language_profile" => {
+            let input = parse_stored::<UpdateLanguageProfileInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_language_profile" => parse_stored::<IdInput>(args).map(|_| ()),
         "create_tag" => parse_stored::<CreateTagInput>(args).map(|_| ()),
-        "update_tag" => parse_stored::<UpdateTagInput>(args).map(|_| ()),
+        "update_tag" => {
+            let input = parse_stored::<UpdateTagInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_tag" => parse_stored::<IdInput>(args).map(|_| ()),
-        "apply_trash_guides" => parse_stored::<ApplyTrashGuidesInput>(args).map(|_| ()),
+        "apply_trash_guides" => {
+            let input = parse_stored::<ApplyTrashGuidesInput>(args)?;
+            if input.items.is_empty() {
+                return Err(ToolError::InvalidArguments(
+                    "items must hold at least one guide item".to_owned(),
+                ));
+            }
+            Ok(())
+        }
         "sync_trash_guides" => parse_stored::<EmptyInput>(args).map(|_| ()),
-        "update_indexer" => parse_stored::<UpdateIndexerInput>(args).map(|_| ()),
+        "update_indexer" => {
+            let input = parse_stored::<UpdateIndexerInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_indexer" => parse_stored::<IdInput>(args).map(|_| ()),
-        "update_download_client" => parse_stored::<UpdateDownloadClientInput>(args).map(|_| ()),
+        "update_download_client" => {
+            let input = parse_stored::<UpdateDownloadClientInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_download_client" => parse_stored::<IdInput>(args).map(|_| ()),
-        "update_notification" => parse_stored::<UpdateNotificationInput>(args).map(|_| ()),
+        "update_notification" => {
+            let input = parse_stored::<UpdateNotificationInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         "delete_notification" => parse_stored::<IdInput>(args).map(|_| ()),
         "run_task" => {
             let input = parse_stored::<RunTaskInput>(args)?;
@@ -846,7 +882,7 @@ fn compact_root_folders(value: Value) -> Value {
     )
 }
 
-fn trash_field_matches(item: &Value, field: &str, wanted: &Option<String>) -> bool {
+fn trash_field_matches(item: &Value, field: &str, wanted: Option<&str>) -> bool {
     match wanted {
         None => true,
         Some(wanted) => item
@@ -863,9 +899,13 @@ fn trash_list(value: &Value, input: &ListTrashGuidesInput) -> Option<Value> {
     let mut total = 0usize;
     let mut kept = Vec::new();
     for item in items {
-        if !trash_field_matches(item, "kind", &input.kind)
-            || !trash_field_matches(item, "mediaKind", &input.media_kind)
-            || !trash_field_matches(item, "state", &input.state)
+        if !trash_field_matches(item, "kind", input.kind.map(|kind| kind.as_str()))
+            || !trash_field_matches(
+                item,
+                "mediaKind",
+                input.media_kind.map(|kind| kind.as_str()),
+            )
+            || !trash_field_matches(item, "state", input.state.map(|state| state.as_str()))
         {
             continue;
         }
@@ -898,6 +938,25 @@ fn trash_list(value: &Value, input: &ListTrashGuidesInput) -> Option<Value> {
 fn parse_stored<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
     serde_json::from_value::<T>(args.clone())
         .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+fn require_update_change<T: serde::Serialize>(
+    input: &T,
+    identifiers: &[&str],
+) -> Result<(), ToolError> {
+    let mut value =
+        serde_json::to_value(input).map_err(|error| ToolError::Failed(error.to_string()))?;
+    if let Some(fields) = value.as_object_mut() {
+        for identifier in identifiers {
+            fields.remove(*identifier);
+        }
+    }
+    if value.as_object().is_none_or(|fields| fields.is_empty()) {
+        return Err(ToolError::InvalidArguments(
+            "must set at least one field to change".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
