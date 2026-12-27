@@ -55,6 +55,13 @@ the preferred size lies between them. A change that fails validation is
 refused with a 422 and nothing is stored; instance import skips a
 definition whose limits fail validation instead of storing it.
 
+A quality profile may also store its own limits per quality in
+`quality_sizes`. A quality in that list uses the profile's limits instead
+of the shared definition; qualities absent from it keep the shared limits.
+A profile without its own sizes therefore uses the shared definitions.
+Search, RSS sync and grab scoring use the effective limits of the profile
+they score for.
+
 ## Quality profile
 
 - An ordered list of qualities or quality groups, each allowed or not.
@@ -75,6 +82,11 @@ definition whose limits fail validation instead of storing it.
   the global `scoring.protocol_preference` setting (docs/10). The stored
   column is null in that case, and an explicit `none` on a profile beats
   a global preference that is not `none`.
+- `qualitySizes`: optional size limits per quality, each with `minSize`,
+  `preferredSize` and `maxSize`. An empty list uses the shared
+  `quality_definitions`. A show profile may set sizes only for TV
+  qualities. The profile editor shows each quality's effective limits and
+  whether they come from the profile or the shared definitions.
 
 Groups need at least two qualities, a unique name, and an id of 1000 or
 more. The profile editor edits the language and the format scores, and it
@@ -492,7 +504,9 @@ Units and validation are as for movies (megabytes per minute, editable with
 The size of a release is divided by the runtime of the episodes it covers:
 `size / (sum of runtimes)`. For a pack that is the average per episode, which
 is Sonarr's rule. The runtime of an episode is its own, else the show's; a
-covered episode without any runtime skips the check.
+covered episode without any runtime skips the check. A show profile's own
+`qualitySizes` replace the shared TV definitions for the qualities they
+list, as they do for movies.
 
 ### Custom formats for TV
 

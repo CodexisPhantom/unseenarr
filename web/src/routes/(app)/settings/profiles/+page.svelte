@@ -4,6 +4,7 @@
 	import type { CustomFormat } from '#lib/custom-formats.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ProfileFormDialog from '#lib/components/profile-form-dialog.svelte';
+	import type { QualityDefinition } from '#lib/quality-definitions.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
@@ -40,8 +41,43 @@
 		}
 	}));
 
+	const movieDefinitions = createQuery(() => ({
+		queryKey: ['quality-definitions'],
+		enabled: read && manage,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-definitions');
+			if (!data) throw new Error(error?.detail ?? 'The quality sizes could not be loaded.');
+			return data;
+		}
+	}));
+
+	const showDefinitions = createQuery(() => ({
+		queryKey: ['quality-definitions-show'],
+		enabled: read && manage,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-definitions', {
+				params: { query: { mediaKind: 'show' } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The TV quality sizes could not be loaded.');
+			return data;
+		}
+	}));
+
 	const noFormats: readonly CustomFormat[] = [];
 	const formats = $derived(customFormats.data ?? noFormats);
+	const noDefinitions: readonly QualityDefinition[] = [];
+	const qualityDefinitions = $derived({
+		movie: movieDefinitions.data ?? noDefinitions,
+		show: showDefinitions.data ?? noDefinitions
+	});
+	const definitionsPending = $derived(movieDefinitions.isPending || showDefinitions.isPending);
+	const definitionsError = $derived(
+		movieDefinitions.isError
+			? movieDefinitions.error.message
+			: showDefinitions.isError
+				? showDefinitions.error.message
+				: ''
+	);
 
 	let formOpen = $state(false);
 	let editing = $state.raw<QualityProfile | null>(null);
@@ -152,6 +188,9 @@
 			{formats}
 			formatsPending={customFormats.isPending}
 			formatsError={customFormats.isError ? customFormats.error.message : ''}
+			{qualityDefinitions}
+			{definitionsPending}
+			{definitionsError}
 		/>
 
 		<AlertDialog.Root open={deleting !== null} onOpenChange={(open) => !open && (deleting = null)}>

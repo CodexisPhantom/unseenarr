@@ -5284,6 +5284,8 @@ export interface components {
              *     `scoring.protocol_preference` setting.
              */
             protocolPreference?: string | null;
+            /** @description Size limits this profile sets. Absent or empty uses the shared limits. */
+            qualitySizes?: components["schemas"]["ProfileQualitySize"][];
             upgradeAllowed?: boolean;
         };
         NewRole: {
@@ -5523,6 +5525,20 @@ export interface components {
             /** @enum {string} */
             type: "group";
         };
+        /**
+         * @description Size limits a profile sets for one quality. A quality without an entry
+         *     uses the shared limits of its media kind.
+         */
+        ProfileQualitySize: {
+            /** Format: double */
+            maxSize?: number | null;
+            /** Format: double */
+            minSize: number;
+            /** Format: double */
+            preferredSize?: number | null;
+            /** Format: int32 */
+            qualityId: number;
+        };
         ProfileScoreResult: {
             /** Format: int32 */
             cutoffFormatScore: number;
@@ -5645,6 +5661,11 @@ export interface components {
              *     `scoring.protocol_preference` setting.
              */
             protocolPreference?: string | null;
+            /**
+             * @description Size limits this profile sets. A quality absent from this list uses
+             *     the shared limits of the profile's media kind.
+             */
+            qualitySizes: components["schemas"]["ProfileQualitySize"][];
             updatedAt: string;
             /** @description A better release replaces an existing file until the cutoff. */
             upgradeAllowed: boolean;
@@ -5668,6 +5689,11 @@ export interface components {
              *     `null` clears it back to inheriting the global setting.
              */
             protocolPreference?: string | null;
+            /**
+             * @description Size limits this profile sets. Absent keeps the stored sizes; `null`
+             *     or an empty list clears them back to the shared limits.
+             */
+            qualitySizes?: components["schemas"]["ProfileQualitySize"][] | null;
             upgradeAllowed?: boolean | null;
         };
         QueueFile: {
