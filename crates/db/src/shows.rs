@@ -1203,12 +1203,13 @@ pub async fn set_file_quality(
     Ok(Some(file.update(db).await?))
 }
 
-/// Forgets one episode file; its episode links go with it.
-pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
-    episode_files::Entity::delete_by_id(file_id)
+/// Forgets one episode file; its episode links go with it. Returns `false`
+/// when no row matched, so a concurrent delete can tell it lost the race.
+pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<bool, DbErr> {
+    let result = episode_files::Entity::delete_by_id(file_id)
         .exec(db)
         .await?;
-    Ok(())
+    Ok(result.rows_affected > 0)
 }
 
 /// Detaches episodes from a file (an upgrade replaced it for those

@@ -369,6 +369,11 @@ impl<P: RequiredPermission> Require<P> {
     pub fn into_caller(self) -> Caller {
         self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(caller: Caller) -> Self {
+        Self(caller, PhantomData)
+    }
 }
 
 impl<P: RequiredPermission> Deref for Require<P> {

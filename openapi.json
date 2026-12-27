@@ -12218,6 +12218,16 @@
               }
             }
           },
+          "409": {
+            "description": "The file is outside the library folders (`file_outside_library`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation failed",
             "content": {

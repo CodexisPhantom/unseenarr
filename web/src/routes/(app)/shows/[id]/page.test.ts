@@ -344,6 +344,71 @@ describe('ShowPage', () => {
 		);
 	});
 
+	it('disables the quality select while a re-grade is pending and shows the error near the seasons', async () => {
+		if (session.me) session.me.permissions = [...session.me.permissions, 'library:edit'];
+		answerEpisodeGets();
+		let resolvePatch: (value: unknown) => void = () => {};
+		patch.mockReturnValue(
+			new Promise<unknown>((resolve) => {
+				resolvePatch = resolve;
+			}) as never
+		);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		const paths = await screen.findAllByText(episodeFile.relativePath);
+		const row = paths[0].closest('tr');
+		if (!row) throw new Error('The episode row did not render.');
+		const trigger = within(row).getByRole('combobox', {
+			name: `Quality of ${episodeFile.relativePath}`
+		});
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Bluray-1080p' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id: 7, fid: 55 } },
+				body: { qualityId: 7 }
+			})
+		);
+		await vi.waitFor(() => expect(trigger.hasAttribute('disabled')).toBe(true));
+
+		resolvePatch({
+			data: undefined,
+			error: { title: 'Unprocessable Entity', detail: 'qualityId must be a TV quality' }
+		});
+
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('qualityId must be a TV quality');
+		const heading = screen.getByRole('heading', { name: 'Seasons' });
+		expect(alert.parentElement).toBe(heading.parentElement);
+		await vi.waitFor(() => expect(trigger.hasAttribute('disabled')).toBe(false));
+	});
+
+	it('shows Unavailable instead of no file when the file list fails', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows/{id}') {
+				return { data: episodeShow, error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/shows/{id}/files') {
+				return {
+					data: undefined,
+					error: { title: 'Internal Server Error', detail: 'The episode files could not be loaded.' }
+				};
+			}
+			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText('The episode files could not be loaded.')).toBeTruthy();
+		expect(screen.getAllByText('Unavailable')).toHaveLength(2);
+		const pilotRow = screen.getByText('Pilot').closest('tr');
+		if (!pilotRow) throw new Error('The episode row did not render.');
+		expect(within(pilotRow).queryByText('—')).toBeNull();
+	});
+
 	it('shows Rename and Move with library:edit and hides them without it', async () => {
 		answerGets();
 		session.me!.permissions = ['library:read', 'library:edit'];

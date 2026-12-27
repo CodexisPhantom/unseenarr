@@ -1308,6 +1308,11 @@ pub async fn delete_movie(
         for file in &outside {
             crate::recycle_bin::ensure_root_for_source(&file.root, &file.path).await?;
         }
+        for file in &outside {
+            if let Some(subtitles) = &file.subtitles {
+                subtitles.ensure_delete_roots(&state, &caller).await?;
+            }
+        }
         let folder_was_present = !shared && std::fs::symlink_metadata(&dir).is_ok();
         if !shared {
             crate::recycle_bin::discard_in_root(&state, &root, dir.clone(), &movie.folder_name)
@@ -1878,25 +1883,25 @@ pub async fn delete_file(
         }
         error => failed(error),
     })?;
+    subtitles.ensure_delete_roots(&state, &caller).await?;
     let prune_path = resolved.path.clone();
     crate::recycle_bin::discard_in_root(&state, &resolved.root, resolved.path, &file.relative_path)
         .await?;
-    if let Err(error) = subtitles.execute().await {
-        tracing::warn!(
-            file = fid,
-            path = %file.relative_path,
-            %error,
-            "could not discard the deleted file's subtitles"
-        );
-    }
+    subtitles
+        .execute()
+        .await
+        .map_err(crate::subtitles::subtitle_discard_failed)?;
     let prune_base = resolved
         .folder_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(&resolved.root));
     prune_empty_parents(&prune_path, &prune_base);
-    db::movies::delete_file(&state.db, fid)
+    let deleted = db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;
+    if !deleted {
+        return Err(Problem::not_found());
+    }
     let history = json!({
         "fileId": fid,
         "relativePath": file.relative_path,
@@ -1916,6 +1921,100 @@ pub async fn delete_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_subtitle_discard_keeps_the_movie_file_rows() {
+        use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+        use db::entities::{movie_files, movies};
+        use unseenarr_core::permission::EffectivePermissions;
+
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let media = tempfile::tempdir().unwrap();
+        let root = db::root_folders::create_for_kind(
+            &state.db,
+            media.path().to_string_lossy().into_owned(),
+            db::profiles::MOVIE,
+        )
+        .await
+        .unwrap();
+        let movie = movies::ActiveModel {
+            tmdb_id: Set(1),
+            title: Set("The Matrix".into()),
+            sort_title: Set("matrix".into()),
+            year: Set(1999),
+            status: Set("released".into()),
+            root_folder_id: Set(root.id),
+            folder_name: Set("The Matrix (1999)".into()),
+            monitored: Set(true),
+            minimum_availability: Set("released".into()),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let folder = media.path().join(&movie.folder_name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Matrix.mkv"), b"video").unwrap();
+        std::fs::write(folder.join("Matrix.en.srt"), b"subtitle").unwrap();
+        let file = movie_files::ActiveModel {
+            movie_id: Set(movie.id),
+            relative_path: Set("Matrix.mkv".into()),
+            size: Set(5),
+            quality_id: Set(7),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        db::subtitles::record_external(
+            &state.db,
+            db::subtitles::Target::MovieFile(file.id),
+            &[db::subtitles::Found {
+                language: "en".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: "Matrix.en.srt".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let caller = crate::access::Caller::new(
+            "tester",
+            EffectivePermissions::new(false, ["library:delete"]),
+            None,
+            None,
+        );
+        crate::subtitles::fail_next_subtitle_discard();
+        let problem = delete_file(
+            Require::<LibraryDelete>::for_test(caller),
+            State(state.clone()),
+            ClientIp::default(),
+            Path((movie.id, file.id)),
+        )
+        .await
+        .expect_err("the subtitle discard failure must surface");
+
+        assert_eq!(problem.code, "recycle_bin_discard_failed");
+        assert!(folder.join("Matrix.en.srt").exists(), "the subtitle stays");
+        assert!(
+            db::movies::find_file(&state.db, movie.id, file.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the movie file row stays"
+        );
+        assert_eq!(
+            db::subtitles::of_file(&state.db, db::subtitles::Target::MovieFile(file.id))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the subtitle row stays trackable"
+        );
+    }
 
     #[test]
     fn only_a_relative_folder_path_stays_inside_the_root() {

@@ -1231,9 +1231,11 @@ pub async fn find_file(
         .await
 }
 
-pub async fn delete_file(db: &impl ConnectionTrait, file_id: i32) -> Result<(), DbErr> {
-    movie_files::Entity::delete_by_id(file_id).exec(db).await?;
-    Ok(())
+/// Deletes one file row. Returns `false` when no row matched, so a
+/// concurrent delete can tell it lost the race.
+pub async fn delete_file(db: &impl ConnectionTrait, file_id: i32) -> Result<bool, DbErr> {
+    let result = movie_files::Entity::delete_by_id(file_id).exec(db).await?;
+    Ok(result.rows_affected > 0)
 }
 
 /// Stores the size a file on disk has now (a disk scan found the file at the

@@ -345,6 +345,13 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
   the root folder check passes. The row goes only after the file is
   discarded, so a failed discard (for example a recycle bin that overlaps a
   root folder) changes nothing.
+- Deleting a movie file or an episode file also discards its subtitle files.
+  A subtitle stored at an absolute path under another root folder needs the
+  delete permission in that root's library and an available root folder
+  before anything is discarded. If the subtitle discard fails after the video
+  file left the disk, the request fails with 500 `recycle_bin_discard_failed`,
+  and the stored file and subtitle rows stay so a retry can finish the
+  delete.
 
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.

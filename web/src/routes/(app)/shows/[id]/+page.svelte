@@ -108,6 +108,7 @@
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
 	let removingFile = $state<EpisodeFile | null>(null);
 	let fileFailure = $state('');
+	let regradeFailure = $state('');
 	const openSeasons = new SvelteSet<number>();
 	let openedFor = $state<number | null>(null);
 
@@ -175,8 +176,12 @@
 			}
 			return data;
 		},
-		onSuccess: invalidateFiles,
-		onError: (error) => (failure = error.message)
+		onMutate: () => (regradeFailure = ''),
+		onSuccess: () => {
+			regradeFailure = '';
+			invalidateFiles();
+		},
+		onError: (error) => (regradeFailure = error.message)
 	}));
 
 	const deleteFile = createMutation(() => ({
@@ -524,6 +529,9 @@
 		{#if files.isError}
 			<p role="alert" class="mt-2 text-sm text-destructive">{files.error.message}</p>
 		{/if}
+		{#if regradeFailure}
+			<p role="alert" class="mt-2 text-sm text-destructive">{regradeFailure}</p>
+		{/if}
 		{#if s.seasons.length === 0}
 			<p class="mt-2 text-muted-foreground">No seasons listed.</p>
 		{:else}
@@ -584,6 +592,8 @@
 												<Table.Cell class="min-w-56 max-w-sm whitespace-normal">
 													{#if files.isPending}
 														<span class="text-xs text-muted-foreground">Loading…</span>
+													{:else if files.isError}
+														<span class="text-xs text-destructive">Unavailable</span>
 													{:else if episodeFiles.length === 0}
 														<span class="text-muted-foreground">—</span>
 													{:else}
@@ -604,6 +614,7 @@
 																			>
 																				<Select.Trigger
 																					class="h-7 w-40"
+																					disabled={regradeFile.isPending}
 																					aria-label={`Quality of ${file.relativePath}`}
 																				>
 																					{qualityName(file.qualityId)}
