@@ -6692,6 +6692,15 @@ mod tests {
             .unwrap();
         assert!(!rows.iter().any(|row| row.data.contains(old_relative)));
 
+        // Same length as the source, different contents: the comparison is
+        // by content, not by size.
+        fs::write(&target, b"other").unwrap();
+        let error = import_with(&ctx, download.id).await.unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"other");
+        assert_eq!(fs::read(&source).unwrap(), b"movie");
+        assert_eq!(db::movies::files_of(&db, movie_id).await.unwrap().len(), 2);
+
         fs::write(&target, b"movie").unwrap();
         let outcome = import_with(&ctx, download.id).await.unwrap();
 
