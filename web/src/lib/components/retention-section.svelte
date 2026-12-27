@@ -33,7 +33,9 @@
 	let draft = $state<RetentionDraft>({
 		auditLogRetentionDays: 0,
 		historyRetentionDays: 0,
-		chatRetentionDays: 90
+		chatRetentionDays: 90,
+		eventsRetentionDays: 0,
+		ruleRunRetentionDays: 0
 	});
 	let loaded: RetentionSettings | null = null;
 	let failure = $state('');
@@ -59,6 +61,8 @@
 			auditLogRetentionDays?: number;
 			historyRetentionDays?: number;
 			chatRetentionDays?: number;
+			eventsRetentionDays?: number;
+			ruleRunRetentionDays?: number;
 		}) => {
 			const { data, error } = await api.PUT('/api/v1/settings/retention', { body: patch });
 			if (error) throw problemError(error);
@@ -86,8 +90,9 @@
 <section aria-labelledby="retention-title">
 	<h2 id="retention-title" class="text-lg font-semibold">Retention</h2>
 	<p class="mt-1 text-sm text-muted-foreground">
-		How long audit log rows, history rows and AI chats are kept. Zero keeps every row or chat.
-		A value above zero deletes older rows or chats once a day and when this setting changes.
+		How long audit log rows, history rows, AI chats, events and AI rule runs are kept. Zero keeps
+		every row or chat. A value above zero deletes older rows or chats once a day and when this
+		setting changes.
 	</p>
 
 	{#if settings.isPending}
@@ -178,6 +183,56 @@
 						message={fieldErrors.chatRetentionDays ?? missingFields.chatRetentionDays}
 					/>
 					{#if current.overridden.includes('chatRetentionDays')}
+						<Badge variant="secondary">Set by an environment variable</Badge>
+					{/if}
+				</Field.Field>
+				<Field.Field
+					data-invalid={Boolean(
+						fieldErrors.eventsRetentionDays ?? missingFields.eventsRetentionDays
+					)}
+				>
+					<Field.FieldLabel for="retention-events">Events kept for, in days</Field.FieldLabel>
+					<Input
+						id="retention-events"
+						type="number"
+						min="0"
+						max="3650"
+						aria-invalid={Boolean(
+							fieldErrors.eventsRetentionDays ?? missingFields.eventsRetentionDays
+						)}
+						disabled={!manage || current.overridden.includes('eventsRetentionDays')}
+						bind:value={draft.eventsRetentionDays}
+					/>
+					<FieldError
+						message={fieldErrors.eventsRetentionDays ?? missingFields.eventsRetentionDays}
+					/>
+					{#if current.overridden.includes('eventsRetentionDays')}
+						<Badge variant="secondary">Set by an environment variable</Badge>
+					{/if}
+				</Field.Field>
+				<Field.Field
+					data-invalid={Boolean(
+						fieldErrors.ruleRunRetentionDays ?? missingFields.ruleRunRetentionDays
+					)}
+				>
+					<Field.FieldLabel for="retention-rule-runs">
+						AI rule runs kept for, in days
+					</Field.FieldLabel>
+					<Input
+						id="retention-rule-runs"
+						type="number"
+						min="0"
+						max="3650"
+						aria-invalid={Boolean(
+							fieldErrors.ruleRunRetentionDays ?? missingFields.ruleRunRetentionDays
+						)}
+						disabled={!manage || current.overridden.includes('ruleRunRetentionDays')}
+						bind:value={draft.ruleRunRetentionDays}
+					/>
+					<FieldError
+						message={fieldErrors.ruleRunRetentionDays ?? missingFields.ruleRunRetentionDays}
+					/>
+					{#if current.overridden.includes('ruleRunRetentionDays')}
 						<Badge variant="secondary">Set by an environment variable</Badge>
 					{/if}
 				</Field.Field>

@@ -430,6 +430,10 @@ request and tool call. A run left `running` by a killed process is marked
 `failed` on startup; scheduler shutdown marks `running` runs skipped
 `cancelled`. Deleting a rule or its creator removes the rule's runs.
 
+The daily `ai.rule_runs.prune` task deletes `ok`, `failed` and `skipped` runs
+whose `created_at` is older than `ai.rule_run_retention_days` (default 0,
+zero keeps all). Pending and running runs are never removed.
+
 ## AI token usage
 
 Created by migration `m0056_ai_budgets` (issue #529, ADR 0015).
@@ -483,6 +487,12 @@ maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
 `download.failed` and `import.failed` to `failed`, and `movie.requested` to
 `request_created`. The other kinds store only the event row. An actor caused
 by an AI agent starts with `agent:`; such events never trigger rules.
+
+The daily `events.prune` task deletes events whose `created_at` is older than
+`events.retention_days` (default 0, zero keeps all). An event a pending or
+running AI rule run still points at stays. Deleting an event sets
+`ai_rule_runs.event_id` null and leaves the run, so the run keeps its dedupe
+key and a re-emitted event with the same key cannot trigger the rule twice.
 
 ## Request tables (M11)
 

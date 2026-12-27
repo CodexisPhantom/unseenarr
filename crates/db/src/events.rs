@@ -1,8 +1,8 @@
 //! Persisted domain events (ADR 0015, docs/04-database.md, "Events").
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, Statement,
 };
 use serde_json::Value;
 
@@ -114,6 +114,26 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<events::Model>, DbErr> 
         .order_by_asc(events::Column::Id)
         .all(db)
         .await
+}
+
+/// Deletes events created before `cutoff`, in the stored timestamp format
+/// (`crate::now`). Events a pending or running AI rule run still points at
+/// stay so the run can read its trigger. Returns the number of rows deleted.
+pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    let result = db
+        .execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "DELETE FROM events WHERE created_at < ? AND NOT EXISTS (\
+             SELECT 1 FROM ai_rule_runs WHERE ai_rule_runs.event_id = events.id \
+             AND ai_rule_runs.status IN (?, ?))",
+            [
+                cutoff.into(),
+                crate::ai_rules::STATUS_PENDING.into(),
+                crate::ai_rules::STATUS_RUNNING.into(),
+            ],
+        ))
+        .await?;
+    Ok(result.rows_affected())
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@ const settings: RetentionSettings = {
 	auditLogRetentionDays: 0,
 	historyRetentionDays: 0,
 	chatRetentionDays: 90,
+	eventsRetentionDays: 0,
+	ruleRunRetentionDays: 0,
 	overridden: []
 };
 
@@ -62,9 +64,11 @@ describe('RetentionSection', () => {
 	it('uses field groups and renders the corrected retention copy', async () => {
 		const { container } = await renderWith();
 		expect(container.querySelectorAll('[data-slot="field-group"]').length).toBe(1);
-		expect(container.querySelectorAll('[data-slot="field"]').length).toBe(3);
+		expect(container.querySelectorAll('[data-slot="field"]').length).toBe(5);
 		expect(
-			screen.getByText(/How long audit log rows, history rows and AI chats are kept/)
+			screen.getByText(
+				/How long audit log rows, history rows, AI chats, events and AI rule runs are kept/
+			)
 		).toBeTruthy();
 	});
 
@@ -73,11 +77,14 @@ describe('RetentionSection', () => {
 		await fireEvent.input(screen.getByLabelText('AI chats kept for, in days'), {
 			target: { value: '30' }
 		});
+		await fireEvent.input(screen.getByLabelText('Events kept for, in days'), {
+			target: { value: '14' }
+		});
 		await fireEvent.submit(formOf());
 
 		await vi.waitFor(() =>
 			expect(put).toHaveBeenCalledWith('/api/v1/settings/retention', {
-				body: { chatRetentionDays: 30 }
+				body: { chatRetentionDays: 30, eventsRetentionDays: 14 }
 			})
 		);
 	});
