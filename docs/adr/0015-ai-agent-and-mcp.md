@@ -1,10 +1,20 @@
 # 0015 AI agent and MCP server
 
-Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
-(listed under Consequences). Built so far: #519 (tool catalog), #520 (MCP
-endpoint), #521 (providers), #522 (chat), #523 (tool loop), #524 (approval flow),
-#525 (events), #526 (rules), #527 (MCP read tools, resources and prompts) and
-#528 (MCP write and destructive tools with confirmation).
+Status: accepted (2026-12-20), amended 2026-12-26 (#663). Design issue #518.
+Implementation: #519 to #529 (listed under Consequences). Built so far: #519
+(tool catalog), #520 (MCP endpoint), #521 (providers), #522 (chat), #523 (tool
+loop), #524 (approval flow), #525 (events), #526 (rules), #527 (MCP read tools,
+resources and prompts), #528 (MCP write and destructive tools with
+confirmation) and #663 (scheduled rules, rule approvals and the Automations
+page).
+
+Amendment (2026-12-26, #663). A rule may use the reserved event kind
+`schedule` with a 5-field UTC cron expression instead of an event. One run is
+created per slot and downtime runs once, not once per missed slot. The API
+adds run now for a scheduled rule and lists the caller's usable tools at
+`GET /api/v1/ai/tools`. A listed tool that needs approval now waits as a
+pending approval in one Assistant thread owned by the rule's creator, and the
+run output is appended there. Tools outside the rule's list stay forbidden.
 
 ## Context
 

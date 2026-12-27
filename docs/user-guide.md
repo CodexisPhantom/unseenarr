@@ -693,17 +693,32 @@ expired call never runs, and destructive tools never auto-approve. A tool
 result is quoted data for the model; release names, file names and metadata
 are treated as untrusted and cannot widen the offered tools or approve a call.
 
-Rules fire on persisted domain events (`movie.added`, `movie.requested`,
-`release.grabbed`, `download.completed`, `download.failed`,
-`import.completed`, `import.failed` and `search.empty`) when their filters
-match. Each rule has a prompt template, an optional provider and a list of
-tools. Rules are managed with `ai:manage` through `/api/v1/ai/rules`; creating
-or changing a rule needs a signed-in session, not an API key, because a rule
-runs with its creator's live grants. Another manager may only disable or
-delete a rule. A rule stops when its creator is disabled, loses `ai:manage` or
-a tool permission, or must enrol a second factor. Only `mutate` tools named in
-`autoApprove` skip approval; destructive tools never auto-approve. Events
-caused by an agent action never trigger rules, which prevents loops.
+Open Automations (`ai:manage`) to create, edit, enable, delete and run AI
+rules, and to read their runs. A rule fires on a persisted domain event
+(`movie.added`, `movie.requested`, `release.grabbed`, `download.completed`,
+`download.failed`, `import.completed`, `import.failed` and `search.empty`)
+when its filters match, or on a 5-field UTC cron schedule. Scheduled rules
+run once per slot, do not catch up on missed slots, and can be queued with
+Run now. The form edits the name, trigger, prompt template, provider, tools,
+auto-approval, debounce (events only), cooldown, runs per hour and tokens per
+day. Filters are a JSON object of event field paths to values or operators.
+Prompt templates use `{{path}}` placeholders such as `{{kind}}`, `{{actor}}`,
+`{{id}}`, `{{dedupeKey}}`, `{{createdAt}}`, `{{payload}}`, payload fields and
+`{{scheduledAt}}` for scheduled rules.
+
+Rules are managed with `ai:manage` through `/api/v1/ai/rules`; creating or
+changing a rule needs a signed-in session, not an API key, because a rule runs
+with its creator's live grants. Another manager may only disable or delete a
+rule, and sees it read-only in Automations. A rule stops when its creator is
+disabled, loses `ai:manage` or a tool permission, or must enrol a second
+factor. Only `mutate` tools named in `autoApprove` skip approval; destructive
+tools never auto-approve. A listed tool that needs approval is stored as a
+pending approval in an Assistant thread owned by the rule's creator, titled
+with the rule name. The model is told the action has not run, and when the run
+ends its output is added to that thread so the reason sits next to the
+approval. Tools outside the rule's list stay forbidden, and a creator without
+`ai:chat` cannot receive rule approvals. Events caused by an agent action
+never trigger rules, which prevents loops.
 
 Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
 `settings:read` and `settings:manage`. The defaults are a global daily cap of
