@@ -72,6 +72,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0058IndexerSearchSwitches),
             Box::new(M0059ShowOriginalLanguage),
             Box::new(M0060ProfileQualitySizes),
+            Box::new(M0061CompatAddresses),
         ]
     }
 }
@@ -4180,5 +4181,59 @@ impl MigrationTrait for M0060ProfileQualitySizes {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "quality_profiles", "quality_sizes").await
+    }
+}
+
+struct M0061CompatAddresses;
+
+impl MigrationName for M0061CompatAddresses {
+    fn name(&self) -> &str {
+        "m0061_compat_addresses"
+    }
+}
+
+/// Named Radarr and Sonarr compatibility addresses and their ordered quality
+/// profiles (issue #691, docs/04-database.md, "Compatibility addresses").
+/// A profile belongs to at most one address, and an address of one media
+/// kind only holds profiles of that kind. Removing an address profile link
+/// changes no title and no file; title profile links stay independent.
+#[async_trait::async_trait]
+impl MigrationTrait for M0061CompatAddresses {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS compat_addresses (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    media_kind text NOT NULL CHECK (media_kind IN ('movie', 'show')),
+    slug text NOT NULL,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (media_kind, slug)
+);
+CREATE TABLE IF NOT EXISTS compat_address_profiles (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    address_id integer NOT NULL REFERENCES compat_addresses (id) ON DELETE CASCADE,
+    quality_profile_id integer NOT NULL UNIQUE REFERENCES quality_profiles (id) ON DELETE CASCADE,
+    position integer NOT NULL CHECK (position >= 0),
+    UNIQUE (address_id, quality_profile_id)
+);
+CREATE INDEX IF NOT EXISTS compat_address_profiles_address_idx
+    ON compat_address_profiles (address_id, position);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS compat_address_profiles; DROP TABLE IF EXISTS compat_addresses",
+        )
+        .await
     }
 }
