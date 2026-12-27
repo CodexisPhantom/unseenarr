@@ -169,8 +169,8 @@ pub async fn last_part(
 }
 
 /// Appends an `error` part when a thread's latest part is a user message or
-/// an assistant delta with no terminal `done` or `error` after it, unless the
-/// thread waits for a pending approval. Returns whether one was added.
+/// an assistant delta with no terminal `done` or `error` after it, unless that
+/// turn waits for an approval. Returns whether one was added.
 pub async fn close_orphaned_turn(db: &DatabaseConnection, thread_id: i32) -> Result<bool, DbErr> {
     let Some(last) = last_part(db, thread_id).await? else {
         return Ok(false);
@@ -180,9 +180,22 @@ pub async fn close_orphaned_turn(db: &DatabaseConnection, thread_id: i32) -> Res
     if !unclosed {
         return Ok(false);
     }
+    // Only an unexpired approval of the cut-off turn counts: an older one must
+    // not hide that a later message got no reply.
+    let Some(asked) = ai_messages::Entity::find()
+        .filter(ai_messages::Column::ThreadId.eq(thread_id))
+        .filter(ai_messages::Column::Role.eq(ROLE_USER))
+        .order_by_desc(ai_messages::Column::Seq)
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
     let waiting = ai_approvals::Entity::find()
         .filter(ai_approvals::Column::ThreadId.eq(thread_id))
         .filter(ai_approvals::Column::Status.eq(crate::ai_approvals::STATUS_PENDING))
+        .filter(ai_approvals::Column::CreatedAt.gte(asked.created_at))
+        .filter(ai_approvals::Column::ExpiresAt.gt(crate::now()))
         .one(db)
         .await?
         .is_some();
@@ -386,6 +399,37 @@ mod tests {
         assert!(!close_orphaned_turn(&db, thread.id).await.unwrap());
         assert_eq!(close_orphaned_turns(&db).await.unwrap(), 0);
         assert_eq!(parts(&db, thread.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_older_or_expired_approval_does_not_hide_an_interrupted_turn() {
+        const PAST: &str = "2000-01-01T00:00:00.000Z";
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        for (created_at, expires_at) in [(Some(PAST), None), (None, Some(PAST))] {
+            let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+            append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "delete it")
+                .await
+                .unwrap()
+                .unwrap();
+            let approval = crate::ai_approvals::create_pending(
+                &db,
+                thread.id,
+                "delete_movie",
+                serde_json::json!({ "id": 1 }),
+            )
+            .await
+            .unwrap();
+            let mut row: ai_approvals::ActiveModel = approval.into();
+            if let Some(at) = created_at {
+                row.created_at = Set(at.to_owned());
+            }
+            if let Some(at) = expires_at {
+                row.expires_at = Set(at.to_owned());
+            }
+            row.update(&db).await.unwrap();
+            assert!(close_orphaned_turn(&db, thread.id).await.unwrap());
+        }
     }
 
     #[tokio::test]
