@@ -475,13 +475,7 @@ pub async fn cancel_running_runs(db: &DatabaseConnection, now: &str) -> Result<u
 pub async fn prune_runs_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
     let result = ai_rule_runs::Entity::delete_many()
         .filter(ai_rule_runs::Column::CreatedAt.lt(cutoff))
-        .filter(
-            ai_rule_runs::Column::Status.is_in([
-                STATUS_OK,
-                STATUS_FAILED,
-                STATUS_SKIPPED,
-            ]),
-        )
+        .filter(ai_rule_runs::Column::Status.is_in([STATUS_OK, STATUS_FAILED, STATUS_SKIPPED]))
         .exec(db)
         .await?;
     Ok(result.rows_affected)

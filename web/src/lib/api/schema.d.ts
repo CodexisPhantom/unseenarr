@@ -2615,11 +2615,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The retention settings for audit log rows, history rows and AI chats. */
+        /**
+         * The retention settings for audit log rows, history rows, AI chats, events
+         *     and AI rule runs.
+         */
         get: operations["get_retention_settings"];
         /**
-         * Changes the retention settings for audit log rows, history rows and AI
-         *     chats, then prunes with the new windows right away.
+         * Changes the retention settings for audit log rows, history rows, AI chats,
+         *     events and AI rule runs, then prunes with the new windows right away.
          */
         put: operations["update_retention_settings"];
         post?: never;
@@ -6043,9 +6046,16 @@ export interface components {
             /** Format: int64 */
             chatRetentionDays?: number | null;
             /** Format: int64 */
+            eventsRetentionDays?: number | null;
+            /** Format: int64 */
             historyRetentionDays?: number | null;
+            /** Format: int64 */
+            ruleRunRetentionDays?: number | null;
         };
-        /** @description The retention settings for audit log, history and AI chat rows. */
+        /**
+         * @description The retention settings for audit log, history, AI chat, event and AI rule
+         *     run rows.
+         */
         RetentionSettings: {
             /**
              * Format: int64
@@ -6059,6 +6069,11 @@ export interface components {
             chatRetentionDays: number;
             /**
              * Format: int64
+             * @description Days events are kept. Zero keeps them all.
+             */
+            eventsRetentionDays: number;
+            /**
+             * Format: int64
              * @description Days history rows are kept. Zero keeps them all.
              */
             historyRetentionDays: number;
@@ -6067,6 +6082,11 @@ export interface components {
              *     read-only: a change is refused with 409 `setting_overridden`.
              */
             overridden: string[];
+            /**
+             * Format: int64
+             * @description Days finished AI rule runs are kept. Zero keeps them all.
+             */
+            ruleRunRetentionDays: number;
         };
         /** @description What a manual import retry did. */
         RetryResult: {

@@ -408,10 +408,10 @@ the setting changes. The prune closes streams of deleted threads and deletes
 `ai_token_usage` rows older than the current UTC day. Because the default is
 90 days, the first startup after an upgrade deletes existing threads older
 than 90 days unless `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` is set before
-starting. Events use `events.retention_days` (default 0) in `events.prune`,
-which keeps events a pending or running AI rule run points at. AI rule runs
-use `ai.rule_run_retention_days` (default 0) in `ai.rule_runs.prune`, which
-deletes only finished runs. Both default to 0 and keep every row.
+starting. Events use `events.retention_days` (default 0) in `events.prune`.
+AI rule runs use `ai.rule_run_retention_days` (default 0) in
+`ai.rule_runs.prune`, which deletes only finished runs. Both default to 0 and
+keep every row.
 
 Note: the compat API accepts `?apikey=` because Seerr sends it that way. Keys
 in URLs can end up in proxy logs. Document this for users.

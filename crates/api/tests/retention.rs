@@ -692,10 +692,24 @@ async fn event_and_rule_run_retention_prunes_only_old_finished_rows() {
     let active_event = insert_event_row(&app, "movie.added", Some("old:2"), OLD).await;
     let fresh_event = insert_event_row(&app, "movie.added", Some("fresh:1"), &db::now()).await;
 
-    let old_pending =
-        insert_run(&app, rule.id, Some(active_event.id), "key:live:1", "pending", OLD).await;
-    let old_running =
-        insert_run(&app, rule.id, Some(active_event.id), "key:live:2", "running", OLD).await;
+    let old_pending = insert_run(
+        &app,
+        rule.id,
+        Some(active_event.id),
+        "key:live:1",
+        "pending",
+        OLD,
+    )
+    .await;
+    let old_running = insert_run(
+        &app,
+        rule.id,
+        Some(active_event.id),
+        "key:live:2",
+        "running",
+        OLD,
+    )
+    .await;
     let old_ok = insert_run(&app, rule.id, None, "key:ok", "ok", OLD).await;
     let old_failed = insert_run(&app, rule.id, None, "key:failed", "failed", OLD).await;
     let old_skipped = insert_run(&app, rule.id, None, "key:skipped", "skipped", OLD).await;
@@ -720,8 +734,8 @@ async fn event_and_rule_run_retention_prunes_only_old_finished_rows() {
     assert_eq!(body["eventsRetentionDays"], 30);
     assert_eq!(body["ruleRunRetentionDays"], 30);
 
-    // The old event without an active run is gone. The event a pending or
-    // running run still points at and the fresh event stay.
+    // Both old events are gone, also the one a pending or running run points
+    // at. The fresh event stays.
     let event_ids: Vec<i32> = events::Entity::find()
         .all(&app.state.db)
         .await
@@ -729,12 +743,23 @@ async fn event_and_rule_run_retention_prunes_only_old_finished_rows() {
         .into_iter()
         .map(|row| row.id)
         .collect();
-    assert!(event_ids.contains(&active_event.id), "{event_ids:?}");
-    assert!(event_ids.contains(&fresh_event.id), "{event_ids:?}");
-    assert!(!event_ids.contains(&old_event.id), "{event_ids:?}");
+    assert_eq!(event_ids, [fresh_event.id], "{event_ids:?}");
+    assert!(
+        db::events::find(&app.state.db, old_event.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Only old finished runs are gone. Pending and running runs stay, even
-    // when their created_at is old.
+    // when their created_at is old, with their event_id set null.
+    for kept in [old_pending.id, old_running.id] {
+        let run = db::ai_rules::find_run(&app.state.db, kept)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.event_id, None);
+    }
     let remaining = run_ids(&app).await;
     for kept in [old_pending.id, old_running.id, fresh_ok.id] {
         assert!(remaining.contains(&kept), "{remaining:?} missing {kept}");
@@ -759,7 +784,12 @@ async fn event_and_rule_run_retention_prunes_only_old_finished_rows() {
         api::retention::prune_rule_runs(&app.state).await.unwrap(),
         0
     );
-    assert!(db::events::find(&app.state.db, kept_event.id).await.unwrap().is_some());
+    assert!(
+        db::events::find(&app.state.db, kept_event.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(
         db::ai_rules::find_run(&app.state.db, kept_run.id)
             .await

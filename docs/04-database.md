@@ -489,8 +489,7 @@ maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
 by an AI agent starts with `agent:`; such events never trigger rules.
 
 The daily `events.prune` task deletes events whose `created_at` is older than
-`events.retention_days` (default 0, zero keeps all). An event a pending or
-running AI rule run still points at stays. Deleting an event sets
+`events.retention_days` (default 0, zero keeps all). Deleting an event sets
 `ai_rule_runs.event_id` null and leaves the run, so the run keeps its dedupe
 key and a re-emitted event with the same key cannot trigger the rule twice.
 

@@ -167,8 +167,8 @@ pub async fn prune_history(state: &AppState) -> Result<u64, String> {
 }
 
 /// Deletes events older than `events.retention_days` and returns how many
-/// were removed. A zero setting deletes nothing. Events a pending or running
-/// AI rule run still points at stay.
+/// were removed. A zero setting deletes nothing. Runs keep their dedupe key
+/// and have `event_id` set null.
 pub async fn prune_events(state: &AppState) -> Result<u64, String> {
     let retention_days = events_retention_days(state).await;
     let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
