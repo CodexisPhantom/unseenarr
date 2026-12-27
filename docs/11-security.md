@@ -391,6 +391,8 @@ rightmost untrusted entry of its `X-Forwarded-For` header (the same
 resolution the sign-in rate limiter above uses). AI rule runs also record
 `ai.rule_run`. A rule or global daily token cap writes `ai.budget_exceeded`
 with target `ai_rule`, the rule and run ids and `limit` (`rule` or `global`).
+A manual run request writes `ai.rule_run` with status `pending` and trigger
+`manual`.
 A chat turn that reaches the global daily cap writes `ai.budget_exceeded` with
 target `ai_thread` and `{"limit":"global"}`. Nothing in the app updates a row.
 Rows are deleted only by retention pruning.

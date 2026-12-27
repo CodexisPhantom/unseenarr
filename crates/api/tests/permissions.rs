@@ -1225,6 +1225,12 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/ai/rules/{id}/runs",
                 Permission::AiManage
             ),
+            profiles(
+                Method::POST,
+                "/api/v1/ai/rules/{id}/run",
+                Permission::AiManage
+            ),
+            profiles(Method::GET, "/api/v1/ai/tools", Permission::AiManage),
         ]
     );
 

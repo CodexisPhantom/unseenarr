@@ -9,6 +9,8 @@ pub struct Model {
     pub id: i32,
     pub rule_id: i32,
     pub event_id: Option<i32>,
+    /// The Assistant thread opened for approvals of this run, if any.
+    pub thread_id: Option<i32>,
     pub dedupe_key: String,
     pub status: String,
     pub due_at: String,

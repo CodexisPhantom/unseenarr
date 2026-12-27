@@ -153,6 +153,26 @@ export interface paths {
         patch: operations["update_rule"];
         trace?: never;
     };
+    "/api/v1/ai/rules/{id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queues a scheduled, enabled rule for an immediate run. Only the rule's
+         *     creator may run it now, from a session.
+         */
+        post: operations["run_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/rules/{id}/runs": {
         parameters: {
             query?: never;
@@ -253,6 +273,23 @@ export interface paths {
         };
         /** Replays stored parts after `after` and then follows the thread live. */
         get: operations["stream_thread"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The catalog tools the caller may use, without input schemas. */
+        get: operations["list_tools"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3215,9 +3252,13 @@ export interface components {
             /** Format: int64 */
             maxTokensPerDay: number;
             name: string;
+            /** @description Next scheduled slot in UTC, null for event rules and disabled rules. */
+            nextRunAt?: string | null;
             promptTemplate: string;
             /** Format: int32 */
             providerId?: number | null;
+            /** @description Cron expression for a scheduled rule, null for an event rule. */
+            schedule?: string | null;
             tools: string[];
             updatedAt: string;
         };
@@ -3238,6 +3279,7 @@ export interface components {
             promptTemplate?: string | null;
             /** Format: int32 */
             providerId?: number | null;
+            schedule?: string | null;
             tools?: string[] | null;
         };
         /** @description One persisted rule run. */
@@ -3259,6 +3301,11 @@ export interface components {
             startedAt?: string | null;
             /** @description `pending`, `running`, `ok`, `failed` or `skipped`. */
             status: string;
+            /**
+             * Format: int32
+             * @description The Assistant thread opened for approvals of this run, if any.
+             */
+            threadId?: number | null;
         };
         /** @description The AI budget and turn settings. */
         AiSettings: {
@@ -3305,6 +3352,16 @@ export interface components {
             maxToolIterations?: number | null;
             /** Format: int64 */
             providerTimeoutSeconds?: number | null;
+        };
+        /** @description One tool in the catalog as a rule form shows it. */
+        AiTool: {
+            description: string;
+            mayAutoApprove: boolean;
+            name: string;
+            permission?: string | null;
+            requiresApproval: boolean;
+            /** @description `read`, `mutate` or `destructive`. */
+            risk: string;
         };
         ApiKey: {
             createdAt: string;
@@ -4632,6 +4689,7 @@ export interface components {
             promptTemplate: string;
             /** Format: int32 */
             providerId?: number | null;
+            schedule?: string | null;
             tools?: string[] | null;
         };
         NewApiKey: {
@@ -7099,6 +7157,56 @@ export interface operations {
             };
         };
     };
+    run_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI rule id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The queued run */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRuleRun"];
+                };
+            };
+            /** @description Permission denied, not the creator, or an API key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI rule */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The rule is not scheduled or is disabled */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_rule_runs: {
         parameters: {
             query?: never;
@@ -7484,6 +7592,35 @@ export interface operations {
             };
             /** @description No such thread for this caller */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The tools available to the caller */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiTool"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

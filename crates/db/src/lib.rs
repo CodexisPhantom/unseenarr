@@ -2738,7 +2738,7 @@ mod tests {
         .await
         .unwrap();
 
-        migration::Migrator::up(&db, None).await.unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
         let row = db
             .query_one_raw(Statement::from_string(
                 backend,
@@ -2774,5 +2774,131 @@ mod tests {
             .try_get("", "n")
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn m0057_adds_rule_schedules_and_run_threads_through_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0057_ai_rule_schedules")
+            .expect("the AI rule schedules migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        testing::insert_user(&db, "u1").await;
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO ai_rules \
+             (id, name, enabled, event_kind, filters, prompt_template, provider_id, tools, \
+              auto_approve, debounce_seconds, cooldown_seconds, max_runs_per_hour, \
+              max_tokens_per_day, created_by, created_at, updated_at) \
+             VALUES (1, 'Existing', 1, 'movie.added', '{}', 'Added {{title}}', NULL, '[]', '[]', \
+             0, 0, 60, 100000, 'u1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO ai_rule_runs \
+             (id, rule_id, event_id, dedupe_key, status, due_at, created_at) \
+             VALUES (1, 1, NULL, 'event:1', 'pending', '2026-01-01T00:00:00.000Z', \
+             '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "ai_rules")
+                .await
+                .contains(&"schedule".to_owned())
+        );
+        assert!(
+            table_columns(&db, "ai_rules")
+                .await
+                .contains(&"next_run_at".to_owned())
+        );
+        assert!(
+            table_columns(&db, "ai_rule_runs")
+                .await
+                .contains(&"thread_id".to_owned())
+        );
+        let row = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT schedule, next_run_at FROM ai_rules WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("the existing rule");
+        let schedule: Option<String> = row.try_get("", "schedule").unwrap();
+        let next_run_at: Option<String> = row.try_get("", "next_run_at").unwrap();
+        assert_eq!(schedule, None);
+        assert_eq!(next_run_at, None);
+
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO ai_threads (id, user_id, title, created_at, updated_at) \
+             VALUES (7, 'u1', 'Rule', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "UPDATE ai_rule_runs SET thread_id = 7 WHERE id = 1".to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "DELETE FROM ai_threads WHERE id = 7".to_owned(),
+        ))
+        .await
+        .unwrap();
+        let run_thread = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT thread_id FROM ai_rule_runs WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("the run")
+            .try_get::<Option<i32>>("", "thread_id")
+            .unwrap();
+        assert_eq!(run_thread, None);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "ai_rules")
+                .await
+                .contains(&"schedule".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "ai_rules")
+                .await
+                .contains(&"next_run_at".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "ai_rule_runs")
+                .await
+                .contains(&"thread_id".to_owned())
+        );
+        let counts = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT (SELECT count(*) FROM ai_rules) AS rules, \
+                 (SELECT count(*) FROM ai_rule_runs) AS runs"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("counts");
+        let rules: i64 = counts.try_get("", "rules").unwrap();
+        let runs: i64 = counts.try_get("", "runs").unwrap();
+        assert_eq!((rules, runs), (1, 1));
     }
 }

@@ -2,6 +2,7 @@
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { api } from '#lib/api/client.js';
 	import {
 		applyPart,
@@ -38,7 +39,14 @@
 		}
 	}));
 
-	let selectedId = $state<number | null>(null);
+	function initialThreadId(): number | null {
+		const raw = page.url.searchParams.get('thread');
+		if (!raw) return null;
+		const id = Number(raw);
+		return Number.isInteger(id) && id > 0 ? id : null;
+	}
+
+	let selectedId = $state<number | null>(initialThreadId());
 	let messages = $state<AiThreadMessage[]>([]);
 	let lastSeq = $state(0);
 	let loadedThreadId = $state<number | null>(null);
