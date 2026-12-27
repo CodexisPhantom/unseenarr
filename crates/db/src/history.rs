@@ -91,6 +91,27 @@ pub async fn record_blocklisted_show(
     record_target(db, None, show_id, episode_id, "show", "blocklisted", data).await
 }
 
+/// Records that a movie file was deleted from the library.
+pub async fn record_file_deleted(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    data: String,
+) -> Result<history::Model, DbErr> {
+    record(db, Some(movie_id), "deleted", data).await
+}
+
+/// Records that one episode file was deleted. A multi-episode file is one
+/// row; `episode_id` is its first covered episode and the payload lists all
+/// covered episodes.
+pub async fn record_file_deleted_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+    episode_id: Option<i32>,
+    data: String,
+) -> Result<history::Model, DbErr> {
+    record_target(db, None, Some(show_id), episode_id, "show", "deleted", data).await
+}
+
 /// The imported entries of a movie, oldest first.
 pub async fn imported(
     db: &DatabaseConnection,
@@ -170,10 +191,9 @@ pub struct Filter {
     /// `clientDownloadId`, else the `client_download_id` of the download
     /// the payload names (the compat `downloadId`).
     pub client_download_id: Option<String>,
-    /// Rows whose resolved episode id matches, in the Sonarr compat
-    /// handler's order: the `episode_id` column, else the payload's first
-    /// `episodeIds` entry, else the first episode (by season, then episode
-    /// number) of the payload's download. Show rows only.
+    /// Rows that cover this episode: the `episode_id` column, any entry in
+    /// the payload's `episodeIds` list, else the first episode (by season,
+    /// then episode number) of the payload's download. Show rows only.
     pub episode_id: Option<i32>,
     /// Rows whose resolved series id is in this list (the Sonarr compat
     /// `seriesIds`), resolved as the `show_id` column, else the payload's
@@ -234,7 +254,15 @@ impl Filter {
             Kind::Shows => query.filter(history::Column::MediaKind.eq("show")),
         };
         if let Some(episode_id) = self.episode_id {
-            query = query.filter(Expr::cust(RESOLVED_EPISODE_SQL).eq(episode_id));
+            query = query.filter(
+                Condition::any()
+                    .add(Expr::cust(RESOLVED_EPISODE_SQL).eq(episode_id))
+                    .add(Expr::cust_with_values(
+                        "EXISTS (SELECT 1 FROM json_each(data, '$.episodeIds') \
+                 WHERE json_each.value = ?)",
+                        [episode_id],
+                    )),
+            );
         }
         if !self.series_ids.is_empty() {
             query = query
@@ -984,6 +1012,52 @@ mod tests {
         let (rows, total) = list_page(&db, &by_client, None, 1, 50).await.unwrap();
         assert_eq!(total, 2);
         assert_eq!(ids_of(&rows), vec![via_payload.id, via_download.id]);
+    }
+
+    #[tokio::test]
+    async fn episode_filter_matches_every_episode_in_a_multi_episode_row() {
+        let (db, _dir) = temp_db().await;
+        let (show_id, _) = seed_show(&db, "/shows", 78804, "Example Show").await;
+        crate::entities::seasons::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let first = seed_episode(&db, show_id, 1, 1).await;
+        let second = seed_episode(&db, show_id, 1, 2).await;
+        let imported = record_imported_show(
+            &db,
+            Some(show_id),
+            Some(first),
+            format!("{{\"episodeIds\":[{first},{second}]}}"),
+        )
+        .await
+        .unwrap();
+        let deleted = record_file_deleted_show(
+            &db,
+            show_id,
+            Some(first),
+            format!("{{\"fileId\":1,\"episodeIds\":[{first},{second}]}}"),
+        )
+        .await
+        .unwrap();
+
+        for episode_id in [first, second] {
+            let filter = Filter {
+                kind: Kind::Shows,
+                episode_id: Some(episode_id),
+                ..Default::default()
+            };
+            let (rows, total) = list_page(&db, &filter, None, 1, 50).await.unwrap();
+            assert_eq!(total, 2, "episode {episode_id} must match both rows");
+            assert_eq!(
+                rows.iter().map(|row| row.entry.id).collect::<Vec<_>>(),
+                vec![deleted.id, imported.id]
+            );
+        }
     }
 
     #[tokio::test]

@@ -314,6 +314,7 @@ pub(crate) struct Context<'a> {
     pub(crate) skip_free_space: bool,
     pub(crate) recycle_bin: Option<PathBuf>,
     pub(crate) extra_file_extensions: Vec<String>,
+    pub(crate) locks: crate::grab::ProfileLocks,
 }
 
 /// The hardlink outcome of one placement.
@@ -331,6 +332,18 @@ pub struct Placement {
 struct ImportPlan {
     #[serde(default)]
     files: Vec<PlannedFile>,
+    /// Episode choices for a failed show import matched by hand. They stay on
+    /// the download row so a retry keeps the user's mapping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manual: Vec<TvManualMapping>,
+}
+
+/// One video file of a show download and the episodes the user chose for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvManualMapping {
+    /// Absolute path of the source video file.
+    pub source: String,
+    pub episode_ids: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +381,11 @@ impl ImportPlan {
     }
 }
 
+/// The per-file episode mapping stored by a failed show match.
+pub(crate) fn saved_tv_mappings(download: &downloads::Model) -> Vec<TvManualMapping> {
+    ImportPlan::of(download).manual
+}
+
 async fn save_import_plan(
     db: &DatabaseConnection,
     download_id: i32,
@@ -383,6 +401,18 @@ async fn clear_import_plan(db: &DatabaseConnection, download_id: i32) -> Result<
     db::downloads::set_import_plan(db, download_id, None)
         .await
         .map_err(failed)
+}
+
+/// The stored import plan value for a manual show file mapping. Earlier
+/// planned placements are cleared because the mapping replaces them.
+pub(crate) fn tv_mapping_plan(
+    mappings: &[TvManualMapping],
+) -> Result<serde_json::Value, ImportError> {
+    let plan = ImportPlan {
+        files: Vec::new(),
+        manual: mappings.to_vec(),
+    };
+    serde_json::to_value(plan).map_err(failed)
 }
 
 /// Whether a failed placement lost its source. Only a missing path says the
@@ -597,6 +627,20 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The import context for a manual import, or `None` when the naming
+    /// settings cannot be read.
+    pub(crate) fn context<'a>(&'a self, state: &'a AppState) -> Option<Context<'a>> {
+        Some(Context {
+            db: &state.db,
+            naming: self.naming.clone()?,
+            use_hardlinks: self.use_hardlinks,
+            skip_free_space: self.skip_free_space,
+            extra_file_extensions: self.extra_file_extensions.clone(),
+            recycle_bin: self.recycle_bin.clone(),
+            locks: state.grabs.clone(),
+        })
+    }
+
     pub(crate) async fn load(state: &AppState) -> Self {
         Self {
             naming: crate::naming_settings::config(state).await.ok(),
@@ -677,6 +721,7 @@ pub(crate) async fn attempt(
         skip_free_space: plan.skip_free_space,
         extra_file_extensions: plan.extra_file_extensions.clone(),
         recycle_bin: plan.recycle_bin.clone(),
+        locks: state.grabs.clone(),
     };
     match import_with(&context, download.id).await {
         Ok(outcome) => {
@@ -788,6 +833,7 @@ async fn attempt_tv(
         skip_free_space: plan.skip_free_space,
         extra_file_extensions: plan.extra_file_extensions.clone(),
         recycle_bin: plan.recycle_bin.clone(),
+        locks: state.grabs.clone(),
     };
     match import_tv_with(&context, download.id).await {
         Ok(outcome) => {
@@ -982,6 +1028,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
         recycle_bin: crate::recycle_bin::path(state).await,
         extra_file_extensions: extra_file_extensions(state).await,
+        locks: state.grabs.clone(),
     };
     import_with(&context, download_id).await
 }
@@ -1037,6 +1084,7 @@ async fn repair_movie_target(
                         old: existing,
                         content: download.content_path.as_deref().unwrap_or_default(),
                         move_source: false,
+                        expected_source: None,
                     },
                 )
                 .await;
@@ -1228,6 +1276,7 @@ struct MovieUpgrade<'a> {
     old: &'a db::entities::movie_files::Model,
     content: &'a str,
     move_source: bool,
+    expected_source: Option<&'a SourceIdentity>,
 }
 
 async fn import_movie_upgrade(
@@ -1245,7 +1294,9 @@ async fn import_movie_upgrade(
         old,
         content,
         move_source,
+        expected_source,
     } = upgrade;
+    verify_source_off_thread(source, expected_source).await?;
     let old_subtitles = prepare_old_subtitles(
         context,
         movie_dir,
@@ -1297,6 +1348,7 @@ async fn import_movie_upgrade(
         let bin_for_swap = context.recycle_bin.clone();
         let use_hardlinks = context.use_hardlinks;
         let skip_free_space = context.skip_free_space;
+        let expected_for_swap = expected_source.cloned();
         tokio::task::spawn_blocking(move || {
             replace_video_file(
                 &source_for_swap,
@@ -1306,6 +1358,7 @@ async fn import_movie_upgrade(
                 use_hardlinks,
                 skip_free_space,
                 move_source,
+                expected_for_swap.as_ref(),
             )
         })
         .await
@@ -1399,6 +1452,33 @@ pub(crate) async fn import_with(
         .await
         .map_err(failed)?
         .ok_or_else(|| ImportError::NotFound(format!("download {download_id} does not exist")))?;
+    if let Some(movie_id) = download.movie_id {
+        let _title_guard = context
+            .locks
+            .acquire(&crate::grab::movie_title_lock_key(movie_id))
+            .await;
+        return import_movie_locked(context, &download, true, None).await;
+    }
+    import_movie_locked(context, &download, true, None).await
+}
+
+/// Imports a movie file from the synthetic row of a manual folder import
+/// while the caller holds the title lock. A manual import keeps its plan in
+/// memory only.
+pub(crate) async fn import_manual_movie(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    expected_source: &SourceIdentity,
+) -> Result<Outcome, ImportError> {
+    import_movie_locked(context, download, false, Some(expected_source)).await
+}
+
+async fn import_movie_locked(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    persist_plan: bool,
+    expected_source: Option<&SourceIdentity>,
+) -> Result<Outcome, ImportError> {
     if download.state == "imported" {
         return Ok(Outcome {
             movie_id: download.movie_id.unwrap_or(0),
@@ -1412,7 +1492,7 @@ pub(crate) async fn import_with(
             skipped_sidecars: Vec::new(),
         });
     }
-    let stored_plan = ImportPlan::of(&download);
+    let stored_plan = ImportPlan::of(download);
     let movie_id = download
         .movie_id
         .ok_or_else(|| ImportError::Invalid("the download is not a movie download".to_owned()))?;
@@ -1433,7 +1513,7 @@ pub(crate) async fn import_with(
         )));
     }
     let target_facts = if context.naming.rename_movies {
-        target_facts(context.db, &movie, &download).await?
+        target_facts(context.db, &movie, download).await?
     } else {
         TargetFacts::default()
     };
@@ -1495,7 +1575,7 @@ pub(crate) async fn import_with(
                     .unwrap_or(0);
                 let outcome = repair_movie_target(
                     context,
-                    &download,
+                    download,
                     MovieRepair {
                         movie: &movie,
                         profile_id,
@@ -1508,7 +1588,9 @@ pub(crate) async fn import_with(
                     },
                 )
                 .await?;
-                clear_import_plan(context.db, download.id).await?;
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
                 return Ok(outcome);
             }
             // A Usenet import moves its file. When an earlier attempt placed
@@ -1534,7 +1616,7 @@ pub(crate) async fn import_with(
                 target_name_with(
                     &context.naming,
                     &movie.model,
-                    &download,
+                    download,
                     Path::new(&content),
                     &target_facts,
                 )
@@ -1570,7 +1652,7 @@ pub(crate) async fn import_with(
                 promote_movie_file(
                     context,
                     profile_id,
-                    &download,
+                    download,
                     Path::new(&content),
                     candidate,
                 )
@@ -1593,14 +1675,16 @@ pub(crate) async fn import_with(
                 record_movie_warnings(
                     context,
                     movie_id,
-                    &download,
+                    download,
                     candidate,
                     Some(&content),
                     &skipped,
                 )
                 .await?;
             }
-            clear_import_plan(context.db, download.id).await?;
+            if persist_plan {
+                clear_import_plan(context.db, download.id).await?;
+            }
             return Ok(Outcome {
                 movie_id,
                 file_id: Some(candidate.id),
@@ -1614,10 +1698,11 @@ pub(crate) async fn import_with(
             });
         }
     };
+    verify_source_off_thread(&source, expected_source).await?;
     let name = target_name_with(
         &context.naming,
         &movie.model,
-        &download,
+        download,
         &source,
         &target_facts,
     );
@@ -1653,7 +1738,9 @@ pub(crate) async fn import_with(
                     .and_then(|entry| entry.old_file_id);
                 let pending_upgrade = stored_old_id == Some(existing.id);
                 if same_placement_off_thread(&source, &target).await && !pending_upgrade {
-                    clear_import_plan(context.db, download.id).await?;
+                    if persist_plan {
+                        clear_import_plan(context.db, download.id).await?;
+                    }
                     return Ok(Outcome {
                         movie_id,
                         file_id: Some(existing.id),
@@ -1674,7 +1761,7 @@ pub(crate) async fn import_with(
                         target.display()
                     )));
                 }
-                promote_movie_file(context, profile_id, &download, &source, existing).await?;
+                promote_movie_file(context, profile_id, download, &source, existing).await?;
                 let deleted = files
                     .iter()
                     .find(|file| {
@@ -1693,13 +1780,15 @@ pub(crate) async fn import_with(
                 record_movie_warnings(
                     context,
                     movie_id,
-                    &download,
+                    download,
                     existing,
                     Some(&content),
                     &skipped,
                 )
                 .await?;
-                clear_import_plan(context.db, download.id).await?;
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
                 return Ok(Outcome {
                     movie_id,
                     file_id: Some(existing.id),
@@ -1748,8 +1837,11 @@ pub(crate) async fn import_with(
             scene_name: None,
             old_file_id: upgrade_old.as_ref().map(|old| old.id),
         }],
+        manual: Vec::new(),
     };
-    save_import_plan(context.db, download.id, &plan).await?;
+    if persist_plan {
+        save_import_plan(context.db, download.id, &plan).await?;
+    }
     // Usenet clients keep the release in their own folder and never seed, so
     // the import moves it. Torrents keep seeding: hardlink or copy.
     let move_source = client
@@ -1763,7 +1855,7 @@ pub(crate) async fn import_with(
         let outcome = import_movie_upgrade(
             context,
             MovieUpgrade {
-                download: &download,
+                download,
                 movie: &movie,
                 profile_id,
                 movie_dir: &movie_dir,
@@ -1773,10 +1865,13 @@ pub(crate) async fn import_with(
                 old: &old,
                 content: &content,
                 move_source,
+                expected_source,
             },
         )
         .await?;
-        clear_import_plan(context.db, download.id).await?;
+        if persist_plan {
+            clear_import_plan(context.db, download.id).await?;
+        }
         return Ok(outcome);
     }
     let source_for_placement = source.clone();
@@ -1785,6 +1880,7 @@ pub(crate) async fn import_with(
     let relative_for_placement = relative.clone();
     let use_hardlinks = context.use_hardlinks;
     let skip_free_space = context.skip_free_space;
+    let expected_for_placement = expected_source.cloned();
     let placed = tokio::task::spawn_blocking(move || {
         if crate::movies::movie_file_path(&movie_dir_for_placement, &relative_for_placement)
             .is_none()
@@ -1841,6 +1937,7 @@ pub(crate) async fn import_with(
                 use_hardlinks,
                 skip_free_space,
                 move_source,
+                expected_for_placement.as_ref(),
             )?);
         }
         Ok((
@@ -1858,11 +1955,15 @@ pub(crate) async fn import_with(
         Ok(Err(error)) => {
             // The source is still there, so nothing was moved. A plan left
             // behind could later claim a file that was already at the target.
-            clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            if persist_plan {
+                clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            }
             return Err(error);
         }
         Err(error) => {
-            clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            if persist_plan {
+                clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            }
             return Err(join_failed(error));
         }
     };
@@ -1892,7 +1993,7 @@ pub(crate) async fn import_with(
         context.db,
         movie_id,
         &[movie_new_file(
-            &download,
+            download,
             &source,
             relative.clone(),
             i64::try_from(size).unwrap_or(i64::MAX),
@@ -1964,7 +2065,9 @@ pub(crate) async fn import_with(
     db::history::record_imported(context.db, movie_id, history.to_string())
         .await
         .map_err(failed)?;
-    clear_import_plan(context.db, download.id).await?;
+    if persist_plan {
+        clear_import_plan(context.db, download.id).await?;
+    }
 
     Ok(Outcome {
         movie_id,
@@ -2086,6 +2189,7 @@ struct TvUpgrade<'a> {
     content: &'a str,
     move_source: bool,
     original_links: &'a HashMap<i32, Vec<i32>>,
+    expected_source: Option<&'a SourceIdentity>,
 }
 
 async fn import_tv_upgrade(
@@ -2114,7 +2218,9 @@ async fn import_tv_upgrade(
         content,
         move_source,
         original_links,
+        expected_source,
     } = upgrade;
+    verify_source_off_thread(source, expected_source).await?;
     let old_subtitles = prepare_old_subtitles(
         context,
         show_dir,
@@ -2163,6 +2269,7 @@ async fn import_tv_upgrade(
         let bin_for_swap = context.recycle_bin.clone();
         let use_hardlinks = context.use_hardlinks;
         let skip_free_space = context.skip_free_space;
+        let expected_for_swap = expected_source.cloned();
         tokio::task::spawn_blocking(move || {
             replace_video_file(
                 &source_for_swap,
@@ -2172,6 +2279,7 @@ async fn import_tv_upgrade(
                 use_hardlinks,
                 skip_free_space,
                 move_source,
+                expected_for_swap.as_ref(),
             )
         })
         .await
@@ -2295,36 +2403,7 @@ pub(crate) async fn import_tv_with(
         .await
         .map_err(failed)?
         .ok_or_else(|| ImportError::NotFound(format!("download {download_id} does not exist")))?;
-    let show_id = download
-        .show_id
-        .ok_or_else(|| ImportError::Invalid("the download is not a show download".to_owned()))?;
-    let profile_id = download
-        .show_profile_id
-        .ok_or_else(|| ImportError::Invalid("the download has no show profile".to_owned()))?;
     let stored_plan = ImportPlan::of(&download);
-    let show = db::shows::find(context.db, show_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| ImportError::NotFound(format!("show {show_id} does not exist")))?;
-    let target_episodes = db::shows::episodes_of_download(context.db, download_id)
-        .await
-        .map_err(failed)?;
-    if target_episodes.is_empty() {
-        return Err(ImportError::Invalid(
-            "no match: the download lists no episodes".to_owned(),
-        ));
-    }
-    let target_ids: std::collections::HashSet<i32> =
-        target_episodes.iter().map(|episode| episode.id).collect();
-    let root = db::root_folders::find(context.db, show.root_folder_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| {
-            ImportError::NotFound(format!(
-                "root folder {} does not exist",
-                show.root_folder_id
-            ))
-        })?;
     let client = match download.download_client_id {
         Some(id) => db::download_clients::find(context.db, id)
             .await
@@ -2344,6 +2423,131 @@ pub(crate) async fn import_tv_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
+    let move_source = client
+        .as_ref()
+        .is_some_and(|client| client.model.kind == "sabnzbd");
+    let manual = stored_plan.manual.clone();
+    import_tv_plan(context, &download, true, content, move_source, &manual).await
+}
+
+/// Imports one show file chosen by hand from a server folder. The source is
+/// left in place; the normal hardlink-or-copy placement applies.
+/// Imports one show file chosen by hand while the caller holds the show
+/// title lock.
+pub(crate) async fn import_manual_tv(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    mappings: &[TvManualMapping],
+    expected_source: &SourceIdentity,
+) -> Result<TvOutcome, ImportError> {
+    let content = download
+        .content_path
+        .clone()
+        .ok_or_else(|| ImportError::Invalid("the manual import has no source path".to_owned()))?;
+    import_tv_plan_locked(
+        context,
+        download,
+        false,
+        content,
+        false,
+        mappings,
+        Some(expected_source),
+    )
+    .await
+}
+
+async fn import_tv_plan(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    persist_plan: bool,
+    content: String,
+    move_source: bool,
+    manual_mappings: &[TvManualMapping],
+) -> Result<TvOutcome, ImportError> {
+    if let Some(show_id) = download.show_id {
+        let _title_guard = context
+            .locks
+            .acquire(&crate::grab::show_title_lock_key(show_id))
+            .await;
+        return import_tv_plan_locked(
+            context,
+            download,
+            persist_plan,
+            content,
+            move_source,
+            manual_mappings,
+            None,
+        )
+        .await;
+    }
+    import_tv_plan_locked(
+        context,
+        download,
+        persist_plan,
+        content,
+        move_source,
+        manual_mappings,
+        None,
+    )
+    .await
+}
+
+async fn import_tv_plan_locked(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    persist_plan: bool,
+    content: String,
+    move_source: bool,
+    manual_mappings: &[TvManualMapping],
+    expected_source: Option<&SourceIdentity>,
+) -> Result<TvOutcome, ImportError> {
+    let show_id = download
+        .show_id
+        .ok_or_else(|| ImportError::Invalid("the download is not a show download".to_owned()))?;
+    let profile_id = download
+        .show_profile_id
+        .ok_or_else(|| ImportError::Invalid("the download has no show profile".to_owned()))?;
+    let stored_plan = ImportPlan::of(download);
+    let show = db::shows::find(context.db, show_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| ImportError::NotFound(format!("show {show_id} does not exist")))?;
+    let target_episodes = if manual_mappings.is_empty() {
+        db::shows::episodes_of_download(context.db, download.id)
+            .await
+            .map_err(failed)?
+    } else {
+        let mut ids: Vec<i32> = Vec::new();
+        for mapping in manual_mappings {
+            for id in &mapping.episode_ids {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        db::shows::episodes_by_ids(context.db, &ids)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .filter(|episode| episode.show_id == show_id)
+            .collect()
+    };
+    if target_episodes.is_empty() {
+        return Err(ImportError::Invalid(
+            "no match: the download lists no episodes".to_owned(),
+        ));
+    }
+    let target_ids: std::collections::HashSet<i32> =
+        target_episodes.iter().map(|episode| episode.id).collect();
+    let root = db::root_folders::find(context.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| {
+            ImportError::NotFound(format!(
+                "root folder {} does not exist",
+                show.root_folder_id
+            ))
+        })?;
     let show_dir = library_dir(&root.path, &show.folder_name)?;
     let scan = content.clone();
     let scanned = tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
@@ -2387,9 +2591,6 @@ pub(crate) async fn import_tv_with(
         .map(|episode| (episode.id, episode))
         .collect();
 
-    let move_source = client
-        .as_ref()
-        .is_some_and(|client| client.model.kind == "sabnzbd");
     let quality_title =
         Quality::from_id(download.quality_id).map(|quality| quality.name().to_owned());
     let download_parsed = unseenarr_core::tv_release::parse(&download.release_title);
@@ -2416,7 +2617,42 @@ pub(crate) async fn import_tv_with(
     let mut first_error: Option<ImportError> = None;
     let mut prepared: Vec<TvPrepared> = Vec::new();
 
-    for source in &videos {
+    let mapping_lookup: Vec<Option<usize>> = if manual_mappings.is_empty() {
+        vec![None; videos.len()]
+    } else {
+        let scan_videos = videos.clone();
+        let mappings = manual_mappings.to_vec();
+        tokio::task::spawn_blocking(move || {
+            use std::collections::HashMap as Map;
+            let mut by_canonical: Map<PathBuf, usize> = Map::new();
+            let mut by_name: Map<String, usize> = Map::new();
+            for (index, mapping) in mappings.iter().enumerate() {
+                let stored = Path::new(&mapping.source);
+                by_name.insert(stored.to_string_lossy().to_lowercase(), index);
+                if let Ok(canonical) = std::fs::canonicalize(stored) {
+                    by_canonical.insert(canonical, index);
+                }
+            }
+            scan_videos
+                .iter()
+                .map(|source| {
+                    if let Ok(canonical) = std::fs::canonicalize(source)
+                        && let Some(&index) = by_canonical.get(&canonical)
+                    {
+                        return Some(index);
+                    }
+                    by_name
+                        .get(&source.to_string_lossy().to_lowercase())
+                        .copied()
+                })
+                .collect()
+        })
+        .await
+        .map_err(join_failed)?
+    };
+
+    for (video_index, source) in videos.iter().enumerate() {
+        verify_source_off_thread(source, expected_source).await?;
         let source_name = source
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -2434,21 +2670,31 @@ pub(crate) async fn import_tv_with(
             season_folder,
             Some(&show.title),
         );
-        let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
-        if ids.is_empty()
-            && parsed.seasons.is_empty()
-            && !parsed.episodes.is_empty()
-            && let Some(season) = season_folder
+        let ids = if manual_mappings.is_empty() {
+            let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
+            if ids.is_empty()
+                && parsed.seasons.is_empty()
+                && !parsed.episodes.is_empty()
+                && let Some(season) = season_folder
+            {
+                ids = all_episodes
+                    .iter()
+                    .filter(|episode| {
+                        episode.season_number == season
+                            && parsed.episodes.contains(&(episode.episode_number as u16))
+                    })
+                    .map(|episode| episode.id)
+                    .collect();
+            }
+            ids
+        } else if let Some(mapping) =
+            mapping_lookup[video_index].and_then(|index| manual_mappings.get(index))
         {
-            ids = all_episodes
-                .iter()
-                .filter(|episode| {
-                    episode.season_number == season
-                        && parsed.episodes.contains(&(episode.episode_number as u16))
-                })
-                .map(|episode| episode.id)
-                .collect();
-        }
+            mapping.episode_ids.clone()
+        } else {
+            skipped.push(format!("{source_name}: not selected for import"));
+            continue;
+        };
         if ids.is_empty() {
             skipped.push(format!("{source_name}: no episode matched"));
             continue;
@@ -2622,20 +2868,26 @@ pub(crate) async fn import_tv_with(
             plan_files.push(entry.clone());
         }
     }
-    let mut plan = ImportPlan { files: plan_files };
-    if !plan.files.is_empty() {
+    let mut plan = ImportPlan {
+        files: plan_files,
+        manual: stored_plan.manual.clone(),
+    };
+    if persist_plan && !plan.files.is_empty() {
         save_import_plan(context.db, download.id, &plan).await?;
     }
-    let recovered: Vec<PlannedFile> = plan
-        .files
-        .iter()
-        .filter(|entry| {
-            !prepared
-                .iter()
-                .any(|item| item.source.to_string_lossy() == entry.source)
-        })
-        .cloned()
-        .collect();
+    let recovered: Vec<PlannedFile> = if persist_plan {
+        plan.files
+            .iter()
+            .filter(|entry| {
+                !prepared
+                    .iter()
+                    .any(|item| item.source.to_string_lossy() == entry.source)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut not_moved: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for item in &prepared {
@@ -2697,7 +2949,7 @@ pub(crate) async fn import_tv_with(
                     let size = std::fs::metadata(&target)
                         .map(|meta| meta.len())
                         .unwrap_or(existing.size.max(0) as u64);
-                    let indexer_flags = download_indexer_flags(&download);
+                    let indexer_flags = download_indexer_flags(download);
                     let claimed = match db::shows::claim_episode_file_with_flags(
                         context.db,
                         db::shows::ClaimEpisodeFile {
@@ -2806,7 +3058,7 @@ pub(crate) async fn import_tv_with(
                 match import_tv_upgrade(
                     context,
                     TvUpgrade {
-                        download: &download,
+                        download,
                         show_id,
                         profile_id,
                         show_dir: &show_dir,
@@ -2819,6 +3071,7 @@ pub(crate) async fn import_tv_with(
                         content: &content,
                         move_source,
                         original_links: &original_links,
+                        expected_source,
                     },
                 )
                 .await
@@ -2865,6 +3118,7 @@ pub(crate) async fn import_tv_with(
         let season_dir_for_placement = season_dir.clone();
         let use_hardlinks = context.use_hardlinks;
         let skip_free_space = context.skip_free_space;
+        let expected_for_placement = expected_source.cloned();
         let placement = tokio::task::spawn_blocking(move || {
             let target = target_for_placement.clone();
             cleanup_stale_temp_files(&season_dir_for_placement);
@@ -2912,6 +3166,7 @@ pub(crate) async fn import_tv_with(
                 use_hardlinks,
                 skip_free_space,
                 move_source,
+                expected_for_placement.as_ref(),
             )?;
             Ok((target_for_placement, placement, size))
         })
@@ -2976,7 +3231,7 @@ pub(crate) async fn import_tv_with(
                 quality_id: download.quality_id,
                 release_group: item.release_group.clone(),
                 scene_name: Some(download.release_title.clone()),
-                indexer_flags: download_indexer_flags(&download),
+                indexer_flags: download_indexer_flags(download),
                 episode_ids: ids.clone(),
             },
         )
@@ -3124,7 +3379,7 @@ pub(crate) async fn import_tv_with(
                         .scene_name
                         .clone()
                         .or_else(|| Some(download.release_title.clone()));
-                    let indexer_flags = download_indexer_flags(&download);
+                    let indexer_flags = download_indexer_flags(download);
                     let claimed = match db::shows::claim_episode_file_with_flags(
                         context.db,
                         db::shows::ClaimEpisodeFile {
@@ -3187,7 +3442,7 @@ pub(crate) async fn import_tv_with(
                     match import_tv_upgrade(
                         context,
                         TvUpgrade {
-                            download: &download,
+                            download,
                             show_id,
                             profile_id,
                             show_dir: &show_dir,
@@ -3200,6 +3455,7 @@ pub(crate) async fn import_tv_with(
                             content: &content,
                             move_source: false,
                             original_links: &original_links,
+                            expected_source: None,
                         },
                     )
                     .await
@@ -3316,7 +3572,7 @@ pub(crate) async fn import_tv_with(
                     .scene_name
                     .clone()
                     .or_else(|| Some(download.release_title.clone())),
-                indexer_flags: download_indexer_flags(&download),
+                indexer_flags: download_indexer_flags(download),
                 episode_ids: entry.episode_ids.clone(),
             },
         )
@@ -3432,10 +3688,12 @@ pub(crate) async fn import_tv_with(
         if !not_moved.is_empty() {
             plan.files
                 .retain(|entry| !not_moved.contains(&entry.source));
-            if plan.files.is_empty() {
-                clear_import_plan(context.db, download.id).await?;
-            } else {
-                save_import_plan(context.db, download.id, &plan).await?;
+            if persist_plan {
+                if plan.files.is_empty() && plan.manual.is_empty() {
+                    clear_import_plan(context.db, download.id).await?;
+                } else {
+                    save_import_plan(context.db, download.id, &plan).await?;
+                }
             }
         }
         return Err(error);
@@ -3444,12 +3702,16 @@ pub(crate) async fn import_tv_with(
         // Every file left in a pack folder can be a skipped one (an episode
         // this download does not list) after a move import already placed
         // the rest. Recorded files for this download count as placed.
-        let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
-        if let Some(outcome) =
-            already_imported_tv(context, &download, show_id, &wanted_ids, &show_dir).await?
-        {
-            clear_import_plan(context.db, download.id).await?;
-            return Ok(outcome);
+        if persist_plan {
+            let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
+            if let Some(outcome) =
+                already_imported_tv(context, download, show_id, &wanted_ids, &show_dir).await?
+            {
+                if persist_plan {
+                    clear_import_plan(context.db, download.id).await?;
+                }
+                return Ok(outcome);
+            }
         }
         if let Some(error) = source_error {
             return Err(error);
@@ -3460,7 +3722,9 @@ pub(crate) async fn import_tv_with(
             skipped.join("; ")
         )));
     }
-    clear_import_plan(context.db, download.id).await?;
+    if persist_plan {
+        clear_import_plan(context.db, download.id).await?;
+    }
     let mut outcome_skipped = skipped;
     outcome_skipped.extend(all_warnings);
     Ok(TvOutcome {
@@ -4258,7 +4522,7 @@ async fn target_facts(
 
 /// The `{MediaInfo ...}` facts parsed from the release title. Files are not
 /// probed (docs/09-filesystem.md, "Naming templates").
-fn media_facts(parsed: &ParsedRelease) -> Option<MediaFacts> {
+pub(crate) fn media_facts(parsed: &ParsedRelease) -> Option<MediaFacts> {
     let video_codec = parsed
         .codec
         .map(|codec| match codec {
@@ -4475,7 +4739,7 @@ fn existing_target(dir: &Path, name: &str) -> Result<Option<PathBuf>, ImportErro
     Ok(None)
 }
 
-fn is_cross_device(error: &io::Error) -> bool {
+pub(crate) fn is_cross_device(error: &io::Error) -> bool {
     error.raw_os_error() == Some(CROSS_DEVICE_ERROR)
 }
 
@@ -4673,7 +4937,7 @@ fn clear_read_only(_path: &Path) -> io::Result<()> {
 /// Removes `path`, clearing a read-only attribute first when the platform
 /// refuses to delete such a file. A symlink is never followed to clear its
 /// target's attributes.
-fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied
@@ -4684,6 +4948,44 @@ fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
             std::fs::remove_file(path)
         }
         other => other,
+    }
+}
+
+/// Removes a folder tree, clearing read-only attributes on every file first
+/// so Windows can remove a tree it copied from a read-only source.
+pub(crate) fn remove_dir_all_clearing_readonly(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return match remove_file_clearing_readonly(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            };
+        }
+        Ok(_) => {}
+    }
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() && !file_type.is_symlink() {
+            remove_dir_all_clearing_readonly(&child)?;
+        } else {
+            match remove_file_clearing_readonly(&child) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            clear_read_only(path)?;
+            std::fs::remove_dir(path)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -4859,6 +5161,167 @@ fn same_canonical_entry(source: &Path, target: &Path) -> Result<bool, ImportErro
     ))
 }
 
+/// The identity of one manually chosen source file when it was validated.
+/// Placing it checks the path again and checks the opened file's metadata,
+/// so a swap to a symlink or another file is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl SourceIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+            #[cfg(windows)]
+            last_write_time: meta.last_write_time(),
+        }
+    }
+
+    fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        if !meta.is_file() || meta.len() != self.len || meta.modified().ok() != self.modified {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if meta.dev() != self.dev || meta.ino() != self.ino {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if meta.creation_time() != self.creation_time
+                || meta.last_write_time() != self.last_write_time
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn capture(path: &Path) -> Result<Self, ImportError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|error| {
+            ImportError::Io(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ImportError::Invalid(format!(
+                "the source {} is a symbolic link",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(ImportError::Invalid(format!(
+                "the source {} is not a file",
+                path.display()
+            )));
+        }
+        Ok(Self::from_metadata(&meta))
+    }
+
+    pub(crate) fn verify(&self, path: &Path) -> Result<(), ImportError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|error| {
+            ImportError::Io(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ImportError::Invalid(format!(
+                "the source {} is a symbolic link",
+                path.display()
+            )));
+        }
+        if !self.matches(&meta) {
+            return Err(ImportError::Invalid(format!(
+                "the source {} changed during the import",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn open(&self, path: &Path) -> io::Result<File> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?
+        };
+        #[cfg(not(unix))]
+        let file = {
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("the source {} is a symbolic link", path.display()),
+                ));
+            }
+            File::open(path)?
+        };
+        let meta = file.metadata()?;
+        if !self.matches(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the source {} changed during the import", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+async fn verify_source_off_thread(
+    source: &Path,
+    expected: Option<&SourceIdentity>,
+) -> Result<(), ImportError> {
+    let Some(expected) = expected.cloned() else {
+        return Ok(());
+    };
+    let source = source.to_path_buf();
+    tokio::task::spawn_blocking(move || expected.verify(&source))
+        .await
+        .map_err(join_failed)?
+}
+
+fn verify_placed_entry(identity: &SourceIdentity, target: &Path) -> Result<(), ImportError> {
+    let meta = std::fs::symlink_metadata(target).map_err(ImportError::Io)?;
+    if meta.file_type().is_symlink() || !identity.matches(&meta) {
+        let _ = remove_file_clearing_readonly(target);
+        return Err(ImportError::Invalid(format!(
+            "the source changed while placing {}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SourceInspection {
     source_available: bool,
@@ -5004,12 +5467,22 @@ fn move_cross_device_over(
     target: &Path,
     size: u64,
     skip_free_space: bool,
+    expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
     if !skip_free_space {
         check_free_space(target.parent().unwrap_or(target), size)?;
     }
-    write_temp_file(target, |temp| copy_file(source, temp)).map_err(ImportError::Io)?;
+    write_temp_file(target, |temp| {
+        copy_file_with_identity(source, temp, expected)
+    })
+    .map_err(ImportError::Io)?;
     swap_failpoint("remove_source", target)?;
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
     if let Err(error) = remove_file_clearing_readonly(source) {
         return Err(ImportError::Failed(format!(
             "could not remove moved source {}: {error}",
@@ -5025,6 +5498,7 @@ fn move_cross_device_over(
 /// Puts `source` over `target`, keeping the target present until the new
 /// content is renamed over it. Path, source and free-space checks run before
 /// the old target is copied into the recycle bin.
+#[allow(clippy::too_many_arguments)]
 fn replace_video_file(
     source: &Path,
     target: &Path,
@@ -5033,7 +5507,11 @@ fn replace_video_file(
     use_hardlinks: bool,
     skip_free_space: bool,
     move_source: bool,
+    expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
     if same_canonical_entry(source, target)? {
         return Ok(Placement {
             hardlinked: false,
@@ -5054,18 +5532,26 @@ fn replace_video_file(
                 check_free_space(target.parent().unwrap_or(target), size)?;
             }
             ensure_backup(&mut backed_up, bin, target, relative)?;
-            move_cross_device_over(source, target, size, skip_free_space)?;
+            move_cross_device_over(source, target, size, skip_free_space, expected)?;
             return Ok(Placement {
                 hardlinked: false,
                 cross_device: true,
             });
         }
         ensure_backup(&mut backed_up, bin, target, relative)?;
+        if let Some(identity) = expected {
+            identity.verify(source)?;
+        }
         return match std::fs::rename(source, target) {
-            Ok(()) => Ok(Placement {
-                hardlinked: false,
-                cross_device: false,
-            }),
+            Ok(()) => {
+                if let Some(identity) = expected {
+                    verify_placed_entry(identity, target)?;
+                }
+                Ok(Placement {
+                    hardlinked: false,
+                    cross_device: false,
+                })
+            }
             Err(error) if is_cross_device(&error) => {
                 tracing::warn!(
                     source = %source.display(),
@@ -5075,7 +5561,7 @@ fn replace_video_file(
                 if !skip_free_space {
                     check_free_space(target.parent().unwrap_or(target), size)?;
                 }
-                move_cross_device_over(source, target, size, skip_free_space)?;
+                move_cross_device_over(source, target, size, skip_free_space, expected)?;
                 Ok(Placement {
                     hardlinked: false,
                     cross_device: true,
@@ -5087,8 +5573,14 @@ fn replace_video_file(
     if use_hardlinks && !devices_differ(source, target) {
         validate_temp_path(target)?;
         ensure_backup(&mut backed_up, bin, target, relative)?;
+        if let Some(identity) = expected {
+            identity.verify(source)?;
+        }
         match write_temp_file(target, |temp| std::fs::hard_link(source, temp)) {
             Ok(()) => {
+                if let Some(identity) = expected {
+                    verify_placed_entry(identity, target)?;
+                }
                 return Ok(Placement {
                     hardlinked: true,
                     cross_device: false,
@@ -5106,7 +5598,10 @@ fn replace_video_file(
         if !skip_free_space {
             check_free_space(target.parent().unwrap_or(target), size)?;
         }
-        write_temp_file(target, |temp| copy_file(source, temp)).map_err(ImportError::Io)?;
+        write_temp_file(target, |temp| {
+            copy_file_with_identity(source, temp, expected)
+        })
+        .map_err(ImportError::Io)?;
         return Ok(Placement {
             hardlinked: false,
             cross_device: true,
@@ -5117,7 +5612,10 @@ fn replace_video_file(
         check_free_space(target.parent().unwrap_or(target), size)?;
     }
     ensure_backup(&mut backed_up, bin, target, relative)?;
-    write_temp_file(target, |temp| copy_file(source, temp)).map_err(ImportError::Io)?;
+    write_temp_file(target, |temp| {
+        copy_file_with_identity(source, temp, expected)
+    })
+    .map_err(ImportError::Io)?;
     Ok(Placement {
         hardlinked: false,
         cross_device: true,
@@ -5289,12 +5787,13 @@ pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placem
     if use_hardlinks {
         place_with(source, target, || std::fs::hard_link(source, target))
     } else {
-        copy_into(source, target)
+        copy_into(source, target, None)
     }
 }
 
 /// Places the file, checking free space on the target folder only when a copy
 /// is written: a hardlink takes no space of its own, and so does a rename.
+#[allow(clippy::too_many_arguments)]
 fn place_checked(
     source: &Path,
     target: &Path,
@@ -5303,21 +5802,30 @@ fn place_checked(
     use_hardlinks: bool,
     skip_free_space: bool,
     move_source: bool,
+    expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
     if move_source {
-        return move_into(source, target);
+        return move_into(source, target, expected);
     }
     if !use_hardlinks {
         if !skip_free_space {
             check_free_space(target_dir, size)?;
         }
-        return copy_into(source, target);
+        return copy_into(source, target, expected);
     }
     match std::fs::hard_link(source, target) {
-        Ok(()) => Ok(Placement {
-            hardlinked: true,
-            cross_device: false,
-        }),
+        Ok(()) => {
+            if let Some(identity) = expected {
+                verify_placed_entry(identity, target)?;
+            }
+            Ok(Placement {
+                hardlinked: true,
+                cross_device: false,
+            })
+        }
         Err(error) if is_cross_device(&error) => {
             tracing::warn!(
                 source = %source.display(),
@@ -5327,7 +5835,7 @@ fn place_checked(
             if !skip_free_space {
                 check_free_space(target_dir, size)?;
             }
-            copy_into(source, target)
+            copy_into(source, target, expected)
         }
         Err(error) => Err(ImportError::Io(error)),
     }
@@ -5390,7 +5898,7 @@ fn place_with(
                 target = %target.display(),
                 "hardlink crosses filesystems; copying instead"
             );
-            copy_into(source, target)
+            copy_into(source, target, None)
         }
         Err(error) => Err(ImportError::Io(error)),
     }
@@ -5399,19 +5907,31 @@ fn place_with(
 /// Moves `source` to `target`: a rename, or a copy followed by removing the
 /// source when the filesystems differ. Usenet clients keep the data in their
 /// own folder and have no seeding duty, so the import takes the file.
-fn move_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
+fn move_into(
+    source: &Path,
+    target: &Path,
+    expected: Option<&SourceIdentity>,
+) -> Result<Placement, ImportError> {
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
     match std::fs::rename(source, target) {
-        Ok(()) => Ok(Placement {
-            hardlinked: false,
-            cross_device: false,
-        }),
+        Ok(()) => {
+            if let Some(identity) = expected {
+                verify_placed_entry(identity, target)?;
+            }
+            Ok(Placement {
+                hardlinked: false,
+                cross_device: false,
+            })
+        }
         Err(error) if is_cross_device(&error) => {
             tracing::warn!(
                 source = %source.display(),
                 target = %target.display(),
                 "move crosses filesystems; copying then removing the source"
             );
-            copy_then_remove(source, target, |path| std::fs::remove_file(path))
+            copy_then_remove(source, target, |path| std::fs::remove_file(path), expected)
         }
         Err(error) => Err(ImportError::Io(error)),
     }
@@ -5421,17 +5941,28 @@ fn copy_then_remove(
     source: &Path,
     target: &Path,
     remove_source: impl FnOnce(&Path) -> io::Result<()>,
+    expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
-    copy_then_remove_with(source, target, remove_source, copy_file)
+    copy_then_remove_with(
+        source,
+        target,
+        remove_source,
+        copy_file_with_identity,
+        expected,
+    )
 }
 
 fn copy_then_remove_with(
     source: &Path,
     target: &Path,
     remove_source: impl FnOnce(&Path) -> io::Result<()>,
-    copy: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    copy: impl FnOnce(&Path, &Path, Option<&SourceIdentity>) -> io::Result<()>,
+    expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
-    let placement = copy_into_with(source, target, copy)?;
+    let placement = copy_into_with(source, target, copy, expected)?;
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
     if let Err(error) = remove_source(source) {
         if let Err(cleanup) = remove_file_clearing_readonly(target)
             && cleanup.kind() != io::ErrorKind::NotFound
@@ -5450,14 +5981,29 @@ fn copy_then_remove_with(
     Ok(placement)
 }
 
-fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
-    copy_into_with(source, target, copy_file)
+fn copy_into(
+    source: &Path,
+    target: &Path,
+    expected: Option<&SourceIdentity>,
+) -> Result<Placement, ImportError> {
+    copy_into_with(source, target, copy_file_with_identity, expected)
 }
 
 /// Copies `source` into the temporary file `temp`, keeps the source
 /// permissions on it, and flushes it to disk.
-fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
-    let mut input = File::open(source)?;
+pub(crate) fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
+    copy_file_with_identity(source, temp, None)
+}
+
+fn copy_file_with_identity(
+    source: &Path,
+    temp: &Path,
+    expected: Option<&SourceIdentity>,
+) -> io::Result<()> {
+    let mut input = match expected {
+        Some(identity) => identity.open(source)?,
+        None => File::open(source)?,
+    };
     let permissions = input.metadata()?.permissions();
     let mut output = OpenOptions::new().write(true).create_new(true).open(temp)?;
     io::copy(&mut input, &mut output)?;
@@ -5469,9 +6015,13 @@ fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
 fn copy_into_with(
     source: &Path,
     target: &Path,
-    copy: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    copy: impl FnOnce(&Path, &Path, Option<&SourceIdentity>) -> io::Result<()>,
+    expected: Option<&SourceIdentity>,
 ) -> Result<Placement, ImportError> {
-    write_temp_file(target, |temp| copy(source, temp)).map_err(ImportError::Io)?;
+    if let Some(identity) = expected {
+        identity.verify(source)?;
+    }
+    write_temp_file(target, |temp| copy(source, temp, expected)).map_err(ImportError::Io)?;
     Ok(Placement {
         hardlinked: false,
         cross_device: true,
@@ -5534,7 +6084,8 @@ mod tests {
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        let placement =
+            copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
         assert!(placement.cross_device);
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
@@ -5587,7 +6138,8 @@ mod tests {
         fs::write(&source, b"movie").unwrap();
         fs::write(dir.path().join(".library.mkv.unseenarr.tmp"), b"partial").unwrap();
 
-        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        let placement =
+            copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
 
         assert!(placement.cross_device);
         assert!(!source.exists());
@@ -5599,6 +6151,18 @@ mod tests {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn a_folder_tree_with_read_only_files_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("old/sub");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("movie.mkv");
+        fs::write(&file, b"movie").unwrap();
+        set_read_only(&file);
+        remove_dir_all_clearing_readonly(&dir.path().join("old")).unwrap();
+        assert!(!dir.path().join("old").exists());
     }
 
     #[cfg(unix)]
@@ -5743,14 +6307,18 @@ mod tests {
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
         set_read_only(&source);
-        let result = copy_then_remove(&source, &target, |_| {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"))
-        });
+        let result = copy_then_remove(
+            &source,
+            &target,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only")),
+            None,
+        );
         assert!(result.is_err());
         assert!(source.exists());
         assert!(!target.exists(), "rollback must remove a read-only target");
 
-        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        let placement =
+            copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
         assert!(placement.cross_device);
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
@@ -5795,11 +6363,16 @@ mod tests {
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
 
-        let error = copy_into_with(&source, &target, |_, temp| {
-            fs::write(temp, b"part")?;
-            assert!(!target.exists(), "the copy must not touch the final name");
-            Err(io::Error::other("interrupted"))
-        })
+        let error = copy_into_with(
+            &source,
+            &target,
+            |_, temp, _| {
+                fs::write(temp, b"part")?;
+                assert!(!target.exists(), "the copy must not touch the final name");
+                Err(io::Error::other("interrupted"))
+            },
+            None,
+        )
         .unwrap_err();
 
         assert!(error.to_string().contains("interrupted"), "{error}");
@@ -5807,7 +6380,7 @@ mod tests {
         assert_eq!(names(dir.path()), ["release.mkv"]);
         assert_eq!(fs::read(&source).unwrap(), b"movie");
 
-        copy_into(&source, &target).unwrap();
+        copy_into(&source, &target, None).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"movie");
         assert_eq!(names(dir.path()), ["library.mkv", "release.mkv"]);
     }
@@ -5823,11 +6396,12 @@ mod tests {
             &source,
             &target,
             |path| fs::remove_file(path),
-            |_, temp| {
+            |_, temp, _| {
                 fs::write(temp, b"part")?;
                 assert!(!target.exists(), "the move must not touch the final name");
                 Err(io::Error::other("interrupted"))
             },
+            None,
         )
         .unwrap_err();
 
@@ -5836,7 +6410,7 @@ mod tests {
         assert_eq!(names(dir.path()), ["release.mkv"]);
         assert_eq!(fs::read(&source).unwrap(), b"movie");
 
-        copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        copy_then_remove(&source, &target, |path| fs::remove_file(path), None).unwrap();
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
         assert_eq!(names(dir.path()), ["library.mkv"]);
@@ -5848,9 +6422,12 @@ mod tests {
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let result = copy_then_remove(&source, &target, |_| {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"))
-        });
+        let result = copy_then_remove(
+            &source,
+            &target,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only")),
+            None,
+        );
         let Err(ImportError::Failed(message)) = result else {
             panic!("expected a readable move failure");
         };
@@ -5866,10 +6443,28 @@ mod tests {
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false, false);
+        let linked = place_checked(
+            &source,
+            &target,
+            dir.path(),
+            u64::MAX,
+            true,
+            false,
+            false,
+            None,
+        );
         assert!(linked.unwrap().hardlinked);
         let other = dir.path().join("copy.mkv");
-        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false, false);
+        let copied = place_checked(
+            &source,
+            &other,
+            dir.path(),
+            u64::MAX,
+            false,
+            false,
+            false,
+            None,
+        );
         assert!(matches!(copied, Err(ImportError::Invalid(_))));
         assert!(!other.exists());
     }
@@ -6022,6 +6617,7 @@ mod tests {
             skip_free_space: true,
             recycle_bin: None,
             extra_file_extensions: parse_extensions("srt,ass,ssa,sub,idx"),
+            locks: crate::grab::ProfileLocks::default(),
         }
     }
 

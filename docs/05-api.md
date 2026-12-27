@@ -14,10 +14,10 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5, #354 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354 |
+| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688 |
 | Collections | `/collections` | M2 |
-| Root folders, tags | `/root-folders`, `/tags` | M2 |
+| Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
 | Libraries | `/libraries`, `/libraries/{id}/request-limits`, `/assignable-libraries` | M11 (ADR 0012) |
 | Quality profiles | `/quality-profiles` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
@@ -26,6 +26,7 @@ This document explains the conventions. The compat APIs are in
 | Logs | `/logs` | M5 |
 | Metrics | `/metrics` (Prometheus text, `system:metrics`) | #382 |
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
+| Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
@@ -135,6 +136,27 @@ referencing the profile answers 409 (`active_downloads`). Finished downloads
 do not block the detach and keep their rows with `showProfileId` null.
 Detaching leaves the episode files as unmanaged files.
 
+## Episode files
+
+`GET /shows/{id}/files` (`library:read`) lists the managed and unmanaged
+files of a show. A file that covers several episodes is one item, with
+`episodeIds` listing every episode it covers in season and episode order.
+Files have the same managed fields as movie files: `showProfileId` is null
+for an unmanaged file.
+
+`PATCH /shows/{id}/files/{fid}` (`library:edit`) changes `qualityId`. The id
+must be a TV quality; a movie-only or unknown id is refused with 422.
+
+`DELETE /shows/{id}/files/{fid}` (`library:delete`) deletes the file once,
+even when it covers several episodes. Its subtitle files are discarded with
+it. The delete uses the recycle bin when one is set and refuses a file
+outside the library folders with 409 `file_outside_library`. It writes a
+history row with event `deleted`, the file id, its path and the covered
+episode ids. The Sonarr-compatible episode resource then reports
+`hasFile: false`, and the compat history reports `episodeFileDeleted`.
+Deleting a movie file writes the same `deleted` row, and the compatible
+history reports `movieFileDeleted`.
+
 ## Deleting movies and shows
 
 `DELETE /api/v1/movies/{id}` and `DELETE /api/v1/shows/{id}`
@@ -176,7 +198,7 @@ do not block the delete and keep their rows as history, with
 newest first: `{ items, page, pageSize, total }` with the same paging as
 the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
 `?movieId=` narrows to one movie and `?event=` to one event (`grabbed`,
-`imported`, `failed`, `blocklisted`). Each item carries the row id, the
+`imported`, `failed`, `blocklisted`, `deleted`). Each item carries the row id, the
 movie (or show) it belongs to with its title and year, the episode id for
 an episode event, the event, the JSON payload as written, and `createdAt`.
 `?showId=` narrows to one show and `?episodeId=` to one episode; TV rows
@@ -191,6 +213,15 @@ those libraries.
 `GET /api/v1/queue` (`queue:read`) lists downloads outside the final states
 (`imported`, `failed`, `removed`), newest grabbed first, with live progress,
 speed and ETA from the client. Rows are scoped to the caller's libraries.
+
+`GET /api/v1/queue/{id}/files` (`queue:manage`, scoped to the download's
+library) lists the video files of a failed download so each can be mapped to
+episodes. `POST /api/v1/queue/{id}/match` takes `{ movieId }` for a failed
+movie download, or `{ showId, files: [{ path, episodeIds }] }` for a failed
+show download, where each path is relative to the download's content folder.
+The show match stores the mapping on the download, points it at the chosen
+show and profile, and runs the normal import. `queue:manage` applies; the
+Activity UI also needs `library:read` for its pickers.
 
 `DELETE /api/v1/queue/{id}` (`queue:manage`, scoped to the download's
 library) removes one active download. `removeFromClient` defaults to true and
@@ -211,6 +242,32 @@ cannot show that difference without an API change. The `queue.removed` audit
 event records `removeFromClient` as whether the item was deleted,
 `removeFromClientRequested` as the request value, and `clientItemKept` when a
 requested delete left the item in the client.
+
+## Manual import from a server folder
+
+`POST /api/v1/import/manual/scan` and `POST /api/v1/import/manual`
+(`import:run`) import files that no download client knows. `scan` takes
+`{ path, mediaKind }` (`movie` or `show`) and lists the video files with their
+parsed quality. `import` takes `{ path, files }` and imports each file into an
+existing movie, or a show and its episodes. Source files stay where they are.
+
+The folder and every file must resolve inside an allowed folder: a root
+folder the caller can access with `import:run`, or a download client's
+configured local path when the caller holds `import:run` in every library.
+Download clients are shared by every library, so a caller scoped to some
+libraries cannot read another library's downloads through them. Paths are
+canonicalized before the check, so `..` and symlinks cannot leave the allowed
+folders. A file outside them answers 422. Target titles need `import:run` in
+their library, and a movie or show outside the caller's libraries answers 404.
+The normal quality checks apply: the quality must be allowed by the target
+profile, and an existing managed file must be upgradable under the profile's
+rules (an equal quality may be replaced by hand). A known-quality file is
+never replaced with an Unknown quality, and a movie profile can take only one
+file per import request. Each source is checked again before it is imported,
+and a changed file or a symlink is refused. Placement, sidecars and overwrite
+checks are the download importer's, under the title lock the importer uses.
+Each file reports its outcome; a failed file does not stop the others.
+Uploads from the browser are not supported.
 
 ## Permissions per route
 
@@ -352,10 +409,38 @@ published per item.
 
 The root folder is not a bulk field. It is set when a movie or show is
 added (the same limitation as the compat `PUT /movie`,
-docs/14-compatibility.md), and changing it for an item whose folder is on
-disk would also need the folder moved. Moving folders on a root folder
-change is a separate feature, so no edit route, single or bulk, changes
-`rootFolderId` today.
+docs/14-compatibility.md). Moving a title folder to another root folder is
+the separate `POST /movies/{id}/move` and `POST /shows/{id}/move` action, so
+no edit route, single or bulk, changes `rootFolderId`.
+
+## Renaming files and moving titles
+
+`POST /movies/{id}/rename` and `POST /shows/{id}/rename` (`library:edit`)
+apply the stored naming templates to existing files. The body is
+`{ "dryRun": true }` for a preview or `{ "dryRun": false }` to apply. The
+response is `{ dryRun, changes }`, where each change has `kind` (`folder`,
+`video`, `subtitle` or `sidecar`), `oldPath` and `newPath`, both absolute.
+A preview writes nothing. Subtitles and other side files next to a video
+move with it, and stored subtitle paths follow; another video file that shares
+only the stem is left alone. A destination that exists is refused with 409
+`path_exists`; a folder another title uses or is nested with, including the
+title's current folder, is refused with 409 `folder_taken`. A failure partway
+leaves every stored path equal to the disk. Changing a naming template never
+renames files by itself. Rename, move, import, manual import, file delete and
+the disk rescan share the per-title lock, so they do not interleave on the
+same title.
+
+`POST /movies/{id}/move` and `POST /shows/{id}/move` (`library:edit` in the
+source and the target library) move the title folder to another root folder
+of the same kind. The body is `{ "rootFolderId": <id>, "dryRun": true }`
+for a preview or `{ "rootFolderId": <id>, "dryRun": false }` to apply. A
+root folder of the other kind is 422 on `rootFolderId`; a target in a
+library outside the caller's scope is 404. The response has the same shape
+as rename. An existing target folder is refused with 409 `path_exists` and a
+shared or nested folder name, at the source or the target, with 409
+`folder_taken`. `GET /root-folders/move-targets`
+(`library:edit`, query `mediaKind=movie` or `show`) lists the root folders of
+that kind in libraries where the caller holds `library:edit`.
 
 ## Release search and grab
 

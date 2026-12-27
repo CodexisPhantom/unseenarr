@@ -7345,3 +7345,50 @@ async fn a_failed_tv_download_retry_skips_an_indexer_with_automatic_search_off()
     torznab.verify().await;
     qbittorrent.verify().await;
 }
+
+async fn caps_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "caps")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn two_tv_searches_share_one_caps_request() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-tv-cached-caps",
+            5_000_000_000,
+        ),
+        2,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_, episode_ids) = seed_show(&app.state, "/shows-cached-caps").await;
+    add_indexer(&app.state, &torznab).await;
+    let episode_id = episode_ids[1];
+    for _ in 0..2 {
+        let (status, reply) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/episodes/{episode_id}/releases"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
+    }
+    assert_eq!(caps_requests(&torznab).await, 1);
+}

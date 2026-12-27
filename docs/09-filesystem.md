@@ -139,8 +139,58 @@ Probing the file with ffprobe is not part of this.
 
 Adoption never moves, renames or deletes library files. It removes stale
 temporary files left by interrupted writes. Renaming existing files or
-folders to the naming templates is not implemented; a rescan only records
+folders to the naming templates is a separate action; a rescan only records
 names changed outside Unseenarr in the database.
+
+## Renaming existing files and moving titles
+
+`POST /api/v1/movies/{id}/rename` and `POST /api/v1/shows/{id}/rename` apply
+the stored naming templates to the title's existing folder and files. The
+body is `{ "dryRun": true }` for a preview or `{ "dryRun": false }` to apply.
+A preview lists every old and new path and writes nothing. Applying uses the
+same plan and updates each stored path right after its file moved.
+
+- Movie folders use the movie folder template and movie files use the movie
+  file template. Show folders, season folders and episode files use their
+  templates, with the show's series type, `season_folder` flag and the
+  episodes each file covers.
+- A renamed video keeps its extension. A file stored at an absolute path
+  outside the title folder is left where it is.
+- Subtitles and other side files next to a video, such as a subtitle row,
+  `.en.srt` or `.nfo`, move with the video and keep the suffix after the video
+  stem. Another video file whose name only shares the video stem prefix is
+  left where it is. Subtitle rows are updated to their new path.
+- A destination that already exists is refused with 409 `path_exists`. A
+  folder name that another title in the root folder uses is refused with 409
+  `folder_taken`. The same refusal applies when the title's current folder is
+  shared with or nested with another title, because moving it would affect
+  that title. Nothing changes on a refused preview or apply.
+- Renaming a title or moving a hardlinked file keeps a download seeding. A
+  rename on the same filesystem moves directory entries. Across filesystems
+  the file is copied and the old library link is removed, so the download's
+  link and inode stay in place. A folder moved across filesystems syncs every
+  copied file before removing the source and refuses a relative symlink that
+  leaves the folder. Move staging names carry `.unseenarr.part` and are not
+  removed by scans or temporary-file cleanup.
+- Rename, move, import, manual import, file delete and the disk rescan take
+  the same per-title lock, and folder operations take folder locks in one
+  fixed order. A rename or move also rechecks the target folder name inside
+  the transaction that stores the new location.
+- A failure partway through an apply leaves every stored path equal to the
+  disk. Files already moved keep their new stored path and the rest keep
+  their old one.
+- Changing a naming template in settings never renames existing files. Only
+  the rename route does that.
+
+`POST /api/v1/movies/{id}/move` and `POST /api/v1/shows/{id}/move` move the
+title folder to another root folder of the same kind. The body is
+`{ "rootFolderId": <id>, "dryRun": true | false }`. A target of the other
+kind is refused with 422 on `rootFolderId`. The title and its folder stay
+unchanged when the target folder exists or another title uses the name
+there. Moving needs `library:edit` in both the source and the target
+library. A target outside the caller's libraries answers 404.
+`GET /api/v1/root-folders/move-targets?mediaKind=movie|show` lists the root
+folders of that kind where the caller holds `library:edit`.
 
 ## Rescanning disk
 
@@ -305,6 +355,13 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
   the root folder check passes. The row goes only after the file is
   discarded, so a failed discard (for example a recycle bin that overlaps a
   root folder) changes nothing.
+- Deleting a movie file or an episode file also discards its subtitle files.
+  A subtitle stored at an absolute path under another root folder needs the
+  delete permission in that root's library and an available root folder
+  before anything is discarded. If the subtitle discard fails after the video
+  file left the disk, the request fails with 500 `recycle_bin_discard_failed`,
+  and the stored file and subtitle rows stay so a retry can finish the
+  delete.
 
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.
@@ -542,6 +599,38 @@ primary profile. A mapped file whose source profile does not match a show
 profile stays unmanaged, and re-importing the source assigns it. Each show
 profile then keeps the selection above among its files, and the others stay
 unmanaged.
+
+### Importing files by hand
+
+`POST /api/v1/import/manual/scan` and `POST /api/v1/import/manual`
+(`import:run`) import video files from a folder on the server that no
+download client knows. The folder must be a root folder the caller can read
+with `import:run` or, when the caller holds `import:run` in every library, a
+download client's local path. Both the folder and every file are canonicalized
+before the check, so `..` and symlinks cannot escape the allowed folders. A
+path outside them is refused with 422.
+
+The scan lists the video files with the quality parsed from their names (movie
+or TV parser chosen by `mediaKind`). The import maps each file to an existing
+movie, or to a show and its episodes. It then uses the download importer's
+placement, sidecars, naming, quality and overwrite rules: the quality must be
+allowed by the target profile, an existing managed file must be upgradable
+under the profile (equal quality may be replaced), a known-quality file is
+never replaced with Unknown, and a movie profile takes only one file per
+request. Earlier planned placements do not clear a stored manual show mapping.
+A target that belongs to another profile or other episodes fails instead of
+being overwritten. Each source is checked again under the title lock before
+the import and again when it is opened or linked, so a swapped file or a
+symlink is refused. Source files stay in place. A file that fails does not
+stop the others.
+
+A failed TV import is finished from Activity: `GET /api/v1/queue/{id}/files`
+lists its files and `POST /api/v1/queue/{id}/match` stores the chosen show and
+per-file episodes before retrying the import with `queue:manage`. The files
+must resolve inside the download's own content folder, and that folder must
+stay inside the download client's configured local path when one is set. The
+match writes the show, episodes and mapping in one transaction only while the
+row is `importFailed`, or claims the retry first.
 
 ### TV decisions (2026-11-25)
 

@@ -8,6 +8,7 @@
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ShowDeleteDialog from '#lib/components/show-delete-dialog.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
+	import TitleFilesDialog from '#lib/components/title-files-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -15,10 +16,13 @@
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { formatDate, formatRuntime, posterUrl } from '#lib/library.js';
+	import { qualityName, tvQualityIds } from '#lib/profiles.js';
+	import { formatBytes } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
 		defaultOpenSeason,
 		episodeCode,
+		filesForEpisode,
 		isValidShowId,
 		monitorNewItemsNames,
 		monitoredEpisodes,
@@ -26,6 +30,7 @@
 		unattachedShowProfiles,
 		withEpisodeMonitored,
 		withSeasonMonitored,
+		type EpisodeFile,
 		type Show
 	} from '#lib/shows.js';
 
@@ -77,10 +82,33 @@
 		}
 	}));
 
+	const files = createQuery(() => ({
+		queryKey: ['show', id, 'files'],
+		enabled: read && validId && show.isSuccess,
+		retry: false,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/shows/{id}/files', {
+				params: { path: { id } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The episode files could not be loaded.');
+			return data;
+		}
+	}));
+
 	let failure = $state('');
 	let deleteOpen = $state(false);
+	let filesOpen = $state(false);
+	let filesMode = $state<'rename' | 'move'>('rename');
+
+	function openFiles(mode: 'rename' | 'move') {
+		filesMode = mode;
+		filesOpen = true;
+	}
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
+	let removingFile = $state<EpisodeFile | null>(null);
+	let fileFailure = $state('');
+	let regradeFailure = $state('');
 	const openSeasons = new SvelteSet<number>();
 	let openedFor = $state<number | null>(null);
 
@@ -99,6 +127,15 @@
 			allProfiles.data?.find((entry) => entry.id === profile.qualityProfileId)?.name ??
 			`Profile ${profile.qualityProfileId}`;
 		removingProfile = { id: profile.id, name };
+	}
+
+	function openRemoveFile(file: EpisodeFile) {
+		fileFailure = '';
+		removingFile = file;
+	}
+
+	function qualityOptions(current: number): number[] {
+		return tvQualityIds.includes(current) ? [...tvQualityIds] : [...tvQualityIds, current];
 	}
 
 	function toggleSeason(seasonNumber: number) {
@@ -122,6 +159,45 @@
 		queryClient.invalidateQueries({ queryKey: ['show', id] });
 		queryClient.invalidateQueries({ queryKey: ['shows'] });
 	}
+
+	function invalidateFiles() {
+		queryClient.invalidateQueries({ queryKey: ['show', id, 'files'] });
+		queryClient.invalidateQueries({ queryKey: ['show', id] });
+	}
+
+	const regradeFile = createMutation(() => ({
+		mutationFn: async (input: { fileId: number; qualityId: number }) => {
+			const { data, error } = await api.PATCH('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id, fid: input.fileId } },
+				body: { qualityId: input.qualityId }
+			});
+			if (!data) {
+				throw new Error(error?.detail ?? error?.title ?? 'The file could not be re-graded.');
+			}
+			return data;
+		},
+		onMutate: () => (regradeFailure = ''),
+		onSuccess: () => {
+			regradeFailure = '';
+			invalidateFiles();
+		},
+		onError: (error) => (regradeFailure = error.message)
+	}));
+
+	const deleteFile = createMutation(() => ({
+		mutationFn: async (fid: number) => {
+			const { error } = await api.DELETE('/api/v1/shows/{id}/files/{fid}', {
+				params: { path: { id, fid } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => {
+			removingFile = null;
+			fileFailure = '';
+			invalidateFiles();
+		},
+		onError: (error) => (fileFailure = error.message)
+	}));
 
 	const seasonToggle = createMutation(() => ({
 		mutationFn: async (input: { seasonNumber: number; monitored: boolean }) => {
@@ -289,9 +365,15 @@
 					<h1 class="text-2xl font-semibold">
 						{s.title} <span class="font-normal text-muted-foreground">({s.year})</span>
 					</h1>
-					{#if remove}
-						<Button variant="outline" size="sm" onclick={() => (deleteOpen = true)}>Delete</Button>
-					{/if}
+					<div class="flex gap-2">
+						{#if edit}
+							<Button variant="outline" size="sm" onclick={() => openFiles('rename')}>Rename</Button>
+							<Button variant="outline" size="sm" onclick={() => openFiles('move')}>Move</Button>
+						{/if}
+						{#if remove}
+							<Button variant="outline" size="sm" onclick={() => (deleteOpen = true)}>Delete</Button>
+						{/if}
+					</div>
 				</div>
 				{#if s.originalTitle && s.originalTitle !== s.title}
 					<p class="text-sm text-muted-foreground">{s.originalTitle}</p>
@@ -444,6 +526,12 @@
 		{/if}
 
 		<h2 class="mt-8 text-lg font-semibold">Seasons</h2>
+		{#if files.isError}
+			<p role="alert" class="mt-2 text-sm text-destructive">{files.error.message}</p>
+		{/if}
+		{#if regradeFailure}
+			<p role="alert" class="mt-2 text-sm text-destructive">{regradeFailure}</p>
+		{/if}
 		{#if s.seasons.length === 0}
 			<p class="mt-2 text-muted-foreground">No seasons listed.</p>
 		{:else}
@@ -482,6 +570,7 @@
 										<Table.Row>
 											<Table.Head>Episode</Table.Head>
 											<Table.Head>Title</Table.Head>
+											<Table.Head>File</Table.Head>
 											<Table.Head>Air date</Table.Head>
 											<Table.Head>Runtime</Table.Head>
 											<Table.Head class="text-end">Monitored</Table.Head>
@@ -489,6 +578,7 @@
 									</Table.Header>
 									<Table.Body>
 										{#each season.episodes as episode (episode.id)}
+											{@const episodeFiles = filesForEpisode(files.data ?? [], episode.id)}
 											<Table.Row>
 												<Table.Cell class="whitespace-nowrap font-medium">
 													{episodeCode(episode)}
@@ -497,6 +587,72 @@
 													{episode.title}
 													{#if episode.overview}
 														<span class="line-clamp-2 text-xs text-muted-foreground">{episode.overview}</span>
+													{/if}
+												</Table.Cell>
+												<Table.Cell class="min-w-56 max-w-sm whitespace-normal">
+													{#if files.isPending}
+														<span class="text-xs text-muted-foreground">Loading…</span>
+													{:else if files.isError}
+														<span class="text-xs text-destructive">Unavailable</span>
+													{:else if episodeFiles.length === 0}
+														<span class="text-muted-foreground">—</span>
+													{:else}
+														<div class="flex flex-col gap-3">
+															{#each episodeFiles as file (file.id)}
+																<div class="flex flex-col gap-1">
+																	<span class="break-all text-xs font-medium">{file.relativePath}</span>
+																	<div class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+																		{#if edit}
+																			<Select.Root
+																				type="single"
+																				value={String(file.qualityId)}
+																				onValueChange={(value) => {
+																					if (value && Number(value) !== file.qualityId) {
+																						regradeFile.mutate({ fileId: file.id, qualityId: Number(value) });
+																					}
+																				}}
+																			>
+																				<Select.Trigger
+																					class="h-7 w-40"
+																					disabled={regradeFile.isPending}
+																					aria-label={`Quality of ${file.relativePath}`}
+																				>
+																					{qualityName(file.qualityId)}
+																				</Select.Trigger>
+																				<Select.Content>
+																					{#each qualityOptions(file.qualityId) as qualityId (qualityId)}
+																						<Select.Item
+																							value={String(qualityId)}
+																							label={qualityName(qualityId)}
+																						/>
+																					{/each}
+																				</Select.Content>
+																			</Select.Root>
+																		{:else}
+																			<Badge variant="outline" class="text-xs">
+																				{qualityName(file.qualityId)}
+																			</Badge>
+																		{/if}
+																		<span>{formatBytes(file.size)}</span>
+																		{#if !file.managed}
+																			<Badge variant="secondary" class="text-xs">Unmanaged</Badge>
+																		{/if}
+																		{#if file.languages.length > 0}
+																			<span>{file.languages.join(', ')}</span>
+																		{/if}
+																	</div>
+																	{#if remove}
+																		<Button
+																			variant="outline"
+																			size="sm"
+																			onclick={() => openRemoveFile(file)}
+																		>
+																			Delete file
+																		</Button>
+																	{/if}
+																</div>
+															{/each}
+														</div>
 													{/if}
 												</Table.Cell>
 												<Table.Cell class="whitespace-nowrap">{formatDate(episode.airDate)}</Table.Cell>
@@ -520,6 +676,16 @@
 					</section>
 				{/each}
 			</div>
+		{/if}
+		{#if edit}
+			<TitleFilesDialog
+				bind:open={filesOpen}
+				mode={filesMode}
+				kind="show"
+				id={id}
+				title={s.title}
+				rootFolderId={s.rootFolderId}
+			/>
 		{/if}
 		{#if remove}
 			<ShowDeleteDialog bind:open={deleteOpen} show={s} />
@@ -547,6 +713,47 @@
 					}}
 				>
 					Remove
+				</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
+
+	<AlertDialog.Root
+		open={removingFile !== null}
+		onOpenChange={(open) => !open && (removingFile = null)}
+	>
+		<AlertDialog.Content
+			onEscapeKeydown={(event) => {
+				if (deleteFile.isPending) event.preventDefault();
+			}}
+		>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Delete this episode file?</AlertDialog.Title>
+				<AlertDialog.Description>
+					The file <code class="break-all">{removingFile?.relativePath ?? ''}</code> is discarded:
+					moved to the recycle bin when one is set, erased when one is not. Its subtitles
+					are deleted with it.
+					{#if removingFile && removingFile.episodeIds.length > 1}
+						It covers {removingFile.episodeIds.length} episodes and is deleted once for all of
+						them.
+					{/if}
+					This cannot be undone.
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			{#if fileFailure}
+				<p role="alert" class="text-sm text-destructive">{fileFailure}</p>
+			{/if}
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel disabled={deleteFile.isPending}>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action
+					disabled={deleteFile.isPending || !removingFile}
+					onclick={(event) => {
+						// Stay open until the request answers, so a failure is visible.
+						event.preventDefault();
+						if (removingFile && !deleteFile.isPending) deleteFile.mutate(removingFile.id);
+					}}
+				>
+					Delete
 				</AlertDialog.Action>
 			</AlertDialog.Footer>
 		</AlertDialog.Content>

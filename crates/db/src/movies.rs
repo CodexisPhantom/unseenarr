@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
@@ -1230,9 +1231,11 @@ pub async fn find_file(
         .await
 }
 
-pub async fn delete_file(db: &impl ConnectionTrait, file_id: i32) -> Result<(), DbErr> {
-    movie_files::Entity::delete_by_id(file_id).exec(db).await?;
-    Ok(())
+/// Deletes one file row. Returns `false` when no row matched, so a
+/// concurrent delete can tell it lost the race.
+pub async fn delete_file(db: &impl ConnectionTrait, file_id: i32) -> Result<bool, DbErr> {
+    let result = movie_files::Entity::delete_by_id(file_id).exec(db).await?;
+    Ok(result.rows_affected > 0)
 }
 
 /// Stores the size a file on disk has now (a disk scan found the file at the
@@ -1242,6 +1245,56 @@ pub async fn set_file_size(db: &DatabaseConnection, file_id: i32, size: i64) -> 
         .col_expr(
             movie_files::Column::Size,
             sea_orm::sea_query::Expr::value(size),
+        )
+        .filter(movie_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Stores the root folder and folder name of a movie after its folder moved.
+/// Re-checks the target folder name inside the write transaction and answers
+/// [`MovieError::FolderTaken`] when another title took it meanwhile.
+pub async fn set_location(
+    db: &DatabaseConnection,
+    id: i32,
+    root_folder_id: i32,
+    folder_name: &str,
+) -> Result<(), MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    if folder_taken(&txn, root_folder_id, folder_name, Some(id)).await? {
+        txn.rollback().await?;
+        return Err(MovieError::FolderTaken);
+    }
+    let updated = movies::Entity::update_many()
+        .col_expr(movies::Column::RootFolderId, Expr::value(root_folder_id))
+        .col_expr(
+            movies::Column::FolderName,
+            Expr::value(folder_name.to_owned()),
+        )
+        .col_expr(movies::Column::UpdatedAt, Expr::value(crate::now()))
+        .filter(movies::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    if updated.rows_affected == 0 {
+        txn.rollback().await?;
+        return Err(MovieError::NotFound);
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Stores the new path of a movie file after it was renamed or moved inside
+/// the movie folder.
+pub async fn set_file_relative_path(
+    db: &DatabaseConnection,
+    file_id: i32,
+    relative_path: &str,
+) -> Result<(), DbErr> {
+    movie_files::Entity::update_many()
+        .col_expr(
+            movie_files::Column::RelativePath,
+            Expr::value(relative_path.to_owned()),
         )
         .filter(movie_files::Column::Id.eq(file_id))
         .exec(db)
@@ -1260,12 +1313,9 @@ pub async fn rename_file(
     movie_files::Entity::update_many()
         .col_expr(
             movie_files::Column::RelativePath,
-            sea_orm::sea_query::Expr::value(relative_path.to_owned()),
+            Expr::value(relative_path.to_owned()),
         )
-        .col_expr(
-            movie_files::Column::Size,
-            sea_orm::sea_query::Expr::value(size),
-        )
+        .col_expr(movie_files::Column::Size, Expr::value(size))
         .filter(movie_files::Column::Id.eq(file_id))
         .exec(db)
         .await?;

@@ -1176,6 +1176,19 @@ async fn deleting_a_movie_file_stored_with_an_absolute_path_removes_it_and_its_r
             .unwrap()
             .is_empty()
     );
+    let (status, history) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/history?movieId={movie_id}&event=deleted"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1, "{history}");
+    assert_eq!(history["items"][0]["event"], "deleted", "{history}");
+    assert_eq!(history["items"][0]["movieTitle"], "The Matrix", "{history}");
+    assert_eq!(history["items"][0]["data"]["fileId"], row.id, "{history}");
 }
 
 #[tokio::test]
@@ -3713,4 +3726,214 @@ async fn search_on_add_uses_the_automatic_search_switch() {
             .is_empty(),
         "search on add counts as automatic search and must skip an indexer with it off"
     );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_checks_a_subtitle_in_another_library_root() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let (fid, folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+
+    let (status, other_lib) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_lib}");
+    let other_lib_id = other_lib["id"].as_i64().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let (status, other_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other_dir.path().to_str().unwrap(),
+                "libraryId": other_lib_id,
+                "mediaKind": "movie"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_root}");
+    let subtitle_file = other_dir.path().join("Matrix.en.srt");
+    std::fs::write(&subtitle_file, b"subtitle").unwrap();
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::MovieFile(fid as i32),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: subtitle_file.to_string_lossy().into_owned(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (user_id, cookie, _) = lib.app.member("scoped-movie@example.com", &[]).await;
+    lib.app
+        .add_scoped_role(
+            &user_id,
+            &["library:read", "library:edit", "library:delete"],
+            &[default_lib],
+        )
+        .await;
+    let path = format!("{MOVIES}/{movie_id}/files/{fid}");
+    let (status, _, reply) = lib
+        .app
+        .send(Method::DELETE, &path, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    assert!(folder.join("Matrix.mkv").exists(), "the video stays");
+    assert!(subtitle_file.exists(), "the subtitle stays");
+    assert!(
+        db::movies::find_file(&lib.app.state.db, movie_id as i32, fid as i32)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        db::subtitles::of_file(
+            &lib.app.state.db,
+            db::subtitles::Target::MovieFile(fid as i32)
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn concurrent_movie_file_deletes_leave_one_row_and_one_history_entry() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let (fid, folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    // Both requests race past the disk discard to the row delete.
+    std::fs::remove_file(folder.join("Matrix.mkv")).unwrap();
+    let path = format!("{MOVIES}/{}/files/{fid}", movie["id"]);
+
+    let (left, right) = tokio::join!(
+        lib.app.owner(Method::DELETE, &path, None),
+        lib.app.owner(Method::DELETE, &path, None),
+    );
+    let mut statuses = [left.0, right.0];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND],
+        "{left:?} {right:?}"
+    );
+    let (status, history) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/history?movieId={}&event=deleted", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1, "{history}");
+}
+
+#[tokio::test]
+async fn deleting_a_movie_with_files_checks_a_subtitle_in_another_library_root() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let (_, movie_folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+
+    let (status, other_lib) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_lib}");
+    let other_lib_id = other_lib["id"].as_i64().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let (status, other_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other_dir.path().to_str().unwrap(),
+                "libraryId": other_lib_id,
+                "mediaKind": "movie"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_root}");
+    let subtitle = other_dir.path().join("Elsewhere.en.srt");
+    std::fs::write(&subtitle, b"subtitle").unwrap();
+
+    let outside = lib.dir.path().join("Elsewhere").join("matrix.mkv");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, b"video").unwrap();
+    let row = movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(outside.to_string_lossy().into_owned()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::MovieFile(row.id),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: subtitle.to_string_lossy().into_owned(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (user_id, cookie, _) = lib.app.member("scoped-movie-files@example.com", &[]).await;
+    lib.app
+        .add_scoped_role(&user_id, &["library:delete"], &[default_lib])
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert!(movie_folder.exists(), "the movie folder stays");
+    assert!(outside.exists(), "the outside video stays");
+    assert!(subtitle.exists(), "the subtitle stays");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
 }

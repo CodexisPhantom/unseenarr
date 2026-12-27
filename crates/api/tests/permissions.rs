@@ -510,6 +510,12 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/library/rescan",
                 Permission::ImportRun
             ),
+            profiles(
+                Method::POST,
+                "/api/v1/import/manual/scan",
+                Permission::ImportRun
+            ),
+            profiles(Method::POST, "/api/v1/import/manual", Permission::ImportRun),
             profiles(Method::GET, "/api/v1/import-sources", Permission::ImportRun),
             profiles(
                 Method::POST,
@@ -601,6 +607,16 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/movies/{id}/files/{fid}",
                 Permission::LibraryDelete
             ),
+            profiles(
+                Method::POST,
+                "/api/v1/movies/{id}/rename",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/movies/{id}/move",
+                Permission::LibraryEdit
+            ),
             profiles(Method::GET, "/api/v1/shows", Permission::LibraryRead),
             profiles(Method::POST, "/api/v1/shows", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/shows/{id}", Permission::LibraryRead),
@@ -608,6 +624,16 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::POST,
                 "/api/v1/shows/bulk-edit",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/rename",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/move",
                 Permission::LibraryEdit
             ),
             profiles(
@@ -633,6 +659,21 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::DELETE,
                 "/api/v1/shows/{id}/profiles/{pid}",
+                Permission::LibraryDelete
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/shows/{id}/files",
+                Permission::LibraryRead
+            ),
+            profiles(
+                Method::PATCH,
+                "/api/v1/shows/{id}/files/{fid}",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/files/{fid}",
                 Permission::LibraryDelete
             ),
             profiles(
@@ -1033,6 +1074,11 @@ fn app_router_passes_route_coverage() {
                 Permission::SettingsRead
             ),
             profiles(
+                Method::GET,
+                "/api/v1/root-folders/move-targets",
+                Permission::LibraryEdit
+            ),
+            profiles(
                 Method::POST,
                 "/api/v1/root-folders",
                 Permission::SettingsManage
@@ -1114,6 +1160,11 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::POST,
                 "/api/v1/queue/{id}/match",
+                Permission::QueueManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/queue/{id}/files",
                 Permission::QueueManage
             ),
             profiles(Method::GET, "/api/v1/blocklist", Permission::QueueManage),

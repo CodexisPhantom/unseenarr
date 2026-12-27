@@ -1,5 +1,5 @@
 //! Activity history (`GET /api/v1/history`, docs/05-api.md). One page of
-//! grabbed, imported, failed and blocklisted events, newest first.
+//! grabbed, imported, failed, blocklisted and deleted events, newest first.
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -31,7 +31,7 @@ pub struct HistoryParams {
     show_id: Option<i32>,
     /// Only rows of this episode.
     episode_id: Option<i32>,
-    /// For example `grabbed`, `imported`, `failed`, `blocklisted`.
+    /// For example `grabbed`, `imported`, `failed`, `blocklisted`, `deleted`.
     event: Option<String>,
     /// Starts at 1.
     page: Option<u64>,
@@ -52,7 +52,7 @@ pub struct HistoryItem {
     pub show_year: Option<i32>,
     /// Set for an episode event: the episode the row names.
     pub episode_id: Option<i32>,
-    /// `grabbed`, `imported`, `failed` or `blocklisted`.
+    /// `grabbed`, `imported`, `failed`, `blocklisted` or `deleted`.
     pub event: String,
     /// The event payload as written (release title, import path, message).
     #[schema(value_type = Object)]

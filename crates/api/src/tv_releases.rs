@@ -625,12 +625,16 @@ pub(crate) async fn search_tv(
         };
         let indexer_id = model.id;
         let indexer_name = model.name.clone();
+        let indexer_url = model.url.clone();
+        let indexer_kind = model.kind.clone();
+        let stored_key = model.api_key.clone();
         let indexer_priority = model.priority;
         let indexer_tags = indexer.tags.clone();
         let tvdb_id = show.tvdb_id;
         let tmdb_id = show.tmdb_id;
         let imdb_id = show.imdb_id.clone();
         let title = show.title.clone();
+        let caps_cache = state.indexer_caps.clone();
         join_set.spawn(async move {
             let query = TvQuery {
                 tvdb_id,
@@ -642,7 +646,15 @@ pub(crate) async fn search_tv(
                 categories,
             };
             let result = async {
-                let caps = client.caps().await?;
+                let caps = caps_cache
+                    .caps(
+                        indexer_id,
+                        &indexer_url,
+                        &indexer_kind,
+                        &stored_key,
+                        client.as_ref(),
+                    )
+                    .await?;
                 let retention_days = caps.retention_days;
                 let items = client.search_tv(&caps, &query).await?;
                 Ok::<_, IndexerError>((items, retention_days))

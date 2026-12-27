@@ -4,13 +4,17 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use db::entities::{episodes, seasons, show_aliases, show_profiles, show_tags, shows};
+use db::entities::{
+    episode_files, episodes, seasons, show_aliases, show_profiles, show_tags, shows,
+};
 use db::shows::{NewShow as StoredNew, Patch, ShowError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use unseenarr_core::metadata::MetadataError;
 use unseenarr_core::permission::Permission;
+use unseenarr_core::quality::Quality;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
@@ -287,6 +291,58 @@ pub struct SeasonPatch {
 #[serde(rename_all = "camelCase")]
 pub struct EpisodePatch {
     monitored: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeFile {
+    id: i32,
+    /// Relative to the show's folder, or the absolute path of a file kept
+    /// outside the show folder.
+    relative_path: String,
+    /// Bytes.
+    size: i64,
+    quality_id: i32,
+    release_group: Option<String>,
+    scene_name: Option<String>,
+    /// Lowercase ISO 639-1 language codes (or `"multi"`) stored on the file.
+    languages: Vec<String>,
+    /// The profile this file belongs to. Absent for an unmanaged file.
+    show_profile_id: Option<i32>,
+    managed: bool,
+    /// Every episode the file covers, in season and episode order.
+    episode_ids: Vec<i32>,
+    added_at: String,
+}
+
+impl EpisodeFile {
+    fn from_parts(file: episode_files::Model, episode_ids: Vec<i32>) -> Self {
+        let languages = file
+            .languages
+            .as_ref()
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+            .unwrap_or_default();
+        Self {
+            id: file.id,
+            relative_path: file.relative_path,
+            size: file.size,
+            quality_id: file.quality_id,
+            release_group: file.release_group,
+            scene_name: file.scene_name,
+            languages,
+            show_profile_id: file.show_profile_id,
+            managed: file.show_profile_id.is_some(),
+            episode_ids,
+            added_at: file.added_at,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeFilePatch {
+    /// A TV quality id from `crates/core/src/quality.rs`.
+    quality_id: i32,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -1051,6 +1107,10 @@ pub async fn delete_show(
     Path(id): Path<i32>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
     let show = load(&state, id).await?;
     let library_id = ensure_root_folder_access(
         &state,
@@ -1059,10 +1119,6 @@ pub async fn delete_show(
         show.root_folder_id,
     )
     .await?;
-    let _title_guard = state
-        .grabs
-        .acquire(&crate::grab::show_title_lock_key(id))
-        .await;
     let active = db::downloads::list_active_for_show(&state.db, id)
         .await
         .map_err(failed)?;
@@ -1230,6 +1286,352 @@ pub async fn set_episode_monitored(
     full(&state, stored).await.map(Json)
 }
 
+/// Resolves a stored episode file and checks the caller's permission on the
+/// root folder that holds it. A file stored at an absolute path under another
+/// root folder needs the permission in that library too.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_episode_file_for(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    permission: Permission,
+    show: &shows::Model,
+    root: &str,
+    dir: Option<&std::path::Path>,
+    roots: &[db::entities::root_folders::Model],
+    file: &episode_files::Model,
+) -> Result<crate::movies::ResolvedStoredFile, Problem> {
+    let roots = roots.to_vec();
+    let root = root.to_owned();
+    let dir = dir.map(std::path::Path::to_path_buf);
+    let show_root_folder_id = show.root_folder_id;
+    let relative = file.relative_path.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::movies::resolve_stored_episode_file(
+            &roots,
+            &root,
+            show_root_folder_id,
+            dir.as_deref(),
+            &relative,
+        )
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .ok_or_else(|| crate::movies::file_outside_library(&file.relative_path))?;
+    if resolved.root_folder_id != show.root_folder_id {
+        ensure_root_folder_access(state, caller, permission, resolved.root_folder_id).await?;
+    }
+    Ok(resolved)
+}
+
+/// The files of a show, managed and unmanaged. A multi-episode file is one
+/// entry whose `episodeIds` lists every episode it covers.
+#[utoipa::path(
+    get,
+    path = "/api/v1/shows/{id}/files",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    responses(
+        (status = 200, description = "The files", body = Vec<EpisodeFile>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+    )
+)]
+pub async fn list_episode_files(
+    caller: Require<LibraryRead>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<Vec<EpisodeFile>>, Problem> {
+    let show = load(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryRead,
+        show.root_folder_id,
+    )
+    .await?;
+    let root = root_path(&state, &show).await?;
+    let dir = crate::movies::movie_dir(&root, &show.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let raw_files = db::shows::files_of(&state.db, id).await.map_err(failed)?;
+    let resolved_roots = roots.clone();
+    let resolved_root = root.clone();
+    let resolved_dir = dir.clone();
+    let show_root_folder_id = show.root_folder_id;
+    let with_roots = tokio::task::spawn_blocking(move || {
+        raw_files
+            .into_iter()
+            .map(|file| {
+                let root_folder_id = crate::movies::resolve_stored_episode_file(
+                    &resolved_roots,
+                    &resolved_root,
+                    show_root_folder_id,
+                    resolved_dir.as_deref(),
+                    &file.relative_path,
+                )
+                .map(|resolved| resolved.root_folder_id);
+                (file, root_folder_id)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?;
+    let mut files = Vec::new();
+    for (file, root_folder_id) in with_roots {
+        if let Some(root_folder_id) = root_folder_id
+            && root_folder_id != show.root_folder_id
+        {
+            match ensure_root_folder_access(
+                &state,
+                &caller,
+                Permission::LibraryRead,
+                root_folder_id,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(problem) if problem.status == StatusCode::NOT_FOUND.as_u16() => continue,
+                Err(problem) => return Err(problem),
+            }
+        }
+        files.push(file);
+    }
+    let links = db::shows::file_links_of(&state.db, &[id])
+        .await
+        .map_err(failed)?;
+    let episodes = db::shows::episodes_of(&state.db, id)
+        .await
+        .map_err(failed)?;
+    let order: HashMap<i32, usize> = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| (episode.id, index))
+        .collect();
+    let mut by_file: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in links {
+        by_file
+            .entry(link.episode_file_id)
+            .or_default()
+            .push(link.episode_id);
+    }
+    let files = files
+        .into_iter()
+        .map(|file| {
+            let mut episode_ids = by_file.remove(&file.id).unwrap_or_default();
+            episode_ids
+                .sort_by_key(|episode_id| order.get(episode_id).copied().unwrap_or(usize::MAX));
+            EpisodeFile::from_parts(file, episode_ids)
+        })
+        .collect();
+    Ok(Json(files))
+}
+
+/// Corrects the quality stored on one episode file. Only a TV quality id is
+/// accepted.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/shows/{id}/files/{fid}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("fid" = i32, Path, description = "File id"),
+    ),
+    request_body = EpisodeFilePatch,
+    responses(
+        (status = 200, description = "The changed file", body = EpisodeFile),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or file", body = Problem),
+        (status = 409, description = "The file is outside the library folders (`file_outside_library`)", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn update_episode_file(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, fid)): Path<(i32, i32)>,
+    Json(body): Json<EpisodeFilePatch>,
+) -> Result<Json<EpisodeFile>, Problem> {
+    let show = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        show.root_folder_id,
+    )
+    .await?;
+    let file = db::shows::find_file(&state.db, id, fid)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let root = root_path(&state, &show).await?;
+    let dir = crate::movies::movie_dir(&root, &show.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    resolve_episode_file_for(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        &show,
+        &root,
+        dir.as_deref(),
+        &roots,
+        &file,
+    )
+    .await?;
+    if Quality::from_id(body.quality_id).is_none_or(|quality| !quality.is_tv()) {
+        return Err(Problem::validation("qualityId", "must be a TV quality"));
+    }
+    let covered = db::shows::episodes_of_file(&state.db, fid)
+        .await
+        .map_err(failed)?;
+    let episode_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
+    if file.quality_id == body.quality_id {
+        return Ok(Json(EpisodeFile::from_parts(file, episode_ids)));
+    }
+    let updated = db::shows::set_file_quality(&state.db, id, fid, body.quality_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let event = Event::new("show.file_quality_changed")
+        .target("show", id)
+        .data(json!({
+            "fileId": fid,
+            "relativePath": file.relative_path,
+            "qualityId": { "old": file.quality_id, "new": body.quality_id },
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(Json(EpisodeFile::from_parts(updated, episode_ids)))
+}
+
+/// Deletes one episode file from disk and from the library. A file covering
+/// several episodes is deleted once; the subtitle files of the file go with
+/// it and the recycle bin receives them when one is set.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/files/{fid}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("fid" = i32, Path, description = "File id"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or file", body = Problem),
+        (status = 409, description = "The file is outside the library folders (`file_outside_library`)", body = Problem),
+    )
+)]
+pub async fn delete_episode_file(
+    caller: Require<LibraryDelete>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, fid)): Path<(i32, i32)>,
+) -> Result<StatusCode, Problem> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
+    let show = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryDelete,
+        show.root_folder_id,
+    )
+    .await?;
+    let file = db::shows::find_file(&state.db, id, fid)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let covered = db::shows::episodes_of_file(&state.db, fid)
+        .await
+        .map_err(failed)?;
+    let episode_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
+    let root = root_path(&state, &show).await?;
+    let dir = crate::movies::movie_dir(&root, &show.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let resolved = resolve_episode_file_for(
+        &state,
+        &caller,
+        Permission::LibraryDelete,
+        &show,
+        &root,
+        dir.as_deref(),
+        &roots,
+        &file,
+    )
+    .await?;
+    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
+    let subtitles = crate::subtitles::SubtitleDiscard::prepare_episode_stored(
+        &state.db,
+        &roots,
+        &root,
+        show.root_folder_id,
+        dir.as_deref(),
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::EpisodeFile(fid),
+            relative_path: &file.relative_path,
+            added_at: &file.added_at,
+        },
+        crate::subtitles::HistoryOwner::Show(show.id),
+        &[],
+        crate::subtitles::DiscardTarget::State(&state),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
+            crate::recycle_bin::discard_failed(error)
+        }
+        error => failed(error),
+    })?;
+    subtitles.ensure_delete_roots(&state, &caller).await?;
+    let prune_path = resolved.path.clone();
+    crate::recycle_bin::discard_in_root(&state, &resolved.root, resolved.path, &file.relative_path)
+        .await?;
+    subtitles
+        .execute()
+        .await
+        .map_err(crate::subtitles::subtitle_discard_failed)?;
+    let prune_base = resolved
+        .folder_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&resolved.root));
+    crate::movies::prune_empty_parents(&prune_path, &prune_base);
+    let deleted = db::shows::delete_episode_file(&state.db, fid)
+        .await
+        .map_err(failed)?;
+    if !deleted {
+        return Err(Problem::not_found());
+    }
+    let history = json!({
+        "fileId": fid,
+        "relativePath": &file.relative_path,
+        "qualityId": file.quality_id,
+        "showId": id,
+        "episodeIds": &episode_ids,
+    });
+    if let Err(error) = db::history::record_file_deleted_show(
+        &state.db,
+        id,
+        episode_ids.first().copied(),
+        history.to_string(),
+    )
+    .await
+    {
+        tracing::warn!(show_id = id, file = fid, %error, "could not record the file delete in history");
+    }
+    let event = Event::new("show.file_deleted")
+        .target("show", id)
+        .data(json!({
+            "fileId": fid,
+            "relativePath": &file.relative_path,
+            "episodeIds": &episode_ids,
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Attaches one more show quality profile to a show. It is not primary.
 #[utoipa::path(
     post,
@@ -1321,4 +1723,132 @@ pub async fn remove_show_profile(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+    use db::entities::episode_file_episodes;
+    use unseenarr_core::permission::EffectivePermissions;
+
+    #[tokio::test]
+    async fn a_failed_subtitle_discard_keeps_the_episode_file_rows() {
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let media = tempfile::tempdir().unwrap();
+        let root = db::root_folders::create_for_kind(
+            &state.db,
+            media.path().to_string_lossy().into_owned(),
+            db::profiles::SHOW,
+        )
+        .await
+        .unwrap();
+        let show = shows::ActiveModel {
+            tvdb_id: Set(Some(9001)),
+            tmdb_id: Set(Some(8001)),
+            metadata_provider: Set("tmdb".into()),
+            title: Set("Example Show".into()),
+            sort_title: Set("example show".into()),
+            year: Set(2020),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            folder_name: Set("Example Show".into()),
+            root_folder_id: Set(root.id),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let episode = episodes::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            episode_number: Set(1),
+            title: Set("Pilot".into()),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let folder = media.path().join(&show.folder_name).join("Season 1");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+        std::fs::write(folder.join("ep.en.srt"), b"subtitle").unwrap();
+        let file = episode_files::ActiveModel {
+            show_id: Set(show.id),
+            relative_path: Set("Season 1/ep.mkv".into()),
+            size: Set(5),
+            quality_id: Set(3),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        episode_file_episodes::ActiveModel {
+            episode_file_id: Set(file.id),
+            episode_id: Set(episode.id),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        db::subtitles::record_external(
+            &state.db,
+            db::subtitles::Target::EpisodeFile(file.id),
+            &[db::subtitles::Found {
+                language: "en".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: "Season 1/ep.en.srt".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let caller = crate::access::Caller::new(
+            "tester",
+            EffectivePermissions::new(false, ["library:delete"]),
+            None,
+            None,
+        );
+        crate::subtitles::fail_next_subtitle_discard();
+        let problem = delete_episode_file(
+            Require::<LibraryDelete>::for_test(caller),
+            State(state.clone()),
+            ClientIp::default(),
+            Path((show.id, file.id)),
+        )
+        .await
+        .expect_err("the subtitle discard failure must surface");
+
+        assert_eq!(problem.code, "recycle_bin_discard_failed");
+        assert!(folder.join("ep.en.srt").exists(), "the subtitle stays");
+        assert!(
+            db::shows::find_file(&state.db, show.id, file.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the episode file row stays"
+        );
+        assert_eq!(
+            db::subtitles::of_file(&state.db, db::subtitles::Target::EpisodeFile(file.id))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the subtitle row stays trackable"
+        );
+    }
 }

@@ -676,6 +676,24 @@ async fn insert_missing(
     Ok(())
 }
 
+/// Stores the new path of a subtitle file after its video was renamed or
+/// moved.
+pub async fn set_relative_path(
+    db: &DatabaseConnection,
+    id: i32,
+    relative_path: &str,
+) -> Result<(), DbErr> {
+    subtitles::Entity::update_many()
+        .col_expr(
+            subtitles::Column::RelativePath,
+            sea_orm::sea_query::Expr::value(relative_path.to_owned()),
+        )
+        .filter(subtitles::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

@@ -5,6 +5,7 @@
 //! task reads the timestamp back from the directory name, so the bin needs no
 //! index and no database row.
 
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -315,27 +316,82 @@ fn copy_symlink(source: &Path, _target: &Path) -> io::Result<()> {
     ))
 }
 
+/// Copies one file and flushes it to disk before returning.
+fn copy_file_synced(source: &Path, target: &Path) -> io::Result<()> {
+    ensure_parent(target)?;
+    let mut input = File::open(source)?;
+    let permissions = input.metadata()?.permissions();
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    io::copy(&mut input, &mut output)?;
+    output.set_permissions(permissions)?;
+    output.sync_all()?;
+    Ok(())
+}
+
+fn normalized_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Copies a file, symlink or folder tree to `target`, creating folders as
 /// needed. Entries are classified with `symlink_metadata`, which does not
 /// follow links. A symlink is recreated as a symlink and never followed,
 /// so a link that points at the tree or at one of its ancestors cannot
 /// make the recursion loop. A dangling symlink copies like any other,
 /// because `read_link` does not need its target to exist. The caller
-/// removes the source only after this copy has fully succeeded.
-fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+/// removes the source only after this copy has fully succeeded. Files are
+/// synced before this returns.
+pub(crate) fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    copy_tree_with(source, target, None)
+}
+
+/// Like [`copy_tree`], for a folder move that will delete the source. A
+/// relative symlink that leaves `source` would break at the new path, so it
+/// is refused before the source is removed. Copied files are synced.
+pub(crate) fn copy_tree_for_move(source: &Path, target: &Path) -> io::Result<()> {
+    copy_tree_with(source, target, Some(&normalized_lexical(source)))
+}
+
+fn copy_tree_with(source: &Path, target: &Path, move_root: Option<&Path>) -> io::Result<()> {
     let file_type = std::fs::symlink_metadata(source)?.file_type();
     if file_type.is_symlink() {
+        if let Some(root) = move_root {
+            let link = std::fs::read_link(source)?;
+            if link.is_relative() {
+                let parent = source.parent().unwrap_or(root);
+                let resolved = normalized_lexical(&parent.join(&link));
+                if !resolved.starts_with(root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "the relative symlink {} points outside the moved folder",
+                            source.display()
+                        ),
+                    ));
+                }
+            }
+        }
         return copy_symlink(source, target);
     }
     if !file_type.is_dir() {
-        ensure_parent(target)?;
-        std::fs::copy(source, target)?;
-        return Ok(());
+        return copy_file_synced(source, target);
     }
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+        copy_tree_with(&entry.path(), &target.join(entry.file_name()), move_root)?;
     }
     Ok(())
 }

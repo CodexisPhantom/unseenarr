@@ -694,6 +694,55 @@ pub async fn set_movie(
     find(db, id).await
 }
 
+/// Points a download at another show and one of its profiles, replacing the
+/// episodes it targets. `movie_id` is cleared so the one-of movie/show
+/// constraint still holds. The episode links change in the same transaction.
+pub async fn set_show(
+    db: &DatabaseConnection,
+    id: i32,
+    show_id: i32,
+    show_profile_id: i32,
+    episode_ids: &[i32],
+) -> Result<Option<downloads::Model>, DbErr> {
+    let txn = crate::begin_immediate(db).await?;
+    if downloads::Entity::find_by_id(id).one(&txn).await?.is_none() {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::MovieId, Expr::value(Option::<i32>::None))
+        .col_expr(
+            downloads::Column::MovieProfileId,
+            Expr::value(Option::<i32>::None),
+        )
+        .col_expr(downloads::Column::ShowId, Expr::value(Some(show_id)))
+        .col_expr(
+            downloads::Column::ShowProfileId,
+            Expr::value(Some(show_profile_id)),
+        )
+        .filter(downloads::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    download_episodes::Entity::delete_many()
+        .filter(download_episodes::Column::DownloadId.eq(id))
+        .exec(&txn)
+        .await?;
+    let mut seen = HashSet::new();
+    for episode_id in episode_ids {
+        if seen.insert(*episode_id) {
+            download_episodes::ActiveModel {
+                download_id: Set(id),
+                episode_id: Set(*episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    let updated = downloads::Entity::find_by_id(id).one(&txn).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
 /// Adds a release to the blocklist of one movie or show unless it is already
 /// listed. The key is (target id, normalized `release_title`,
 /// docs/06-state-machines.md, "Blocklist"), so a case or separator variant of
@@ -910,6 +959,89 @@ pub async fn claim_import_retry(
     let after = find(db, id)
         .await?
         .ok_or(DbErr::RecordNotFound("download".into()))?;
+    Ok(Some((before, after)))
+}
+
+/// Atomically claims a failed movie import and points the row at the chosen
+/// movie and profile in one transaction. Returns `None` when the row is no
+/// longer `importFailed`, leaving it unchanged.
+pub async fn claim_import_retry_for_movie(
+    db: &DatabaseConnection,
+    id: i32,
+    movie_id: i32,
+    movie_profile_id: i32,
+) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
+    let txn = crate::begin_immediate(db).await?;
+    let Some(before) = downloads::Entity::find_by_id(id).one(&txn).await? else {
+        txn.rollback().await?;
+        return Ok(None);
+    };
+    if before.state != "importFailed" {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+    let mut active: downloads::ActiveModel = before.clone().into();
+    active.state = Set("importing".to_owned());
+    active.error = Set(None);
+    active.movie_id = Set(Some(movie_id));
+    active.movie_profile_id = Set(Some(movie_profile_id));
+    active.show_id = Set(None);
+    active.show_profile_id = Set(None);
+    let after = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(Some((before, after)))
+}
+
+/// Atomically claims a failed show import and stores the chosen show,
+/// profile, episode list and manual file mapping in the same transaction.
+/// Returns `None` when the row is no longer `importFailed`, leaving it
+/// unchanged.
+pub async fn claim_import_retry_for_show(
+    db: &DatabaseConnection,
+    id: i32,
+    show_id: i32,
+    show_profile_id: i32,
+    episode_ids: &[i32],
+    import_plan: Option<serde_json::Value>,
+) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
+    let txn = crate::begin_immediate(db).await?;
+    let Some(before) = downloads::Entity::find_by_id(id).one(&txn).await? else {
+        txn.rollback().await?;
+        return Ok(None);
+    };
+    if before.state != "importFailed" {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+    let mut active: downloads::ActiveModel = before.clone().into();
+    active.state = Set("importing".to_owned());
+    active.error = Set(None);
+    active.movie_id = Set(None);
+    active.movie_profile_id = Set(None);
+    active.show_id = Set(Some(show_id));
+    active.show_profile_id = Set(Some(show_profile_id));
+    active.import_plan = Set(import_plan);
+    active.update(&txn).await?;
+    download_episodes::Entity::delete_many()
+        .filter(download_episodes::Column::DownloadId.eq(id))
+        .exec(&txn)
+        .await?;
+    let mut seen = HashSet::new();
+    for episode_id in episode_ids {
+        if seen.insert(*episode_id) {
+            download_episodes::ActiveModel {
+                download_id: Set(id),
+                episode_id: Set(*episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    let after = downloads::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or(DbErr::RecordNotFound("download".into()))?;
+    txn.commit().await?;
     Ok(Some((before, after)))
 }
 
@@ -2276,6 +2408,125 @@ mod tests {
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             vec![active.id, imported.id, removed.id, failed.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_show_match_claim_leaves_a_row_that_is_not_import_failed_unchanged() {
+        let (db, _dir) = temp_db().await;
+        let (show_id, episode_ids) = seed_show(&db).await;
+        let download = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: None,
+                episode_ids: vec![episode_ids[0]],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "claimed-too-late".into(),
+                release_title: "Example.Show.S01E01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 9_000_000_000,
+                state: "imported".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let claimed = claim_import_retry_for_show(
+            &db,
+            download.id,
+            show_id,
+            42,
+            &[episode_ids[1]],
+            Some(serde_json::json!({ "files": [], "manual": [] })),
+        )
+        .await
+        .unwrap();
+        assert!(claimed.is_none(), "a final row cannot be claimed again");
+        let stored = find(&db, download.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, "imported");
+        assert_eq!(stored.show_id, Some(show_id));
+        assert_eq!(stored.show_profile_id, None);
+        assert!(stored.import_plan.is_none());
+        let linked = crate::shows::episodes_of_download(&db, download.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+            vec![episode_ids[0]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_show_match_claim_writes_the_show_mapping_and_state_together() {
+        let (db, _dir) = temp_db().await;
+        let (show_id, episode_ids) = seed_show(&db).await;
+        let download = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: None,
+                episode_ids: vec![episode_ids[0]],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "claimed-once".into(),
+                release_title: "Example.Show.S01E01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 9_000_000_000,
+                state: "importFailed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let quality_profile = crate::profiles::list_for_kind(&db, crate::profiles::SHOW)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let profile_id = crate::shows::add_profile_link(&db, show_id, quality_profile.id)
+            .await
+            .unwrap()
+            .id;
+        let plan = serde_json::json!({ "files": [], "manual": [] });
+        let (before, after) = claim_import_retry_for_show(
+            &db,
+            download.id,
+            show_id,
+            profile_id,
+            &[episode_ids[1]],
+            Some(plan.clone()),
+        )
+        .await
+        .unwrap()
+        .expect("the failed row is claimed");
+        assert_eq!(before.state, "importFailed");
+        assert_eq!(after.state, "importing");
+        assert_eq!(after.show_profile_id, Some(profile_id));
+        assert_eq!(after.import_plan, Some(plan));
+        let linked = crate::shows::episodes_of_download(&db, download.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+            vec![episode_ids[1]]
+        );
+        assert!(
+            claim_import_retry_for_show(
+                &db,
+                download.id,
+                show_id,
+                profile_id,
+                &[episode_ids[0]],
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "a second claim sees the row is no longer failed"
         );
     }
 

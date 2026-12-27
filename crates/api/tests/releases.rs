@@ -2916,3 +2916,531 @@ async fn interactive_search_respects_the_interactive_switch_only() {
     );
     off.verify().await;
 }
+
+async fn caps_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "caps")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn two_movie_searches_share_one_caps_request_per_indexer() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let (torrent_server, usenet_server) =
+        mixed_indexers(&fx, NZBGEEK_CAPS, RECENT_USENET_DATE).await;
+
+    for _ in 0..2 {
+        let releases = search_releases(&fx, movie_id).await;
+        assert_eq!(releases.len(), 2);
+    }
+    assert_eq!(caps_requests(&torrent_server).await, 1);
+    assert_eq!(caps_requests(&usenet_server).await, 1);
+}
+
+#[tokio::test]
+async fn indexer_test_reads_fresh_caps_and_drops_the_cached_entry() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    let refreshed = JACKETT_CAPS.replace(
+        r#"<tv-search available="yes""#,
+        r#"<tv-search available="no""#,
+    );
+    assert_ne!(refreshed, JACKETT_CAPS);
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(&refreshed))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .respond_with(xml(&torznab_feed(&[])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "1"))
+        .respond_with(xml(&torznab_feed(&[])))
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "FreshCaps",
+            "url": server.uri(),
+            "apiKey": "fresh-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&server).await, 1);
+
+    let (status, tested) = fx
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexers/{indexer_id}/test"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{tested}");
+    assert_eq!(
+        tested["tvSearch"], false,
+        "the test read the fresh caps instead of the cached answer: {tested}"
+    );
+    assert_eq!(caps_requests(&server).await, 2);
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(
+        caps_requests(&server).await,
+        3,
+        "the indexer test drops the cached caps"
+    );
+}
+
+#[tokio::test]
+async fn editing_the_indexer_url_or_key_reads_caps_again() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let first_server = MockServer::start().await;
+    let second_server = MockServer::start().await;
+    for server in [&first_server, &second_server] {
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .respond_with(xml(JACKETT_CAPS))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "movie"))
+            .respond_with(xml(&torznab_feed(&[])))
+            .mount(server)
+            .await;
+    }
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Moving",
+            "url": first_server.uri(),
+            "apiKey": "first-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&first_server).await, 1);
+    assert_eq!(caps_requests(&second_server).await, 0);
+
+    let (status, patched) = fx
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "url": second_server.uri() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&first_server).await, 1);
+    assert_eq!(caps_requests(&second_server).await, 1);
+
+    let (status, patched) = fx
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "apiKey": "rotated-key" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&second_server).await, 2);
+}
+
+#[tokio::test]
+async fn changing_the_indexer_kind_reads_caps_again() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(NZBGEEK_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .respond_with(xml(&torznab_feed(&[])))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .respond_with(xml(&nzb_feed(RECENT_USENET_DATE)))
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Switching",
+            "url": server.uri(),
+            "apiKey": "switch-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&server).await, 1);
+
+    let mut row: indexers::ActiveModel = indexers::Entity::find_by_id(indexer_id as i32)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.kind = Set("newznab".into());
+    row.update(&fx.app.state.db).await.unwrap();
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(
+        reply["releases"][0]["protocol"], "usenet",
+        "the search used the new kind's caps and feed: {reply}"
+    );
+    assert_eq!(caps_requests(&server).await, 2);
+}
+
+#[tokio::test]
+async fn a_failed_caps_request_is_not_cached() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(&torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-OK",
+            guid: "ok-after-caps-failure",
+            size: 8000 * MIB,
+            seeders: 30,
+            peers: 40,
+            download_url: Some("http://indexer.test/dl/ok"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        }])))
+        .mount(&server)
+        .await;
+    fx.add_indexer(json!({
+        "name": "Flaky",
+        "url": server.uri(),
+        "apiKey": "flaky-key",
+    }))
+    .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("refused the API key"),
+        "{reply}"
+    );
+    assert_eq!(caps_requests(&server).await, 1);
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(
+        caps_requests(&server).await,
+        2,
+        "the failed caps answer is not cached"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_indexer_drops_its_cached_caps() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(&torznab_feed(&[])))
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Deletable",
+            "url": server.uri(),
+            "apiKey": "delete-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&server).await, 1);
+
+    let stored = db::indexers::find(&fx.app.state.db, indexer_id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    // Restore the same row id and identity. A cached entry that survived the
+    // delete would answer the next search without a caps request.
+    let mut restored: indexers::ActiveModel = stored.into();
+    restored.id = Set(indexer_id as i32);
+    restored.insert(&fx.app.state.db).await.unwrap();
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(
+        caps_requests(&server).await,
+        2,
+        "deleting an indexer must drop its cached caps"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_indexer_test_still_drops_the_cached_caps() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(&torznab_feed(&[])))
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "FailingTest",
+            "url": server.uri(),
+            "apiKey": "fail-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&server).await, 1);
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexers/{indexer_id}/test"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "indexer_api_key_rejected", "{reply}");
+    assert_eq!(caps_requests(&server).await, 2);
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(
+        caps_requests(&server).await,
+        3,
+        "a failed indexer test must still drop the cached caps"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_newznab_caps_request_is_not_cached() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(NZBGEEK_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .and(query_param("apikey", "nzb-key"))
+        .respond_with(xml(&nzb_feed(RECENT_USENET_DATE)))
+        .mount(&server)
+        .await;
+    fx.add_indexer(json!({
+        "name": "FlakyGeek",
+        "kind": "newznab",
+        "url": server.uri(),
+        "apiKey": "nzb-key",
+    }))
+    .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("refused the API key"),
+        "{reply}"
+    );
+    assert_eq!(caps_requests(&server).await, 1);
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(
+        caps_requests(&server).await,
+        2,
+        "the failed newznab caps answer is not cached"
+    );
+}
+
+#[tokio::test]
+async fn editing_a_newznab_indexer_url_or_key_reads_caps_again() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let first_server = MockServer::start().await;
+    let second_server = MockServer::start().await;
+    for server in [&first_server, &second_server] {
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .and(query_param("apikey", "nzb-key"))
+            .respond_with(xml(NZBGEEK_CAPS))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "movie"))
+            .and(query_param("imdbid", "0133093"))
+            .and(query_param("apikey", "nzb-key"))
+            .respond_with(xml(&nzb_feed(RECENT_USENET_DATE)))
+            .mount(server)
+            .await;
+    }
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "MovingGeek",
+            "kind": "newznab",
+            "url": first_server.uri(),
+            "apiKey": "nzb-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&first_server).await, 1);
+    assert_eq!(caps_requests(&second_server).await, 0);
+
+    let (status, patched) = fx
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "url": second_server.uri() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(caps_requests(&first_server).await, 1);
+    assert_eq!(
+        caps_requests(&second_server).await,
+        1,
+        "editing a newznab URL must read caps again"
+    );
+}

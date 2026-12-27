@@ -3,7 +3,10 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, shows, user_role_libraries, user_roles};
+use db::entities::{
+    episode_file_episodes, episode_files, role_permissions, roles, shows, user_role_libraries,
+    user_roles,
+};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -1453,6 +1456,27 @@ async fn scoped_member_sees_only_own_library_shows() {
     let show_a = add_in(&lib, 1001, lib.root, "all").await;
     let show_b = add_in(&lib, 1002, kids_root, "all").await;
     let episode_a = show_a["seasons"][1]["episodes"][0]["id"].clone();
+    let episode_b = show_b["seasons"][1]["episodes"][0]["id"].as_i64().unwrap();
+    let relative = "Season 1/Test.Show.S01E01.mkv";
+    let (file_a, folder_a) = with_episode_file(
+        &lib,
+        &show_a,
+        relative,
+        &[episode_a.as_i64().unwrap()],
+        3,
+        true,
+    )
+    .await;
+    let (file_b, folder_b) = with_episode_file_at(
+        kids_dir.path(),
+        &lib,
+        &show_b,
+        relative,
+        &[episode_b],
+        3,
+        true,
+    )
+    .await;
 
     let (status, role) = lib
         .app
@@ -1518,6 +1542,13 @@ async fn scoped_member_sees_only_own_library_shows() {
             format!("{path_a}/seasons/1"),
             Some(json!({ "monitored": false })),
         ),
+        (Method::GET, format!("{path_a}/files"), None),
+        (
+            Method::PATCH,
+            format!("{path_a}/files/{file_a}"),
+            Some(json!({ "qualityId": 7 })),
+        ),
+        (Method::DELETE, format!("{path_a}/files/{file_a}"), None),
     ] {
         let (status, _, _) = lib
             .app
@@ -1538,7 +1569,8 @@ async fn scoped_member_sees_only_own_library_shows() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // The own library still works.
+    // The own library still works, including reading, re-grading and
+    // deleting its episode files.
     let (status, _, _) = lib
         .app
         .send(
@@ -1549,6 +1581,50 @@ async fn scoped_member_sees_only_own_library_shows() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    let files_b = format!("{SHOWS}/{}/files", show_b["id"]);
+    let (status, _, files) = lib
+        .app
+        .send(Method::GET, &files_b, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    assert_eq!(files[0]["id"], file_b);
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::PATCH,
+            &format!("{files_b}/{file_b}"),
+            Some(&cookie),
+            Some(json!({ "qualityId": 7 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["qualityId"], 7);
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{files_b}/{file_b}"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder_b.join(relative).exists());
+    assert!(
+        folder_a.join(relative).exists(),
+        "another library's file stays"
+    );
+    assert!(
+        db::shows::find_file(
+            &lib.app.state.db,
+            show_a["id"].as_i64().unwrap() as i32,
+            file_a as i32
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
 }
 
 #[tokio::test]
@@ -1598,6 +1674,27 @@ async fn every_route_needs_its_library_permission() {
         (
             Method::DELETE,
             path.clone(),
+            None,
+            "library:delete",
+            &deleter,
+        ),
+        (
+            Method::GET,
+            format!("{path}/files"),
+            None,
+            "library:read",
+            &reader,
+        ),
+        (
+            Method::PATCH,
+            format!("{path}/files/1"),
+            Some(json!({ "qualityId": 7 })),
+            "library:edit",
+            &editor,
+        ),
+        (
+            Method::DELETE,
+            format!("{path}/files/1"),
             None,
             "library:delete",
             &deleter,
@@ -2395,4 +2492,613 @@ async fn the_show_folder_template_names_a_new_show() {
 
     let show = add(&lib, "all").await;
     assert_eq!(show["folderName"], "Test Show 1001 (2020)");
+}
+
+/// The show folder with one episode file on disk, linked to `episode_ids`.
+async fn with_episode_file(
+    lib: &Library,
+    show: &Value,
+    relative: &str,
+    episode_ids: &[i64],
+    quality_id: i32,
+    managed: bool,
+) -> (i64, std::path::PathBuf) {
+    with_episode_file_at(
+        lib.dir.path(),
+        lib,
+        show,
+        relative,
+        episode_ids,
+        quality_id,
+        managed,
+    )
+    .await
+}
+
+/// Like [`with_episode_file`], under an explicit root folder directory.
+async fn with_episode_file_at(
+    root: &std::path::Path,
+    lib: &Library,
+    show: &Value,
+    relative: &str,
+    episode_ids: &[i64],
+    quality_id: i32,
+    managed: bool,
+) -> (i64, std::path::PathBuf) {
+    let folder = root.join(show["folderName"].as_str().unwrap());
+    let path = folder.join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"video").unwrap();
+    let profile = managed.then(|| show["profiles"][0]["id"].as_i64().unwrap() as i32);
+    let file = episode_files::ActiveModel {
+        show_id: Set(show["id"].as_i64().unwrap() as i32),
+        relative_path: Set(relative.into()),
+        size: Set(5),
+        quality_id: Set(quality_id),
+        show_profile_id: Set(profile),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    for episode_id in episode_ids {
+        episode_file_episodes::ActiveModel {
+            episode_file_id: Set(file.id),
+            episode_id: Set(*episode_id as i32),
+        }
+        .insert(&lib.app.state.db)
+        .await
+        .unwrap();
+    }
+    (i64::from(file.id), folder)
+}
+
+fn contains_file(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                contains_file(&path, name)
+            } else {
+                path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+            }
+        })
+    })
+}
+
+fn season_one_episode(show: &Value, index: usize) -> i64 {
+    show["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|season| season["seasonNumber"] == 1)
+        .unwrap()["episodes"][index]["id"]
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn episode_files_list_regrade_and_delete_as_one_file_per_multi_episode() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let first = season_one_episode(&show, 0);
+    let second = season_one_episode(&show, 1);
+    let relative = "Season 1/Test.Show.S01E01E02.mkv";
+    let (fid, folder) = with_episode_file(&lib, &show, relative, &[first, second], 3, true).await;
+
+    let (status, files) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{show_id}/files"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
+    assert_eq!(files[0]["id"], fid);
+    assert_eq!(files[0]["relativePath"], relative);
+    assert_eq!(files[0]["size"], 5);
+    assert_eq!(files[0]["qualityId"], 3);
+    assert_eq!(files[0]["managed"], true);
+    assert_eq!(files[0]["showProfileId"], show["profiles"][0]["id"]);
+    assert_eq!(files[0]["episodeIds"], json!([first, second]));
+
+    let patch = format!("{SHOWS}/{show_id}/files/{fid}");
+    let (status, reply) = lib
+        .app
+        .owner(Method::PATCH, &patch, Some(json!({ "qualityId": 7 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["qualityId"], 7);
+    assert_eq!(reply["episodeIds"], json!([first, second]));
+    assert_eq!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, fid as i32)
+            .await
+            .unwrap()
+            .unwrap()
+            .quality_id,
+        7
+    );
+    for bad in [999, 22] {
+        let (status, reply) = lib
+            .app
+            .owner(Method::PATCH, &patch, Some(json!({ "qualityId": bad })))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], "qualityId", "{reply}");
+    }
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{show_id}/files/9999"),
+            Some(json!({ "qualityId": 7 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let sidecar = folder.join("Season 1/Test.Show.S01E01E02.en.srt");
+    std::fs::write(&sidecar, "subtitle").unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{SHOWS}/{show_id}/subtitles/scan"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["subtitles"].as_array().unwrap().len(), 1, "{reply}");
+
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    let (status, reply) = lib.app.owner(Method::DELETE, &patch, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.join(relative).exists());
+    assert!(!sidecar.exists());
+    assert!(folder.exists(), "the show folder stays");
+    assert!(
+        !folder.join("Season 1").exists(),
+        "the emptied season folder is pruned"
+    );
+    assert!(contains_file(bin.path(), "Test.Show.S01E01E02.mkv"));
+    assert!(contains_file(bin.path(), "Test.Show.S01E01E02.en.srt"));
+
+    let (status, files) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{show_id}/files"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert!(files.as_array().unwrap().is_empty(), "{files}");
+    let (status, _) = lib.app.owner(Method::DELETE, &patch, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, subtitles) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{show_id}/subtitles"), None)
+        .await;
+    assert!(
+        subtitles["subtitles"].as_array().unwrap().is_empty(),
+        "{subtitles}"
+    );
+
+    let (status, history) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/history?event=deleted&showId={show_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1, "{history}");
+    let item = &history["items"][0];
+    assert_eq!(item["event"], "deleted");
+    assert_eq!(item["showId"], show_id);
+    assert_eq!(item["showTitle"], "Test Show 1001");
+    assert_eq!(item["episodeId"], first);
+    assert_eq!(item["data"]["relativePath"], relative);
+    assert_eq!(item["data"]["episodeIds"], json!([first, second]));
+
+    let (status, _, created) = lib
+        .app
+        .send(
+            Method::POST,
+            "/api/v1/me/api-keys",
+            Some(&lib.app.owner),
+            Some(json!({
+                "name": "Compat",
+                "permissions": ["library:read", "queue:read"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let key = created["key"].as_str().unwrap();
+    let (status, episodes) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!(
+                "/sonarr/api/v3/episode?seriesId={show_id}&includeEpisodeFile=true&apikey={key}"
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{episodes}");
+    let episodes = episodes.as_array().unwrap();
+    for episode_id in [first, second] {
+        let episode = episodes
+            .iter()
+            .find(|episode| episode["id"] == episode_id)
+            .unwrap();
+        assert_eq!(episode["hasFile"], false, "{episode}");
+        assert!(episode["episodeFile"].is_null(), "{episode}");
+    }
+    let (status, history) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/sonarr/api/v3/history?seriesIds={show_id}&apikey={key}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["totalRecords"], 1, "{history}");
+    assert_eq!(
+        history["records"][0]["eventType"], "episodeFileDeleted",
+        "{history}"
+    );
+    let (status, filtered) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/sonarr/api/v3/history?eventType=5&apikey={key}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["totalRecords"], 1, "{filtered}");
+    assert_eq!(
+        filtered["records"][0]["eventType"], "episodeFileDeleted",
+        "{filtered}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_episode_file_outside_the_library_folders_is_refused() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap() as i32;
+    let episode_id = season_one_episode(&show, 0);
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("episode.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let row = episode_files::ActiveModel {
+        show_id: Set(show_id),
+        relative_path: Set(file.to_str().unwrap().to_owned()),
+        size: Set(5),
+        quality_id: Set(3),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    episode_file_episodes::ActiveModel {
+        episode_file_id: Set(row.id),
+        episode_id: Set(episode_id as i32),
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{show_id}/files/{}", row.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "file_outside_library", "{reply}");
+    assert!(file.exists(), "a file outside the library folders stays");
+    assert!(
+        db::shows::find_file(&lib.app.state.db, show_id, row.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_episode_file_checks_a_subtitle_in_another_library_root() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let episode_id = season_one_episode(&show, 0);
+    let relative = "Season 1/Test.Show.S01E01.mkv";
+    let (fid, folder) = with_episode_file(&lib, &show, relative, &[episode_id], 3, true).await;
+
+    let (status, other_lib) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_lib}");
+    let other_lib_id = other_lib["id"].as_i64().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let (status, other_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other_dir.path().to_str().unwrap(),
+                "libraryId": other_lib_id,
+                "mediaKind": "show"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_root}");
+    let subtitle_file = other_dir.path().join("Episode.en.srt");
+    std::fs::write(&subtitle_file, b"subtitle").unwrap();
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::EpisodeFile(fid as i32),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: subtitle_file.to_string_lossy().into_owned(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (user_id, cookie, _) = lib.app.member("scoped-episode@example.com", &[]).await;
+    lib.app
+        .add_scoped_role(
+            &user_id,
+            &["library:read", "library:edit", "library:delete"],
+            &[default_lib],
+        )
+        .await;
+    let path = format!("{SHOWS}/{show_id}/files/{fid}");
+    let (status, _, reply) = lib
+        .app
+        .send(Method::DELETE, &path, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    assert!(folder.join(relative).exists(), "the video stays");
+    assert!(subtitle_file.exists(), "the subtitle stays");
+    assert!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, fid as i32)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        db::subtitles::of_file(
+            &lib.app.state.db,
+            db::subtitles::Target::EpisodeFile(fid as i32)
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+
+    // The owner may delete in both libraries, but the subtitle root is gone.
+    std::fs::remove_dir_all(other_dir.path()).unwrap();
+    let (status, reply) = lib.app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+    assert!(folder.join(relative).exists(), "the video stays");
+    assert!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, fid as i32)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        db::subtitles::of_file(
+            &lib.app.state.db,
+            db::subtitles::Target::EpisodeFile(fid as i32)
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn concurrent_episode_file_deletes_leave_one_row_and_one_history_entry() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let episode_id = season_one_episode(&show, 0);
+    let relative = "Season 1/Test.Show.S01E01.mkv";
+    let (fid, folder) = with_episode_file(&lib, &show, relative, &[episode_id], 3, true).await;
+    // Both requests race past the disk discard to the row delete.
+    std::fs::remove_file(folder.join(relative)).unwrap();
+    let path = format!("{SHOWS}/{show_id}/files/{fid}");
+
+    let (left, right) = tokio::join!(
+        lib.app.owner(Method::DELETE, &path, None),
+        lib.app.owner(Method::DELETE, &path, None),
+    );
+    let mut statuses = [left.0, right.0];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND],
+        "{left:?} {right:?}"
+    );
+    let (status, history) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/history?event=deleted&showId={show_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1, "{history}");
+}
+
+#[tokio::test]
+async fn episode_files_in_another_library_are_checked_by_list_regrade_and_delete() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let episode_id = season_one_episode(&show, 0);
+    let relative = "Season 1/Test.Show.S01E01.mkv";
+    let (own_fid, _) = with_episode_file(&lib, &show, relative, &[episode_id], 3, true).await;
+
+    let (status, other_lib) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_lib}");
+    let other_lib_id = other_lib["id"].as_i64().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let (status, other_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other_dir.path().to_str().unwrap(),
+                "libraryId": other_lib_id,
+                "mediaKind": "show"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_root}");
+    let foreign_file = other_dir.path().join("Elsewhere.S01E01.mkv");
+    std::fs::write(&foreign_file, b"video").unwrap();
+    let foreign = episode_files::ActiveModel {
+        show_id: Set(show_id as i32),
+        relative_path: Set(foreign_file.to_string_lossy().into_owned()),
+        size: Set(5),
+        quality_id: Set(3),
+        added_at: Set(db::now()),
+        show_profile_id: Set(Some(show["profiles"][0]["id"].as_i64().unwrap() as i32)),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    episode_file_episodes::ActiveModel {
+        episode_file_id: Set(foreign.id),
+        episode_id: Set(episode_id as i32),
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (user_id, cookie, _) = lib.app.member("scoped-files@example.com", &[]).await;
+    lib.app
+        .add_scoped_role(
+            &user_id,
+            &["library:read", "library:edit", "library:delete"],
+            &[default_lib],
+        )
+        .await;
+
+    let (status, files) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{show_id}/files"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert_eq!(files.as_array().unwrap().len(), 2, "{files}");
+
+    let (status, _, files) = lib
+        .app
+        .send(
+            Method::GET,
+            &format!("{SHOWS}/{show_id}/files"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    let listed = files.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{files}");
+    assert_eq!(listed[0]["id"], own_fid);
+
+    let foreign_path = format!("{SHOWS}/{show_id}/files/{}", foreign.id);
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::PATCH,
+            &foreign_path,
+            Some(&cookie),
+            Some(json!({ "qualityId": 7 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, foreign.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .quality_id,
+        3
+    );
+
+    let (status, _, reply) = lib
+        .app
+        .send(Method::DELETE, &foreign_path, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert!(foreign_file.exists());
+    assert!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, foreign.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &foreign_path,
+            Some(json!({ "qualityId": 7 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["qualityId"], 7);
 }

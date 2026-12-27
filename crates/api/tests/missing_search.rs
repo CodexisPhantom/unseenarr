@@ -1285,3 +1285,44 @@ async fn automatic_search_skips_an_indexer_with_automatic_search_off() {
         "an indexer with automatic search off must receive no automatic search request"
     );
 }
+
+async fn caps_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "caps")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn one_missing_search_run_reads_caps_once_for_two_movies() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.seed_movie(
+        605,
+        "tt0234215",
+        "The Matrix Reloaded",
+        "matrix reloaded",
+        Dates::released(),
+    )
+    .await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(summary.searched, 2);
+    assert_eq!(caps_requests(&indexer).await, 1);
+}

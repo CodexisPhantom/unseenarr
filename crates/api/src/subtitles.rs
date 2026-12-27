@@ -30,7 +30,7 @@ use unseenarr_core::subtitle_provider::{
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
-use crate::access::{LibraryRead, Require, SubtitlesManage, ensure_root_folder_access};
+use crate::access::{Caller, LibraryRead, Require, SubtitlesManage, ensure_root_folder_access};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::movies::{movie_dir, movie_file_path, root_path};
@@ -97,8 +97,21 @@ pub(crate) fn fail_next_subtitle_discard() {
 /// foreign key cascade when the video row is deleted. This operation deletes
 /// no rows.
 pub(crate) struct SubtitleDiscard {
-    entries: Vec<(PathBuf, String)>,
+    entries: Vec<PreparedSubtitle>,
     bin: Option<PathBuf>,
+}
+
+struct PreparedSubtitle {
+    path: PathBuf,
+    relative: String,
+    root_folder_id: Option<i32>,
+    root: Option<String>,
+}
+
+struct ResolvedSidecar {
+    path: PathBuf,
+    root_folder_id: Option<i32>,
+    root: Option<String>,
 }
 
 enum SidecarLocation {
@@ -108,27 +121,50 @@ enum SidecarLocation {
         root: String,
         root_folder_id: i32,
         roots: Vec<db::entities::root_folders::Model>,
+        media_kind: &'static str,
     },
 }
 
 impl SidecarLocation {
-    fn resolve(&self, video_relative: &str, relative: &str) -> Option<PathBuf> {
+    fn resolve(&self, video_relative: &str, relative: &str) -> Option<ResolvedSidecar> {
         match self {
-            Self::Folder(dir) => movie_file_path(dir, relative),
+            Self::Folder(dir) => movie_file_path(dir, relative).map(|path| ResolvedSidecar {
+                path,
+                root_folder_id: None,
+                root: None,
+            }),
             Self::Stored {
                 dir,
                 root,
                 root_folder_id,
                 roots,
-            } => crate::movies::resolve_movie_sidecar(
-                roots,
-                root,
-                *root_folder_id,
-                dir.as_deref(),
-                video_relative,
-                relative,
-            )
-            .map(|resolved| resolved.path),
+                media_kind,
+            } => {
+                let resolved = if *media_kind == db::profiles::SHOW {
+                    crate::movies::resolve_episode_sidecar(
+                        roots,
+                        root,
+                        *root_folder_id,
+                        dir.as_deref(),
+                        video_relative,
+                        relative,
+                    )
+                } else {
+                    crate::movies::resolve_movie_sidecar(
+                        roots,
+                        root,
+                        *root_folder_id,
+                        dir.as_deref(),
+                        video_relative,
+                        relative,
+                    )
+                };
+                resolved.map(|resolved| ResolvedSidecar {
+                    path: resolved.path,
+                    root_folder_id: Some(resolved.root_folder_id),
+                    root: Some(resolved.root),
+                })
+            }
         }
     }
 }
@@ -175,6 +211,62 @@ impl SubtitleDiscard {
         keep: &[PathBuf],
         discard: DiscardTarget<'_>,
     ) -> Result<Self, DiscardSubtitlesError> {
+        Self::prepare_stored_kind(
+            db,
+            roots,
+            root,
+            root_folder_id,
+            dir,
+            video,
+            history,
+            keep,
+            discard,
+            db::profiles::MOVIE,
+        )
+        .await
+    }
+
+    /// As [`Self::prepare_stored`], for an episode file and its show roots.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_episode_stored(
+        db: &DatabaseConnection,
+        roots: &[db::entities::root_folders::Model],
+        root: &str,
+        root_folder_id: i32,
+        dir: Option<&FsPath>,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+    ) -> Result<Self, DiscardSubtitlesError> {
+        Self::prepare_stored_kind(
+            db,
+            roots,
+            root,
+            root_folder_id,
+            dir,
+            video,
+            history,
+            keep,
+            discard,
+            db::profiles::SHOW,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_stored_kind(
+        db: &DatabaseConnection,
+        roots: &[db::entities::root_folders::Model],
+        root: &str,
+        root_folder_id: i32,
+        dir: Option<&FsPath>,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+        media_kind: &'static str,
+    ) -> Result<Self, DiscardSubtitlesError> {
         Self::prepare_in(
             db,
             SidecarLocation::Stored {
@@ -182,6 +274,7 @@ impl SubtitleDiscard {
                 root: root.to_owned(),
                 root_folder_id,
                 roots: roots.to_vec(),
+                media_kind,
             },
             video,
             history,
@@ -281,16 +374,21 @@ impl SubtitleDiscard {
         let candidates = tokio::task::spawn_blocking(move || {
             let mut candidates = Vec::new();
             for relative in relatives.into_values() {
-                let Some(path) = location.resolve(&video_relative, &relative) else {
+                let Some(resolved) = location.resolve(&video_relative, &relative) else {
                     return Err(DiscardSubtitlesError::UnsafePath(relative));
                 };
                 if other_owned.contains(&platform_path_key(&relative)) {
                     continue;
                 }
-                if keep.iter().any(|kept| same_path(kept, &path)) {
+                if keep.iter().any(|kept| same_path(kept, &resolved.path)) {
                     continue;
                 }
-                candidates.push((path, relative));
+                candidates.push(PreparedSubtitle {
+                    path: resolved.path,
+                    relative,
+                    root_folder_id: resolved.root_folder_id,
+                    root: resolved.root,
+                });
             }
             Ok(candidates)
         })
@@ -321,14 +419,44 @@ impl SubtitleDiscard {
     pub(crate) fn contains(&self, path: &FsPath) -> bool {
         self.entries
             .iter()
-            .any(|(candidate, _)| same_path(candidate, path))
+            .any(|entry| same_path(&entry.path, path))
     }
 
     /// Drops prepared files at `keep`, so a replacement sidecar at the same
     /// path is not discarded by the old file's cleanup.
     pub(crate) fn retain_outside(&mut self, keep: &[PathBuf]) {
         self.entries
-            .retain(|(path, _)| !keep.iter().any(|kept| same_path(path, kept)));
+            .retain(|entry| !keep.iter().any(|kept| same_path(&entry.path, kept)));
+    }
+
+    /// The distinct root folders that hold the prepared subtitle files, with
+    /// one file path inside each.
+    pub(crate) fn roots(&self) -> Vec<(i32, String, PathBuf)> {
+        let mut roots: Vec<(i32, String, PathBuf)> = Vec::new();
+        for entry in &self.entries {
+            let (Some(root_folder_id), Some(root)) = (entry.root_folder_id, &entry.root) else {
+                continue;
+            };
+            if !roots.iter().any(|(id, _, _)| *id == root_folder_id) {
+                roots.push((root_folder_id, root.clone(), entry.path.clone()));
+            }
+        }
+        roots
+    }
+
+    /// Checks the caller's permission on every distinct root folder that holds
+    /// a prepared subtitle file and checks that each root is available.
+    pub(crate) async fn ensure_delete_roots(
+        &self,
+        state: &AppState,
+        caller: &Caller,
+    ) -> Result<(), Problem> {
+        for (root_folder_id, root, path) in self.roots() {
+            ensure_root_folder_access(state, caller, Permission::LibraryDelete, root_folder_id)
+                .await?;
+            crate::recycle_bin::ensure_root_for_source(&root, &path).await?;
+        }
+        Ok(())
     }
 
     /// Discards the prepared subtitle files. A file that is already gone is
@@ -345,13 +473,13 @@ impl SubtitleDiscard {
         }
         let bin = self.bin;
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            for (path, relative) in self.entries {
-                match std::fs::symlink_metadata(&path) {
+            for entry in self.entries {
+                match std::fs::symlink_metadata(&entry.path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(error),
                     Ok(_) => {}
                 }
-                crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)?;
+                crate::recycle_bin::discard_with(bin.as_deref(), &entry.path, &entry.relative)?;
             }
             Ok(())
         })
@@ -359,6 +487,24 @@ impl SubtitleDiscard {
         .map_err(|error| DiscardSubtitlesError::Discard(io::Error::other(error.to_string())))?
         .map_err(DiscardSubtitlesError::Discard)
     }
+}
+
+/// The failure after the video file left the disk but its subtitle files
+/// could not follow. The stored rows stay so the delete can be retried.
+pub(crate) fn subtitle_discard_failed(error: impl fmt::Display) -> Problem {
+    tracing::error!(%error, "could not discard the subtitles of a deleted file");
+    let mut problem = Problem::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "recycle_bin_discard_failed",
+        "Could not discard the files",
+    );
+    problem.detail = Some(
+        "The video file was discarded, but its subtitle files could not be moved to the \
+         recycle bin (or removed when the bin is off). The stored file rows were kept so \
+         the delete can be retried. Check the recycle bin path and permissions, then try again."
+            .into(),
+    );
+    problem
 }
 
 fn same_name(a: &str, b: &str) -> bool {

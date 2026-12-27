@@ -1175,12 +1175,41 @@ pub async fn claim_episode_file_with_flags(
     Ok(target)
 }
 
-/// Forgets one episode file; its episode links go with it.
-pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
-    episode_files::Entity::delete_by_id(file_id)
+/// Loads one file of a show.
+pub async fn find_file(
+    db: &DatabaseConnection,
+    show_id: i32,
+    file_id: i32,
+) -> Result<Option<episode_files::Model>, DbErr> {
+    episode_files::Entity::find_by_id(file_id)
+        .filter(episode_files::Column::ShowId.eq(show_id))
+        .one(db)
+        .await
+}
+
+/// Sets the quality stored on an episode file of a show. Returns `None`
+/// when the show has no such file.
+pub async fn set_file_quality(
+    db: &DatabaseConnection,
+    show_id: i32,
+    file_id: i32,
+    quality_id: i32,
+) -> Result<Option<episode_files::Model>, DbErr> {
+    let Some(current) = find_file(db, show_id, file_id).await? else {
+        return Ok(None);
+    };
+    let mut file: episode_files::ActiveModel = current.into();
+    file.quality_id = Set(quality_id);
+    Ok(Some(file.update(db).await?))
+}
+
+/// Forgets one episode file; its episode links go with it. Returns `false`
+/// when no row matched, so a concurrent delete can tell it lost the race.
+pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<bool, DbErr> {
+    let result = episode_files::Entity::delete_by_id(file_id)
         .exec(db)
         .await?;
-    Ok(())
+    Ok(result.rows_affected > 0)
 }
 
 /// Detaches episodes from a file (an upgrade replaced it for those
@@ -2603,6 +2632,56 @@ pub async fn refresh(
     let show = show.update(&txn).await?;
     txn.commit().await?;
     Ok(show)
+}
+
+/// Stores the root folder and folder name of a show after its folder moved.
+/// Re-checks the target folder name inside the write transaction and answers
+/// [`ShowError::FolderTaken`] when another title took it meanwhile.
+pub async fn set_location(
+    db: &DatabaseConnection,
+    id: i32,
+    root_folder_id: i32,
+    folder_name: &str,
+) -> Result<(), ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    if folder_taken(&txn, root_folder_id, folder_name, Some(id)).await? {
+        txn.rollback().await?;
+        return Err(ShowError::FolderTaken);
+    }
+    let updated = shows::Entity::update_many()
+        .col_expr(shows::Column::RootFolderId, Expr::value(root_folder_id))
+        .col_expr(
+            shows::Column::FolderName,
+            Expr::value(folder_name.to_owned()),
+        )
+        .col_expr(shows::Column::UpdatedAt, Expr::value(crate::now()))
+        .filter(shows::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    if updated.rows_affected == 0 {
+        txn.rollback().await?;
+        return Err(ShowError::NotFound);
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Stores the new path of an episode file after it was renamed or moved
+/// inside the show folder.
+pub async fn set_file_relative_path(
+    db: &DatabaseConnection,
+    file_id: i32,
+    relative_path: &str,
+) -> Result<(), DbErr> {
+    episode_files::Entity::update_many()
+        .col_expr(
+            episode_files::Column::RelativePath,
+            Expr::value(relative_path.to_owned()),
+        )
+        .filter(episode_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

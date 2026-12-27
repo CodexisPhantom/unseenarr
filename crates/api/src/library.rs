@@ -629,21 +629,27 @@ pub async fn adopt(
                 indexer_flags: None,
             })
             .collect();
-        let created = db::movies::create_with_files(
-            &state.db,
-            StoredNew {
-                metadata,
-                root_folder_id: body.root_folder_id,
-                folder_name: item.folder_name.clone(),
-                monitored: body.monitored,
-                minimum_availability: body.minimum_availability.clone(),
-                collection_id,
-            },
-            &body.quality_profile_ids,
-            &body.tags,
-            &stored,
-        )
-        .await;
+        let created = {
+            let _folder_guard = state
+                .grabs
+                .acquire_folder(body.root_folder_id, &item.folder_name)
+                .await;
+            db::movies::create_with_files(
+                &state.db,
+                StoredNew {
+                    metadata,
+                    root_folder_id: body.root_folder_id,
+                    folder_name: item.folder_name.clone(),
+                    monitored: body.monitored,
+                    minimum_availability: body.minimum_availability.clone(),
+                    collection_id,
+                },
+                &body.quality_profile_ids,
+                &body.tags,
+                &stored,
+            )
+            .await
+        };
         match created {
             Ok(movie) => {
                 let event = Event::new("movie.adopted")
@@ -1608,6 +1614,10 @@ async fn reconcile_movie(
     state: &AppState,
     movie: &db::entities::movies::Model,
 ) -> Result<(RescanSummary, Option<i32>), String> {
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(movie.id))
+        .await;
     let mut summary = RescanSummary::default();
     let Some(root) = db::root_folders::find(&state.db, movie.root_folder_id)
         .await
@@ -1940,5 +1950,74 @@ mod tests {
             |_, _| true,
         );
         assert_eq!(found, None);
+    }
+    #[tokio::test]
+    async fn a_rescan_waits_for_the_title_lock() {
+        use std::time::Duration;
+
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let media = tempfile::tempdir().unwrap();
+        let root = db::root_folders::create_for_kind(
+            &state.db,
+            media.path().to_string_lossy().into_owned(),
+            db::profiles::MOVIE,
+        )
+        .await
+        .unwrap();
+        let profile = db::profiles::list_for_kind(&state.db, db::profiles::MOVIE)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.name == "Any")
+            .unwrap();
+        let movie = db::movies::create(
+            &state.db,
+            StoredNew {
+                metadata: Metadata {
+                    tmdb_id: 603,
+                    imdb_id: None,
+                    title: "The Matrix".into(),
+                    original_title: None,
+                    original_language: None,
+                    sort_title: "matrix".into(),
+                    year: 1999,
+                    overview: None,
+                    runtime: None,
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                    genres: Vec::new(),
+                },
+                collection_id: None,
+                root_folder_id: root.id,
+                folder_name: "The Matrix (1999)".into(),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &[profile.id],
+            &[],
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir_all(media.path().join("The Matrix (1999)")).unwrap();
+        let guard = state
+            .grabs
+            .acquire(&crate::grab::movie_title_lock_key(movie.model.id))
+            .await;
+        let task_state = state.clone();
+        let root_id = root.id;
+        let mut task = tokio::spawn(async move { run(&task_state, Some(root_id)).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut task)
+                .await
+                .is_err(),
+            "the rescan waits for the movie title lock"
+        );
+        drop(guard);
+        let summary = task.await.unwrap().unwrap();
+        assert_eq!(summary.movies_scanned, 1);
     }
 }

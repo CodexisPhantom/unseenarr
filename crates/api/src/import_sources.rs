@@ -1166,6 +1166,7 @@ impl Run<'_> {
             self.skip_movie(movie, "it has no usable folder name");
             return Ok(());
         }
+        let _folder_guard = self.state.grabs.acquire_folder(root_id, &folder_name).await;
         if movies::folder_taken(&self.state.db, root_id, &folder_name, None)
             .await
             .map_err(failed)?

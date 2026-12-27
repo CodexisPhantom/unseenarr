@@ -1,6 +1,7 @@
 import type { components } from './api/schema.js';
 import type { DownloadProgressEvent } from './events.svelte.js';
 import type { Movie } from './library.js';
+import type { Show } from './shows.js';
 import type { Permission } from './session.svelte.js';
 import { formatBytes } from './root-folders.js';
 
@@ -106,7 +107,7 @@ const FAILURE_REASON_LABELS: Record<string, string> = {
 	diskFull: 'Not enough free space to import the download',
 	collision: 'Another file already exists at the target path',
 	noVideo: 'The download holds no movie video file',
-	noMatch: 'No file in the download matched a movie',
+	noMatch: 'No file in the download matched an episode or movie',
 	other: 'The import failed'
 };
 
@@ -125,9 +126,41 @@ export function canMatchToMovie(item: QueueItem): boolean {
 	return item.state === 'importFailed' && item.movieId !== null;
 }
 
+/**
+ * True when the download can be matched to a show: a failed TV import whose
+ * files can be mapped to episodes by hand.
+ */
+export function canMatchToShow(item: QueueItem): boolean {
+	return item.state === 'importFailed' && item.showId !== null;
+}
+
 /** The match action needs queue management and library access for its picker. */
 export function canShowMatchAction(permissions: readonly Permission[]): boolean {
 	return permissions.includes('queue:manage') && permissions.includes('library:read');
+}
+
+/** Shows matching the search text, in library order. */
+export function matchableShows(shows: readonly Show[], query: string): Show[] {
+	const text = query.trim().toLowerCase();
+	if (!text) return [...shows];
+	return shows.filter((show) =>
+		`${show.title} ${show.originalTitle ?? ''} ${show.year}`.toLowerCase().includes(text)
+	);
+}
+
+/** `Title (Year)` for a show picker or episode mapping row. */
+export function showOptionLabel(show: Pick<Show, 'title' | 'year'>): string {
+	return `${show.title} (${show.year})`;
+}
+
+/** True when every file has at least one episode chosen. */
+export function hasEpisodeMapping(
+	files: readonly { path: string }[],
+	selections: Readonly<Record<string, readonly number[] | undefined>>
+): boolean {
+	return (
+		files.length > 0 && files.every((file) => (selections[file.path]?.length ?? 0) > 0)
+	);
 }
 
 /**

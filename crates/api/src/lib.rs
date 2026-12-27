@@ -31,12 +31,14 @@ mod import_settings;
 pub mod import_sources;
 pub mod importer;
 mod indexer_backoff;
+mod indexer_caps;
 mod indexer_factory;
 mod indexers;
 mod libraries;
 mod library;
 pub mod logs;
 mod lookup;
+mod manual_import;
 pub mod mcp;
 mod mcp_confirm;
 mod me;
@@ -45,6 +47,7 @@ pub mod missing_search;
 mod movies;
 mod naming_settings;
 pub mod notifications;
+mod organize;
 mod owner;
 mod profiles;
 mod proxy;
@@ -173,6 +176,8 @@ pub struct AppState {
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
+    /// Parsed indexer capabilities cached between searches (issue #702).
+    pub(crate) indexer_caps: crate::indexer_caps::IndexerCapsCache,
     /// Wakes open AI chat stream followers when a part is stored.
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
@@ -459,6 +464,7 @@ impl AppState {
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
+            indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),
@@ -699,6 +705,8 @@ pub fn routes() -> ApiRouter {
         .require(Permission::ImportRun, routes!(library::scan_shows))
         .require(Permission::ImportRun, routes!(library::adopt_shows))
         .require(Permission::ImportRun, routes!(library::rescan))
+        .require(Permission::ImportRun, routes!(manual_import::scan_manual))
+        .require(Permission::ImportRun, routes!(manual_import::import_manual))
         .require(
             Permission::ImportRun,
             routes!(import_sources::list_sources, import_sources::create_source),
@@ -740,11 +748,15 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryDelete, routes!(movies::remove_profile))
         .require(Permission::LibraryRead, routes!(movies::list_files))
         .require(Permission::LibraryDelete, routes!(movies::delete_file))
+        .require(Permission::LibraryEdit, routes!(organize::rename_movie))
+        .require(Permission::LibraryEdit, routes!(organize::move_movie))
         .require(Permission::LibraryRead, routes!(shows::list_shows))
         .require(Permission::LibraryAdd, routes!(shows::create_show))
         .require(Permission::LibraryRead, routes!(shows::get_show))
         .require(Permission::LibraryEdit, routes!(shows::update_show))
         .require(Permission::LibraryEdit, routes!(shows::bulk_update_shows))
+        .require(Permission::LibraryEdit, routes!(organize::rename_show))
+        .require(Permission::LibraryEdit, routes!(organize::move_show))
         .require(
             Permission::LibraryEdit,
             routes!(shows::set_season_monitored),
@@ -758,6 +770,12 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::LibraryDelete,
             routes!(shows::remove_show_profile),
+        )
+        .require(Permission::LibraryRead, routes!(shows::list_episode_files))
+        .require(Permission::LibraryEdit, routes!(shows::update_episode_file))
+        .require(
+            Permission::LibraryDelete,
+            routes!(shows::delete_episode_file),
         )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
@@ -1006,6 +1024,10 @@ pub fn routes() -> ApiRouter {
             routes!(root_folders::list_root_folders),
         )
         .require(
+            Permission::LibraryEdit,
+            routes!(root_folders::list_move_targets),
+        )
+        .require(
             Permission::SettingsManage,
             routes!(root_folders::create_root_folder),
         )
@@ -1054,6 +1076,7 @@ pub fn routes() -> ApiRouter {
             routes!(queue::remove_queue_item, queue::retry_queue_item),
         )
         .require(Permission::QueueManage, routes!(queue::match_queue_item))
+        .require(Permission::QueueManage, routes!(manual_import::queue_files))
         .require(
             Permission::QueueManage,
             routes!(blocklist::list_blocklist, blocklist::remove_blocklist_item),

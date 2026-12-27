@@ -4,8 +4,17 @@ import type { MonitoredFilter, SortDirection, SortKey } from './library.js';
 export type Show = components['schemas']['Show'];
 export type Season = components['schemas']['Season'];
 export type Episode = components['schemas']['Episode'];
+export type EpisodeFile = components['schemas']['EpisodeFile'];
 export type ShowLookup = components['schemas']['ShowLookup'];
 export type ShowProfile = components['schemas']['ShowProfile'];
+
+/** The files that cover an episode. A multi-episode file appears for each. */
+export function filesForEpisode<T extends Pick<EpisodeFile, 'episodeIds'>>(
+	files: readonly T[],
+	episodeId: number
+): T[] {
+	return files.filter((file) => file.episodeIds.includes(episodeId));
+}
 
 /** The show-kind profiles in `profiles` that the show does not have yet. */
 export function unattachedShowProfiles<T extends { id: number; mediaKind?: string }>(

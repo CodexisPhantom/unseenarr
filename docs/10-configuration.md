@@ -122,7 +122,9 @@ restart. The current wait keeps its start time and takes the new length.
 `UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it like every other setting.
 
 `{MediaInfo ...}` naming tokens read the release name. Files are not probed,
-and there is no setting for media probing.
+and there is no setting for media probing. Changing a naming setting never
+renames existing files; `POST /movies/{id}/rename` and
+`POST /shows/{id}/rename` apply the templates to a title on request.
 
 `search.missing_run_limit` also bounds a show's search on add and the compat
 search commands. `MoviesSearch` processes at most that many listed movie ids

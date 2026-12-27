@@ -81,7 +81,7 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 | Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile); a `Paused` item steps through `Downloading` first | Yes |
 | Client error (torrent `error`/`missingFiles`, SABnzbd job `Failed`) | `Failed` | Yes |
 | Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused, while the client is unreachable, while SABnzbd reports post-processing, or while qBittorrent moves or checks a torrent does not count. | Yes |
-| Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry or manual match to another movie in the queue | No |
+| Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry or manual match to another movie or to a show and its episodes in the queue | No |
 | Manual remove from the queue | `Removed` from any non-final state; refused with 409 `import_in_progress` while an import runs | Only when the remove request asks for it |
 | Indexer error during search | Skip that indexer, back off, do not fail the item | No |
 
