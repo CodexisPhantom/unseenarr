@@ -588,11 +588,18 @@ pub(crate) async fn search_tv(
         TvTarget::Season(season) => (u16::try_from(season).ok(), None),
     };
 
+    // Every manual release list is the interactive search; automatic paths
+    // (missing search, search on add, failed-download retry) pass false.
+    let search_kind = if manual_override {
+        db::indexers::SearchKind::Interactive
+    } else {
+        db::indexers::SearchKind::Automatic
+    };
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
         .map_err(failed)?
         .into_iter()
-        .filter(|indexer| indexer.model.enabled)
+        .filter(|indexer| search_kind.allowed(&indexer.model))
         .collect();
     let proxied_client = if enabled_indexers.iter().any(|i| i.model.use_proxy) {
         Some(indexer_client(&state, true).await)

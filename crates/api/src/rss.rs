@@ -848,7 +848,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?
         .into_iter()
-        .filter(|indexer| indexer.model.enabled)
+        .filter(|indexer| db::indexers::SearchKind::Rss.allowed(&indexer.model))
         .collect();
     if indexers.is_empty() {
         return Ok(());

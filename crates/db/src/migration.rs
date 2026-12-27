@@ -69,6 +69,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0055AiRules),
             Box::new(M0056AiBudgets),
             Box::new(M0057AiRuleSchedules),
+            Box::new(M0058IndexerSearchSwitches),
         ]
     }
 }
@@ -4066,5 +4067,53 @@ impl MigrationTrait for M0057AiRuleSchedules {
         drop_column_if_exists(manager, "ai_rule_runs", "thread_id").await?;
         drop_column_if_exists(manager, "ai_rules", "next_run_at").await?;
         drop_column_if_exists(manager, "ai_rules", "schedule").await
+    }
+}
+
+struct M0058IndexerSearchSwitches;
+
+impl MigrationName for M0058IndexerSearchSwitches {
+    fn name(&self) -> &str {
+        "m0058_indexer_search_switches"
+    }
+}
+
+/// Per-indexer switches for RSS sync, automatic search and interactive
+/// search (issue #722, docs/04-database.md, "Search and download tables").
+/// Existing indexers keep all three uses on.
+#[async_trait::async_trait]
+impl MigrationTrait for M0058IndexerSearchSwitches {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "enable_rss",
+            "ALTER TABLE indexers ADD COLUMN enable_rss boolean NOT NULL DEFAULT TRUE",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "enable_automatic_search",
+            "ALTER TABLE indexers ADD COLUMN enable_automatic_search boolean NOT NULL DEFAULT TRUE",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "enable_interactive_search",
+            "ALTER TABLE indexers ADD COLUMN enable_interactive_search boolean NOT NULL DEFAULT TRUE",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "indexers", "enable_interactive_search").await?;
+        drop_column_if_exists(manager, "indexers", "enable_automatic_search").await?;
+        drop_column_if_exists(manager, "indexers", "enable_rss").await
     }
 }

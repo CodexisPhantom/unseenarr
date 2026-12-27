@@ -2848,3 +2848,71 @@ async fn a_movie_file_without_stored_flags_ignores_indexer_flag_conditions() {
     assert_eq!(release["accepted"], false, "{reply}");
     assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
 }
+
+#[tokio::test]
+async fn interactive_search_respects_the_interactive_switch_only() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let off = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&off)
+        .await;
+    let on = MockServer::start().await;
+    let feed = torznab_feed(&[MockItem {
+        title: "The.Matrix.1999.1080p.BluRay.x264-MANUAL",
+        guid: "manual-bluray",
+        size: 10_000 * MIB,
+        seeders: 50,
+        peers: 60,
+        download_url: Some("http://manual.test/dl/bluray"),
+        magnet_url: None,
+        info_hash: None,
+        pub_date: None,
+    }]);
+    mount_torznab(&on, "manual-key", feed).await;
+
+    fx.add_indexer(json!({
+        "name": "Interactive off",
+        "url": off.uri(),
+        "apiKey": "off-key",
+        "categories": [2000],
+        "enableAutomaticSearch": true,
+        "enableInteractiveSearch": false,
+    }))
+    .await;
+    let on_id = fx
+        .add_indexer(json!({
+            "name": "Interactive on",
+            "url": on.uri(),
+            "apiKey": "manual-key",
+            "categories": [2000],
+            "enableAutomaticSearch": false,
+            "enableInteractiveSearch": true,
+        }))
+        .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["indexerErrors"], json!([]));
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["indexerId"], on_id);
+    assert!(
+        off.received_requests().await.unwrap_or_default().is_empty(),
+        "an indexer with interactive search off must receive no manual search request"
+    );
+    off.verify().await;
+}

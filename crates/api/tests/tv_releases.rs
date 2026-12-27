@@ -260,6 +260,9 @@ async fn add_tagged_indexer(state: &AppState, server: &MockServer, tags: Vec<i32
             use_proxy: false,
             minimum_delay_seconds: 0,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             tags,
         },
     )
@@ -287,6 +290,9 @@ async fn add_indexer_kind(
             use_proxy: false,
             minimum_delay_seconds: 0,
             enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
             tags: Vec::new(),
         },
     )
@@ -7117,4 +7123,75 @@ async fn a_pack_grab_recheck_uses_the_score_that_matches_each_existing_file() {
         .await;
     assert_eq!(status, StatusCode::OK, "{grabbed}");
     qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn interactive_tv_search_respects_the_interactive_switch_only() {
+    let off = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&off)
+        .await;
+    let on = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &on,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-interactive-ep2",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_, episode_ids) = seed_show(&app.state, "/shows").await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Interactive off",
+                "url": off.uri(),
+                "apiKey": "off-key",
+                "enableAutomaticSearch": true,
+                "enableInteractiveSearch": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (status, _) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Interactive on",
+                "url": format!("{}/api", on.uri()),
+                "apiKey": "on-key",
+                "enableAutomaticSearch": false,
+                "enableInteractiveSearch": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[1]),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["indexerErrors"], json!([]));
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["indexerName"], "Interactive on");
+    assert!(
+        off.received_requests().await.unwrap_or_default().is_empty(),
+        "an indexer with interactive search off must receive no manual TV search request"
+    );
+    off.verify().await;
 }

@@ -21,6 +21,14 @@ pub struct Model {
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
+    /// Use this indexer for the RSS sync (issue #722).
+    pub enable_rss: bool,
+    /// Use this indexer for automatic searches: missing searches, searches
+    /// after an add and searches after a failed download (issue #722).
+    pub enable_automatic_search: bool,
+    /// Use this indexer for interactive searches: the release list a user
+    /// opens by hand (issue #722).
+    pub enable_interactive_search: bool,
     pub created_at: String,
     /// The newest item the RSS sync has seen (issue #68).
     pub rss_last_seen_guid: Option<String>,
@@ -52,6 +60,9 @@ impl fmt::Debug for Model {
             .field("priority", &self.priority)
             .field("use_proxy", &self.use_proxy)
             .field("enabled", &self.enabled)
+            .field("enable_rss", &self.enable_rss)
+            .field("enable_automatic_search", &self.enable_automatic_search)
+            .field("enable_interactive_search", &self.enable_interactive_search)
             .field("created_at", &self.created_at)
             .field("rss_last_seen_guid", &self.rss_last_seen_guid)
             .field("rss_last_seen_at", &self.rss_last_seen_at)
