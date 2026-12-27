@@ -19,28 +19,21 @@ use unseenarr_core::custom_format::{
     self, CustomFormat, MediaKind, ScoredFormat, Specification, code_language_ids,
     release_info_from_parsed, release_language_ids,
 };
-use unseenarr_core::newznab::{MovieQuery as NewznabMovieQuery, NewznabClient, NzbRelease};
+use unseenarr_core::indexer::{IndexerError, IndexerRelease, MovieQuery};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{Item, Profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
 use unseenarr_core::release;
 use unseenarr_core::scoring::{self, ProtocolPreference, ReleaseRef};
 use unseenarr_core::search::{CachedRelease, CachedTarget};
-use unseenarr_core::torznab::{MovieQuery, Release as TorznabRelease, TorznabClient};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::auth::hex;
 use crate::error::Problem;
-use crate::indexer_backoff::{
-    IndexerFailure, pace, record_failure, record_success, skipped_message,
-};
-use crate::proxy::indexer_client;
-
-/// Supported indexer kinds.
-const TORZNAB: &str = "torznab";
-const NEWZNAB: &str = "newznab";
+use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
+use crate::indexer_factory::IndexerFactory;
 
 /// Setting for the minimum reported seeders of a torrent
 /// (`docs/10-configuration.md`, `search.minimum_seeders`).
@@ -207,20 +200,6 @@ pub struct MovieReleases {
     pub indexer_errors: Vec<IndexerSearchError>,
 }
 
-enum FetchedPayload {
-    Torrent(TorznabRelease),
-    Usenet(NzbRelease),
-}
-
-impl FetchedPayload {
-    fn as_release_ref(&self) -> ReleaseRef<'_> {
-        match self {
-            Self::Torrent(r) => r.into(),
-            Self::Usenet(r) => r.into(),
-        }
-    }
-}
-
 struct FetchedRelease {
     indexer_id: i32,
     indexer_name: String,
@@ -228,7 +207,7 @@ struct FetchedRelease {
     indexer_tags: Vec<i32>,
     /// Retention in days the indexer advertises in its Newznab caps.
     indexer_retention_days: Option<u32>,
-    payload: FetchedPayload,
+    payload: IndexerRelease,
 }
 
 struct IndexerOutcome {
@@ -237,7 +216,7 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
-    result: Result<(Vec<FetchedPayload>, Option<u32>), IndexerFailure>,
+    result: Result<(Vec<IndexerRelease>, Option<u32>), IndexerFailure>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -544,16 +523,8 @@ pub(crate) async fn search_movie_profile(
         .filter(|indexer| indexer.model.enabled)
         .collect();
 
-    let proxied_client = if enabled_indexers.iter().any(|i| i.model.use_proxy) {
-        Some(indexer_client(&state, true).await)
-    } else {
-        None
-    };
-    let direct_client = if enabled_indexers.iter().any(|i| !i.model.use_proxy) {
-        Some(indexer_client(&state, false).await)
-    } else {
-        None
-    };
+    let factory =
+        IndexerFactory::new(&state, enabled_indexers.iter().map(|i| i.model.use_proxy)).await;
 
     let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
     let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
@@ -561,15 +532,10 @@ pub(crate) async fn search_movie_profile(
 
     for (order, indexer) in enabled_indexers.into_iter().enumerate() {
         let model = indexer.model;
-        let kind = model.kind.clone();
-        if !matches!(kind.as_str(), TORZNAB | NEWZNAB) {
+        if let Err(error) = IndexerFactory::check_kind(&model.kind) {
             ordered_errors.push((
                 order,
-                IndexerSearchError::plain(
-                    model.id,
-                    model.name,
-                    format!("unsupported indexer kind `{kind}`"),
-                ),
+                IndexerSearchError::plain(model.id, model.name, error.message()),
             ));
             continue;
         }
@@ -593,7 +559,7 @@ pub(crate) async fn search_movie_profile(
                 continue;
             }
         };
-        let categories: Vec<i32> = match serde_json::from_value(model.categories) {
+        let categories: Vec<i32> = match serde_json::from_value(model.categories.clone()) {
             Ok(categories) => categories,
             Err(_) => {
                 ordered_errors.push((
@@ -607,24 +573,12 @@ pub(crate) async fn search_movie_profile(
                 continue;
             }
         };
-        let client_res = if model.use_proxy {
-            proxied_client.as_ref().expect("built for proxied indexers")
-        } else {
-            direct_client.as_ref().expect("built for direct indexers")
-        };
-        let http = match client_res {
-            Ok(http) => http.clone(),
-            Err(problem) => {
+        let client = match factory.build(&state, &model, api_key.expose()) {
+            Ok(client) => client,
+            Err(error) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError::plain(
-                        model.id,
-                        model.name,
-                        problem
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| problem.title.clone()),
-                    ),
+                    IndexerSearchError::plain(model.id, model.name, error.message()),
                 ));
                 continue;
             }
@@ -632,9 +586,7 @@ pub(crate) async fn search_movie_profile(
 
         let indexer_id = model.id;
         let indexer_name = model.name;
-        let indexer_url = model.url;
         let indexer_priority = model.priority;
-        let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
         let indexer_tags = indexer.tags;
         let tmdb_id = Some(movie.model.tmdb_id);
         let imdb_id = movie.model.imdb_id.clone();
@@ -642,56 +594,21 @@ pub(crate) async fn search_movie_profile(
         let year = Some(movie.model.year);
 
         join_set.spawn(async move {
-            let result = match kind.as_str() {
-                NEWZNAB => {
-                    let query = NewznabMovieQuery {
-                        tmdb_id,
-                        imdb_id,
-                        title,
-                        year,
-                        categories,
-                    };
-                    let client = NewznabClient::new(http, &indexer_url, api_key.expose())
-                        .with_min_delay(min_delay, pacer.clone());
-                    async {
-                        let caps = client.caps().await?;
-                        let retention_days = caps.retention_days;
-                        let items = client.search_movie(&caps, &query).await?;
-                        Ok::<_, unseenarr_core::newznab::NewznabError>((items, retention_days))
-                    }
-                    .await
-                    .map(|(items, retention_days)| {
-                        (
-                            items.into_iter().map(FetchedPayload::Usenet).collect(),
-                            retention_days,
-                        )
-                    })
-                    .map_err(|error| IndexerFailure::from_newznab(&error))
-                }
-                _ => {
-                    let query = MovieQuery {
-                        tmdb_id,
-                        imdb_id,
-                        title,
-                        year,
-                        categories,
-                    };
-                    let client = TorznabClient::new(http, &indexer_url, api_key.expose())
-                        .with_min_delay(min_delay, pacer);
-                    async {
-                        let caps = client.caps().await?;
-                        client.search_movie(&caps, &query).await
-                    }
-                    .await
-                    .map(|items| {
-                        (
-                            items.into_iter().map(FetchedPayload::Torrent).collect(),
-                            None,
-                        )
-                    })
-                    .map_err(|error| IndexerFailure::from_torznab(&error))
-                }
+            let query = MovieQuery {
+                tmdb_id,
+                imdb_id,
+                title,
+                year,
+                categories,
             };
+            let result = async {
+                let caps = client.caps().await?;
+                let retention_days = caps.retention_days;
+                let items = client.search_movie(&caps, &query).await?;
+                Ok::<_, IndexerError>((items, retention_days))
+            }
+            .await
+            .map_err(|error| IndexerFailure::from_indexer(&error));
             IndexerOutcome {
                 order,
                 indexer_id,
@@ -785,8 +702,9 @@ pub(crate) async fn search_movie_profile(
     let ranked = scoring::rank_entries(
         &scoring_ctx,
         fetched.iter().map(|item| {
+            let release: ReleaseRef<'_> = (&item.payload).into();
             let candidate = scoring::Candidate {
-                release: item.payload.as_release_ref(),
+                release,
                 indexer_priority: item.indexer_priority,
                 indexer_tags: &item.indexer_tags,
                 indexer_retention_days: item.indexer_retention_days,
@@ -801,26 +719,17 @@ pub(crate) async fn search_movie_profile(
 
     for (index, (fetched_item, decision)) in ranked.into_iter().enumerate() {
         let release_id = hex(&rand::random::<[u8; 16]>());
-        let raw = decision.candidate.release;
+        let release = &fetched_item.payload;
         let accepted = decision.accepted();
         let protocol = decision.protocol().as_str().to_owned();
-        let (download_url, magnet_url, info_hash, seeders, leechers) = match raw {
-            ReleaseRef::Torrent(torrent) => {
-                let leechers = torrent
-                    .peers
-                    .zip(torrent.seeders)
-                    .map(|(peers, seeders)| peers.saturating_sub(seeders));
-                (
-                    torrent.download_url.clone(),
-                    torrent.magnet_url.clone(),
-                    torrent.info_hash.clone(),
-                    torrent.seeders,
-                    leechers,
-                )
-            }
-            ReleaseRef::Usenet(nzb) => (Some(nzb.download_url.clone()), None, None, None, None),
-        };
-        let published = raw.published();
+        let (download_url, magnet_url, info_hash, seeders, leechers) = (
+            release.download_url.clone(),
+            release.magnet_url.clone(),
+            release.info_hash.clone(),
+            release.seeders,
+            release.leechers(),
+        );
+        let published = release.posted_at();
         let published_at = published.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         let age_hours = published.map(|dt| {
             let elapsed = (now_secs - dt.timestamp()).max(0);
@@ -870,13 +779,13 @@ pub(crate) async fn search_movie_profile(
                 },
                 indexer_id: fetched_item.indexer_id,
                 indexer_name: fetched_item.indexer_name.clone(),
-                guid: raw.guid().to_owned(),
-                title: raw.title().to_owned(),
-                indexer_flags: raw.indexer_flags().to_vec(),
+                guid: release.guid.clone(),
+                title: release.title.clone(),
+                indexer_flags: release.indexer_flags.clone(),
                 download_url,
                 magnet_url,
                 info_hash,
-                size: raw.size(),
+                size: release.size,
                 quality_id: decision.quality.id(),
                 custom_format_score,
                 protocol: protocol.clone(),
@@ -886,13 +795,13 @@ pub(crate) async fn search_movie_profile(
 
         releases.push(Release {
             id: release_id,
-            guid: raw.guid().to_owned(),
-            title: raw.title().to_owned(),
+            guid: release.guid.clone(),
+            title: release.title.clone(),
             indexer_id: fetched_item.indexer_id,
             indexer_name: fetched_item.indexer_name.clone(),
             quality_id: decision.quality.id(),
             quality_name: decision.quality.name().to_owned(),
-            size: raw.size(),
+            size: release.size,
             seeders,
             leechers,
             published_at,
