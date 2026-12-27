@@ -103,6 +103,7 @@ async fn fixture_creates_the_right_seasons_and_episodes() {
     let show = create_show(&db, &tmdb(&server)).await;
     assert_eq!(show.tvdb_id, Some(2001));
     assert_eq!(show.imdb_id.as_deref(), Some("tt1000001"));
+    assert_eq!(show.original_language.as_deref(), Some("ja"));
     assert_eq!(show.status, "continuing");
 
     let seasons = db::shows::seasons_of(&db, show.id).await.unwrap();
@@ -164,6 +165,22 @@ async fn create_with_future_monitors_only_unaired_episodes() {
     let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
     assert_eq!(episodes.len(), 3);
     assert!(episodes.iter().all(|episode| !episode.monitored));
+}
+
+#[tokio::test]
+async fn refresh_fills_a_missing_original_language() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+    let mut row: shows::ActiveModel = show.clone().into();
+    row.original_language = Set(None);
+    row.update(&db).await.unwrap();
+
+    let refreshed = db::shows::refresh(&db, &client, show.id).await.unwrap();
+
+    assert_eq!(refreshed.original_language.as_deref(), Some("ja"));
 }
 
 #[tokio::test]
@@ -911,6 +928,7 @@ fn metadata(tmdb_id: i32, title: &str) -> db::shows::Metadata {
         imdb_id: None,
         title: title.into(),
         original_title: None,
+        original_language: None,
         sort_title: title.to_lowercase(),
         year: 2020,
         overview: None,

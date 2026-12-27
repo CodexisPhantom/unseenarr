@@ -983,6 +983,8 @@ pub fn rank_entries<'a, T>(
 pub struct TvShow<'a> {
     pub title: &'a str,
     pub original_title: Option<&'a str>,
+    /// ISO 639-1 code of the original language, such as `ja`.
+    pub original_language: Option<&'a str>,
     /// Alternate titles of the show. A release title matching an alias
     /// counts as a match for `[`title`]` (docs/07, TV rule 1).
     pub aliases: &'a [&'a str],
@@ -1296,7 +1298,7 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     let item = find_item(ctx.profile, quality);
     let rank = item.map(|(index, _)| index);
     let allowed = item.is_some_and(|(_, allowed)| allowed);
-    let language_ids = release_language_ids(&parsed.languages, None);
+    let language_ids = release_language_ids(&parsed.languages, ctx.show.original_language);
     let size_bytes = release
         .size()
         .and_then(|size| i64::try_from(size).ok())
@@ -1439,7 +1441,7 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         }
     }
     // 9. Language.
-    if !language_ok_values(ctx.profile, None, &parsed.languages) {
+    if !language_ok_values(ctx.profile, ctx.show.original_language, &parsed.languages) {
         rejections.push(Rejection::Language);
     }
     // 10. Minimum custom format score.

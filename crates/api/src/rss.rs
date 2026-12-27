@@ -575,26 +575,22 @@ async fn grab_show_season(
                 continue;
             }
         };
-        let existing = match existing_episode_files(
-            state,
-            show.id,
-            input.show_profile_id,
-            &input.scored_formats,
-        )
-        .await
-        {
-            Ok(existing) => existing,
-            Err(problem) => {
-                tracing::warn!(
-                    show_id = show.id,
-                    season,
-                    profile_id = ?profile_choice,
-                    detail = %problem.title,
-                    "RSS sync cannot read the show profile's episode files"
-                );
-                continue;
-            }
-        };
+        let existing =
+            match existing_episode_files(state, show, input.show_profile_id, &input.scored_formats)
+                .await
+            {
+                Ok(existing) => existing,
+                Err(problem) => {
+                    tracing::warn!(
+                        show_id = show.id,
+                        season,
+                        profile_id = ?profile_choice,
+                        detail = %problem.title,
+                        "RSS sync cannot read the show profile's episode files"
+                    );
+                    continue;
+                }
+            };
         let active: Vec<i32> = match db::downloads::list_active(&state.db).await {
             Ok(rows) => rows
                 .into_iter()
@@ -623,6 +619,7 @@ async fn grab_show_season(
             show: TvShow {
                 title: &show.title,
                 original_title: show.original_title.as_deref(),
+                original_language: show.original_language.as_deref(),
                 aliases: &alias_refs,
                 year: u16::try_from(show.year).ok(),
                 runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
@@ -1048,6 +1045,7 @@ mod tests {
             metadata_provider: "tmdb".into(),
             title: title.into(),
             original_title: None,
+            original_language: None,
             sort_title: title.to_lowercase(),
             year,
             overview: None,

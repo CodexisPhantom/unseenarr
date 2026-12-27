@@ -11,6 +11,7 @@ pub struct Model {
     pub metadata_provider: String,
     pub title: String,
     pub original_title: Option<String>,
+    pub original_language: Option<String>,
     pub sort_title: String,
     pub year: i32,
     pub overview: Option<String>,

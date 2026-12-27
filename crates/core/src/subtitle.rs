@@ -172,6 +172,19 @@ const THREE_LETTER: &[(&str, &str)] = &[
     ("chi", "zh"),
 ];
 
+/// The two-letter ISO 639-1 code of a language token, accepting the
+/// three-letter ISO 639-2 forms in [`THREE_LETTER`].
+pub(crate) fn two_letter(token: &str) -> Option<String> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.len() == 2 && lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Some(lower);
+    }
+    THREE_LETTER
+        .iter()
+        .find(|(three, _)| *three == lower)
+        .map(|(_, language)| (*language).to_owned())
+}
+
 /// A language token of a file name as the stored code: `en`, `eng`, `EN`,
 /// `pt-br` and `pt_BR` give `en`, `en`, `en`, `pt-BR` and `pt-BR`. `None`
 /// for any other text.

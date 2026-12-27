@@ -208,6 +208,11 @@ fn remote_ids(v: &Value) -> (Option<i32>, Option<String>) {
     (tmdb, imdb)
 }
 
+fn original_language_from(v: &Value) -> Option<String> {
+    let raw = s(v, &["originalLanguage", "original_language"])?;
+    crate::subtitle::two_letter(&raw)
+}
+
 fn summary_from(v: &Value) -> ShowSummary {
     let (tmdb, _) = remote_ids(v);
     let first_air_date = s(v, &["firstAired", "first_air_date"]).or_else(|| {
@@ -230,6 +235,7 @@ fn summary_from(v: &Value) -> ShowSummary {
         title: s(v, &["name", "title"]).unwrap_or_default(),
         original_title: s(v, &["originalTitle", "original_title", "name", "title"])
             .unwrap_or_default(),
+        original_language: original_language_from(v),
         overview: s(v, &["overview"]).unwrap_or_default(),
         first_air_date,
         poster_path: s(v, &["image_url", "image", "poster", "poster_path"]),

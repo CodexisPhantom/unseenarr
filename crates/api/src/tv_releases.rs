@@ -410,6 +410,7 @@ pub(crate) fn existing_episode_files_from(
     links_by_file: &HashMap<i32, Vec<i32>>,
     show_profile_id: Option<i32>,
     scored_formats: &[ScoredFormat],
+    original_language: Option<&str>,
 ) -> HashMap<i32, TvExisting> {
     let mut by_episode: HashMap<i32, TvExisting> = HashMap::new();
     for file in files {
@@ -431,9 +432,9 @@ pub(crate) fn existing_episode_files_from(
             .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
             .unwrap_or_default();
         let language_ids = if stored_languages.is_empty() {
-            release_language_ids(&parsed.languages, None)
+            release_language_ids(&parsed.languages, original_language)
         } else {
-            code_language_ids(&stored_languages, None)
+            code_language_ids(&stored_languages, original_language)
         };
         let stored_flags = stored_indexer_flags(file.indexer_flags.as_ref());
         let mut info = release_info_from_parsed_tv(&name, &parsed, &language_ids, file.size, &[]);
@@ -464,14 +465,14 @@ pub(crate) fn existing_episode_files_from(
 
 pub(crate) async fn existing_episode_files(
     state: &AppState,
-    show_id: i32,
+    show: &db::entities::shows::Model,
     show_profile_id: Option<i32>,
     scored_formats: &[ScoredFormat],
 ) -> Result<HashMap<i32, TvExisting>, Problem> {
-    let files = db::shows::files_of(&state.db, show_id)
+    let files = db::shows::files_of(&state.db, show.id)
         .await
         .map_err(failed)?;
-    let links = db::shows::file_links_of(&state.db, &[show_id])
+    let links = db::shows::file_links_of(&state.db, &[show.id])
         .await
         .map_err(failed)?;
     Ok(existing_episode_files_from(
@@ -479,6 +480,7 @@ pub(crate) async fn existing_episode_files(
         &links_by_file(&links),
         show_profile_id,
         scored_formats,
+        show.original_language.as_deref(),
     ))
 }
 
@@ -514,13 +516,8 @@ pub(crate) async fn search_tv(
     actor: &str,
 ) -> Result<TvReleases, Problem> {
     let input = tv_scoring_input(&state, show.id, profile_id).await?;
-    let existing = existing_episode_files(
-        &state,
-        show.id,
-        input.show_profile_id,
-        &input.scored_formats,
-    )
-    .await?;
+    let existing =
+        existing_episode_files(&state, &show, input.show_profile_id, &input.scored_formats).await?;
     let active: Vec<i32> = db::downloads::list_active(&state.db)
         .await
         .map_err(failed)?
@@ -741,6 +738,7 @@ pub(crate) async fn search_tv(
         show: TvShow {
             title: &show.title,
             original_title: show.original_title.as_deref(),
+            original_language: show.original_language.as_deref(),
             aliases: &alias_refs,
             year: u16::try_from(show.year).ok(),
             runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),

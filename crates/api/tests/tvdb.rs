@@ -136,6 +136,7 @@ async fn tvdb_search_maps_both_ids() {
     assert_eq!(found[0].tvdb_id, Some(9001));
     assert_eq!(found[0].tmdb_id, 8001);
     assert_eq!(found[0].title, "Harbour Lights");
+    assert_eq!(found[0].original_language.as_deref(), Some("ja"));
     assert_eq!(found[0].poster_path.as_deref(), Some("/harbour.jpg"));
 }
 
@@ -153,6 +154,7 @@ async fn tvdb_details_by_tvdb_id_maps_external_ids() {
     assert_eq!(details.tvdb_id, Some(9001));
     assert_eq!(details.imdb_id.as_deref(), Some("tt9000001"));
     assert_eq!(details.summary.tmdb_id, 8001);
+    assert_eq!(details.summary.original_language.as_deref(), Some("ja"));
     assert_eq!(details.status, "continuing");
     assert_eq!(details.runtime_minutes, Some(45));
     assert_eq!(details.network.as_deref(), Some("ExampleNet"));
@@ -297,6 +299,7 @@ fn good_summary() -> ShowSummary {
         tvdb_id: Some(9001),
         title: "Harbour Lights".into(),
         original_title: "Harbour Lights".into(),
+        original_language: Some("ja".into()),
         overview: String::new(),
         first_air_date: Some("2020-03-15".into()),
         poster_path: None,

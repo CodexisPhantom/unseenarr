@@ -312,13 +312,16 @@ same quality and score. Choices the doc left open:
   A bracket group may contain spaces, dots, underscores and hyphens
   (`[YTS.MX]`, `[My Group]`); a bracket tag is no group.
 - A release with no language tag counts as the original language of the
-  movie. A `MULTI` release satisfies any language.
+  movie or show. A `MULTI` release satisfies any language.
 - A movie stores its original language (`movies.original_language`, from
-  TMDB at add and refresh time, migration m0037). Rows added before the
-  migration hold null until a refresh fills the column, and scoring then
-  gives an untagged release the benefit of the doubt. The parser reads
-  the English name tag of every language Radarr lists, so every code
-  profile validation accepts can be satisfied by a tagged release.
+  TMDB at add and refresh time, migration m0037). A show stores it too
+  (`shows.original_language`, from TMDB or TVDB at add and refresh time,
+  migration m0059). Rows added before the migration hold null until a
+  refresh fills the column, and scoring then gives an untagged release the
+  benefit of the doubt. The parser reads the English name tag of every
+  language Radarr lists, so every code profile validation accepts can be
+  satisfied by a tagged release. TVDB sends ISO 639-2 codes, which are
+  stored as their ISO 639-1 form.
 - A quality without size limits, a release without a size and a movie without
   a runtime skip the size check.
 - `search.minimum_seeders` (default 1 in [10-configuration.md](10-configuration.md),
