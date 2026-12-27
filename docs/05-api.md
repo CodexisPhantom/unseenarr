@@ -253,15 +253,21 @@ existing movie, or a show and its episodes. Source files stay where they are.
 
 The folder and every file must resolve inside an allowed folder: a root
 folder the caller can access with `import:run`, or a download client's
-configured local path. Paths are canonicalized before the check, so `..` and
-symlinks cannot leave the allowed folders. A file outside them answers 422.
-Target titles need `import:run` in their library, and a movie or show outside
-the caller's libraries answers 404. The normal quality checks apply: a known
-quality must be allowed by the target profile, and an existing managed file
-must be upgradable under the profile's rules (an equal quality may be replaced
-by hand). Placement, sidecars and overwrite checks are the download
-importer's. Each file reports its outcome; a failed file does not stop the
-others. Uploads from the browser are not supported.
+configured local path when the caller holds `import:run` in every library.
+Download clients are shared by every library, so a caller scoped to some
+libraries cannot read another library's downloads through them. Paths are
+canonicalized before the check, so `..` and symlinks cannot leave the allowed
+folders. A file outside them answers 422. Target titles need `import:run` in
+their library, and a movie or show outside the caller's libraries answers 404.
+The normal quality checks apply: the quality must be allowed by the target
+profile, and an existing managed file must be upgradable under the profile's
+rules (an equal quality may be replaced by hand). A known-quality file is
+never replaced with an Unknown quality, and a movie profile can take only one
+file per import request. Each source is checked again before it is imported,
+and a changed file or a symlink is refused. Placement, sidecars and overwrite
+checks are the download importer's, under the title lock the importer uses.
+Each file reports its outcome; a failed file does not stop the others.
+Uploads from the browser are not supported.
 
 ## Permissions per route
 

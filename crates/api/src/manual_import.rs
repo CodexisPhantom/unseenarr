@@ -81,39 +81,49 @@ fn safe_relative(raw: &str) -> Result<PathBuf, Problem> {
 }
 
 /// The server folders a manual import may read: the caller's root folders
-/// and every download client's configured local path, canonicalized.
+/// and, for a caller with `import:run` in every library, every download
+/// client's configured local path, canonicalized.
 async fn allowed_roots(state: &AppState, caller: &Caller) -> Result<Vec<PathBuf>, Problem> {
-    let mut roots = Vec::new();
+    let mut candidates = Vec::new();
     for folder in db::root_folders::list(&state.db).await.map_err(failed)? {
         if !caller.allows_in_library(Permission::ImportRun, folder.library_id) {
             continue;
         }
-        if let Ok(canonical) = std::fs::canonicalize(&folder.path)
-            && canonical.is_dir()
+        candidates.push(folder.path);
+    }
+    // Download clients are shared by every library, so a caller scoped to
+    // some libraries cannot use their paths to read another library's
+    // downloads.
+    if caller.has_all_libraries(Permission::ImportRun) {
+        for client in db::download_clients::list(&state.db)
+            .await
+            .map_err(failed)?
         {
-            roots.push(canonical);
+            let Some(local) = client
+                .model
+                .local_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            candidates.push(local.to_owned());
         }
     }
-    for client in db::download_clients::list(&state.db)
-        .await
-        .map_err(failed)?
-    {
-        let Some(local) = client
-            .model
-            .local_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-        else {
-            continue;
-        };
-        if let Ok(canonical) = std::fs::canonicalize(local)
-            && canonical.is_dir()
-        {
-            roots.push(canonical);
+    tokio::task::spawn_blocking(move || {
+        let mut roots = Vec::new();
+        for candidate in candidates {
+            if let Ok(canonical) = std::fs::canonicalize(&candidate)
+                && canonical.is_dir()
+            {
+                roots.push(canonical);
+            }
         }
-    }
-    Ok(roots)
+        roots
+    })
+    .await
+    .map_err(failed)
 }
 
 fn inside_any(path: &FsPath, roots: &[PathBuf]) -> bool {

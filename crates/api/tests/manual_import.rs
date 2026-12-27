@@ -7,7 +7,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::downloads::NewShowDownload;
 use db::entities::{
-    episodes, quality_profiles, role_permissions, roles, root_folders, seasons, shows, user_roles,
+    episodes, quality_profiles, role_permissions, roles, root_folders, seasons, shows,
+    user_role_libraries, user_roles,
 };
 use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
@@ -94,6 +95,20 @@ impl App {
     }
 
     async fn member(&self, email: &str, permissions: &[&str]) -> String {
+        self.member_with_libraries(email, permissions, None).await
+    }
+
+    async fn member_in_library(&self, email: &str, permissions: &[&str], library_id: i32) -> String {
+        self.member_with_libraries(email, permissions, Some(library_id))
+            .await
+    }
+
+    async fn member_with_libraries(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_id: Option<i32>,
+    ) -> String {
         self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let (status, cookie, reply) = self
@@ -121,13 +136,23 @@ impl App {
             .unwrap();
         }
         user_roles::ActiveModel {
-            user_id: Set(user_id),
+            user_id: Set(user_id.clone()),
             role_id: Set(role.id),
-            all_libraries: Set(true),
+            all_libraries: Set(library_id.is_none()),
         }
         .insert(&self.state.db)
         .await
         .unwrap();
+        if let Some(library_id) = library_id {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role.id),
+                library_id: Set(library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
         cookie.unwrap()
     }
 }
@@ -695,4 +720,78 @@ async fn manual_import_routes_need_import_run() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
         assert_eq!(reply["requiredPermission"], "import:run");
     }
+}
+
+#[tokio::test]
+async fn download_client_paths_need_import_run_in_every_library() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let root = library.path().join("movies");
+    write(&root.join("incoming/.keep"), "");
+    seed_movie(&app.state, &root.to_string_lossy()).await;
+    let client_dir = tempfile::tempdir().unwrap();
+    write(
+        &client_dir
+            .path()
+            .join("Client.Incoming.2020.1080p.BluRay.mkv"),
+        "video",
+    );
+    db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Local".into(),
+            kind: "qbittorrent".into(),
+            url: "http://localhost:8080".into(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: Some("/downloads".into()),
+            local_path: Some(client_dir.path().to_string_lossy().into_owned()),
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let default_library = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let scoped = app
+        .member_in_library("scoped@example.com", &["import:run"], default_library)
+        .await;
+
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            "/api/v1/import/manual/scan",
+            Some(&scoped),
+            Some(json!({ "path": root.join("incoming").to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            "/api/v1/import/manual/scan",
+            Some(&scoped),
+            Some(json!({ "path": client_dir.path().to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "validation");
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import/manual/scan",
+            Some(json!({ "path": client_dir.path().to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"].as_array().unwrap().len(), 1, "{body}");
 }
