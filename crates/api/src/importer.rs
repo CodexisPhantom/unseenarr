@@ -4252,7 +4252,7 @@ async fn target_facts(
 
 /// The `{MediaInfo ...}` facts parsed from the release title. Files are not
 /// probed (docs/09-filesystem.md, "Naming templates").
-fn media_facts(parsed: &ParsedRelease) -> Option<MediaFacts> {
+pub(crate) fn media_facts(parsed: &ParsedRelease) -> Option<MediaFacts> {
     let video_codec = parsed
         .codec
         .map(|codec| match codec {
@@ -4469,7 +4469,7 @@ fn existing_target(dir: &Path, name: &str) -> Result<Option<PathBuf>, ImportErro
     Ok(None)
 }
 
-fn is_cross_device(error: &io::Error) -> bool {
+pub(crate) fn is_cross_device(error: &io::Error) -> bool {
     error.raw_os_error() == Some(CROSS_DEVICE_ERROR)
 }
 
@@ -4667,7 +4667,7 @@ fn clear_read_only(_path: &Path) -> io::Result<()> {
 /// Removes `path`, clearing a read-only attribute first when the platform
 /// refuses to delete such a file. A symlink is never followed to clear its
 /// target's attributes.
-fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied
@@ -5450,7 +5450,7 @@ fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
 
 /// Copies `source` into the temporary file `temp`, keeps the source
 /// permissions on it, and flushes it to disk.
-fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
+pub(crate) fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
     let mut input = File::open(source)?;
     let permissions = input.metadata()?.permissions();
     let mut output = OpenOptions::new().write(true).create_new(true).open(temp)?;

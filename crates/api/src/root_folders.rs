@@ -15,7 +15,7 @@ use unseenarr_core::root_folder::{self, Overlap};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
-use crate::access::{Caller, Require, SettingsManage, SettingsRead};
+use crate::access::{Caller, LibraryEdit, Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 
@@ -58,6 +58,25 @@ fn default_media_kind() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct RootFolderPatch {
     library_id: i32,
+}
+
+/// A root folder offered as the target of a title move.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveTarget {
+    pub(crate) id: i32,
+    pub(crate) path: String,
+    /// `movie` or `show`.
+    pub(crate) media_kind: String,
+    pub(crate) library_id: i32,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveTargetsParams {
+    /// `movie` (the default) or `show`.
+    media_kind: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -253,6 +272,53 @@ pub async fn list_root_folders(
         .await
         .map_err(failed)
         .map(Json)
+}
+
+/// Root folders of one kind in the libraries where the caller holds
+/// `library:edit`, for choosing a move target. No disk access.
+#[utoipa::path(
+    get,
+    path = "/api/v1/root-folders/move-targets",
+    tag = "root-folders",
+    params(MoveTargetsParams),
+    responses(
+        (status = 200, description = "The root folders", body = Vec<MoveTarget>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn list_move_targets(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    Query(params): Query<MoveTargetsParams>,
+) -> Result<Json<Vec<MoveTarget>>, Problem> {
+    let media_kind = params
+        .media_kind
+        .unwrap_or_else(|| db::profiles::MOVIE.to_owned());
+    if !matches!(
+        media_kind.as_str(),
+        db::profiles::MOVIE | db::profiles::SHOW
+    ) {
+        return Err(Problem::validation(
+            "mediaKind",
+            "must be `movie` or `show`",
+        ));
+    }
+    let folders = db::root_folders::list_for_kind(&state.db, &media_kind)
+        .await
+        .map_err(failed)?;
+    Ok(Json(
+        folders
+            .into_iter()
+            .filter(|folder| caller.allows_in_library(Permission::LibraryEdit, folder.library_id))
+            .map(|folder| MoveTarget {
+                id: folder.id,
+                path: folder.path,
+                media_kind: folder.media_kind,
+                library_id: folder.library_id,
+            })
+            .collect(),
+    ))
 }
 
 /// Adds a root folder after checking the path on disk.

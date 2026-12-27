@@ -6381,6 +6381,90 @@
         "x-permission": "subtitles:manage"
       }
     },
+    "/api/v1/movies/{id}/move": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Moves a movie folder to another root folder of the same kind. Needs\n`library:edit` in both libraries. `dryRun: true` lists the paths.",
+        "operationId": "move_movie",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The old and new paths",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChanges"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie, or it is outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The destination exists (`path_exists`) or another movie uses the folder (`folder_taken`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The target root folder is not a movie root folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/movies/{id}/profiles": {
       "post": {
         "tags": [
@@ -6680,6 +6764,80 @@
         "x-permission": "search:run"
       }
     },
+    "/api/v1/movies/{id}/rename": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Renames the movie folder and its files to the stored naming templates.\n`dryRun: true` lists every old and new path without writing anything.",
+        "operationId": "rename_movie",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The old and new paths",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChanges"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie, or it is outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A destination exists (`path_exists`), another movie uses the folder (`folder_taken`), or a stored path is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/movies/{id}/search": {
       "post": {
         "tags": [
@@ -6971,8 +7129,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -8747,6 +8905,62 @@
           }
         },
         "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/root-folders/move-targets": {
+      "get": {
+        "tags": [
+          "root-folders"
+        ],
+        "summary": "Root folders of one kind in the libraries where the caller holds\n`library:edit`, for choosing a move target. No disk access.",
+        "operationId": "list_move_targets",
+        "parameters": [
+          {
+            "name": "mediaKind",
+            "in": "query",
+            "description": "`movie` (the default) or `show`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The root folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MoveTarget"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
       }
     },
     "/api/v1/root-folders/{id}": {
@@ -11800,6 +12014,90 @@
         "x-permission": "subtitles:manage"
       }
     },
+    "/api/v1/shows/{id}/move": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Moves a show folder to another root folder of the same kind. Needs\n`library:edit` in both libraries. `dryRun: true` lists the paths.",
+        "operationId": "move_show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The old and new paths",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChanges"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show, or it is outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The destination exists (`path_exists`) or another show uses the folder (`folder_taken`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The target root folder is not a show root folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/shows/{id}/profiles": {
       "post": {
         "tags": [
@@ -11949,6 +12247,80 @@
           }
         },
         "x-permission": "library:delete"
+      }
+    },
+    "/api/v1/shows/{id}/rename": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Renames the show folder, season folders and episode files to the stored\nnaming templates. `dryRun: true` lists every old and new path.",
+        "operationId": "rename_show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The old and new paths",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChanges"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show, or it is outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A destination exists (`path_exists`), another show uses the folder (`folder_taken`), or a stored path is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
       }
     },
     "/api/v1/shows/{id}/search": {
@@ -15142,6 +15514,25 @@
           }
         }
       },
+      "FileChanges": {
+        "type": "object",
+        "description": "The paths an action changes. With `dryRun: true` nothing was written.",
+        "required": [
+          "dryRun",
+          "changes"
+        ],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathChange"
+            }
+          },
+          "dryRun": {
+            "type": "boolean"
+          }
+        }
+      },
       "FolderListing": {
         "type": "object",
         "required": [
@@ -16606,6 +16997,49 @@
             ],
             "format": "int32",
             "description": "Absent when TMDB has no release date yet."
+          }
+        }
+      },
+      "MoveRequest": {
+        "type": "object",
+        "description": "Moves the title folder to another root folder of the same kind when\n`dryRun` is false. With `dryRun: true` it only lists the changes.",
+        "required": [
+          "rootFolderId"
+        ],
+        "properties": {
+          "dryRun": {
+            "type": "boolean"
+          },
+          "rootFolderId": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "MoveTarget": {
+        "type": "object",
+        "description": "A root folder offered as the target of a title move.",
+        "required": [
+          "id",
+          "path",
+          "mediaKind",
+          "libraryId"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "libraryId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "path": {
+            "type": "string"
           }
         }
       },
@@ -18349,6 +18783,38 @@
           }
         }
       },
+      "PathChange": {
+        "type": "object",
+        "description": "One old and new path in the preview or the applied result.",
+        "required": [
+          "kind",
+          "oldPath",
+          "newPath"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/PathChangeKind"
+          },
+          "newPath": {
+            "type": "string",
+            "description": "Absolute path after the action."
+          },
+          "oldPath": {
+            "type": "string",
+            "description": "Absolute path before the action."
+          }
+        }
+      },
+      "PathChangeKind": {
+        "type": "string",
+        "description": "One path a rename or move changes.",
+        "enum": [
+          "folder",
+          "video",
+          "subtitle",
+          "sidecar"
+        ]
+      },
       "Permission": {
         "type": "string",
         "description": "One entry of the permission catalog, `resource:action`.",
@@ -19315,6 +19781,15 @@
             "format": "int32",
             "description": "Seeders on a log10 scale (`round(log10(seeders + 1))`).",
             "minimum": 0
+          }
+        }
+      },
+      "RenameRequest": {
+        "type": "object",
+        "description": "Renames the title and its files to the stored naming templates when\n`dryRun` is false. With `dryRun: true` it only lists the changes.",
+        "properties": {
+          "dryRun": {
+            "type": "boolean"
           }
         }
       },

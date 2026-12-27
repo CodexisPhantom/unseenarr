@@ -139,8 +139,48 @@ Probing the file with ffprobe is not part of this.
 
 Adoption never moves, renames or deletes library files. It removes stale
 temporary files left by interrupted writes. Renaming existing files or
-folders to the naming templates is not implemented; a rescan only records
+folders to the naming templates is a separate action; a rescan only records
 names changed outside Unseenarr in the database.
+
+## Renaming existing files and moving titles
+
+`POST /api/v1/movies/{id}/rename` and `POST /api/v1/shows/{id}/rename` apply
+the stored naming templates to the title's existing folder and files. The
+body is `{ "dryRun": true }` for a preview or `{ "dryRun": false }` to apply.
+A preview lists every old and new path and writes nothing. Applying uses the
+same plan and updates each stored path right after its file moved.
+
+- Movie folders use the movie folder template and movie files use the movie
+  file template. Show folders, season folders and episode files use their
+  templates, with the show's series type, `season_folder` flag and the
+  episodes each file covers.
+- A renamed video keeps its extension. A file stored at an absolute path
+  outside the title folder is left where it is.
+- Subtitles and other side files next to a video, such as a subtitle row,
+  `.en.srt` or `.nfo`, move with the video and keep the suffix after the video
+  stem. Subtitle rows are updated to their new path.
+- A destination that already exists is refused with 409 `path_exists`. A
+  folder name that another title in the root folder uses is refused with 409
+  `folder_taken`. Nothing changes on a refused preview or apply.
+- Renaming a title or moving a hardlinked file keeps a download seeding. A
+  rename on the same filesystem moves directory entries. Across filesystems
+  the file is copied and the old library link is removed, so the download's
+  link and inode stay in place.
+- A failure partway through an apply leaves every stored path equal to the
+  disk. Files already moved keep their new stored path and the rest keep
+  their old one.
+- Changing a naming template in settings never renames existing files. Only
+  the rename route does that.
+
+`POST /api/v1/movies/{id}/move` and `POST /api/v1/shows/{id}/move` move the
+title folder to another root folder of the same kind. The body is
+`{ "rootFolderId": <id>, "dryRun": true | false }`. A target of the other
+kind is refused with 422 on `rootFolderId`. The title and its folder stay
+unchanged when the target folder exists or another title uses the name
+there. Moving needs `library:edit` in both the source and the target
+library. A target outside the caller's libraries answers 404.
+`GET /api/v1/root-folders/move-targets?mediaKind=movie|show` lists the root
+folders of that kind where the caller holds `library:edit`.
 
 ## Rescanning disk
 

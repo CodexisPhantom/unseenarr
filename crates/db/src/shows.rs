@@ -2556,6 +2556,44 @@ pub async fn refresh(
     Ok(show)
 }
 
+/// Stores the root folder and folder name of a show after its folder moved.
+pub async fn set_location(
+    db: &DatabaseConnection,
+    id: i32,
+    root_folder_id: i32,
+    folder_name: &str,
+) -> Result<(), DbErr> {
+    shows::Entity::update_many()
+        .col_expr(shows::Column::RootFolderId, Expr::value(root_folder_id))
+        .col_expr(
+            shows::Column::FolderName,
+            Expr::value(folder_name.to_owned()),
+        )
+        .col_expr(shows::Column::UpdatedAt, Expr::value(crate::now()))
+        .filter(shows::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Stores the new path of an episode file after it was renamed or moved
+/// inside the show folder.
+pub async fn set_file_relative_path(
+    db: &DatabaseConnection,
+    file_id: i32,
+    relative_path: &str,
+) -> Result<(), DbErr> {
+    episode_files::Entity::update_many()
+        .col_expr(
+            episode_files::Column::RelativePath,
+            Expr::value(relative_path.to_owned()),
+        )
+        .filter(episode_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

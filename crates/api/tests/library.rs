@@ -3,7 +3,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, shows, user_roles};
+use db::entities::{role_permissions, roles, shows, user_role_libraries, user_roles};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -130,6 +130,60 @@ impl App {
         .insert(&self.state.db)
         .await
         .unwrap();
+        (user_id, cookie.unwrap(), role.id)
+    }
+
+    /// A user whose role grants `permissions` only in `library_ids`.
+    async fn member_in_libraries(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_ids: &[i32],
+    ) -> (String, String, i32) {
+        self.state.policy.admit_next_signup(email);
+        let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+        let (status, cookie, reply) = self
+            .send(Method::POST, "/api/auth/sign-up/email", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let user_id = reply["user"]["id"].as_str().unwrap().to_owned();
+        let role = roles::ActiveModel {
+            name: Set(format!("Role of {email}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id.clone()),
+            role_id: Set(role.id),
+            all_libraries: Set(false),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for library_id in library_ids {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id.clone()),
+                role_id: Set(role.id),
+                library_id: Set(*library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
         (user_id, cookie.unwrap(), role.id)
     }
 }
@@ -2138,4 +2192,888 @@ async fn a_symlinked_movie_folder_is_neither_scanned_nor_adopted() {
     );
     let ids = db::movies::tmdb_ids(&lib.app.state.db).await.unwrap();
     assert_eq!(ids, [438631]);
+}
+
+async fn create_library(app: &App, name: &str) -> i32 {
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": name })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
+}
+
+async fn create_root(app: &App, dir: &Path, library_id: Option<i32>, media_kind: &str) -> i64 {
+    let mut body = json!({
+        "path": dir.to_string_lossy(),
+        "mediaKind": media_kind,
+    });
+    if let Some(library_id) = library_id {
+        body["libraryId"] = json!(library_id);
+    }
+    let (status, reply) = app
+        .owner(Method::POST, "/api/v1/root-folders", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    reply["id"].as_i64().unwrap()
+}
+
+async fn adopt(lib: &Library, folder: &str, tmdb_id: i64) -> i64 {
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/adopt"),
+            Some(adopt_body(
+                lib,
+                json!([{ "folderName": folder, "tmdbId": tmdb_id }]),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    adopted["adopted"][0]["movieId"].as_i64().unwrap()
+}
+
+async fn adopt_show(lib: &Library, folder: &str, tmdb_id: i64) -> i64 {
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                lib,
+                json!([{ "folderName": folder, "tmdbId": tmdb_id }]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    adopted["adopted"][0]["showId"].as_i64().unwrap()
+}
+
+fn change_paths(reply: &Value) -> Vec<(&str, &str, &str)> {
+    reply["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            (
+                change["kind"].as_str().unwrap(),
+                change["oldPath"].as_str().unwrap(),
+                change["newPath"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn movie_rename_previews_then_applies_folder_file_subtitle_and_side_file() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/Old.Movie.Bluray-1080p.mkv",
+        3000,
+    );
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/Old.Movie.Bluray-1080p.en.srt",
+        12,
+    );
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/Old.Movie.Bluray-1080p.nfo",
+        7,
+    );
+    let movie_id = adopt(&lib, "The Matrix (1999)", 603).await;
+
+    // Changing the template does not rename existing files.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({
+                "movieFolder": "{Movie Title} ({Release Year}) [Renamed]",
+                "movieFile": "{Movie Title} ({Release Year}) {Quality Full}",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let old_folder = lib.dir.path().join("The Matrix (1999)");
+    let new_folder = lib.dir.path().join("The Matrix (1999) [Renamed]");
+    assert!(old_folder.join("Old.Movie.Bluray-1080p.mkv").exists());
+    assert!(!new_folder.exists());
+    assert_eq!(
+        movie_files(&lib, movie_id).await[0]["relativePath"],
+        "Old.Movie.Bluray-1080p.mkv"
+    );
+
+    let (status, preview) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/rename"),
+            Some(json!({ "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["dryRun"], true);
+    let paths = change_paths(&preview);
+    assert!(
+        paths.contains(&(
+            "folder",
+            old_folder.to_str().unwrap(),
+            new_folder.to_str().unwrap()
+        )),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, old, new)| *kind == "video"
+            && *old
+                == old_folder
+                    .join("Old.Movie.Bluray-1080p.mkv")
+                    .to_str()
+                    .unwrap()
+            && *new
+                == new_folder
+                    .join("The Matrix (1999) Bluray-1080p.mkv")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, old, new)| *kind == "subtitle"
+            && *old
+                == old_folder
+                    .join("Old.Movie.Bluray-1080p.en.srt")
+                    .to_str()
+                    .unwrap()
+            && *new
+                == new_folder
+                    .join("The Matrix (1999) Bluray-1080p.en.srt")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, old, new)| *kind == "sidecar"
+            && *old
+                == old_folder
+                    .join("Old.Movie.Bluray-1080p.nfo")
+                    .to_str()
+                    .unwrap()
+            && *new
+                == new_folder
+                    .join("The Matrix (1999) Bluray-1080p.nfo")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    // A preview writes nothing.
+    assert!(old_folder.exists());
+    assert!(!new_folder.exists());
+
+    let (status, applied) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/rename"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["dryRun"], false);
+    assert_eq!(change_paths(&applied), paths);
+    assert!(!old_folder.exists());
+    assert_eq!(
+        fs::read(new_folder.join("The Matrix (1999) Bluray-1080p.mkv"))
+            .unwrap()
+            .len(),
+        3000
+    );
+    assert_eq!(
+        fs::read(new_folder.join("The Matrix (1999) Bluray-1080p.en.srt"))
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(
+        fs::read(new_folder.join("The Matrix (1999) Bluray-1080p.nfo"))
+            .unwrap()
+            .len(),
+        7
+    );
+    assert!(!new_folder.join("Old.Movie.Bluray-1080p.mkv").exists());
+
+    let (_, movie) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
+        .await;
+    assert_eq!(movie["folderName"], "The Matrix (1999) [Renamed]");
+    assert_eq!(
+        movie_files(&lib, movie_id).await[0]["relativePath"],
+        "The Matrix (1999) Bluray-1080p.mkv"
+    );
+    let (_, subtitles) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/subtitles"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        subtitles["subtitles"][0]["relativePath"],
+        "The Matrix (1999) Bluray-1080p.en.srt"
+    );
+}
+
+#[tokio::test]
+async fn rename_refuses_to_overwrite_an_existing_file() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/Old.Movie.Bluray-1080p.mkv",
+        3000,
+    );
+    let movie_id = adopt(&lib, "The Matrix (1999)", 603).await;
+    let folder = lib.dir.path().join("The Matrix (1999)");
+    let target = folder.join("The Matrix (1999) Bluray-1080p.mkv");
+    fs::write(&target, b"keep me").unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/rename"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "path_exists", "{reply}");
+    assert_eq!(fs::read(&target).unwrap(), b"keep me");
+    assert!(folder.join("Old.Movie.Bluray-1080p.mkv").exists());
+    assert_eq!(
+        movie_files(&lib, movie_id).await[0]["relativePath"],
+        "Old.Movie.Bluray-1080p.mkv"
+    );
+}
+
+#[tokio::test]
+async fn move_previews_applies_and_keeps_a_hardlinked_download() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv",
+        3000,
+    );
+    let movie_id = adopt(&lib, "The Matrix (1999)", 603).await;
+    let download = tempfile::tempdir().unwrap();
+    let download_file = download.path().join("The.Matrix.mkv");
+    fs::hard_link(
+        lib.dir
+            .path()
+            .join("The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv"),
+        &download_file,
+    )
+    .unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let target_root = create_root(&lib.app, target.path(), None, "movie").await;
+
+    let (status, preview) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(json!({ "rootFolderId": target_root, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let old_folder = lib.dir.path().join("The Matrix (1999)");
+    let new_folder = target.path().join("The Matrix (1999)");
+    let paths = change_paths(&preview);
+    assert!(
+        paths.contains(&(
+            "folder",
+            old_folder.to_str().unwrap(),
+            new_folder.to_str().unwrap()
+        )),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, old, new)| *kind == "video"
+            && *old
+                == old_folder
+                    .join("The Matrix (1999) Bluray-1080p.mkv")
+                    .to_str()
+                    .unwrap()
+            && *new
+                == new_folder
+                    .join("The Matrix (1999) Bluray-1080p.mkv")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    assert!(old_folder.exists());
+    assert!(!new_folder.exists());
+
+    let (status, applied) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(json!({ "rootFolderId": target_root, "dryRun": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert!(!old_folder.exists());
+    assert_eq!(
+        fs::read(new_folder.join("The Matrix (1999) Bluray-1080p.mkv"))
+            .unwrap()
+            .len(),
+        3000
+    );
+    assert_eq!(
+        fs::read(&download_file).unwrap().len(),
+        3000,
+        "the download hardlink keeps seeding"
+    );
+    let (_, movie) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
+        .await;
+    assert_eq!(movie["rootFolderId"], target_root);
+}
+
+#[tokio::test]
+async fn move_refuses_an_existing_folder_and_a_root_of_the_other_kind() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv",
+        3000,
+    );
+    let movie_id = adopt(&lib, "The Matrix (1999)", 603).await;
+    let target = tempfile::tempdir().unwrap();
+    let target_root = create_root(&lib.app, target.path(), None, "movie").await;
+    fs::create_dir(target.path().join("The Matrix (1999)")).unwrap();
+    fs::write(target.path().join("The Matrix (1999)/keep.txt"), b"keep").unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(json!({ "rootFolderId": target_root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "path_exists", "{reply}");
+    assert!(lib.dir.path().join("The Matrix (1999)").exists());
+    assert_eq!(
+        fs::read(target.path().join("The Matrix (1999)/keep.txt")).unwrap(),
+        b"keep"
+    );
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(json!({ "rootFolderId": lib.show_root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "rootFolderId");
+}
+
+#[tokio::test]
+async fn moving_a_movie_needs_library_edit_in_source_and_target_libraries() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv",
+        3000,
+    );
+    let movie_id = adopt(&lib, "The Matrix (1999)", 603).await;
+    let default_library = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let kids_library = create_library(&lib.app, "Kids").await;
+    let kids_dir = tempfile::tempdir().unwrap();
+    let kids_root = create_root(&lib.app, kids_dir.path(), Some(kids_library), "movie").await;
+
+    let (_, editor, _) = lib
+        .app
+        .member_in_libraries(
+            "editor@example.com",
+            &["library:read", "library:edit"],
+            &[default_library],
+        )
+        .await;
+    // Source library only: the target library is outside scope.
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(&editor),
+            Some(json!({ "rootFolderId": kids_root, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    // Reading the move targets shows only the source library.
+    let (status, _, targets) = lib
+        .app
+        .send(
+            Method::GET,
+            "/api/v1/root-folders/move-targets?mediaKind=movie",
+            Some(&editor),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{targets}");
+    let ids: Vec<i64> = targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["id"].as_i64().unwrap())
+        .collect();
+    assert!(ids.contains(&lib.root), "{targets}");
+    assert!(!ids.contains(&kids_root), "{targets}");
+
+    // Target library only: the source library is outside scope.
+    let (_, only_kids, _) = lib
+        .app
+        .member_in_libraries(
+            "kids@example.com",
+            &["library:read", "library:edit"],
+            &[kids_library],
+        )
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(&only_kids),
+            Some(json!({ "rootFolderId": kids_root, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    // Without library:edit the route refuses.
+    let (_, reader, _) = lib
+        .app
+        .member_in_libraries(
+            "reader@example.com",
+            &["library:read"],
+            &[default_library, kids_library],
+        )
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(&reader),
+            Some(json!({ "rootFolderId": kids_root, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["requiredPermission"], "library:edit");
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::GET,
+            "/api/v1/root-folders/move-targets?mediaKind=movie",
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+
+    // With both libraries the move succeeds.
+    let (_, both, _) = lib
+        .app
+        .member_in_libraries(
+            "both@example.com",
+            &["library:read", "library:edit"],
+            &[default_library, kids_library],
+        )
+        .await;
+    let (status, _, applied) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/move"),
+            Some(&both),
+            Some(json!({ "rootFolderId": kids_root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert!(kids_dir.path().join("The Matrix (1999)").exists());
+    let (status, _, targets) = lib
+        .app
+        .send(
+            Method::GET,
+            "/api/v1/root-folders/move-targets?mediaKind=movie",
+            Some(&both),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{targets}");
+    let ids: Vec<i64> = targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["id"].as_i64().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&lib.root) && ids.contains(&kids_root),
+        "{targets}"
+    );
+}
+
+#[tokio::test]
+async fn show_rename_previews_and_applies_folder_season_and_episode_names() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.show_dir.path(),
+        "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        3000,
+    );
+    write(
+        lib.show_dir.path(),
+        "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.en.srt",
+        12,
+    );
+    write(
+        lib.show_dir.path(),
+        "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.nfo",
+        5,
+    );
+    write(
+        lib.show_dir.path(),
+        "Test Show/Season 1/Test Show - S01E02 - Second WEBDL-1080p.mkv",
+        2000,
+    );
+    let show_id = adopt_show(&lib, "Test Show", 1001).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({
+                "showFolder": "{Series Title} ({Series Year})",
+                "seasonFolder": "Season {season:00}",
+                "episodeStandard": "{Series Title} - S{season:00}E{episode:00} - {Episode Title} [{Quality Full}]",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let old_folder = lib.show_dir.path().join("Test Show");
+    let new_folder = lib.show_dir.path().join("Test Show (2020)");
+    assert!(old_folder.exists());
+    assert!(!new_folder.exists());
+
+    let (status, preview) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/rename"),
+            Some(json!({ "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let paths = change_paths(&preview);
+    assert!(
+        paths.contains(&(
+            "folder",
+            old_folder.to_str().unwrap(),
+            new_folder.to_str().unwrap()
+        )),
+        "{preview}"
+    );
+    let new_video = new_folder.join("Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].mkv");
+    assert!(
+        paths.iter().any(|(kind, old, new)| *kind == "video"
+            && *old
+                == old_folder
+                    .join("Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv")
+                    .to_str()
+                    .unwrap()
+            && *new == new_video.to_str().unwrap()),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, _, new)| *kind == "subtitle"
+            && *new
+                == new_folder
+                    .join("Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].en.srt")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, _, new)| *kind == "sidecar"
+            && *new
+                == new_folder
+                    .join("Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].nfo")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    assert!(old_folder.exists());
+    assert!(!new_folder.exists());
+
+    let (status, applied) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/rename"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert!(!old_folder.exists());
+    assert_eq!(fs::read(&new_video).unwrap().len(), 3000);
+    assert_eq!(
+        fs::read(new_folder.join("Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].en.srt"))
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(
+        fs::read(new_folder.join("Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].nfo"))
+            .unwrap()
+            .len(),
+        5
+    );
+    assert!(
+        new_folder
+            .join("Season 01/Test Show - S01E02 - Second [WEBDL-1080p].mkv")
+            .exists()
+    );
+    let (_, show) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show_id}"), None)
+        .await;
+    assert_eq!(show["folderName"], "Test Show (2020)");
+    let stored = db::shows::files_of(&lib.app.state.db, show_id as i32)
+        .await
+        .unwrap();
+    let mut paths: Vec<String> = stored.into_iter().map(|file| file.relative_path).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].mkv",
+            "Season 01/Test Show - S01E02 - Second [WEBDL-1080p].mkv",
+        ]
+    );
+    let (_, subtitles) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/subtitles"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        subtitles["subtitles"][0]["relativePath"],
+        "Season 01/Test Show - S01E01 - Pilot [WEBDL-1080p].en.srt"
+    );
+}
+
+#[tokio::test]
+async fn show_move_previews_applies_and_needs_show_root_and_both_libraries() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.show_dir.path(),
+        "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        3000,
+    );
+    let show_id = adopt_show(&lib, "Test Show", 1001).await;
+    let target = tempfile::tempdir().unwrap();
+    let target_root = create_root(&lib.app, target.path(), None, "show").await;
+    let default_library = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let kids_library = create_library(&lib.app, "Kids Shows").await;
+    let kids_dir = tempfile::tempdir().unwrap();
+    let kids_show_root = create_root(&lib.app, kids_dir.path(), Some(kids_library), "show").await;
+
+    // A movie root folder is refused.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/move"),
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "rootFolderId");
+
+    // The target library needs library:edit.
+    let (_, editor, _) = lib
+        .app
+        .member_in_libraries(
+            "show-editor@example.com",
+            &["library:read", "library:edit"],
+            &[default_library],
+        )
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/move"),
+            Some(&editor),
+            Some(json!({ "rootFolderId": kids_show_root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    // Preview then apply to the other show root folder.
+    let old_folder = lib.show_dir.path().join("Test Show");
+    let new_folder = target.path().join("Test Show");
+    let (status, preview) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/move"),
+            Some(json!({ "rootFolderId": target_root, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let paths = change_paths(&preview);
+    assert!(
+        paths.contains(&(
+            "folder",
+            old_folder.to_str().unwrap(),
+            new_folder.to_str().unwrap()
+        )),
+        "{preview}"
+    );
+    assert!(
+        paths.iter().any(|(kind, old, new)| *kind == "video"
+            && *old
+                == old_folder
+                    .join("Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv")
+                    .to_str()
+                    .unwrap()
+            && *new
+                == new_folder
+                    .join("Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv")
+                    .to_str()
+                    .unwrap()),
+        "{preview}"
+    );
+    assert!(old_folder.exists());
+    assert!(!new_folder.exists());
+
+    let (status, applied) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/move"),
+            Some(json!({ "rootFolderId": target_root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert!(!old_folder.exists());
+    assert_eq!(
+        fs::read(new_folder.join("Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv"))
+            .unwrap()
+            .len(),
+        3000
+    );
+    let (_, show) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show_id}"), None)
+        .await;
+    assert_eq!(show["rootFolderId"], target_root);
+}
+
+#[tokio::test]
+async fn move_targets_are_filtered_by_media_kind() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    let extra_movies = tempfile::tempdir().unwrap();
+    let extra_movie_root = create_root(&lib.app, extra_movies.path(), None, "movie").await;
+    let extra_shows = tempfile::tempdir().unwrap();
+    let extra_show_root = create_root(&lib.app, extra_shows.path(), None, "show").await;
+
+    let (status, movie_targets) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/root-folders/move-targets?mediaKind=movie",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{movie_targets}");
+    let mut ids: Vec<i64> = movie_targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["id"].as_i64().unwrap())
+        .collect();
+    ids.sort();
+    let mut expected = vec![lib.root, extra_movie_root];
+    expected.sort();
+    assert_eq!(ids, expected, "{movie_targets}");
+
+    let (status, show_targets) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/root-folders/move-targets?mediaKind=show",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{show_targets}");
+    let mut ids: Vec<i64> = show_targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["id"].as_i64().unwrap())
+        .collect();
+    ids.sort();
+    let mut expected = vec![lib.show_root, extra_show_root];
+    expected.sort();
+    assert_eq!(ids, expected, "{show_targets}");
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/root-folders/move-targets?mediaKind=music",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "mediaKind");
 }
