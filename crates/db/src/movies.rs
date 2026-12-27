@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieDetails};
 use unseenarr_core::naming;
@@ -632,28 +632,15 @@ pub async fn folder_holds_other(
         .any(|(_, name)| root_folder::folder_contains(folder_name, &name)))
 }
 
-/// Stores `files` of an existing movie as unmanaged files and returns the ids
-/// it inserted. A file whose path the movie has already stays, with its
-/// missing scene name, release group, edition and indexer flags filled from
-/// `files`; stored values are kept. A second call with the same files adds
-/// nothing.
-pub async fn adopt_files(
-    db: &DatabaseConnection,
+/// Adds the files of `files` that `movie_id` does not have yet to `known`
+/// and fills missing release values of the files it has. Returns the ids of
+/// the inserted rows in the order of `files`.
+async fn store_files(
+    txn: &DatabaseTransaction,
     movie_id: i32,
     files: &[NewFile],
+    known: &mut Vec<movie_files::Model>,
 ) -> Result<Vec<i32>, MovieError> {
-    let txn = crate::begin_immediate(db).await?;
-    if movies::Entity::find_by_id(movie_id)
-        .one(&txn)
-        .await?
-        .is_none()
-    {
-        return Err(MovieError::NotFound);
-    }
-    let mut known: Vec<movie_files::Model> = movie_files::Entity::find()
-        .filter(movie_files::Column::MovieId.eq(movie_id))
-        .all(&txn)
-        .await?;
     let mut inserted = Vec::new();
     for file in files {
         if let Some(index) = known
@@ -683,7 +670,7 @@ pub async fn adopt_files(
                 changed = true;
             }
             if changed {
-                known[index] = update.update(&txn).await?;
+                known[index] = update.update(txn).await?;
             }
             continue;
         }
@@ -706,14 +693,100 @@ pub async fn adopt_files(
             added_at: Set(crate::now()),
             ..Default::default()
         }
-        .insert(&txn)
+        .insert(txn)
         .await?;
         let id = row.id;
         known.push(row);
         inserted.push(id);
     }
+    Ok(inserted)
+}
+
+/// Stores `files` of an existing movie as unmanaged files and returns the ids
+/// it inserted. A file whose path the movie has already stays, with its
+/// missing scene name, release group, edition and indexer flags filled from
+/// `files`; stored values are kept. A second call with the same files adds
+/// nothing.
+pub async fn adopt_files(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    files: &[NewFile],
+) -> Result<Vec<i32>, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    if movies::Entity::find_by_id(movie_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(MovieError::NotFound);
+    }
+    let mut known: Vec<movie_files::Model> = movie_files::Entity::find()
+        .filter(movie_files::Column::MovieId.eq(movie_id))
+        .all(&txn)
+        .await?;
+    let inserted = store_files(&txn, movie_id, files, &mut known).await?;
     txn.commit().await?;
     Ok(inserted)
+}
+
+/// What [`adopt_files_and_attach`] inserted and attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedFiles {
+    /// Ids of the files this call inserted, in the order given.
+    pub inserted: Vec<i32>,
+    /// Movie profiles that received a file.
+    pub attached: u32,
+}
+
+/// Stores `files` as [`adopt_files`] does and makes each inserted file the
+/// managed file of a movie profile that has none, primary profile first, in
+/// one transaction. `files` are taken largest first, as a rescan orders
+/// them; each inserted file fills the next empty profile and any extra stays
+/// unmanaged. A failure rolls back both the files and the attachments.
+pub async fn adopt_files_and_attach(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    files: &[NewFile],
+) -> Result<AdoptedFiles, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    if movies::Entity::find_by_id(movie_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(MovieError::NotFound);
+    }
+    let mut known: Vec<movie_files::Model> = movie_files::Entity::find()
+        .filter(movie_files::Column::MovieId.eq(movie_id))
+        .all(&txn)
+        .await?;
+    let inserted = store_files(&txn, movie_id, files, &mut known).await?;
+    let profiles: Vec<movie_profiles::Model> = movie_profiles::Entity::find()
+        .filter(movie_profiles::Column::MovieId.eq(movie_id))
+        .order_by_desc(movie_profiles::Column::IsPrimary)
+        .order_by_asc(movie_profiles::Column::Id)
+        .all(&txn)
+        .await?;
+    let taken: HashSet<i32> = known
+        .iter()
+        .filter_map(|file| file.movie_profile_id)
+        .collect();
+    let mut attached = 0u32;
+    for (profile, file_id) in profiles
+        .iter()
+        .filter(|profile| !taken.contains(&profile.id))
+        .zip(inserted.iter().copied())
+    {
+        let Some(stored) = known.iter().find(|file| file.id == file_id) else {
+            continue;
+        };
+        let mut update: movie_files::ActiveModel = stored.clone().into();
+        update.movie_profile_id = Set(Some(profile.id));
+        update.update(&txn).await?;
+        attached += 1;
+    }
+    txn.commit().await?;
+    Ok(AdoptedFiles { inserted, attached })
 }
 
 /// Fills the missing scene name, release group and edition of an unmanaged
@@ -1175,6 +1248,29 @@ pub async fn set_file_size(db: &DatabaseConnection, file_id: i32, size: i64) -> 
     Ok(())
 }
 
+/// Stores the new path and size of a file whose on-disk name changed only in
+/// case, keeping the row id and its profile attachment.
+pub async fn rename_file(
+    db: &DatabaseConnection,
+    file_id: i32,
+    relative_path: &str,
+    size: i64,
+) -> Result<(), DbErr> {
+    movie_files::Entity::update_many()
+        .col_expr(
+            movie_files::Column::RelativePath,
+            sea_orm::sea_query::Expr::value(relative_path.to_owned()),
+        )
+        .col_expr(
+            movie_files::Column::Size,
+            sea_orm::sea_query::Expr::value(size),
+        )
+        .filter(movie_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum RefreshError {
     NotFound,
@@ -1453,6 +1549,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopting_files_and_attaching_fills_empty_profiles_primary_first() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let hd = attach(&db, id, profile(&db, "HD").await, true)
+            .await
+            .unwrap();
+        let uhd = attach(&db, id, profile(&db, "4K").await, false)
+            .await
+            .unwrap();
+
+        let result = adopt_files_and_attach(
+            &db,
+            id,
+            &[new_file("a.mkv"), new_file("b.mkv"), new_file("c.mkv")],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.inserted.len(), 3);
+        assert_eq!(result.attached, 2);
+        let stored = files_of(&db, id).await.unwrap();
+        let profile_of = |path: &str| {
+            stored
+                .iter()
+                .find(|file| file.relative_path == path)
+                .unwrap()
+                .movie_profile_id
+        };
+        assert_eq!(profile_of("a.mkv"), Some(hd));
+        assert_eq!(profile_of("b.mkv"), Some(uhd));
+        assert_eq!(profile_of("c.mkv"), None);
+    }
+
+    #[tokio::test]
+    async fn adopting_files_and_attaching_rolls_back_files_when_attaching_fails() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        attach(&db, id, profile(&db, "HD").await, true)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_file_attach \
+             BEFORE UPDATE OF movie_profile_id ON movie_files \
+             WHEN NEW.movie_profile_id IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+        )
+        .await
+        .unwrap();
+
+        let result = adopt_files_and_attach(&db, id, &[new_file("a.mkv")]).await;
+
+        assert!(matches!(result, Err(MovieError::Db(_))));
+        assert!(files_of(&db, id).await.unwrap().is_empty());
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert!(stored.profiles.iter().all(|p| p.file_id.is_none()));
+    }
+
+    #[tokio::test]
     async fn adopted_files_keep_the_scene_name_release_group_and_edition() {
         let (db, _dir) = temp_db().await;
         let root = root_folder(&db).await;
@@ -1672,6 +1828,26 @@ mod tests {
         // An unknown id changes nothing and is not an error.
         set_file_size(&db, 999, 1).await.unwrap();
         assert_eq!(files_of(&db, id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn renaming_a_file_keeps_its_profile_and_stores_the_new_path_and_size() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let link = attach(&db, id, profile(&db, "HD").await, true)
+            .await
+            .unwrap();
+        let file_id = adopt_files(&db, id, &[new_file("a.mkv")]).await.unwrap()[0];
+        set_managed_file(&db, link, Some(file_id)).await.unwrap();
+
+        rename_file(&db, file_id, "A.MKV", 42).await.unwrap();
+
+        let stored = files_of(&db, id).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].relative_path, "A.MKV");
+        assert_eq!(stored[0].size, 42);
+        assert_eq!(stored[0].movie_profile_id, Some(link));
     }
 
     #[tokio::test]

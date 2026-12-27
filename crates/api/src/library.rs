@@ -1527,12 +1527,54 @@ fn check_absolute_recorded(
     }
 }
 
+#[cfg(unix)]
+fn same_file_on_disk(first: &FsPath, second: &FsPath) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(first), std::fs::metadata(second)) {
+        (Ok(first), Ok(second)) => first.dev() == second.dev() && first.ino() == second.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file_on_disk(first: &FsPath, second: &FsPath) -> bool {
+    same_file::is_same_file(first, second).unwrap_or(false)
+}
+
+/// The on-disk file that `stored` names when only the case differs and the
+/// filesystem resolves both names to one file. On a case-sensitive
+/// filesystem the old name is missing, so no rename is reported. A target
+/// path that the movie has stored already is not taken again.
+fn case_only_rename(
+    dir: &FsPath,
+    stored: &str,
+    disk: &[(String, i64)],
+    stored_paths: &HashSet<String>,
+    claimed: &HashSet<String>,
+    same_file: impl Fn(&FsPath, &FsPath) -> bool,
+) -> Option<(String, i64)> {
+    let folded = stored.to_lowercase();
+    let old = crate::movies::movie_file_path(dir, stored)?;
+    disk.iter().find_map(|(path, size)| {
+        if path == stored
+            || path.to_lowercase() != folded
+            || stored_paths.contains(path)
+            || claimed.contains(path)
+        {
+            return None;
+        }
+        let new = crate::movies::movie_file_path(dir, path)?;
+        same_file(&old, &new).then(|| (path.clone(), *size))
+    })
+}
+
 /// Reconciles one movie folder with the stored files: a stored file that is
 /// gone from disk is removed (so its profile is wanted again), a file at a
-/// stored path gets its new size saved, and a new video file is stored. The
-/// largest new files fill the profiles that have no file, primary first, as
-/// adoption does; the rest stay unmanaged. Subtitle sidecars of the stored
-/// files are then synced, so a sidecar added or deleted by hand shows up.
+/// stored path gets its new size saved, a case-only rename updates the stored
+/// path, and a new video file is stored. The largest new files fill the
+/// profiles that have no file, primary first, as adoption does; the rest
+/// stay unmanaged. Subtitle sidecars of the stored files are then synced, so
+/// a sidecar added or deleted by hand shows up.
 ///
 /// A folder that cannot be read — missing, or its disk offline — changes
 /// nothing and counts as skipped: a temporarily unseen disk must not wipe
@@ -1576,17 +1618,24 @@ async fn reconcile_movie(
     let stored = db::movies::files_of(&state.db, movie.id)
         .await
         .map_err(|error| error.to_string())?;
-    let on_disk: HashMap<&str, i64> = disk
+    let disk_paths: Vec<(String, i64)> = disk
         .iter()
         .map(|file| {
             (
-                file.relative_path.as_str(),
+                file.relative_path.clone(),
                 i64::try_from(file.size).unwrap_or(i64::MAX),
             )
         })
         .collect();
+    let on_disk: HashMap<String, i64> = disk_paths
+        .iter()
+        .map(|(path, size)| (path.clone(), *size))
+        .collect();
     // The scan skips extras folders and stops below a fixed depth, so a
-    // stored row is also checked at its own path before it is removed.
+    // stored row is also checked at its own path before it is removed. A
+    // stored path that differs from an on-disk file only in case is a rename
+    // when the filesystem resolves both names to one file; on a
+    // case-sensitive filesystem they are two files.
     let needs_check: Vec<(i32, String)> = stored
         .iter()
         .filter(|file| !on_disk.contains_key(file.relative_path.as_str()))
@@ -1602,23 +1651,48 @@ async fn reconcile_movie(
     } else {
         Vec::new()
     };
+    let stored_paths: HashSet<String> = stored
+        .iter()
+        .map(|file| file.relative_path.clone())
+        .collect();
     let check_dir = dir.clone();
-    let checked: HashMap<i32, RecordedCheck> = tokio::task::spawn_blocking(move || {
-        needs_check
-            .into_iter()
-            .map(|(id, relative)| {
-                let outcome = if crate::import_sources::absolute_file_path(&relative) {
-                    check_absolute_recorded(&roots, &relative)
+    let (renamed, checked): (HashMap<i32, (String, i64)>, HashMap<i32, RecordedCheck>) =
+        tokio::task::spawn_blocking(move || {
+            let mut renamed = HashMap::new();
+            let mut checked = HashMap::new();
+            let mut claimed: HashSet<String> = HashSet::new();
+            for (id, relative) in needs_check {
+                if crate::import_sources::absolute_file_path(&relative) {
+                    checked.insert(id, check_absolute_recorded(&roots, &relative));
+                    continue;
+                }
+                let rename = case_only_rename(
+                    &check_dir,
+                    &relative,
+                    &disk_paths,
+                    &stored_paths,
+                    &claimed,
+                    same_file_on_disk,
+                );
+                if let Some((path, size)) = rename {
+                    claimed.insert(path.clone());
+                    renamed.insert(id, (path, size));
                 } else {
-                    check_relative_recorded(&check_dir, &relative)
-                };
-                (id, outcome)
-            })
-            .collect()
-    })
-    .await
-    .map_err(|error| error.to_string())?;
+                    checked.insert(id, check_relative_recorded(&check_dir, &relative));
+                }
+            }
+            (renamed, checked)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     for file in &stored {
+        if let Some((path, size)) = renamed.get(&file.id) {
+            db::movies::rename_file(&state.db, file.id, path, *size)
+                .await
+                .map_err(|error| error.to_string())?;
+            summary.files_updated += 1;
+            continue;
+        }
         let outcome = match on_disk.get(file.relative_path.as_str()).copied() {
             Some(size) => RecordedCheck::Present(size),
             None => checked
@@ -1647,6 +1721,7 @@ async fn reconcile_movie(
     let known: HashSet<&str> = stored
         .iter()
         .map(|file| file.relative_path.as_str())
+        .chain(renamed.values().map(|(path, _)| path.as_str()))
         .collect();
     let fresh: Vec<&DiskFile> = disk
         .iter()
@@ -1666,37 +1741,11 @@ async fn reconcile_movie(
                 indexer_flags: None,
             })
             .collect();
-        let inserted = db::movies::adopt_files(&state.db, movie.id, &add)
+        let applied = db::movies::adopt_files_and_attach(&state.db, movie.id, &add)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        summary.files_added += inserted.len() as u32;
-        let ids: HashMap<String, i32> = db::movies::files_of(&state.db, movie.id)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|file| (file.relative_path, file.id))
-            .collect();
-        let loaded = db::movies::find(&state.db, movie.id)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "disk rescan: movie vanished".to_owned())?;
-        // `find` lists profiles primary first. Largest new file first, as
-        // `disk` is already sorted that way.
-        let empty: Vec<i32> = loaded
-            .profiles
-            .iter()
-            .filter(|profile| profile.file_id.is_none())
-            .map(|profile| profile.id)
-            .collect();
-        for (profile_id, file) in empty.iter().zip(&fresh) {
-            let Some(file_id) = ids.get(&file.relative_path) else {
-                continue;
-            };
-            db::movies::set_managed_file(&state.db, *profile_id, Some(*file_id))
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-            summary.files_matched += 1;
-        }
+        summary.files_added += applied.inserted.len() as u32;
+        summary.files_matched += applied.attached;
     }
 
     // Sidecars follow the videos: new ones are recorded, deleted ones are
@@ -1774,4 +1823,69 @@ pub async fn rescan(
         record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     }
     Ok(Json(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn case_only_rename_matches_the_same_file_on_a_case_insensitive_filesystem() {
+        let disk = [("FILM.MKV".to_owned(), 10)];
+        let found = case_only_rename(
+            FsPath::new("/movies/Film (2020)"),
+            "Film.mkv",
+            &disk,
+            &set(&["Film.mkv"]),
+            &HashSet::new(),
+            |_, _| true,
+        );
+        assert_eq!(found, Some(("FILM.MKV".to_owned(), 10)));
+    }
+
+    #[test]
+    fn case_only_rename_keeps_a_separate_file_on_a_case_sensitive_filesystem() {
+        let disk = [("FILM.MKV".to_owned(), 10)];
+        let found = case_only_rename(
+            FsPath::new("/movies/Film (2020)"),
+            "Film.mkv",
+            &disk,
+            &set(&["Film.mkv"]),
+            &HashSet::new(),
+            |_, _| false,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn case_only_rename_does_not_replace_a_path_the_movie_already_stores() {
+        let disk = [("FILM.MKV".to_owned(), 10)];
+        let found = case_only_rename(
+            FsPath::new("/movies/Film (2020)"),
+            "Film.mkv",
+            &disk,
+            &set(&["Film.mkv", "FILM.MKV"]),
+            &HashSet::new(),
+            |_, _| true,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn case_only_rename_ignores_a_file_that_another_row_claimed() {
+        let disk = [("FILM.MKV".to_owned(), 10)];
+        let found = case_only_rename(
+            FsPath::new("/movies/Film (2020)"),
+            "Film.mkv",
+            &disk,
+            &set(&["Film.mkv"]),
+            &set(&["FILM.MKV"]),
+            |_, _| true,
+        );
+        assert_eq!(found, None);
+    }
 }
