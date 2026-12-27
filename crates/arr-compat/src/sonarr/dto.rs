@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::{default_true, null_as_true};
+
 /// Deserializes `null` as `T::default()`, so nullable upstream fields that
 /// Sonarr emits as `null` parse into the same defaults as omitted keys while
 /// keeping serialisation unchanged.
@@ -1038,8 +1040,11 @@ pub struct IndexerResource {
     pub tags: Vec<i32>,
     #[serde(deserialize_with = "null_as_default")]
     pub presets: Vec<IndexerResource>,
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub enable_rss: bool,
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub enable_automatic_search: bool,
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub enable_interactive_search: bool,
     pub supports_rss: bool,
     pub supports_search: bool,
@@ -1105,4 +1110,34 @@ pub struct QueueStatusResource {
     pub warnings: bool,
     pub unknown_errors: bool,
     pub unknown_warnings: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn indexer_switches_default_true_when_missing_or_null() {
+        let missing: IndexerResource = serde_json::from_value(json!({})).unwrap();
+        assert!(
+            missing.enable_rss
+                && missing.enable_automatic_search
+                && missing.enable_interactive_search
+        );
+        let null: IndexerResource = serde_json::from_value(json!({
+            "enableRss": null,
+            "enableAutomaticSearch": null,
+            "enableInteractiveSearch": null,
+        }))
+        .unwrap();
+        assert!(null.enable_rss && null.enable_automatic_search && null.enable_interactive_search);
+        let off: IndexerResource = serde_json::from_value(json!({
+            "enableRss": false,
+            "enableAutomaticSearch": false,
+            "enableInteractiveSearch": false,
+        }))
+        .unwrap();
+        assert!(!off.enable_rss && !off.enable_automatic_search && !off.enable_interactive_search);
+    }
 }
