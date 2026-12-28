@@ -32,6 +32,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Indexers', path: 'settings/indexers', anyOf: ['indexers:read'] },
 	{ title: 'Notifications', path: 'settings/notifications', anyOf: ['settings:read'] },
 	{ title: 'Language profiles', path: 'settings/language-profiles', anyOf: ['library:read'] },
+	{ title: 'Server addresses', path: 'settings/server-addresses', anyOf: ['settings:manage'] },
 	{ title: 'Subtitles', path: 'settings/subtitles', anyOf: ['library:read'] },
 	{ title: 'Tags', path: 'settings/tags', anyOf: ['library:read'] },
 	{ title: 'Users', path: 'users', anyOf: ['users:manage'] },
@@ -68,6 +69,7 @@ export const navGroups: readonly { title: string; paths: readonly string[] }[] =
 			'settings/indexers',
 			'settings/notifications',
 			'settings/language-profiles',
+			'settings/server-addresses',
 			'settings/subtitles',
 			'settings/tags'
 		]
