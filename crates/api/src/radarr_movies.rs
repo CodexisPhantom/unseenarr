@@ -30,7 +30,7 @@ use unseenarr_core::release;
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure, from_problem};
 use crate::compat_addresses::{CompatAddress, movie_in_address, selected_movie_profile};
 use crate::tmdb;
 
@@ -814,26 +814,16 @@ pub async fn create_movie(
             existing.model.root_folder_id,
         )
         .await?;
-        let mut merged_tags = existing.tags.clone();
-        for tag_id in &add.tags {
-            if !merged_tags.contains(tag_id) {
-                merged_tags.push(*tag_id);
-            }
-        }
-        let (updated, attached) = db::movies::update_with_profile(
+        let updated = db::movies::attach_address_profile(
             &state.db,
             existing.model.id,
-            db::movies::Patch {
-                monitored: Some(add.monitored),
-                minimum_availability: Some(add.minimum_availability.as_str().to_owned()),
-                tags: Some(merged_tags),
-                primary_profile_id: None,
-            },
             add.quality_profile_id,
+            &address.profile_ids,
         )
         .await
         .map_err(|error| match error {
             db::movies::MovieError::NotFound => CompatError::not_found(),
+            db::movies::MovieError::ProfileTaken => duplicate_tmdb(add.tmdb_id),
             db::movies::MovieError::Db(error) => db_failed(error),
             other => {
                 tracing::error!(?other, "radarr compat movie add: attach failed");
@@ -841,12 +831,10 @@ pub async fn create_movie(
             }
         })?;
         let actor = Actor::of(&state, &caller).await;
-        if attached {
-            let event = Event::new("movie.profile_added")
-                .target("movie", updated.model.id)
-                .data(json!({ "qualityProfileId": add.quality_profile_id }));
-            record(&state, &actor, &ip, event).await;
-        }
+        let event = Event::new("movie.profile_added")
+            .target("movie", updated.model.id)
+            .data(json!({ "qualityProfileId": add.quality_profile_id }));
+        record(&state, &actor, &ip, event).await;
         state.publish_movie_changed_in_library(updated.model.id, existing_library);
         if add.search_for_movie && updated.model.monitored {
             spawn_movie_search_on_add(
@@ -1266,6 +1254,7 @@ pub async fn bulk_update_movies(
             add_tags: update.add_tags.clone(),
             remove_tags: update.remove_tags.clone(),
             quality_profile_id: update.quality_profile_id,
+            keep_primary_profile: address.named(),
         },
     )
     .await
@@ -1393,6 +1382,7 @@ pub async fn delete_movie(
                 crate::downloads::active_downloads_detail("movie", &active),
             ));
         }
+        let actor = Actor::of(&state, &caller).await;
         if delete_files {
             let file_ids: Vec<i32> = address_links
                 .iter()
@@ -1401,6 +1391,7 @@ pub async fn delete_movie(
             let files = db::movies::files_by_ids(&state.db, &file_ids)
                 .await
                 .map_err(db_failed)?;
+            let mut prepared = Vec::with_capacity(address_links.len());
             for link in &address_links {
                 let Some(file_id) = link.file_id else {
                     continue;
@@ -1408,12 +1399,26 @@ pub async fn delete_movie(
                 let Some(file) = files.get(&file_id) else {
                     continue;
                 };
-                crate::movies::delete_movie_file(
+                let entry = crate::movies::prepare_movie_file_delete(&state, &caller, &movie, file)
+                    .await
+                    .map_err(|problem| {
+                        tracing::error!(
+                            movie_id = id,
+                            code = %problem.code,
+                            detail = ?problem.detail,
+                            "radarr compat movie delete: could not check a profile file"
+                        );
+                        from_problem(problem)
+                    })?;
+                prepared.push((entry, link.quality_profile_id));
+            }
+            for (entry, quality_profile_id) in prepared {
+                let relative_path = entry.relative_path.clone();
+                crate::movies::execute_movie_file_delete(
                     &state,
-                    &caller,
                     &movie,
-                    file,
-                    Some(link.quality_profile_id),
+                    entry,
+                    Some(quality_profile_id),
                 )
                 .await
                 .map_err(|problem| {
@@ -1423,8 +1428,12 @@ pub async fn delete_movie(
                         detail = ?problem.detail,
                         "radarr compat movie delete: could not delete a profile file"
                     );
-                    CompatError::internal()
+                    from_problem(problem)
                 })?;
+                let event = Event::new("movie.file_deleted")
+                    .target("movie", id)
+                    .data(json!({ "relativePath": relative_path }));
+                record(&state, &actor, &ip, event).await;
             }
         }
         let link_ids: Vec<i32> = address_links.iter().map(|link| link.id).collect();
@@ -1438,7 +1447,6 @@ pub async fn delete_movie(
                     CompatError::internal()
                 }
             })?;
-        let actor = Actor::of(&state, &caller).await;
         for link in &address_links {
             let event = Event::new("movie.profile_removed")
                 .target("movie", id)

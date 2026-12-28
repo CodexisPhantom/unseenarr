@@ -2393,6 +2393,41 @@ pub async fn add_profile(
     Ok(show)
 }
 
+/// Attaches a quality profile from a named compatibility address to a show
+/// as a non-primary profile, after checking inside the transaction that the
+/// show still has none of the address's profiles. Returns
+/// [`ShowError::ProfileTaken`] when any of them is already attached or the
+/// requested one is.
+pub async fn attach_address_profile(
+    db: &DatabaseConnection,
+    show_id: i32,
+    quality_profile_id: i32,
+    address_profile_ids: &[i32],
+) -> Result<shows::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    let profiles = show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .all(&txn)
+        .await?;
+    if profiles
+        .iter()
+        .any(|profile| address_profile_ids.contains(&profile.quality_profile_id))
+    {
+        return Err(ShowError::ProfileTaken);
+    }
+    insert_profile(&txn, show_id, quality_profile_id, false).await?;
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
+}
+
 /// Detaches a profile. Its episode files stay as unmanaged files and its
 /// finished downloads keep their rows with `show_profile_id` null (the
 /// schema's `ON DELETE SET NULL`). The primary profile cannot go while
@@ -2554,8 +2589,12 @@ pub struct BulkPatch {
     /// removed (the caller validates that the lists hold existing tag ids).
     pub remove_tags: Vec<i32>,
     /// A `quality_profiles` id made the primary profile of every show,
-    /// attached first when the show does not have it yet.
+    /// attached first when the show does not have it yet. With
+    /// `keep_primary_profile` the profile is attached as non-primary instead
+    /// and the current primary stays.
     pub quality_profile_id: Option<i32>,
+    /// Attach `quality_profile_id` without changing which profile is primary.
+    pub keep_primary_profile: bool,
     /// `standard`, `daily` or `anime`, set on every show.
     pub series_type: Option<String>,
 }
@@ -2622,15 +2661,21 @@ pub async fn bulk_update(
                 .filter(show_profiles::Column::QualityProfileId.eq(quality_profile_id))
                 .one(&txn)
                 .await?;
-            match existing {
-                Some(link) => make_primary(&txn, id, link.id).await?,
-                None => {
-                    show_profiles::Entity::update_many()
-                        .col_expr(show_profiles::Column::IsPrimary, false.into())
-                        .filter(show_profiles::Column::ShowId.eq(id))
-                        .exec(&txn)
-                        .await?;
-                    insert_profile(&txn, id, quality_profile_id, true).await?;
+            if patch.keep_primary_profile {
+                if existing.is_none() {
+                    insert_profile(&txn, id, quality_profile_id, false).await?;
+                }
+            } else {
+                match existing {
+                    Some(link) => make_primary(&txn, id, link.id).await?,
+                    None => {
+                        show_profiles::Entity::update_many()
+                            .col_expr(show_profiles::Column::IsPrimary, false.into())
+                            .filter(show_profiles::Column::ShowId.eq(id))
+                            .exec(&txn)
+                            .await?;
+                        insert_profile(&txn, id, quality_profile_id, true).await?;
+                    }
                 }
             }
         }

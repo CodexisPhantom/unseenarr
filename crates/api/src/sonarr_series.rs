@@ -36,7 +36,7 @@ use unseenarr_core::permission::Permission;
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure, from_problem};
 use crate::compat_addresses::{CompatAddress, selected_series_link, series_in_address};
 use crate::radarr_movies::{allowed_folders_for_read, query_param};
 
@@ -62,6 +62,22 @@ async fn check_profile_compat(
             "qualityProfileId",
             "must be a profile offered by this server address",
         ));
+    }
+    Ok(())
+}
+
+async fn check_tags_compat(state: &AppState, ids: &[i32]) -> Result<(), CompatError> {
+    for id in ids {
+        if db::tags::find(&state.db, *id)
+            .await
+            .map_err(db_failed)?
+            .is_none()
+        {
+            return Err(CompatError::validation(
+                "tags",
+                "must be ids of existing tags",
+            ));
+        }
     }
     Ok(())
 }
@@ -794,17 +810,21 @@ pub async fn create_series(
         None
     };
     if let Some(existing) = existing_tvdb.as_ref().or(existing_tmdb.as_ref()) {
-        let duplicate = if existing_tvdb.is_some() {
-            duplicate_tvdb(add.tvdb_id)
-        } else {
-            duplicate_tmdb(add.tmdb_id.unwrap_or(add.tvdb_id))
+        let duplicate = || {
+            if existing_tvdb.is_some() {
+                duplicate_tvdb(add.tvdb_id)
+            } else {
+                duplicate_tmdb(add.tmdb_id.unwrap_or(add.tvdb_id))
+            }
         };
         if !address.named() || show_in_address(&state, existing.id, &address).await? {
-            return Err(duplicate);
+            return Err(duplicate());
         }
         // A named address sees the show as missing when it has none of the
         // address's profiles: attach the requested profile instead of
-        // refusing the add as a duplicate.
+        // refusing the add as a duplicate. Shared fields and tags stay as
+        // stored, so an add key cannot change them.
+        check_tags_compat(&state, &add.tags).await?;
         let existing_library = library_of_folder(
             &state,
             &caller,
@@ -812,80 +832,22 @@ pub async fn create_series(
             existing.root_folder_id,
         )
         .await?;
-        let season_flags: Vec<(i32, bool)> = if add.monitor.is_none() && !add.seasons.is_empty() {
-            let stored_seasons = db::shows::seasons_of(&state.db, existing.id)
-                .await
-                .map_err(db_failed)?;
-            let known: BTreeSet<i32> = stored_seasons
-                .iter()
-                .map(|season| season.season_number)
-                .collect();
-            if add
-                .seasons
-                .iter()
-                .any(|season| !known.contains(&season.season_number))
-            {
-                return Err(CompatError::validation(
-                    "seasons",
-                    "must be season numbers of the series",
-                ));
-            }
-            add.seasons
-                .iter()
-                .map(|season| (season.season_number, season.monitored))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        db::shows::add_profile(&state.db, existing.id, add.quality_profile_id)
-            .await
-            .map_err(|error| match error {
-                db::shows::ShowError::NotFound => CompatError::not_found(),
-                db::shows::ShowError::ProfileTaken => {
-                    CompatError::validation("qualityProfileId", "is already attached to the series")
-                }
-                db::shows::ShowError::UnknownReference => {
-                    CompatError::validation("qualityProfileId", "must be an existing show profile")
-                }
-                db::shows::ShowError::Db(error) => db_failed(error),
-                other => {
-                    tracing::error!(?other, "sonarr compat series add: attach failed");
-                    CompatError::internal()
-                }
-            })?;
-        let mut merged_tags = db::shows::tag_ids_of(&state.db, existing.id)
-            .await
-            .map_err(db_failed)?;
-        for tag_id in &add.tags {
-            if !merged_tags.contains(tag_id) {
-                merged_tags.push(*tag_id);
-            }
-        }
-        let updated = db::shows::update_with_seasons(
+        let updated = db::shows::attach_address_profile(
             &state.db,
             existing.id,
-            db::shows::Patch {
-                monitored: Some(add.monitored),
-                series_type: Some(add.series_type.wire().to_owned()),
-                season_folder: Some(add.season_folder),
-                monitor_new_items: Some(add.monitor_new_items.wire().to_owned()),
-                tags: Some(merged_tags),
-                primary_profile_id: None,
-            },
-            &season_flags,
+            add.quality_profile_id,
+            &address.profile_ids,
         )
         .await
         .map_err(|error| match error {
-            db::shows::ShowError::NotFound if !season_flags.is_empty() => {
-                CompatError::validation("seasons", "must be season numbers of the series")
-            }
             db::shows::ShowError::NotFound => CompatError::not_found(),
+            db::shows::ShowError::ProfileTaken => duplicate(),
             db::shows::ShowError::UnknownReference => {
-                CompatError::validation("tags", "must be ids of existing tags")
+                CompatError::validation("qualityProfileId", "must be an existing show profile")
             }
             db::shows::ShowError::Db(error) => db_failed(error),
             other => {
-                tracing::error!(?other, "sonarr compat series add: update failed");
+                tracing::error!(?other, "sonarr compat series add: attach failed");
                 CompatError::internal()
             }
         })?;
@@ -1357,6 +1319,7 @@ pub async fn bulk_update_series(
             add_tags: update.add_tags.clone(),
             remove_tags: update.remove_tags.clone(),
             quality_profile_id: update.quality_profile_id,
+            keep_primary_profile: address.named(),
         },
         &[],
     )
@@ -1657,6 +1620,7 @@ pub async fn delete_series(
                 crate::downloads::active_downloads_detail("show", &active),
             ));
         }
+        let actor = Actor::of(&state, &caller).await;
         if delete_files {
             let files = db::shows::files_of(&state.db, id)
                 .await
@@ -1665,6 +1629,7 @@ pub async fn delete_series(
                 .iter()
                 .map(|link| (link.id, link.quality_profile_id))
                 .collect();
+            let mut prepared = Vec::with_capacity(files.len());
             for file in &files {
                 let Some(link_id) = file.show_profile_id else {
                     continue;
@@ -1672,11 +1637,27 @@ pub async fn delete_series(
                 let Some(quality_profile_id) = profiles_by_link.get(&link_id).copied() else {
                     continue;
                 };
-                crate::shows::delete_episode_file_now(
+                let entry = crate::shows::prepare_episode_file_delete(&state, &caller, &show, file)
+                    .await
+                    .map_err(|problem| {
+                        tracing::error!(
+                            show_id = id,
+                            code = %problem.code,
+                            detail = ?problem.detail,
+                            "sonarr compat series delete: could not check a profile file"
+                        );
+                        from_problem(problem)
+                    })?;
+                prepared.push((entry, quality_profile_id));
+            }
+            for (entry, quality_profile_id) in prepared {
+                let file_id = entry.file_id;
+                let relative_path = entry.relative_path.clone();
+                let episode_ids = entry.episode_ids.clone();
+                crate::shows::execute_episode_file_delete(
                     &state,
-                    &caller,
                     &show,
-                    file,
+                    entry,
                     Some(quality_profile_id),
                 )
                 .await
@@ -1687,8 +1668,16 @@ pub async fn delete_series(
                         detail = ?problem.detail,
                         "sonarr compat series delete: could not delete a profile file"
                     );
-                    CompatError::internal()
+                    from_problem(problem)
                 })?;
+                let event = Event::new("show.file_deleted")
+                    .target("show", id)
+                    .data(json!({
+                        "fileId": file_id,
+                        "relativePath": relative_path,
+                        "episodeIds": episode_ids,
+                    }));
+                record(&state, &actor, &ip, event).await;
             }
         }
         let link_ids: Vec<i32> = address_links.iter().map(|link| link.id).collect();
@@ -1702,7 +1691,6 @@ pub async fn delete_series(
                     CompatError::internal()
                 }
             })?;
-        let actor = Actor::of(&state, &caller).await;
         for link in &address_links {
             let event = Event::new("show.profile_removed")
                 .target("show", id)

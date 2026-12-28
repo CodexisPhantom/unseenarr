@@ -1048,6 +1048,7 @@ pub async fn bulk_update_shows(
             add_tags,
             remove_tags,
             quality_profile_id: body.quality_profile_id,
+            keep_primary_profile: false,
         },
         &season_flags,
     )
@@ -1737,17 +1738,25 @@ pub async fn remove_show_alias_by_title(
     remove_alias_for(&caller, &state, &ip, id, &title).await
 }
 
-/// Discards one stored episode file from disk and from the library, then
-/// records its deleted history row. Returns the ids of the episodes the
-/// file covered. The caller has already checked access to the show's root
-/// folder.
-pub(crate) async fn delete_episode_file_now(
+/// A stored episode file resolved and checked for deletion, before anything
+/// on disk or in the database changes.
+pub(crate) struct PreparedEpisodeFileDelete {
+    pub(crate) file_id: i32,
+    pub(crate) relative_path: String,
+    pub(crate) episode_ids: Vec<i32>,
+    quality_id: i32,
+    resolved: crate::movies::ResolvedStoredFile,
+    subtitles: crate::subtitles::SubtitleDiscard,
+}
+
+/// Resolves a stored episode file and checks its roots, the caller's
+/// permission and its subtitles without deleting anything.
+pub(crate) async fn prepare_episode_file_delete(
     state: &AppState,
     caller: &crate::access::Caller,
     show: &shows::Model,
     file: &episode_files::Model,
-    quality_profile_id: Option<i32>,
-) -> Result<Vec<i32>, Problem> {
+) -> Result<PreparedEpisodeFileDelete, Problem> {
     let covered = db::shows::episodes_of_file(&state.db, file.id)
         .await
         .map_err(failed)?;
@@ -1790,8 +1799,34 @@ pub(crate) async fn delete_episode_file_now(
         error => failed(error),
     })?;
     subtitles.ensure_delete_roots(state, caller).await?;
+    Ok(PreparedEpisodeFileDelete {
+        file_id: file.id,
+        relative_path: file.relative_path.clone(),
+        episode_ids,
+        quality_id: file.quality_id,
+        resolved,
+        subtitles,
+    })
+}
+
+/// Discards a prepared episode file from disk and the library and records its
+/// deleted history row. Returns the ids of the episodes it covered.
+pub(crate) async fn execute_episode_file_delete(
+    state: &AppState,
+    show: &shows::Model,
+    prepared: PreparedEpisodeFileDelete,
+    quality_profile_id: Option<i32>,
+) -> Result<Vec<i32>, Problem> {
+    let PreparedEpisodeFileDelete {
+        file_id,
+        relative_path,
+        episode_ids,
+        quality_id,
+        resolved,
+        subtitles,
+    } = prepared;
     let prune_path = resolved.path.clone();
-    crate::recycle_bin::discard_in_root(state, &resolved.root, resolved.path, &file.relative_path)
+    crate::recycle_bin::discard_in_root(state, &resolved.root, resolved.path, &relative_path)
         .await?;
     subtitles
         .execute()
@@ -1802,16 +1837,16 @@ pub(crate) async fn delete_episode_file_now(
         .clone()
         .unwrap_or_else(|| PathBuf::from(&resolved.root));
     crate::movies::prune_empty_parents(&prune_path, &prune_base);
-    let deleted = db::shows::delete_episode_file(&state.db, file.id)
+    let deleted = db::shows::delete_episode_file(&state.db, file_id)
         .await
         .map_err(failed)?;
     if !deleted {
         return Err(Problem::not_found());
     }
     let mut history = json!({
-        "fileId": file.id,
-        "relativePath": &file.relative_path,
-        "qualityId": file.quality_id,
+        "fileId": file_id,
+        "relativePath": relative_path,
+        "qualityId": quality_id,
         "showId": show.id,
         "episodeIds": &episode_ids,
     });
@@ -1826,9 +1861,24 @@ pub(crate) async fn delete_episode_file_now(
     )
     .await
     {
-        tracing::warn!(show_id = show.id, file = file.id, %error, "could not record the file delete in history");
+        tracing::warn!(show_id = show.id, file = file_id, %error, "could not record the file delete in history");
     }
     Ok(episode_ids)
+}
+
+/// Discards one stored episode file from disk and from the library, then
+/// records its deleted history row. Returns the ids of the episodes the
+/// file covered. The caller has already checked access to the show's root
+/// folder.
+pub(crate) async fn delete_episode_file_now(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    show: &shows::Model,
+    file: &episode_files::Model,
+    quality_profile_id: Option<i32>,
+) -> Result<Vec<i32>, Problem> {
+    let prepared = prepare_episode_file_delete(state, caller, show, file).await?;
+    execute_episode_file_delete(state, show, prepared, quality_profile_id).await
 }
 
 /// Attaches one more show quality profile to a show. It is not primary.
