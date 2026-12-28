@@ -1216,8 +1216,8 @@ mod tests {
             },
         ];
         let names = unambiguous_aliases(&rows);
-        assert!(!names.contains(&"example".to_owned()));
-        assert!(names.contains(&"uniquealias".to_owned()));
+        assert!(!names.contains("example"));
+        assert!(names.contains("uniquealias"));
     }
 
     #[test]
