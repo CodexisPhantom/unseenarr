@@ -8,10 +8,74 @@ use db::entities::{role_permissions, roles, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
 const PASSWORD: &str = "correct horse";
+
+/// Signals when a request reaches `DatabaseConnection::begin_with_options`,
+/// so a test can release its held write lock at a known point in the handler.
+#[derive(Clone)]
+struct BeginSignal {
+    tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BeginSignal {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "begin_with_options" {
+            let _ = self.tx.send(());
+        }
+    }
+}
+
+fn begin_watcher() -> (
+    impl tracing::Subscriber + Send + Sync + 'static,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::registry().with(BeginSignal { tx });
+    (subscriber, rx)
+}
+
+async fn wait_for_begin(rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the request reached its write transaction")
+        .expect("the signal channel stays open");
+}
+
+fn owner_request(app: &App, path: &str, body: Option<Value>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &app.owner);
+    let body = match body {
+        Some(body) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    request.body(body).unwrap()
+}
+
+async fn response_json(response: axum::response::Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
 
 struct App {
     router: Router,
@@ -222,27 +286,138 @@ async fn two_overlapping_creates_at_once_refuse_one() {
     let inner = movies.join("4k");
     std::fs::create_dir_all(&inner).unwrap();
 
-    let (first, second) = tokio::join!(
-        app.owner(Method::POST, PATH, Some(add(&movies))),
-        app.owner(Method::POST, PATH, Some(add(&inner))),
-    );
-    let created = [&first, &second]
-        .into_iter()
+    // Hold the write lock so both requests reach their transaction before
+    // either can list the root folders.
+    let guard = db::begin_immediate(&app.state.db).await.unwrap();
+    let (first_subscriber, mut first_begins) = begin_watcher();
+    let (second_subscriber, mut second_begins) = begin_watcher();
+    let first_task = {
+        let router = app.router.clone();
+        let request = owner_request(&app, PATH, Some(add(&movies)));
+        tokio::spawn(async move {
+            router
+                .oneshot(request)
+                .with_subscriber(first_subscriber)
+                .await
+                .unwrap()
+        })
+    };
+    let second_task = {
+        let router = app.router.clone();
+        let request = owner_request(&app, PATH, Some(add(&inner)));
+        tokio::spawn(async move {
+            router
+                .oneshot(request)
+                .with_subscriber(second_subscriber)
+                .await
+                .unwrap()
+        })
+    };
+    wait_for_begin(&mut first_begins).await;
+    wait_for_begin(&mut second_begins).await;
+    guard.commit().await.unwrap();
+
+    let (first_reply, second_reply) = tokio::join!(first_task, second_task);
+    let (first_status, first_body) = response_json(first_reply.unwrap()).await;
+    let (second_status, second_body) = response_json(second_reply.unwrap()).await;
+    let replies = [(first_status, first_body), (second_status, second_body)];
+    let created = replies
+        .iter()
         .filter(|(status, _)| *status == StatusCode::CREATED)
         .count();
-    assert_eq!(created, 1, "{first:?} {second:?}");
-    let refused = [first, second]
-        .into_iter()
+    assert_eq!(created, 1, "{replies:?}");
+    let (_, refused) = replies
+        .iter()
         .find(|(status, _)| *status != StatusCode::CREATED)
         .unwrap();
-    assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{refused:?}");
-    let message = refused.1["errors"][0]["message"].as_str().unwrap();
+    assert_eq!(refused["errors"][0]["field"], "path", "{refused}");
+    let message = refused["errors"][0]["message"].as_str().unwrap();
     assert!(
         message.starts_with("is inside") || message.starts_with("contains"),
-        "{refused:?}"
+        "{refused}"
     );
     let (_, reply) = app.owner(Method::GET, PATH, None).await;
     assert_eq!(reply.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn two_creates_of_the_same_path_at_once_refuse_one() {
+    let app = App::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let movies = dir.path().join("movies");
+    std::fs::create_dir_all(&movies).unwrap();
+
+    let guard = db::begin_immediate(&app.state.db).await.unwrap();
+    let (first_subscriber, mut first_begins) = begin_watcher();
+    let (second_subscriber, mut second_begins) = begin_watcher();
+    let first_task = {
+        let router = app.router.clone();
+        let request = owner_request(&app, PATH, Some(add(&movies)));
+        tokio::spawn(async move {
+            router
+                .oneshot(request)
+                .with_subscriber(first_subscriber)
+                .await
+                .unwrap()
+        })
+    };
+    let second_task = {
+        let router = app.router.clone();
+        let request = owner_request(&app, PATH, Some(add(&movies)));
+        tokio::spawn(async move {
+            router
+                .oneshot(request)
+                .with_subscriber(second_subscriber)
+                .await
+                .unwrap()
+        })
+    };
+    wait_for_begin(&mut first_begins).await;
+    wait_for_begin(&mut second_begins).await;
+    guard.commit().await.unwrap();
+
+    let (first_reply, second_reply) = tokio::join!(first_task, second_task);
+    let (first_status, first_body) = response_json(first_reply.unwrap()).await;
+    let (second_status, second_body) = response_json(second_reply.unwrap()).await;
+    let mut replies = [(first_status, first_body), (second_status, second_body)];
+    replies.sort_by_key(|(status, _)| *status);
+    assert_eq!(
+        replies[0].0,
+        StatusCode::CREATED,
+        "{} {}",
+        replies[0].1,
+        replies[1].1
+    );
+    assert_eq!(replies[1].0, StatusCode::CONFLICT, "{}", replies[1].1);
+    assert_eq!(replies[1].1["code"], "path_taken");
+    let (_, reply) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(reply.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_library_is_rejected_on_create_and_move() {
+    let app = App::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({ "path": dir.path().to_str().unwrap(), "libraryId": 999 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "libraryId");
+
+    let id = create(&app, dir.path()).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{PATH}/{id}"),
+            Some(json!({ "libraryId": 999 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "libraryId");
 }
 
 #[tokio::test]

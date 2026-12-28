@@ -347,35 +347,51 @@ struct RootEntry {
 /// Why `path` cannot become a new root folder, or `None` when it can. An
 /// import may run before the disk is mounted here, so a folder that does not
 /// exist yet is accepted, unlike on the root folder page.
-async fn root_refusal(
-    path: &str,
-    roots: &[RootEntry],
-    may_add_roots: bool,
-) -> Result<Option<&'static str>, Problem> {
+fn root_path_refusal(path: &str, may_add_roots: bool) -> Option<&'static str> {
     if !may_add_roots {
-        return Ok(Some("adding a root folder needs `settings:manage`"));
+        return Some("adding a root folder needs `settings:manage`");
     }
     let new = PathBuf::from(path);
     if !new.has_root() {
-        return Ok(Some("it is not an absolute path on this machine"));
+        return Some("it is not an absolute path on this machine");
     }
     if new.components().any(|part| part == Component::ParentDir) {
-        return Ok(Some("it contains `..`"));
+        return Some("it contains `..`");
     }
     if new.parent().is_none() {
-        return Ok(Some("it is the top of a filesystem"));
+        return Some("it is the top of a filesystem");
     }
+    None
+}
+
+/// Whether `path` overlaps any root folder known to the run, as a preview
+/// counts it. A run decides with [`root_folders::create_checked`] inside its
+/// write transaction.
+async fn roots_overlap(path: &str, roots: &[RootEntry]) -> Result<bool, Problem> {
+    let new = PathBuf::from(path);
     let roots: Vec<PathBuf> = roots.iter().map(|root| PathBuf::from(&root.path)).collect();
     // Links are resolved, as on the root folder page. A folder that is not
     // there is compared as written.
-    let overlaps = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let resolve = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
         let roots: Vec<PathBuf> = roots.into_iter().map(resolve).collect();
         root_folder::overlap(&resolve(new), roots.iter().map(PathBuf::as_path)).is_some()
     })
     .await
-    .map_err(failed)?;
-    Ok(overlaps.then_some("it overlaps another root folder"))
+    .map_err(failed)
+}
+
+/// Resolves the new path and existing roots off the async runtime, before
+/// [`root_folders::create_checked`] starts its write transaction.
+async fn prepare_root_check(
+    path: &str,
+    existing: &[db::entities::root_folders::Model],
+) -> Result<root_folders::RootFolderCheck, Problem> {
+    let path = PathBuf::from(path);
+    let existing = existing.to_vec();
+    tokio::task::spawn_blocking(move || root_folders::RootFolderCheck::prepare(&path, &existing))
+        .await
+        .map_err(failed)
 }
 
 fn availability_rank(value: &str) -> Option<u8> {
@@ -645,14 +661,13 @@ impl Run<'_> {
     ) -> Result<(), Problem> {
         let db = &self.state.db;
         let media_kind = profiles::MOVIE;
-        self.roots = root_folders::list(db)
-            .await
-            .map_err(failed)?
-            .into_iter()
+        let mut known_rows = root_folders::list(db).await.map_err(failed)?;
+        self.roots = known_rows
+            .iter()
             .map(|row| RootEntry {
                 id: row.id,
                 path: trim_separators(&row.path).to_owned(),
-                media_kind: row.media_kind,
+                media_kind: row.media_kind.clone(),
             })
             .collect();
         for folder in remote {
@@ -685,7 +700,7 @@ impl Run<'_> {
                 }
                 continue;
             }
-            if let Some(why) = root_refusal(&path, &self.roots, self.may_add_roots).await? {
+            if let Some(why) = root_path_refusal(&path, self.may_add_roots) {
                 self.report.root_folders.skipped += 1;
                 self.report
                     .notes
@@ -693,11 +708,69 @@ impl Run<'_> {
                 continue;
             }
             let id = if self.apply {
-                root_folders::create_for_kind(&self.state.db, path, media_kind)
-                    .await
-                    .map_err(failed)?
-                    .id
+                let check = prepare_root_check(&path, &known_rows).await?;
+                match root_folders::create_checked(db, path.clone(), media_kind, None, check).await
+                {
+                    Ok(root_folders::CheckedRoot::Created(created)) => {
+                        known_rows.push(created.clone());
+                        created.id
+                    }
+                    Ok(root_folders::CheckedRoot::Existing(existing)) => {
+                        if !self.roots.iter().any(|root| root.id == existing.id) {
+                            self.roots.push(RootEntry {
+                                id: existing.id,
+                                path: key,
+                                media_kind: existing.media_kind.clone(),
+                            });
+                        }
+                        if existing.media_kind == media_kind {
+                            self.report.root_folders.matched += 1;
+                            self.remember(store::ROOT_FOLDER, folder.id, existing.id)
+                                .await?;
+                        } else {
+                            self.report.root_folders.skipped += 1;
+                            self.report.notes.push(format!(
+                                "Root folder {path} skipped: it is a {} root folder.",
+                                existing.media_kind
+                            ));
+                        }
+                        continue;
+                    }
+                    Err(
+                        root_folders::CreateRootError::Inside(_)
+                        | root_folders::CreateRootError::Contains(_),
+                    ) => {
+                        self.report.root_folders.skipped += 1;
+                        self.report.notes.push(format!(
+                            "Root folder {path} skipped: it overlaps another root folder."
+                        ));
+                        continue;
+                    }
+                    Err(
+                        root_folders::CreateRootError::LibraryNotFound
+                        | root_folders::CreateRootError::NoLibrary,
+                    ) => {
+                        self.report.root_folders.skipped += 1;
+                        self.report
+                            .notes
+                            .push(format!("Root folder {path} skipped: no library exists."));
+                        continue;
+                    }
+                    Err(root_folders::CreateRootError::InvalidKind) => {
+                        return Err(failed("invalid root folder kind"));
+                    }
+                    Err(root_folders::CreateRootError::Db(error)) => {
+                        return Err(failed(error));
+                    }
+                }
             } else {
+                if roots_overlap(&path, &self.roots).await? {
+                    self.report.root_folders.skipped += 1;
+                    self.report.notes.push(format!(
+                        "Root folder {path} skipped: it overlaps another root folder."
+                    ));
+                    continue;
+                }
                 self.placeholder()
             };
             self.roots.push(RootEntry {
@@ -1826,14 +1899,13 @@ impl SonarrRun<'_> {
     ) -> Result<(), Problem> {
         let db = &self.state.db;
         let media_kind = profiles::SHOW;
-        self.roots = root_folders::list(db)
-            .await
-            .map_err(failed)?
-            .into_iter()
+        let mut known_rows = root_folders::list(db).await.map_err(failed)?;
+        self.roots = known_rows
+            .iter()
             .map(|row| RootEntry {
                 id: row.id,
                 path: trim_separators(&row.path).to_owned(),
-                media_kind: row.media_kind,
+                media_kind: row.media_kind.clone(),
             })
             .collect();
         for folder in remote {
@@ -1860,7 +1932,7 @@ impl SonarrRun<'_> {
                 }
                 continue;
             }
-            if let Some(why) = root_refusal(&path, &self.roots, self.may_add_roots).await? {
+            if let Some(why) = root_path_refusal(&path, self.may_add_roots) {
                 self.report.root_folders.skipped += 1;
                 self.report
                     .notes
@@ -1868,11 +1940,70 @@ impl SonarrRun<'_> {
                 continue;
             }
             let id = if self.apply {
-                root_folders::create_for_kind(&self.state.db, path, media_kind)
-                    .await
-                    .map_err(failed)?
-                    .id
+                let check = prepare_root_check(&path, &known_rows).await?;
+                match root_folders::create_checked(db, path.clone(), media_kind, None, check).await
+                {
+                    Ok(root_folders::CheckedRoot::Created(created)) => {
+                        known_rows.push(created.clone());
+                        created.id
+                    }
+                    Ok(root_folders::CheckedRoot::Existing(existing)) => {
+                        let index = if let Some(index) =
+                            self.roots.iter().position(|root| root.id == existing.id)
+                        {
+                            index
+                        } else {
+                            self.roots.push(RootEntry {
+                                id: existing.id,
+                                path: key,
+                                media_kind: existing.media_kind,
+                            });
+                            self.roots.len() - 1
+                        };
+                        if self.root_usable(index, &path).await? {
+                            let id = self.roots[index].id;
+                            self.report.root_folders.matched += 1;
+                            self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+                        } else {
+                            self.report.root_folders.skipped += 1;
+                        }
+                        continue;
+                    }
+                    Err(
+                        root_folders::CreateRootError::Inside(_)
+                        | root_folders::CreateRootError::Contains(_),
+                    ) => {
+                        self.report.root_folders.skipped += 1;
+                        self.report.notes.push(format!(
+                            "Root folder {path} skipped: it overlaps another root folder."
+                        ));
+                        continue;
+                    }
+                    Err(
+                        root_folders::CreateRootError::LibraryNotFound
+                        | root_folders::CreateRootError::NoLibrary,
+                    ) => {
+                        self.report.root_folders.skipped += 1;
+                        self.report
+                            .notes
+                            .push(format!("Root folder {path} skipped: no library exists."));
+                        continue;
+                    }
+                    Err(root_folders::CreateRootError::InvalidKind) => {
+                        return Err(failed("invalid root folder kind"));
+                    }
+                    Err(root_folders::CreateRootError::Db(error)) => {
+                        return Err(failed(error));
+                    }
+                }
             } else {
+                if roots_overlap(&path, &self.roots).await? {
+                    self.report.root_folders.skipped += 1;
+                    self.report.notes.push(format!(
+                        "Root folder {path} skipped: it overlaps another root folder."
+                    ));
+                    continue;
+                }
                 self.placeholder()
             };
             self.roots.push(RootEntry {

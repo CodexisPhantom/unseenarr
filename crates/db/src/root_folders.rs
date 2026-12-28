@@ -1,9 +1,12 @@
 //! Root folders (docs/04-database.md, "Library tables").
 
+use std::path::{Path, PathBuf};
+
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
+use unseenarr_core::root_folder::{self, Overlap};
 
 use crate::entities::{movies, root_folders, shows};
 
@@ -15,6 +18,8 @@ pub enum RootFolderError {
     InUse,
     /// A media kind other than `movie` or `show`.
     InvalidKind,
+    /// No library has the given id.
+    LibraryNotFound,
     Db(DbErr),
 }
 
@@ -194,11 +199,175 @@ pub async fn set_library(
         .one(&txn)
         .await?
         .ok_or(RootFolderError::NotFound)?;
+    if !crate::libraries::exists(&txn, library_id).await? {
+        return Err(RootFolderError::LibraryNotFound);
+    }
     let mut active: root_folders::ActiveModel = current.into();
     active.library_id = Set(library_id);
     let folder = active.update(&txn).await?;
     txn.commit().await?;
     Ok(folder)
+}
+
+fn resolve(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+struct KnownRoot {
+    id: i32,
+    canonical: PathBuf,
+}
+
+/// Resolved paths for the overlap check of [`create_checked`]. Build it off the
+/// async runtime and before [`create_checked`] starts its write transaction.
+pub struct RootFolderCheck {
+    canonical: PathBuf,
+    known: Vec<KnownRoot>,
+}
+
+impl RootFolderCheck {
+    /// Canonicalizes `path` and every stored root folder path. A missing path
+    /// is compared as written.
+    pub fn prepare(path: &Path, existing: &[root_folders::Model]) -> Self {
+        Self::from_canonical(resolve(path.to_path_buf()), existing)
+    }
+
+    /// Like [`Self::prepare`] for a new path that is already canonical.
+    pub fn from_canonical(canonical: PathBuf, existing: &[root_folders::Model]) -> Self {
+        Self {
+            canonical,
+            known: existing
+                .iter()
+                .map(|row| KnownRoot {
+                    id: row.id,
+                    canonical: resolve(PathBuf::from(&row.path)),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What [`create_checked`] did.
+#[derive(Debug)]
+pub enum CheckedRoot {
+    Created(root_folders::Model),
+    /// A root folder at the same canonical path already exists.
+    Existing(root_folders::Model),
+}
+
+/// Why [`create_checked`] refused a root folder.
+#[derive(Debug)]
+pub enum CreateRootError {
+    InvalidKind,
+    /// The given library id does not exist.
+    LibraryNotFound,
+    /// No library exists for a default library id.
+    NoLibrary,
+    /// The new path lies inside this stored root folder.
+    Inside(root_folders::Model),
+    /// The new path contains this stored root folder.
+    Contains(root_folders::Model),
+    Db(DbErr),
+}
+
+/// Creates a root folder after checking its canonical path against the root
+/// folders in the same write transaction. Rows added since `check` was built
+/// are canonicalized here; rows in its snapshot keep their resolved path.
+/// `library_id` of `None` uses the default library.
+pub async fn create_checked(
+    db: &DatabaseConnection,
+    path: String,
+    media_kind: &str,
+    library_id: Option<i32>,
+    check: RootFolderCheck,
+) -> Result<CheckedRoot, CreateRootError> {
+    validate_kind(media_kind).map_err(|_| CreateRootError::InvalidKind)?;
+    let txn = crate::begin_immediate(db)
+        .await
+        .map_err(CreateRootError::Db)?;
+    let library_id = match library_id {
+        Some(id) => {
+            if !crate::libraries::exists(&txn, id)
+                .await
+                .map_err(CreateRootError::Db)?
+            {
+                return Err(CreateRootError::LibraryNotFound);
+            }
+            id
+        }
+        None => crate::libraries::default_id(&txn)
+            .await
+            .map_err(CreateRootError::Db)?
+            .ok_or(CreateRootError::NoLibrary)?,
+    };
+    let rows = list(&txn).await.map_err(CreateRootError::Db)?;
+    let mut entries: Vec<(root_folders::Model, PathBuf)> = rows
+        .into_iter()
+        .map(|row| {
+            let canonical = check
+                .known
+                .iter()
+                .find(|known| known.id == row.id)
+                .map_or_else(
+                    || resolve(PathBuf::from(&row.path)),
+                    |known| known.canonical.clone(),
+                );
+            (row, canonical)
+        })
+        .collect();
+    let clash = root_folder::overlap(
+        &check.canonical,
+        entries.iter().map(|(_, canonical)| canonical.as_path()),
+    )
+    .map(|overlap| {
+        let (kind, found) = match overlap {
+            Overlap::Same(found) => (0u8, found),
+            Overlap::Inside(found) => (1, found),
+            Overlap::Contains(found) => (2, found),
+        };
+        let index = entries
+            .iter()
+            .position(|(_, canonical)| canonical.as_path() == found)
+            .expect("an overlap points to an existing root folder");
+        (kind, index)
+    });
+    if let Some((kind, index)) = clash {
+        let (row, _) = entries.swap_remove(index);
+        return match kind {
+            0 => Ok(CheckedRoot::Existing(row)),
+            1 => Err(CreateRootError::Inside(row)),
+            _ => Err(CreateRootError::Contains(row)),
+        };
+    }
+    let inserted = root_folders::ActiveModel {
+        path: Set(path.clone()),
+        media_kind: Set(media_kind.to_owned()),
+        library_id: Set(library_id),
+        created_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await;
+    match inserted {
+        Ok(folder) => {
+            txn.commit().await.map_err(CreateRootError::Db)?;
+            Ok(CheckedRoot::Created(folder))
+        }
+        Err(error) => match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => {
+                let existing = root_folders::Entity::find()
+                    .filter(root_folders::Column::Path.eq(&path))
+                    .one(&txn)
+                    .await
+                    .map_err(CreateRootError::Db)?;
+                existing
+                    .map(CheckedRoot::Existing)
+                    .ok_or(CreateRootError::Db(error))
+            }
+            Some(SqlErr::ForeignKeyConstraintViolation(_)) => Err(CreateRootError::LibraryNotFound),
+            _ => Err(CreateRootError::Db(error)),
+        },
+    }
 }
 
 /// Deletes a root folder that no movie or show uses.

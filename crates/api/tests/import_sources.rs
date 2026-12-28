@@ -11,12 +11,50 @@ use db::import_sources as store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
 const PASSWORD: &str = "correct horse";
+
+/// Signals when a request reaches `DatabaseConnection::begin_with_options`,
+/// so a test can release its held write lock at a known point in the handler.
+#[derive(Clone)]
+struct BeginSignal {
+    tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BeginSignal {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "begin_with_options" {
+            let _ = self.tx.send(());
+        }
+    }
+}
+
+fn begin_watcher() -> (
+    impl tracing::Subscriber + Send + Sync + 'static,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::registry().with(BeginSignal { tx });
+    (subscriber, rx)
+}
+
+async fn wait_for_begin(rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the request reached its write transaction")
+        .expect("the signal channel stays open");
+}
 
 struct App {
     router: Router,
@@ -4128,6 +4166,119 @@ async fn an_unsafe_root_folder_is_not_added() {
     let paths: Vec<&str> = folders.iter().map(|row| row.path.as_str()).collect();
     assert_eq!(paths, ["/movies"], "{report}");
     assert_eq!(report["rootFolders"]["skipped"], 4, "{report}");
+}
+
+#[tokio::test]
+async fn concurrent_imports_do_not_add_overlapping_root_folders() {
+    let (app, _tmdb) = app().await;
+    let first_server = MockServer::start().await;
+    let second_server = MockServer::start().await;
+    for (server, root) in [(&first_server, "/movies"), (&second_server, "/movies/4k")] {
+        let folders = format!(
+            r#"[{{"path":"{root}","accessible":true,"freeSpace":1,"unmappedFolders":[],"id":1}}]"#
+        );
+        Mock::given(method("GET"))
+            .and(path("/api/v3/rootfolder"))
+            .respond_with(json_body(&folders, 200))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/qualitydefinition"))
+            .respond_with(json_body(DEFINITIONS, 200))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let first = add_source_extra(
+        &app,
+        "First",
+        &first_server,
+        json!({ "resources": ["rootFolders"] }),
+    )
+    .await;
+    let second = add_source_extra(
+        &app,
+        "Second",
+        &second_server,
+        json!({ "resources": ["rootFolders"] }),
+    )
+    .await;
+
+    // Hold the write lock so both runs reach their root folder transaction
+    // before either can list the root folders.
+    let guard = db::begin_immediate(&app.state.db).await.unwrap();
+    let (first_subscriber, mut first_begins) = begin_watcher();
+    let (second_subscriber, mut second_begins) = begin_watcher();
+    let first_task = {
+        let router = app.router.clone();
+        let cookie = app.owner.clone();
+        tokio::spawn(async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{SOURCES}/{first}/run"))
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap();
+            router
+                .oneshot(request)
+                .with_subscriber(first_subscriber)
+                .await
+                .unwrap()
+        })
+    };
+    let second_task = {
+        let router = app.router.clone();
+        let cookie = app.owner.clone();
+        tokio::spawn(async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{SOURCES}/{second}/run"))
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap();
+            router
+                .oneshot(request)
+                .with_subscriber(second_subscriber)
+                .await
+                .unwrap()
+        })
+    };
+    wait_for_begin(&mut first_begins).await;
+    wait_for_begin(&mut second_begins).await;
+    guard.commit().await.unwrap();
+
+    let (first_reply, second_reply) = tokio::join!(first_task, second_task);
+    let mut reports = Vec::new();
+    for reply in [first_reply.unwrap(), second_reply.unwrap()] {
+        let status = reply.status();
+        let bytes = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        reports.push(body);
+    }
+    let created: u64 = reports
+        .iter()
+        .map(|report| report["rootFolders"]["created"].as_u64().unwrap())
+        .sum();
+    let skipped: u64 = reports
+        .iter()
+        .map(|report| report["rootFolders"]["skipped"].as_u64().unwrap())
+        .sum();
+    assert_eq!(created, 1, "{reports:?}");
+    assert_eq!(skipped, 1, "{reports:?}");
+    assert!(
+        reports.iter().any(|report| report["notes"]
+            .to_string()
+            .contains("overlaps another root folder")),
+        "{reports:?}"
+    );
+    let roots = db::root_folders::list(&app.state.db).await.unwrap();
+    assert_eq!(roots.len(), 1);
 }
 
 #[tokio::test]
