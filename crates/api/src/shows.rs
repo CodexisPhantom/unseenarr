@@ -1543,83 +1543,14 @@ pub async fn delete_episode_file(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    let covered = db::shows::episodes_of_file(&state.db, fid)
-        .await
-        .map_err(failed)?;
-    let episode_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
-    let root = root_path(&state, &show).await?;
-    let dir = crate::movies::movie_dir(&root, &show.folder_name);
-    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
-    let resolved = resolve_episode_file_for(
-        &state,
-        &caller,
-        Permission::LibraryDelete,
-        &show,
-        &root,
-        dir.as_deref(),
-        &roots,
-        &file,
-    )
-    .await?;
-    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
-    let subtitles = crate::subtitles::SubtitleDiscard::prepare_episode_stored(
-        &state.db,
-        &roots,
-        &root,
-        show.root_folder_id,
-        dir.as_deref(),
-        crate::subtitles::VideoFile {
-            target: db::subtitles::Target::EpisodeFile(fid),
-            relative_path: &file.relative_path,
-            added_at: &file.added_at,
-        },
-        crate::subtitles::HistoryOwner::Show(show.id),
-        &[],
-        crate::subtitles::DiscardTarget::State(&state),
-    )
-    .await
-    .map_err(|error| match error {
-        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
-            crate::recycle_bin::discard_failed(error)
-        }
-        error => failed(error),
-    })?;
-    subtitles.ensure_delete_roots(&state, &caller).await?;
-    let prune_path = resolved.path.clone();
-    crate::recycle_bin::discard_in_root(&state, &resolved.root, resolved.path, &file.relative_path)
-        .await?;
-    subtitles
-        .execute()
-        .await
-        .map_err(crate::subtitles::subtitle_discard_failed)?;
-    let prune_base = resolved
-        .folder_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&resolved.root));
-    crate::movies::prune_empty_parents(&prune_path, &prune_base);
-    let deleted = db::shows::delete_episode_file(&state.db, fid)
-        .await
-        .map_err(failed)?;
-    if !deleted {
-        return Err(Problem::not_found());
-    }
-    let history = json!({
-        "fileId": fid,
-        "relativePath": &file.relative_path,
-        "qualityId": file.quality_id,
-        "showId": id,
-        "episodeIds": &episode_ids,
-    });
-    if let Err(error) = db::history::record_file_deleted_show(
-        &state.db,
-        id,
-        episode_ids.first().copied(),
-        history.to_string(),
-    )
-    .await
-    {
-        tracing::warn!(show_id = id, file = fid, %error, "could not record the file delete in history");
-    }
+    let quality_profile_id = match file.show_profile_id {
+        Some(link) => db::shows::link_quality_profile_id(&state.db, link)
+            .await
+            .map_err(failed)?,
+        None => None,
+    };
+    let episode_ids =
+        delete_episode_file_now(&state, &caller, &show, &file, quality_profile_id).await?;
     let event = Event::new("show.file_deleted")
         .target("show", id)
         .data(json!({
@@ -1630,6 +1561,100 @@ pub async fn delete_episode_file(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Discards one stored episode file from disk and from the library, then
+/// records its deleted history row. Returns the ids of the episodes the
+/// file covered. The caller has already checked access to the show's root
+/// folder.
+pub(crate) async fn delete_episode_file_now(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    show: &shows::Model,
+    file: &episode_files::Model,
+    quality_profile_id: Option<i32>,
+) -> Result<Vec<i32>, Problem> {
+    let covered = db::shows::episodes_of_file(&state.db, file.id)
+        .await
+        .map_err(failed)?;
+    let episode_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
+    let root = root_path(state, show).await?;
+    let dir = crate::movies::movie_dir(&root, &show.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let resolved = resolve_episode_file_for(
+        state,
+        caller,
+        Permission::LibraryDelete,
+        show,
+        &root,
+        dir.as_deref(),
+        &roots,
+        file,
+    )
+    .await?;
+    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
+    let subtitles = crate::subtitles::SubtitleDiscard::prepare_episode_stored(
+        &state.db,
+        &roots,
+        &root,
+        show.root_folder_id,
+        dir.as_deref(),
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::EpisodeFile(file.id),
+            relative_path: &file.relative_path,
+            added_at: &file.added_at,
+        },
+        crate::subtitles::HistoryOwner::Show(show.id),
+        &[],
+        crate::subtitles::DiscardTarget::State(state),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
+            crate::recycle_bin::discard_failed(error)
+        }
+        error => failed(error),
+    })?;
+    subtitles.ensure_delete_roots(state, caller).await?;
+    let prune_path = resolved.path.clone();
+    crate::recycle_bin::discard_in_root(state, &resolved.root, resolved.path, &file.relative_path)
+        .await?;
+    subtitles
+        .execute()
+        .await
+        .map_err(crate::subtitles::subtitle_discard_failed)?;
+    let prune_base = resolved
+        .folder_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&resolved.root));
+    crate::movies::prune_empty_parents(&prune_path, &prune_base);
+    let deleted = db::shows::delete_episode_file(&state.db, file.id)
+        .await
+        .map_err(failed)?;
+    if !deleted {
+        return Err(Problem::not_found());
+    }
+    let mut history = json!({
+        "fileId": file.id,
+        "relativePath": &file.relative_path,
+        "qualityId": file.quality_id,
+        "showId": show.id,
+        "episodeIds": &episode_ids,
+    });
+    if let Some(profile_id) = quality_profile_id {
+        history["qualityProfileId"] = json!(profile_id);
+    }
+    if let Err(error) = db::history::record_file_deleted_show(
+        &state.db,
+        show.id,
+        episode_ids.first().copied(),
+        history.to_string(),
+    )
+    .await
+    {
+        tracing::warn!(show_id = show.id, file = file.id, %error, "could not record the file delete in history");
+    }
+    Ok(episode_ids)
 }
 
 /// Attaches one more show quality profile to a show. It is not primary.

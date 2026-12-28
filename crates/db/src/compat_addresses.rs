@@ -343,15 +343,15 @@ mod tests {
         assert_eq!(created.profile_ids, vec![anime, hd]);
 
         assert!(matches!(
-            create(&db, profiles::MOVIE, "4K".into(), &[hd]),
+            create(&db, profiles::MOVIE, "4K".into(), &[hd]).await,
             Err(AddressError::ProfileTaken)
         ));
         assert!(matches!(
-            create(&db, profiles::MOVIE, "Bad".into(), &[show]),
+            create(&db, profiles::MOVIE, "Bad".into(), &[show]).await,
             Err(AddressError::ProfileWrongKind)
         ));
         assert!(matches!(
-            create(&db, profiles::MOVIE, "Empty".into(), &[]),
+            create(&db, profiles::MOVIE, "Empty".into(), &[]).await,
             Err(AddressError::EmptyProfiles)
         ));
 
@@ -369,7 +369,10 @@ mod tests {
         );
 
         delete(&db, created.id).await.unwrap();
-        assert!(matches!(delete(&db, created.id).await, Err(AddressError::NotFound)));
+        assert!(matches!(
+            delete(&db, created.id).await,
+            Err(AddressError::NotFound)
+        ));
         assert_eq!(profiles::find(&db, hd).await.unwrap().unwrap().id, hd);
     }
 }

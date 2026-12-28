@@ -16,6 +16,7 @@ pub mod base_path;
 mod blocklist;
 mod collections;
 pub mod compat;
+mod compat_addresses;
 mod custom_formats;
 mod dashboard;
 mod download_clients;
@@ -1024,6 +1025,21 @@ pub fn routes() -> ApiRouter {
             routes!(root_folders::list_root_folders),
         )
         .require(
+            Permission::SettingsManage,
+            routes!(compat_addresses::list_addresses),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(compat_addresses::create_address),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(
+                compat_addresses::update_address,
+                compat_addresses::delete_address
+            ),
+        )
+        .require(
             Permission::LibraryEdit,
             routes!(root_folders::list_move_targets),
         )
@@ -1205,6 +1221,7 @@ pub fn router(state: AppState) -> Router {
     let sonarr_feed_fallback = sonarr_feed.clone();
     let mcp = mcp::router(&state);
     let web_state = state.clone();
+    let named_state = state.clone();
     let app = api
         .nest("/api/auth", auth)
         .nest_service(radarr::API_BASE, radarr)
@@ -1217,6 +1234,7 @@ pub fn router(state: AppState) -> Router {
             let sonarr = sonarr_fallback.clone();
             let radarr_feed = radarr_feed_fallback.clone();
             let sonarr_feed = sonarr_feed_fallback.clone();
+            let named_state = named_state.clone();
             async move {
                 let req = match compat::dispatch_prefix(req, radarr::FEED_BASE) {
                     Ok(rewritten) => {
@@ -1232,6 +1250,30 @@ pub fn router(state: AppState) -> Router {
                             .await
                             .unwrap_or_else(|never| match never {});
                     }
+                    Err(req) => req,
+                };
+                let req = match compat_addresses::route_named(
+                    req,
+                    &named_state,
+                    "radarr",
+                    db::profiles::MOVIE,
+                    radarr.clone(),
+                )
+                .await
+                {
+                    Ok(response) => return response,
+                    Err(req) => req,
+                };
+                let req = match compat_addresses::route_named(
+                    req,
+                    &named_state,
+                    "sonarr",
+                    db::profiles::SHOW,
+                    sonarr.clone(),
+                )
+                .await
+                {
+                    Ok(response) => return response,
                     Err(req) => req,
                 };
                 let req = match compat::dispatch_prefix(req, radarr::API_BASE) {
