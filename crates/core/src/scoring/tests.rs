@@ -365,6 +365,7 @@ fn tv_alias_with_a_later_season_matches_that_season_not_season_one() {
     let show = TvShow {
         title: "Mob Psycho 100",
         original_title: None,
+        original_language: None,
         aliases: &["Mob Psycho 100 II"],
         year: Some(2016),
         runtime_minutes: None,
