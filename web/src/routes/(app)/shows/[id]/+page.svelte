@@ -40,6 +40,7 @@
 	const edit = $derived(session.can('library:edit'));
 	const add = $derived(session.can('library:add'));
 	const remove = $derived(session.can('library:delete'));
+	const canReadProfiles = $derived(session.can('profiles:read'));
 
 	const show = createQuery(() => ({
 		queryKey: ['show', id],
@@ -62,7 +63,7 @@
 
 	const allProfiles = createQuery(() => ({
 		queryKey: ['quality-profiles'],
-		enabled: read && session.can('profiles:read'),
+		enabled: read && canReadProfiles,
 		retry: false,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/quality-profiles');
@@ -106,6 +107,7 @@
 	}
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
+	let profileFailure = $state('');
 	let removingFile = $state<EpisodeFile | null>(null);
 	let fileFailure = $state('');
 	let regradeFailure = $state('');
@@ -126,6 +128,7 @@
 		const name =
 			allProfiles.data?.find((entry) => entry.id === profile.qualityProfileId)?.name ??
 			`Profile ${profile.qualityProfileId}`;
+		profileFailure = '';
 		removingProfile = { id: profile.id, name };
 	}
 
@@ -145,6 +148,10 @@
 			openSeasons.add(seasonNumber);
 		}
 	}
+
+	const offered = $derived(
+		show.data ? unattachedShowProfiles(allProfiles.data ?? [], show.data) : []
+	);
 
 	const queryClient = useQueryClient();
 
@@ -268,8 +275,13 @@
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
-		onSuccess: () => invalidateShow(),
-		onError: (error) => (failure = error.message)
+		onMutate: () => (profileFailure = ''),
+		onSuccess: () => {
+			removingProfile = null;
+			profileFailure = '';
+			invalidateShow();
+		},
+		onError: (error) => (profileFailure = error.message)
 	}));
 
 	const makePrimary = createMutation(() => ({
@@ -405,9 +417,11 @@
 									{monitorNewItemsNames[s.monitorNewItems] ?? s.monitorNewItems}
 								</Select.Trigger>
 								<Select.Content>
-									{#each Object.entries(monitorNewItemsNames) as [value, label] (value)}
-										<Select.Item {value} {label} />
-									{/each}
+									<Select.Group>
+										{#each Object.entries(monitorNewItemsNames) as [value, label] (value)}
+											<Select.Item {value} {label} />
+										{/each}
+									</Select.Group>
 								</Select.Content>
 							</Select.Root>
 						{:else}
@@ -482,7 +496,7 @@
 										<Button
 											variant="outline"
 											size="sm"
-											disabled={removeProfile.isPending || s.profiles.length === 1}
+											disabled={removeProfile.isPending || profile.isPrimary || s.profiles.length === 1}
 											onclick={() => openRemoveProfile(profile)}
 										>
 											Remove
@@ -495,34 +509,49 @@
 				</Table.Body>
 			</Table.Root>
 		{/if}
-		{#if add && allProfiles.data && unattachedShowProfiles(allProfiles.data, s).length > 0}
-			{@const offered = unattachedShowProfiles(allProfiles.data, s)}
+		{#if add && allProfiles.data && offered.length > 0}
 			<div class="mt-3 flex flex-wrap items-end gap-2">
 				<div class="grid gap-2">
 					<Select.Root
 						type="single"
 						value={newProfileId === null ? '' : String(newProfileId)}
-						onValueChange={(value) => (newProfileId = Number(value))}
+						onValueChange={(value) => (newProfileId = value ? Number(value) : null)}
 					>
 						<Select.Trigger class="w-52" aria-label="Quality profile to add">
 							{offered.find((p) => p.id === newProfileId)?.name ?? 'Choose a profile'}
 						</Select.Trigger>
 						<Select.Content>
-							{#each offered as profile (profile.id)}
-								<Select.Item value={String(profile.id)} label={profile.name} />
-							{/each}
+							<Select.Group>
+								{#each offered as profile (profile.id)}
+									<Select.Item value={String(profile.id)} label={profile.name} />
+								{/each}
+							</Select.Group>
 						</Select.Content>
 					</Select.Root>
 				</div>
 				<Button
 					variant="outline"
 					size="sm"
-					disabled={newProfileId === null || addProfile.isPending}
-					onclick={() => newProfileId !== null && addProfile.mutate(newProfileId)}
+					disabled={newProfileId === null ||
+						!offered.some((profile) => profile.id === newProfileId) ||
+						addProfile.isPending}
+					onclick={() => {
+						if (
+							newProfileId !== null &&
+							offered.some((profile) => profile.id === newProfileId)
+						) {
+							addProfile.mutate(newProfileId);
+						}
+					}}
 				>
 					Add profile
 				</Button>
 			</div>
+		{/if}
+		{#if add && !canReadProfiles}
+			<p class="mt-3 text-sm text-muted-foreground">
+				Adding a profile needs the profiles:read permission.
+			</p>
 		{/if}
 
 		<h2 class="mt-8 text-lg font-semibold">Seasons</h2>
@@ -620,12 +649,14 @@
 																					{qualityName(file.qualityId)}
 																				</Select.Trigger>
 																				<Select.Content>
-																					{#each qualityOptions(file.qualityId) as qualityId (qualityId)}
-																						<Select.Item
-																							value={String(qualityId)}
-																							label={qualityName(qualityId)}
-																						/>
-																					{/each}
+																					<Select.Group>
+																						{#each qualityOptions(file.qualityId) as qualityId (qualityId)}
+																							<Select.Item
+																								value={String(qualityId)}
+																								label={qualityName(qualityId)}
+																							/>
+																						{/each}
+																					</Select.Group>
 																				</Select.Content>
 																			</Select.Root>
 																		{:else}
@@ -694,9 +725,17 @@
 
 	<AlertDialog.Root
 		open={removingProfile !== null}
-		onOpenChange={(open) => !open && (removingProfile = null)}
+		onOpenChange={(open) => {
+			if (open || removeProfile.isPending) return;
+			removingProfile = null;
+			profileFailure = '';
+		}}
 	>
-		<AlertDialog.Content>
+		<AlertDialog.Content
+			onEscapeKeydown={(event) => {
+				if (removeProfile.isPending) event.preventDefault();
+			}}
+		>
 			<AlertDialog.Header>
 				<AlertDialog.Title>Remove {removingProfile?.name} from this show?</AlertDialog.Title>
 				<AlertDialog.Description>
@@ -704,12 +743,19 @@
 					library as unmanaged files.
 				</AlertDialog.Description>
 			</AlertDialog.Header>
+			{#if profileFailure}
+				<p role="alert" class="text-sm text-destructive">{profileFailure}</p>
+			{/if}
 			<AlertDialog.Footer>
-				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Cancel disabled={removeProfile.isPending}>Cancel</AlertDialog.Cancel>
 				<AlertDialog.Action
-					onclick={() => {
-						if (removingProfile) removeProfile.mutate(removingProfile.id);
-						removingProfile = null;
+					disabled={removeProfile.isPending || !removingProfile}
+					onclick={(event) => {
+						// Stay open until the request answers, so a failure is visible.
+						event.preventDefault();
+						if (removingProfile && !removeProfile.isPending) {
+							removeProfile.mutate(removingProfile.id);
+						}
 					}}
 				>
 					Remove
@@ -730,9 +776,9 @@
 			<AlertDialog.Header>
 				<AlertDialog.Title>Delete this episode file?</AlertDialog.Title>
 				<AlertDialog.Description>
-					The file <code class="break-all">{removingFile?.relativePath ?? ''}</code> is discarded:
-					moved to the recycle bin when one is set, erased when one is not. Its subtitles
-					are deleted with it.
+					The file <code class="break-all">{removingFile?.relativePath ?? ''}</code> is discarded.
+					It moves to the recycle bin when one is set and is erased when one is not. Its
+					subtitles are deleted with it.
 					{#if removingFile && removingFile.episodeIds.length > 1}
 						It covers {removingFile.episodeIds.length} episodes and is deleted once for all of
 						them.

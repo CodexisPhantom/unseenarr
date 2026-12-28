@@ -416,6 +416,7 @@ async fn create_show_profile(
             cutoff_format_score,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -7010,6 +7011,119 @@ async fn a_grab_recheck_ignores_flags_when_the_episode_file_flags_are_unknown() 
 }
 
 #[tokio::test]
+async fn a_grab_recheck_ignores_flags_with_the_shows_original_language() {
+    let torznab = MockServer::start().await;
+    let release_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(release_title, "guid-ep2-original-language", 5_000_000_000),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-original-language").await;
+    let stored = db::shows::find(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut show: shows::ActiveModel = stored.into();
+    show.original_language = Set(Some("ja".into()));
+    show.update(&app.state.db).await.unwrap();
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let profile_id = create_show_profile(&app.state, "Original Language TV", true, 200).await;
+    let format = custom_formats::ActiveModel {
+        name: Set("Japanese Language".into()),
+        media_kind: Set("show".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "Japanese",
+            "implementation": "LanguageSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 8 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    quality_profile_custom_formats::ActiveModel {
+        quality_profile_id: Set(profile_id),
+        custom_format_id: Set(format.id),
+        score: Set(100),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::shows::add_profile(&app.state.db, show_id, profile_id)
+        .await
+        .unwrap();
+    let link_id = db::shows::profiles_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.quality_profile_id == profile_id)
+        .unwrap()
+        .id;
+    let episode_id = episode_ids[1];
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(link_id),
+            relative_path: "Season 1/Example.Show.S01E02.1080p.WEBDL.x264-OLD.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 3,
+            release_group: Some("OLD".into()),
+            scene_name: Some("Example.Show.S01E02.1080p.WEBDL.x264-OLD".into()),
+            indexer_flags: None,
+            episode_ids: vec![episode_id],
+        },
+    )
+    .await
+    .unwrap();
+    let file = db::shows::files_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut file: episode_files::ActiveModel = file.into();
+    file.languages = Set(Some(json!(["en"])));
+    file.update(&app.state.db).await.unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], true, "{reply}");
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    let release_id = release["id"].as_str().unwrap().to_owned();
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn a_pack_grab_recheck_uses_the_score_that_matches_each_existing_file() {
     let torznab = MockServer::start().await;
     let release_title = "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP";
@@ -7359,6 +7473,198 @@ async fn caps_requests(server: &MockServer) -> usize {
                 .any(|(key, value)| key == "t" && value == "caps")
         })
         .count()
+}
+
+#[tokio::test]
+async fn tv_search_and_grab_use_the_profile_sizes() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-tv-sized",
+            5_000_000_000,
+        ),
+        2,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_, episode_ids) = seed_show(&app.state, "/shows-sized").await;
+    add_indexer(&app.state, &torznab).await;
+    let quality_profile_id = show_profile_id_by_name(&app.state, "Any").await;
+    let path = format!("/api/v1/quality-profiles/{quality_profile_id}");
+    let episode_id = episode_ids[1];
+    let search = format!("/api/v1/episodes/{episode_id}/releases");
+
+    // 5 GB over 60 minutes is 83.3 MiB/min, below this profile's 100 minimum.
+    let (status, patched) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "qualitySizes": [{
+                    "qualityId": 3,
+                    "minSize": 100.0,
+                    "preferredSize": null,
+                    "maxSize": null
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (status, reply) = app.owner(Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"][0]["accepted"], false, "{reply}");
+    assert_eq!(
+        reply["releases"][0]["rejections"][0]["code"], "size_too_small",
+        "{reply}"
+    );
+
+    // Clearing the profile sizes uses the shared show definition, which
+    // accepts the release.
+    let (status, cleared) = app
+        .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    let (status, reply) = app.owner(Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"][0]["accepted"], true, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+
+    // A grab rechecks the profile sizes, so a size change after the search
+    // refuses the cached release.
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "qualitySizes": [{
+                    "qualityId": 3,
+                    "minSize": 100.0,
+                    "preferredSize": null,
+                    "maxSize": null
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("minimum size"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn rss_sync_uses_each_show_profiles_own_sizes() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-sized",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-rss-sized").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (_primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 3).await;
+    set_show_profile_quality(&app.state, second_quality, 3).await;
+
+    // 5 GB over 60 minutes is 79.5 MiB/min: the primary's own 100 minimum
+    // rejects it while the second profile keeps the shared show sizes.
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(primary_quality)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 3,
+        "minSize": 100.0,
+        "preferredSize": null,
+        "maxSize": null
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "only the profile whose sizes accept grabs");
+    assert_eq!(rows[0].show_id, Some(show_id));
+    assert_eq!(rows[0].show_profile_id, Some(second));
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_season_pack_grab_checks_sizes_against_the_total_runtime() {
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-pack-runtime").await;
+    add_client(&app.state, &qbittorrent).await;
+    let (link, quality_profile_id) = attach_show_profile(&app, show_id, None).await;
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(quality_profile_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 3,
+        "minSize": 0.0,
+        "preferredSize": null,
+        "maxSize": 80.0
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+
+    // The pack covers three 60 minute episodes: 12 GB over 180 minutes is
+    // 63.6 MiB/min, under the 80 maximum. One episode's runtime alone would
+    // be 190.7 MiB/min and refuse the pack.
+    let mut release = cached_tv_release(
+        show_id,
+        episode_ids.clone(),
+        quality_profile_id,
+        Some(link),
+        HASH_ONE,
+        "Example.Show.S01.1080p.WEBDL.x264-GRP",
+    );
+    release.quality_id = 3;
+    release.size = Some(12_000_000_000);
+    app.state.search_cache.insert("pack".into(), release);
+    let (status, reply) = grab_cached(&app, "pack").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let linked = db::shows::episodes_of_download(&app.state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+        episode_ids
+    );
+    qbittorrent.verify().await;
 }
 
 #[tokio::test]

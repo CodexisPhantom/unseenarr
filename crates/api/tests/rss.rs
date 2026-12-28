@@ -1185,6 +1185,83 @@ async fn caps_requests(server: &MockServer) -> usize {
 }
 
 #[tokio::test]
+async fn rss_uses_each_profiles_own_sizes() {
+    let torznab = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<title>Test</title>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-GROUP</title>
+  <guid>guid-bluray</guid>
+  <size>4000000000</size>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}"/>
+</item>
+<item>
+  <title>The.Matrix.1999.1080p.WEB-DL.x264-GROUP</title>
+  <guid>guid-webdl</guid>
+  <size>4000000000</size>
+  <pubDate>Mon, 30 Nov 2026 09:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH2}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH2}"/>
+</item>
+</channel></rss>"#
+    );
+    mount_torznab(&torznab, feed_body).await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let fixture = Fixture::new().await;
+    let movie_id = fixture.seed_movie_two_profiles("The Matrix", 1999).await;
+    let movie = db::movies::find(&fixture.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let primary_quality_profile_id = movie
+        .profiles
+        .iter()
+        .find(|profile| profile.is_primary)
+        .expect("the primary movie profile")
+        .quality_profile_id;
+    let primary = db::profiles::find(&fixture.state.db, primary_quality_profile_id)
+        .await
+        .unwrap()
+        .expect("the primary quality profile");
+    let mut active: quality_profiles::ActiveModel = primary.into();
+    active.quality_sizes = Set(Some(json!([{
+        "qualityId": 7,
+        "minSize": 50.0,
+        "preferredSize": null,
+        "maxSize": null
+    }])));
+    active.update(&fixture.state.db).await.unwrap();
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+
+    // 4 GB over 120 minutes is 31.7 MiB/min. The primary profile's own 50
+    // minimum rejects Bluray-1080p, while the second profile, which keeps the
+    // shared sizes, accepts WEBDL-1080p.
+    api::rss::run(&fixture.state).await.unwrap();
+    let rows = downloads::Entity::find()
+        .all(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].release_title,
+        "The.Matrix.1999.1080p.WEB-DL.x264-GROUP"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn two_rss_runs_share_one_caps_request() {
     let torznab = MockServer::start().await;
     mount_torznab(&torznab, feed(&[])).await;

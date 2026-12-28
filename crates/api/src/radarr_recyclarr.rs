@@ -439,8 +439,10 @@ async fn update_quality_profile(
         .map_err(failed)?
         .filter(|profile| profile.media_kind == db::profiles::MOVIE)
         .ok_or_else(CompatError::not_found)?;
+    let quality_sizes = existing.quality_sizes.clone();
     let before = profile_response(&state, existing).await?;
-    let values = profile_values(&body)?;
+    let mut values = profile_values(&body)?;
+    values.quality_sizes = quality_sizes;
     let updated = db::profiles::update(&state.db, id, values)
         .await
         .map_err(profile_error)?;

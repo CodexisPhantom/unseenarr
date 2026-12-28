@@ -336,6 +336,8 @@ struct RawShow {
     #[serde(default)]
     original_name: String,
     #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
     overview: Option<String>,
     #[serde(default)]
     first_air_date: Option<String>,
@@ -350,6 +352,8 @@ impl From<RawShow> for ShowSummary {
             tvdb_id: None,
             title: raw.name,
             original_title: raw.original_name,
+            // TMDB sends "" for an unknown language.
+            original_language: raw.original_language.filter(|code| !code.is_empty()),
             overview: raw.overview.unwrap_or_default(),
             first_air_date: non_empty(raw.first_air_date),
             poster_path: raw.poster_path,
@@ -579,6 +583,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].tmdb_id, 1001);
         assert_eq!(found[0].title, "Test Show");
+        assert_eq!(found[0].original_language.as_deref(), Some("ja"));
         assert_eq!(found[0].year(), Some(2020));
         assert_eq!(found[1].first_air_date, None);
         assert_eq!(found[1].overview, "");
@@ -597,6 +602,7 @@ mod tests {
 
         let details = client(&server).show_details(1001).await.unwrap();
         assert_eq!(details.summary.original_title, "Test Show (Original)");
+        assert_eq!(details.summary.original_language.as_deref(), Some("ja"));
         assert_eq!(details.tvdb_id, Some(2001));
         assert_eq!(details.imdb_id.as_deref(), Some("tt1000001"));
         assert_eq!(details.runtime_minutes, Some(45));

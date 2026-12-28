@@ -550,7 +550,16 @@ pub async fn run_pending(state: &AppState) -> Summary {
             };
         }
     };
-    let plan = Plan::load(state).await;
+    let plan = match Plan::load(state).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the import settings");
+            return Summary {
+                imported: 0,
+                failed: 0,
+            };
+        }
+    };
     let mut summary = Summary {
         imported: 0,
         failed: 0,
@@ -641,14 +650,14 @@ impl Plan {
         })
     }
 
-    pub(crate) async fn load(state: &AppState) -> Self {
-        Self {
+    pub(crate) async fn load(state: &AppState) -> io::Result<Self> {
+        Ok(Self {
             naming: crate::naming_settings::config(state).await.ok(),
             use_hardlinks: setting(state, USE_HARDLINKS, true).await,
             skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
             extra_file_extensions: extra_file_extensions(state).await,
-            recycle_bin: crate::recycle_bin::path(state).await,
-        }
+            recycle_bin: crate::recycle_bin::path(state).await?,
+        })
     }
 }
 
@@ -1026,7 +1035,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         naming,
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
-        recycle_bin: crate::recycle_bin::path(state).await,
+        recycle_bin: crate::recycle_bin::path(state).await?,
         extra_file_extensions: extra_file_extensions(state).await,
         locks: state.grabs.clone(),
     };
@@ -11118,5 +11127,49 @@ mod tests {
         assert!(matches!(error, ImportError::Invalid(_)), "{error:?}");
         assert!(error.to_string().contains("unsafe file path"), "{error}");
         assert!(db::shows::files_of(&db, show_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_pending_changes_nothing_when_settings_cannot_be_read() {
+        let (db, _dir) = temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&state.db, "Read Error HD").await;
+        let (movie_id, profiles) = seed(&state.db, library.path(), &[profile]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = add_download(&state.db, movie_id, profiles[0], 7, &source).await;
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+
+        let summary = run_pending(&state).await;
+
+        assert_eq!(
+            summary,
+            Summary {
+                imported: 0,
+                failed: 0
+            }
+        );
+        let stored = db::downloads::find(&state.db, download)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, "completed");
+        assert_eq!(
+            stored.content_path.as_deref(),
+            Some(source.to_string_lossy().as_ref())
+        );
+        assert!(
+            db::movies::files_of(&state.db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!library.path().join("The Matrix (1999)").exists());
     }
 }

@@ -4,6 +4,7 @@
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
 	import ProfileItems from '#lib/components/profile-items.svelte';
+	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -11,6 +12,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
+	import * as Table from '#lib/components/ui/table/index.js';
 	import type { CustomFormat } from '#lib/custom-formats.js';
 	import {
 		cutoffChoices,
@@ -23,12 +25,17 @@
 		itemId,
 		itemName,
 		protocolPreferences,
+		qualitySizePayload,
+		qualitySizeRows,
 		resolveCutoff,
 		setFormatScore,
+		setProfileQualitySize,
 		type Draft,
 		type ProfileItem,
-		type QualityProfile
+		type QualityProfile,
+		type QualitySizeRow
 	} from '#lib/profiles.js';
+	import type { QualityDefinition } from '#lib/quality-definitions.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
@@ -36,13 +43,19 @@
 		profile,
 		formats = [],
 		formatsPending = false,
-		formatsError = ''
+		formatsError = '',
+		qualityDefinitions = { movie: [], show: [] },
+		definitionsPending = false,
+		definitionsError = ''
 	}: {
 		open: boolean;
 		profile: QualityProfile | null;
 		formats?: readonly CustomFormat[];
 		formatsPending?: boolean;
 		formatsError?: string;
+		qualityDefinitions?: Readonly<Record<string, readonly QualityDefinition[]>>;
+		definitionsPending?: boolean;
+		definitionsError?: string;
 	} = $props();
 
 	let draft = $state<Draft>(draftOf(null));
@@ -102,6 +115,10 @@
 
 	const choices = $derived(cutoffChoices(draft.items));
 	const problem = $derived(draftProblem(draft));
+	const currentDefinitions = $derived(qualityDefinitions[draft.mediaKind] ?? []);
+	const sizeRows = $derived(
+		qualitySizeRows(draft.items, draft.qualitySizes, currentDefinitions)
+	);
 	const cutoffLabel = $derived.by(() => {
 		const chosen = choices.find((item) => itemId(item) === draft.cutoff);
 		return chosen ? itemName(chosen) : 'Choose a cutoff';
@@ -118,7 +135,35 @@
 		draft.items = kind === 'show' ? defaultTvItems() : defaultItems();
 		draft.cutoff = kind === 'show' ? 7 : resolveCutoff(draft.items, draft.cutoff);
 		draft.formatScores = formatScoresForKind(formats, kind);
+		draft.qualitySizes = [];
 		formatFilter = '';
+	}
+
+	function parseSizeInput(value: string): number | null {
+		if (value.trim() === '') return null;
+		return Number(value);
+	}
+
+	function updateSize(
+		row: QualitySizeRow,
+		field: 'minSize' | 'preferredSize' | 'maxSize',
+		value: string
+	) {
+		const existing = draft.qualitySizes.find((entry) => entry.qualityId === row.qualityId);
+		const base = existing ?? {
+			qualityId: row.qualityId,
+			minSize: row.minSize,
+			preferredSize: row.preferredSize,
+			maxSize: row.maxSize
+		};
+		draft.qualitySizes = setProfileQualitySize(draft.qualitySizes, {
+			...base,
+			[field]: parseSizeInput(value)
+		});
+	}
+
+	function resetSize(qualityId: number) {
+		draft.qualitySizes = draft.qualitySizes.filter((entry) => entry.qualityId !== qualityId);
 	}
 
 	function setItems(items: ProfileItem[]) {
@@ -143,7 +188,8 @@
 				minUpgradeFormatScore,
 				language,
 				protocolPreference,
-				formatScores
+				formatScores,
+				qualitySizes
 			} = draft;
 			if (cutoff === null) throw new Error(problem);
 			const body = {
@@ -157,7 +203,8 @@
 				minUpgradeFormatScore,
 				language,
 				protocolPreference,
-				formatScores: formatScorePayload(formatScores)
+				formatScores: formatScorePayload(formatScores),
+				qualitySizes: qualitySizePayload(qualitySizes)
 			};
 			const { error } = profile
 				? await api.PATCH('/api/v1/quality-profiles/{id}', {
@@ -183,7 +230,8 @@
 					'minFormatScore',
 					'cutoffFormatScore',
 					'minUpgradeFormatScore',
-					'formatScores'
+					'formatScores',
+					'qualitySizes'
 				]
 			});
 			fieldErrors = applied.fields;
@@ -314,6 +362,104 @@
 				</p>
 				<ProfileItems items={draft.items} cutoff={draft.cutoff} onchange={setItems} />
 				<FieldError message={fieldErrors.items} />
+			</fieldset>
+			<fieldset class="grid gap-3 rounded-md border p-3">
+				<legend class="text-sm font-medium">Quality sizes</legend>
+				<p class="text-xs text-muted-foreground">
+					Megabytes per minute of runtime. A profile size replaces the shared size for that
+					quality; qualities without a profile size use the shared size.
+				</p>
+				{#if definitionsPending && sizeRows.length === 0}
+					<div class="grid gap-2" role="status">
+						<span class="sr-only">Loading quality sizes…</span>
+						<Skeleton class="h-9 w-full" />
+						<Skeleton class="h-9 w-full" />
+					</div>
+				{:else if sizeRows.length === 0}
+					<p class="text-xs text-muted-foreground">
+						Allow a quality to set its size.
+					</p>
+				{:else}
+					<div class="max-h-64 overflow-y-auto rounded-md border">
+						<Table.Root>
+							<Table.Header>
+								<Table.Row>
+									<Table.Head>Quality</Table.Head>
+									<Table.Head>Minimum</Table.Head>
+									<Table.Head>Preferred</Table.Head>
+									<Table.Head>Maximum</Table.Head>
+									<Table.Head>Source</Table.Head>
+								</Table.Row>
+							</Table.Header>
+							<Table.Body>
+								{#each sizeRows as row (row.qualityId)}
+									<Table.Row>
+										<Table.Cell class="font-medium">{row.name}</Table.Cell>
+										<Table.Cell>
+											<Input
+												type="number"
+												min="0"
+												step="any"
+												class="w-20"
+												aria-label={`Minimum size of ${row.name}`}
+												value={row.minSize ?? ''}
+												oninput={(event) =>
+													updateSize(row, 'minSize', event.currentTarget.value)}
+											/>
+										</Table.Cell>
+										<Table.Cell>
+											<Input
+												type="number"
+												min="0"
+												step="any"
+												class="w-20"
+												placeholder="None"
+												aria-label={`Preferred size of ${row.name}`}
+												value={row.preferredSize ?? ''}
+												oninput={(event) =>
+													updateSize(row, 'preferredSize', event.currentTarget.value)}
+											/>
+										</Table.Cell>
+										<Table.Cell>
+											<Input
+												type="number"
+												min="0"
+												step="any"
+												class="w-20"
+												placeholder="No limit"
+												aria-label={`Maximum size of ${row.name}`}
+												value={row.maxSize ?? ''}
+												oninput={(event) =>
+													updateSize(row, 'maxSize', event.currentTarget.value)}
+											/>
+										</Table.Cell>
+										<Table.Cell>
+											<div class="flex items-center gap-1">
+												<Badge variant={row.source === 'profile' ? 'default' : 'secondary'}>
+													{row.source === 'profile' ? 'Profile' : 'Shared'}
+												</Badge>
+												{#if row.source === 'profile'}
+													<Button
+														type="button"
+														variant="ghost"
+														size="sm"
+														onclick={() => resetSize(row.qualityId)}
+													>
+														Use shared
+													</Button>
+												{/if}
+											</div>
+										</Table.Cell>
+									</Table.Row>
+								{/each}
+							</Table.Body>
+						</Table.Root>
+					</div>
+				{/if}
+				{#if definitionsError}
+					<p role="alert" class="text-xs text-destructive">{definitionsError}</p>
+				{/if}
+				<FieldError message={fieldErrors.qualitySizes} />
 			</fieldset>
 			<fieldset class="grid gap-3 rounded-md border p-3">
 				<div class="flex items-center justify-between gap-2">

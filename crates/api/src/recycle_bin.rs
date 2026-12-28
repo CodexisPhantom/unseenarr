@@ -5,6 +5,7 @@
 //! task reads the timestamp back from the directory name, so the bin needs no
 //! index and no database row.
 
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +15,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use db::settings::{set_i64, set_string};
+use sea_orm::DbErr;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -37,41 +39,74 @@ pub const CLEANUP_TASK: &str = "recycle_bin.cleanup";
 
 const STAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 
-/// Reads a setting, the environment override first.
-async fn text(state: &AppState, key: &str) -> Option<String> {
+/// A setting that could not be read from the database, keeping the database
+/// error as its source.
+#[derive(Debug)]
+struct SettingReadError {
+    context: &'static str,
+    source: DbErr,
+}
+
+impl fmt::Display for SettingReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.context, self.source)
+    }
+}
+
+impl std::error::Error for SettingReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Reads a setting, the environment override first. A database error is
+/// returned instead of falling back to a default.
+async fn text(state: &AppState, key: &str) -> Result<Option<String>, DbErr> {
     let value = match state.settings_overrides.get(key) {
         Some(raw) => Some(raw.expose().to_owned()),
-        None => db::settings::get_string(&state.db, key)
-            .await
-            .ok()
-            .flatten(),
+        None => db::settings::get_string(&state.db, key).await?,
     };
-    value.filter(|value| !value.trim().is_empty())
+    Ok(value.filter(|value| !value.trim().is_empty()))
 }
 
-async fn number(state: &AppState, key: &str, default: i64) -> i64 {
+async fn number(state: &AppState, key: &str, default: i64) -> Result<i64, DbErr> {
     let value = match state.settings_overrides.get(key) {
         Some(raw) => raw.expose().trim().parse::<i64>().ok(),
-        None => db::settings::get_i64(&state.db, key).await.ok().flatten(),
+        None => db::settings::get_i64(&state.db, key).await?,
     };
-    value.unwrap_or(default)
+    Ok(value.unwrap_or(default))
 }
 
-/// The configured recycle bin folder, or `None` when the bin is off.
-pub async fn path(state: &AppState) -> Option<PathBuf> {
-    let configured = text(state, PATH_KEY).await?;
+/// The configured recycle bin folder, or `None` when the bin is off. A
+/// database read error fails instead of counting as off.
+pub async fn path(state: &AppState) -> io::Result<Option<PathBuf>> {
+    let Some(configured) = text(state, PATH_KEY).await.map_err(|error| {
+        io::Error::other(SettingReadError {
+            context: "could not read the recycle bin path",
+            source: error,
+        })
+    })?
+    else {
+        return Ok(None);
+    };
     let trimmed = configured.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(PathBuf::from(trimmed))
+    Ok(Some(PathBuf::from(trimmed)))
 }
 
 /// The configured retention, in days.
-pub async fn retention_days(state: &AppState) -> i64 {
+pub async fn retention_days(state: &AppState) -> io::Result<i64> {
     number(state, RETENTION_KEY, DEFAULT_RETENTION_DAYS)
         .await
-        .max(0)
+        .map(|days| days.max(0))
+        .map_err(|error| {
+            io::Error::other(SettingReadError {
+                context: "could not read the recycle bin retention",
+                source: error,
+            })
+        })
 }
 
 /// Removes a file or folder, counting an already missing path as removed.
@@ -209,15 +244,37 @@ fn move_into_outcome(
     relative: &str,
     now: DateTime<Utc>,
 ) -> io::Result<bool> {
+    move_into_outcome_with(bin, source, relative, now, |from, to| {
+        rename_or_copy(from, to, |from, to| std::fs::rename(from, to))
+    })
+}
+
+fn move_into_outcome_with(
+    bin: &Path,
+    source: &Path,
+    relative: &str,
+    now: DateTime<Utc>,
+    move_entry: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
     if source_is_gone(source)? {
         return Ok(true);
     }
     let reservation = reserve_with(bin, source, relative, now)?;
-    rename_or_copy(source, reservation.target(), |from, to| {
-        std::fs::rename(from, to)
-    })?;
-    reservation.commit();
-    Ok(false)
+    match move_entry(source, reservation.target()) {
+        Ok(()) => {
+            reservation.commit();
+            Ok(false)
+        }
+        Err(error) => {
+            if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<SourceRemovalFailed>())
+            {
+                reservation.commit();
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Moves `source` into the bin, or removes it when the bin is off.
@@ -231,8 +288,8 @@ pub(crate) fn move_into(
     move_into_outcome(bin, source, relative, now).map(|_| ())
 }
 
-/// Removes a partial target after a failed recycle bin move and logs when
-/// even that cleanup fails.
+/// Removes a partial target after a failed copy into the recycle bin and
+/// logs when even that cleanup fails.
 fn remove_failed_target(target: &Path) {
     if let Err(error) = remove(target) {
         tracing::warn!(
@@ -243,14 +300,50 @@ fn remove_failed_target(target: &Path) {
     }
 }
 
+/// A move whose copy finished but whose source could not be removed. The
+/// full copy stays in the bin at `target`.
+#[derive(Debug)]
+struct SourceRemovalFailed {
+    source: PathBuf,
+    target: PathBuf,
+    error: io::Error,
+}
+
+impl fmt::Display for SourceRemovalFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not remove source {}; a full copy is kept in the recycle bin at {}: {}",
+            self.source.display(),
+            self.target.display(),
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for SourceRemovalFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Renames `source` to `target`, falling back to copy-then-remove when the
 /// rename is refused. A failed copy removes the partial target and leaves
-/// the source in place; a failed source removal likewise drops the copy,
-/// so a duplicate is never left behind to be mistaken for the original.
+/// the source in place. When removing the source fails after a full copy,
+/// the copy stays and the error names its path.
 fn rename_or_copy(
     source: &Path,
     target: &Path,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    rename_or_copy_with(source, target, rename, remove)
+}
+
+fn rename_or_copy_with(
+    source: &Path,
+    target: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    remove_source: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     if rename(source, target).is_ok() {
         return Ok(());
@@ -259,12 +352,12 @@ fn rename_or_copy(
         remove_failed_target(target);
         return Err(error);
     }
-    if let Err(error) = remove(source) {
-        remove_failed_target(target);
-        return Err(io::Error::other(format!(
-            "could not remove source {}: {error}",
-            source.display()
-        )));
+    if let Err(error) = remove_source(source) {
+        return Err(io::Error::other(SourceRemovalFailed {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            error,
+        }));
     }
     Ok(())
 }
@@ -546,7 +639,7 @@ pub(crate) async fn validate_bin(db: &db::DatabaseConnection, bin: &Path) -> io:
 /// Resolves the configured recycle bin once and checks it against the root
 /// folders.
 pub(crate) async fn resolve(state: &AppState) -> io::Result<Option<PathBuf>> {
-    let bin = path(state).await;
+    let bin = path(state).await?;
     if let Some(bin) = &bin {
         validate_bin(&state.db, bin).await?;
     }
@@ -580,7 +673,7 @@ pub(crate) async fn discard_in_root(
         discard_with_outcome(bin.as_deref(), &source, &relative)
     })
     .await
-    .map_err(|error| discard_failed(error.to_string()))?;
+    .map_err(|error| discard_failed(io::Error::other(error.to_string())))?;
     match result {
         Ok(false) => Ok(()),
         Ok(true) => {
@@ -603,24 +696,52 @@ pub(crate) async fn discard_in_root(
     }
 }
 
+/// The path of the kept copy when a discard copied its source into the bin
+/// but could not remove the source afterwards.
+pub(crate) fn kept_copy_path<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Path> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(failure) = error.downcast_ref::<SourceRemovalFailed>() {
+            return Some(&failure.target);
+        }
+        if let Some(io_error) = error.downcast_ref::<io::Error>()
+            && let Some(inner) = io_error.get_ref()
+            && let Some(failure) = inner.downcast_ref::<SourceRemovalFailed>()
+        {
+            return Some(&failure.target);
+        }
+        current = error.source();
+    }
+    None
+}
+
 /// The problem for a failed discard. Discarding runs before the library
 /// row is deleted, so a failure deletes nothing the user asked to remove;
 /// the detail says so instead of a bare internal error, so the surviving
-/// record is not mistaken for a silently lost delete. The underlying
-/// error is logged, not returned, like the other internal failures.
-pub(crate) fn discard_failed(error: impl std::fmt::Display) -> Problem {
+/// record is not mistaken for a silently lost delete. When the copy finished
+/// but the source could not be removed, the detail says where the kept copy
+/// is. The underlying error is logged, not returned, like the other internal
+/// failures.
+pub(crate) fn discard_failed(error: io::Error) -> Problem {
     tracing::error!(%error, "recycle bin discard");
     let mut problem = Problem::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "recycle_bin_discard_failed",
-        "Could not discard the files",
+        "Could not discard the file or folder",
     );
-    problem.detail = Some(
-        "Nothing was deleted: the files could not be moved to the recycle bin \
-         (or removed when the bin is off). Check the recycle bin path and \
-         permissions, then try again."
-            .into(),
-    );
+    let detail = match kept_copy_path(&error) {
+        Some(path) => format!(
+            "The file or folder could not be fully removed after it was copied. \
+             A full copy is kept in the recycle bin at {}. Check permissions \
+             and remove the rest of the original, or move the copy back by hand.",
+            path.display()
+        ),
+        None => "Nothing was deleted: the file or folder could not be moved to the recycle bin \
+                 (or removed when the bin is off). Check the recycle bin path and \
+                 permissions, then try again."
+            .to_owned(),
+    };
+    problem.detail = Some(detail);
     problem
 }
 
@@ -669,10 +790,12 @@ pub(crate) fn cleanup_dir(bin: &Path, retention_days: i64, now: DateTime<Utc>) -
 
 /// Runs one cleanup. Returns the error that stopped it, if one did.
 pub async fn cleanup(state: &AppState) -> Result<(), String> {
-    let Some(bin) = path(state).await else {
+    let Some(bin) = path(state).await.map_err(|error| error.to_string())? else {
         return Ok(());
     };
-    let retention = retention_days(state).await;
+    let retention = retention_days(state)
+        .await
+        .map_err(|error| error.to_string())?;
     tokio::task::spawn_blocking(move || cleanup_dir(&bin, retention, Utc::now()))
         .await
         .map_err(|error| error.to_string())?
@@ -719,9 +842,16 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 
 async fn current(state: &AppState) -> Result<RecycleBinSettings, Problem> {
     Ok(RecycleBinSettings {
-        path: text(state, PATH_KEY).await.unwrap_or_default(),
-        retention_days: number(state, RETENTION_KEY, DEFAULT_RETENTION_DAYS).await,
-        cleanup_interval_hours: number(state, CLEANUP_INTERVAL_KEY, DEFAULT_CLEANUP_HOURS).await,
+        path: text(state, PATH_KEY)
+            .await
+            .map_err(failed)?
+            .unwrap_or_default(),
+        retention_days: number(state, RETENTION_KEY, DEFAULT_RETENTION_DAYS)
+            .await
+            .map_err(failed)?,
+        cleanup_interval_hours: number(state, CLEANUP_INTERVAL_KEY, DEFAULT_CLEANUP_HOURS)
+            .await
+            .map_err(failed)?,
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
@@ -892,6 +1022,7 @@ pub async fn update_recycle_bin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::ConnectionTrait;
 
     #[test]
     fn without_a_bin_the_file_is_deleted() {
@@ -1264,9 +1395,161 @@ mod tests {
         let problem = discard_failed(io::Error::other("the bin is full"));
         assert_eq!(problem.status, 500);
         assert_eq!(problem.code, "recycle_bin_discard_failed");
-        assert_eq!(problem.title, "Could not discard the files");
+        assert_eq!(problem.title, "Could not discard the file or folder");
         let detail = problem.detail.as_deref().unwrap_or_default();
         assert!(detail.starts_with("Nothing was deleted"), "{detail}");
+    }
+
+    #[test]
+    fn a_failed_source_removal_keeps_the_copy_in_the_bin_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let source = dir.path().join("The Movie (2020)");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("movie.mkv"), b"movie").unwrap();
+        let now = Utc::now();
+        let target = bin
+            .join(now.format(STAMP_FORMAT).to_string())
+            .join("The Movie (2020)");
+        let error = move_into_outcome_with(&bin, &source, "The Movie (2020)", now, |from, to| {
+            rename_or_copy_with(from, to, refused, |source| {
+                std::fs::remove_file(source.join("movie.mkv")).unwrap();
+                Err(io::Error::other("injected source removal failure"))
+            })
+        })
+        .unwrap_err();
+        let target_text = target.to_string_lossy().into_owned();
+        let message = error.to_string();
+        assert!(message.contains(&target_text), "{message}");
+        assert_eq!(std::fs::read(target.join("movie.mkv")).unwrap(), b"movie");
+        assert!(
+            !source.join("movie.mkv").exists(),
+            "the source was partly removed"
+        );
+        let problem = discard_failed(error);
+        let detail = problem.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains(&target_text), "{detail}");
+        assert!(detail.contains("file or folder"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_subtitle_discard_names_the_kept_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let source = dir.path().join("episode.en.srt");
+        std::fs::write(&source, b"subtitle").unwrap();
+        let now = Utc::now();
+        let target = bin
+            .join(now.format(STAMP_FORMAT).to_string())
+            .join("episode.en.srt");
+        let error = move_into_outcome_with(&bin, &source, "episode.en.srt", now, |from, to| {
+            rename_or_copy_with(from, to, refused, |_| {
+                Err(io::Error::other("injected source removal failure"))
+            })
+        })
+        .unwrap_err();
+        let target_text = target.to_string_lossy().into_owned();
+        let problem = crate::subtitles::subtitle_discard_failed(
+            crate::subtitles::DiscardSubtitlesError::Discard(error),
+        );
+        let detail = problem.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains(&target_text), "{detail}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"subtitle");
+    }
+
+    #[tokio::test]
+    async fn setting_read_errors_keep_the_database_error_as_source() {
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+
+        let error = path(&state).await.unwrap_err();
+        let source = std::error::Error::source(&error).expect("path error source");
+        assert!(source.downcast_ref::<DbErr>().is_some(), "{source}");
+
+        let mut state = state;
+        state.settings_overrides = db::settings::Overrides::from_vars([(
+            "UNSEENARR_SETTING_RECYCLE_BIN_PATH".to_owned(),
+            "/recycle".to_owned(),
+        )]);
+        let error = retention_days(&state).await.unwrap_err();
+        let source = std::error::Error::source(&error).expect("retention error source");
+        assert!(source.downcast_ref::<DbErr>().is_some(), "{source}");
+    }
+
+    #[tokio::test]
+    async fn cleanup_fails_when_the_path_cannot_be_read() {
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+        let error = cleanup(&state).await.unwrap_err();
+        assert!(
+            error.contains("could not read the recycle bin path"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_fails_when_the_retention_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let old = (Utc::now() - Duration::days(9))
+            .format(STAMP_FORMAT)
+            .to_string();
+        std::fs::create_dir_all(bin.join(&old)).unwrap();
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.settings_overrides = db::settings::Overrides::from_vars([(
+            "UNSEENARR_SETTING_RECYCLE_BIN_PATH".to_owned(),
+            bin.to_string_lossy().into_owned(),
+        )]);
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+        let error = cleanup(&state).await.unwrap_err();
+        assert!(
+            error.contains("could not read the recycle bin retention"),
+            "{error}"
+        );
+        assert!(bin.join(&old).exists(), "cleanup must not run");
+    }
+
+    #[tokio::test]
+    async fn a_setting_read_error_fails_the_discard_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("movie.mkv");
+        std::fs::write(&source, b"movie").unwrap();
+        let (db, _db_dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let bin = dir.path().join("bin");
+        db::settings::set_string(&state.db, PATH_KEY, &bin.to_string_lossy())
+            .await
+            .unwrap();
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+
+        assert!(path(&state).await.is_err());
+        let problem = discard_in_root(&state, root.to_str().unwrap(), source.clone(), "movie.mkv")
+            .await
+            .unwrap_err();
+        assert_eq!(problem.code, "recycle_bin_discard_failed");
+        assert_eq!(std::fs::read(&source).unwrap(), b"movie");
+        assert!(!bin.exists(), "the recycle bin must not be touched");
     }
 
     #[test]

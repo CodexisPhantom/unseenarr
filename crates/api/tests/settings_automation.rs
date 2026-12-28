@@ -567,6 +567,7 @@ async fn settings_routes_need_settings_read_to_read_and_settings_manage_to_chang
         "/api/v1/settings/tasks",
         "/api/v1/settings/requests",
         "/api/v1/settings/import",
+        "/api/v1/settings/recycle-bin",
     ] {
         let (status, _, body) = app.send(Method::GET, path, Some(&reader), None).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
@@ -703,6 +704,10 @@ async fn settings_reads_fail_internal_when_the_settings_table_is_unreadable() {
         (
             "/api/v1/settings/import",
             json!({ "requestTimeoutSeconds": 60 }),
+        ),
+        (
+            "/api/v1/settings/recycle-bin",
+            json!({ "retentionDays": 3 }),
         ),
     ] {
         let (status, reply) = app.owner(Method::PUT, path, Some(body)).await;

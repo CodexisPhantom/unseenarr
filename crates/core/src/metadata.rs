@@ -171,6 +171,9 @@ pub struct ShowSummary {
     pub tvdb_id: Option<i32>,
     pub title: String,
     pub original_title: String,
+    /// ISO 639-1 code of the original language, such as `en`. Absent when
+    /// the provider sends none.
+    pub original_language: Option<String>,
     pub overview: String,
     /// `YYYY-MM-DD`, absent when the show has no date yet.
     pub first_air_date: Option<String>,

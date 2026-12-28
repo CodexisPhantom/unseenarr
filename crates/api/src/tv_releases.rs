@@ -158,7 +158,8 @@ pub(crate) struct TvScoringGlobals {
     models: Vec<db::entities::quality_profiles::Model>,
     global_protocol: ProtocolPreference,
     retention_days: Option<u32>,
-    size_limits: HashMap<Quality, SizeLimits>,
+    shared_size_limits: HashMap<Quality, SizeLimits>,
+    profile_size_limits: HashMap<i32, HashMap<Quality, SizeLimits>>,
     minimum_seeders: u32,
 }
 
@@ -169,30 +170,28 @@ impl TvScoringGlobals {
             .map_err(failed)?;
         let global_protocol = crate::scoring_settings::protocol_preference(state).await;
         let retention_days = crate::scoring_settings::retention_days(state).await;
-        let size_limits: HashMap<Quality, SizeLimits> =
+        let shared_rows =
             db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
                 .await
-                .map_err(failed)?
-                .into_iter()
-                .filter_map(|row| {
-                    Quality::from_id(row.quality_id).map(|quality| {
-                        (
-                            quality,
-                            SizeLimits {
-                                min: row.min_size,
-                                preferred: row.preferred_size,
-                                max: row.max_size,
-                            },
-                        )
-                    })
-                })
-                .collect();
+                .map_err(failed)?;
+        let shared_size_limits = crate::profiles::effective_size_limits(&shared_rows, &[]);
+        let profile_size_limits = models
+            .iter()
+            .map(|model| {
+                let overrides = crate::profiles::stored_quality_sizes(model.quality_sizes.as_ref());
+                (
+                    model.id,
+                    crate::profiles::effective_size_limits(&shared_rows, &overrides),
+                )
+            })
+            .collect();
         let minimum_seeders = crate::releases::minimum_seeders(state).await;
         Ok(Self {
             models,
             global_protocol,
             retention_days,
-            size_limits,
+            shared_size_limits,
+            profile_size_limits,
             minimum_seeders,
         })
     }
@@ -251,6 +250,11 @@ impl TvScoringGlobals {
         } else {
             Vec::new()
         };
+        let size_limits = self
+            .profile_size_limits
+            .get(&quality_profile_id)
+            .cloned()
+            .unwrap_or_else(|| self.shared_size_limits.clone());
         Ok(self.build_input(
             quality_profile_id,
             show_profile_id,
@@ -258,9 +262,14 @@ impl TvScoringGlobals {
             upgrade_allowed,
             stored_preference,
             scored_formats,
+            size_limits,
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the input needs the profile, its formats, its sizes and the caller preference"
+    )]
     fn build_input(
         &self,
         quality_profile_id: i32,
@@ -269,6 +278,7 @@ impl TvScoringGlobals {
         upgrade_allowed: bool,
         stored_preference: Option<String>,
         scored_formats: Vec<ScoredFormat>,
+        size_limits: HashMap<Quality, SizeLimits>,
     ) -> TvScoringInput {
         let profile_preference = match stored_preference.as_deref() {
             Some(raw) => match ProtocolPreference::parse(raw) {
@@ -292,7 +302,7 @@ impl TvScoringGlobals {
             profile,
             upgrade_allowed,
             scored_formats,
-            size_limits: self.size_limits.clone(),
+            size_limits,
             minimum_seeders: self.minimum_seeders,
             protocol_preference,
             retention_days: self.retention_days,
@@ -358,7 +368,16 @@ pub(crate) async fn tv_scoring_input(
 /// profile even when stored show profiles were added since.
 pub(crate) async fn default_tv_scoring_input(state: &AppState) -> Result<TvScoringInput, Problem> {
     let globals = TvScoringGlobals::load(state).await?;
-    Ok(globals.build_input(0, None, default_tv_profile(), true, None, Vec::new()))
+    let size_limits = globals.shared_size_limits.clone();
+    Ok(globals.build_input(
+        0,
+        None,
+        default_tv_profile(),
+        true,
+        None,
+        Vec::new(),
+        size_limits,
+    ))
 }
 
 /// The scoring view of episode rows.
@@ -410,6 +429,7 @@ pub(crate) fn existing_episode_files_from(
     links_by_file: &HashMap<i32, Vec<i32>>,
     show_profile_id: Option<i32>,
     scored_formats: &[ScoredFormat],
+    original_language: Option<&str>,
 ) -> HashMap<i32, TvExisting> {
     let mut by_episode: HashMap<i32, TvExisting> = HashMap::new();
     for file in files {
@@ -431,9 +451,9 @@ pub(crate) fn existing_episode_files_from(
             .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
             .unwrap_or_default();
         let language_ids = if stored_languages.is_empty() {
-            release_language_ids(&parsed.languages, None)
+            release_language_ids(&parsed.languages, original_language)
         } else {
-            code_language_ids(&stored_languages, None)
+            code_language_ids(&stored_languages, original_language)
         };
         let stored_flags = stored_indexer_flags(file.indexer_flags.as_ref());
         let mut info = release_info_from_parsed_tv(&name, &parsed, &language_ids, file.size, &[]);
@@ -464,14 +484,14 @@ pub(crate) fn existing_episode_files_from(
 
 pub(crate) async fn existing_episode_files(
     state: &AppState,
-    show_id: i32,
+    show: &db::entities::shows::Model,
     show_profile_id: Option<i32>,
     scored_formats: &[ScoredFormat],
 ) -> Result<HashMap<i32, TvExisting>, Problem> {
-    let files = db::shows::files_of(&state.db, show_id)
+    let files = db::shows::files_of(&state.db, show.id)
         .await
         .map_err(failed)?;
-    let links = db::shows::file_links_of(&state.db, &[show_id])
+    let links = db::shows::file_links_of(&state.db, &[show.id])
         .await
         .map_err(failed)?;
     Ok(existing_episode_files_from(
@@ -479,6 +499,7 @@ pub(crate) async fn existing_episode_files(
         &links_by_file(&links),
         show_profile_id,
         scored_formats,
+        show.original_language.as_deref(),
     ))
 }
 
@@ -514,13 +535,8 @@ pub(crate) async fn search_tv(
     actor: &str,
 ) -> Result<TvReleases, Problem> {
     let input = tv_scoring_input(&state, show.id, profile_id).await?;
-    let existing = existing_episode_files(
-        &state,
-        show.id,
-        input.show_profile_id,
-        &input.scored_formats,
-    )
-    .await?;
+    let existing =
+        existing_episode_files(&state, &show, input.show_profile_id, &input.scored_formats).await?;
     let active: Vec<i32> = db::downloads::list_active(&state.db)
         .await
         .map_err(failed)?
@@ -741,6 +757,7 @@ pub(crate) async fn search_tv(
         show: TvShow {
             title: &show.title,
             original_title: show.original_title.as_deref(),
+            original_language: show.original_language.as_deref(),
             aliases: &alias_refs,
             year: u16::try_from(show.year).ok(),
             runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),

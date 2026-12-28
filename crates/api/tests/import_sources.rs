@@ -1769,6 +1769,7 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     // series type proves the source value is carried over.
     let mut series_body: Value = serde_json::from_str(SONARR_SERIES).unwrap();
     series_body[0]["seriesType"] = json!("anime");
+    series_body[0]["originalLanguage"] = json!({ "id": 8, "name": "Japanese" });
     let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
     episodes[0]["episodeFile"]["indexerFlags"] = json!(1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256);
     let mut indexers: Vec<Value> = serde_json::from_str(SONARR_INDEXERS).unwrap();
@@ -1814,6 +1815,7 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     assert_eq!(shows[0].tmdb_id, Some(63639));
     assert_eq!(shows[0].folder_name, "The Expanse");
     assert_eq!(shows[0].series_type, "anime");
+    assert_eq!(shows[0].original_language.as_deref(), Some("ja"));
     let episodes = db::shows::episodes_of(&app.state.db, shows[0].id)
         .await
         .unwrap();

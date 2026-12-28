@@ -5,6 +5,7 @@ export type ProfileItem = components['schemas']['ProfileItem'];
 export type QualityProfile = components['schemas']['QualityProfile'];
 export type ProfileFormatScore = components['schemas']['ProfileFormatScore'];
 export type FormatScoreInput = components['schemas']['FormatScoreInput'];
+export type ProfileQualitySize = components['schemas']['ProfileQualitySize'];
 
 /** Radarr's quality ids and names in the default order, lowest first (crates/core/src/quality.rs). */
 const qualities: readonly (readonly [number, string])[] = [
@@ -222,6 +223,13 @@ export function languageLabel(language: string): string {
 	return language;
 }
 
+export interface QualitySizeDraft {
+	qualityId: number;
+	minSize: number | null;
+	preferredSize: number | null;
+	maxSize: number | null;
+}
+
 export interface Draft {
 	name: string;
 	/** `movie` or `show`. Fixed once the profile exists. */
@@ -237,6 +245,8 @@ export interface Draft {
 	/** Protocol preference, or `null` to inherit the global setting. */
 	protocolPreference: string | null;
 	formatScores: ProfileFormatScore[];
+	/** Size limits this profile sets, by quality. Empty uses the shared sizes. */
+	qualitySizes: QualitySizeDraft[];
 }
 
 /** The protocol preferences a profile or the global setting can take. */
@@ -309,6 +319,34 @@ export function draftProblem(draft: Draft): string {
 		return 'Minimum upgrade gain must be at least 1.';
 	if (draft.formatScores.some((entry) => !Number.isInteger(entry.score)))
 		return 'Custom format scores must be whole numbers.';
+	return qualitySizesProblem(draft.mediaKind, draft.qualitySizes);
+}
+
+/** The first size rule the draft breaks, or an empty string. */
+export function qualitySizesProblem(
+	mediaKind: string,
+	sizes: readonly QualitySizeDraft[]
+): string {
+	const seen = new Set<number>();
+	for (const entry of sizes) {
+		if (!qualityNames.has(entry.qualityId)) return `Unknown quality ${entry.qualityId}.`;
+		if (mediaKind === 'show' && !tvQualityIdSet.has(entry.qualityId))
+			return 'A show profile may only set sizes for TV qualities.';
+		const name = qualityName(entry.qualityId);
+		if (seen.has(entry.qualityId)) return `Quality ${name} appears twice.`;
+		seen.add(entry.qualityId);
+		const { minSize, preferredSize, maxSize } = entry;
+		if (minSize === null || !Number.isFinite(minSize) || minSize < 0)
+			return `The minimum size of ${name} must be 0 or more.`;
+		if (maxSize !== null && (!Number.isFinite(maxSize) || maxSize <= 0))
+			return `The maximum size of ${name} must be more than 0, or empty for no limit.`;
+		if (maxSize !== null && maxSize < minSize)
+			return `The maximum size of ${name} must not be below the minimum.`;
+		if (preferredSize !== null && (!Number.isFinite(preferredSize) || preferredSize < minSize))
+			return `The preferred size of ${name} must not be below the minimum.`;
+		if (preferredSize !== null && maxSize !== null && preferredSize > maxSize)
+			return `The preferred size of ${name} must not be above the maximum.`;
+	}
 	return '';
 }
 
@@ -339,7 +377,8 @@ export function draftOf(
 			minUpgradeFormatScore: 1,
 			language: 'any',
 			protocolPreference: null,
-			formatScores: formatScoresForKind(formats, 'movie')
+			formatScores: formatScoresForKind(formats, 'movie'),
+			qualitySizes: []
 		};
 	}
 	return {
@@ -353,7 +392,13 @@ export function draftOf(
 		minUpgradeFormatScore: profile.minUpgradeFormatScore ?? 1,
 		language: profile.language ?? 'any',
 		protocolPreference: profile.protocolPreference ?? null,
-		formatScores: (profile.formatScores ?? []).map((entry) => ({ ...entry }))
+		formatScores: (profile.formatScores ?? []).map((entry) => ({ ...entry })),
+		qualitySizes: (profile.qualitySizes ?? []).map((entry) => ({
+			qualityId: entry.qualityId,
+			minSize: entry.minSize,
+			preferredSize: entry.preferredSize ?? null,
+			maxSize: entry.maxSize ?? null
+		}))
 	};
 }
 
@@ -373,6 +418,83 @@ export function formatScorePayload(scores: readonly ProfileFormatScore[]): Forma
 	return scores
 		.filter((entry) => entry.score !== 0)
 		.map(({ customFormatId, score }) => ({ customFormatId, score }));
+}
+
+/** Profile size overrides ready for POST/PATCH requests. */
+export function qualitySizePayload(sizes: readonly QualitySizeDraft[]): ProfileQualitySize[] {
+	return sizes.map((entry) => {
+		if (entry.minSize === null) throw new Error('Every profile quality size needs a minimum.');
+		return {
+			qualityId: entry.qualityId,
+			minSize: entry.minSize,
+			preferredSize: entry.preferredSize,
+			maxSize: entry.maxSize
+		};
+	});
+}
+
+/** Replaces the size override for one quality, or adds it. */
+export function setProfileQualitySize(
+	sizes: readonly QualitySizeDraft[],
+	entry: QualitySizeDraft
+): QualitySizeDraft[] {
+	const found = sizes.some((candidate) => candidate.qualityId === entry.qualityId);
+	return found
+		? sizes.map((candidate) => (candidate.qualityId === entry.qualityId ? entry : candidate))
+		: [...sizes, entry];
+}
+
+export interface QualitySizeRow {
+	qualityId: number;
+	name: string;
+	minSize: number | null;
+	preferredSize: number | null;
+	maxSize: number | null;
+	source: 'profile' | 'shared';
+}
+
+/** The size rows for the qualities this profile allows, plus any overridden ones. */
+export function qualitySizeRows(
+	items: readonly ProfileItem[],
+	overrides: readonly QualitySizeDraft[],
+	shared: readonly { qualityId: number; name: string; minSize: number; preferredSize?: number | null; maxSize?: number | null }[]
+): QualitySizeRow[] {
+	const allowed: number[] = [];
+	for (const item of items) {
+		if (!item.allowed) continue;
+		if (item.type === 'quality') allowed.push(item.qualityId);
+		else allowed.push(...item.qualityIds);
+	}
+	for (const override of overrides) {
+		if (!allowed.includes(override.qualityId)) allowed.push(override.qualityId);
+	}
+	const sharedById = new Map(shared.map((entry) => [entry.qualityId, entry]));
+	const overrideById = new Map(overrides.map((entry) => [entry.qualityId, entry]));
+	return allowed.flatMap((qualityId) => {
+		const override = overrideById.get(qualityId);
+		const base = sharedById.get(qualityId);
+		const values = override
+			? override
+			: base
+				? {
+						qualityId,
+						minSize: base.minSize,
+						preferredSize: base.preferredSize ?? null,
+						maxSize: base.maxSize ?? null
+					}
+				: null;
+		if (!values) return [];
+		return [
+			{
+				qualityId,
+				name: base?.name ?? qualityName(qualityId),
+				minSize: values.minSize,
+				preferredSize: values.preferredSize,
+				maxSize: values.maxSize,
+				source: override ? 'profile' : 'shared'
+			}
+		];
+	});
 }
 
 /** Allowed names in list order, for a table cell. */

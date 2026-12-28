@@ -70,6 +70,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0056AiBudgets),
             Box::new(M0057AiRuleSchedules),
             Box::new(M0058IndexerSearchSwitches),
+            Box::new(M0059ShowOriginalLanguage),
+            Box::new(M0060ProfileQualitySizes),
         ]
     }
 }
@@ -4115,5 +4117,68 @@ impl MigrationTrait for M0058IndexerSearchSwitches {
         drop_column_if_exists(manager, "indexers", "enable_interactive_search").await?;
         drop_column_if_exists(manager, "indexers", "enable_automatic_search").await?;
         drop_column_if_exists(manager, "indexers", "enable_rss").await
+    }
+}
+
+struct M0059ShowOriginalLanguage;
+
+impl MigrationName for M0059ShowOriginalLanguage {
+    fn name(&self) -> &str {
+        "m0059_show_original_language"
+    }
+}
+
+/// The original language of a show (issue #695), as an ISO 639-1 code such
+/// as `en` or `ja`. Scoring needs it for a profile language of `original`,
+/// for counting an untagged release as the original language, and for
+/// language conditions in custom formats. Existing rows stay null until a
+/// metadata refresh fills the column.
+const M0059_UP: &str = r#"
+ALTER TABLE shows ADD COLUMN original_language text;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0059ShowOriginalLanguage {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(manager, "shows", "original_language", M0059_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "shows", "original_language").await
+    }
+}
+
+struct M0060ProfileQualitySizes;
+
+impl MigrationName for M0060ProfileQualitySizes {
+    fn name(&self) -> &str {
+        "m0060_profile_quality_sizes"
+    }
+}
+
+/// Optional per-profile quality sizes (issue #698, docs/04-database.md,
+/// "Library tables"). A null column uses the shared quality definitions.
+#[async_trait::async_trait]
+impl MigrationTrait for M0060ProfileQualitySizes {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "quality_profiles",
+            "quality_sizes",
+            "ALTER TABLE quality_profiles ADD COLUMN quality_sizes json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "quality_profiles", "quality_sizes").await
     }
 }

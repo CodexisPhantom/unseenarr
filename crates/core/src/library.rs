@@ -416,6 +416,7 @@ mod tests {
             tvdb_id: None,
             title: title.to_owned(),
             original_title: title.to_owned(),
+            original_language: None,
             overview: String::new(),
             first_air_date: Some(date.to_owned()),
             poster_path: None,

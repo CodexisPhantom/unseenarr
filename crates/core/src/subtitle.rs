@@ -116,61 +116,96 @@ pub fn validate(profile: &Profile) -> Result<(), Invalid> {
 /// ISO 639-2 codes (both the bibliographic and the terminology form) of the
 /// common languages, with the two-letter code.
 const THREE_LETTER: &[(&str, &str)] = &[
+    ("afr", "af"),
+    ("alb", "sq"),
     ("ara", "ar"),
+    ("aze", "az"),
+    ("baq", "eu"),
+    ("ben", "bn"),
+    ("bng", "bn"),
+    ("bos", "bs"),
     ("bul", "bg"),
     ("cat", "ca"),
     ("ces", "cs"),
+    ("chi", "zh"),
     ("cze", "cs"),
     ("dan", "da"),
     ("deu", "de"),
-    ("ger", "de"),
+    ("dut", "nl"),
     ("ell", "el"),
-    ("gre", "el"),
     ("eng", "en"),
-    ("spa", "es"),
     ("est", "et"),
     ("eus", "eu"),
-    ("baq", "eu"),
     ("fas", "fa"),
-    ("per", "fa"),
     ("fin", "fi"),
     ("fra", "fr"),
     ("fre", "fr"),
+    ("geo", "ka"),
+    ("ger", "de"),
+    ("gle", "ga"),
+    ("gre", "el"),
     ("heb", "he"),
     ("hin", "hi"),
     ("hrv", "hr"),
     ("hun", "hu"),
+    ("ice", "is"),
     ("ind", "id"),
     ("isl", "is"),
-    ("ice", "is"),
     ("ita", "it"),
     ("jpn", "ja"),
+    ("kan", "kn"),
+    ("kat", "ka"),
     ("kor", "ko"),
-    ("lit", "lt"),
     ("lav", "lv"),
-    ("msa", "ms"),
+    ("lit", "lt"),
+    ("mac", "mk"),
+    ("mal", "ml"),
+    ("mar", "mr"),
     ("may", "ms"),
+    ("mkd", "mk"),
+    ("mon", "mn"),
+    ("msa", "ms"),
     ("nld", "nl"),
-    ("dut", "nl"),
-    ("nor", "no"),
     ("nob", "nb"),
+    ("nor", "no"),
+    ("per", "fa"),
     ("pol", "pl"),
     ("por", "pt"),
+    ("roh", "rm"),
     ("ron", "ro"),
     ("rum", "ro"),
     ("rus", "ru"),
     ("slk", "sk"),
     ("slo", "sk"),
     ("slv", "sl"),
+    ("spa", "es"),
+    ("sqi", "sq"),
     ("srp", "sr"),
     ("swe", "sv"),
+    ("tam", "ta"),
+    ("tel", "te"),
+    ("tgl", "tl"),
     ("tha", "th"),
     ("tur", "tr"),
     ("ukr", "uk"),
+    ("urd", "ur"),
+    ("uzb", "uz"),
     ("vie", "vi"),
     ("zho", "zh"),
-    ("chi", "zh"),
 ];
+
+/// The two-letter ISO 639-1 code of a language token, accepting the
+/// three-letter ISO 639-2 forms in [`THREE_LETTER`].
+pub(crate) fn two_letter(token: &str) -> Option<String> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.len() == 2 && lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Some(lower);
+    }
+    THREE_LETTER
+        .iter()
+        .find(|(three, _)| *three == lower)
+        .map(|(_, language)| (*language).to_owned())
+}
 
 /// A language token of a file name as the stored code: `en`, `eng`, `EN`,
 /// `pt-br` and `pt_BR` give `en`, `en`, `en`, `pt-BR` and `pt-BR`. `None`
@@ -425,5 +460,51 @@ mod tests {
             assert_eq!(Kind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(Kind::parse("sdh"), None);
+    }
+
+    #[test]
+    fn two_letter_maps_every_three_letter_code_and_accepts_two_letter_codes() {
+        for (three, two) in THREE_LETTER {
+            assert_eq!(two_letter(three), Some((*two).to_owned()), "{three}");
+            assert_eq!(
+                two_letter(&three.to_ascii_uppercase()),
+                Some((*two).to_owned()),
+                "{three}"
+            );
+        }
+        assert_eq!(two_letter(" EN "), Some("en".to_owned()));
+        assert_eq!(two_letter("e"), None);
+        assert_eq!(two_letter("pt-BR"), None);
+        assert_eq!(two_letter("zzz"), None);
+    }
+
+    #[test]
+    fn two_letter_covers_languages_supported_by_the_radarr_and_sonarr_maps() {
+        for (three, two) in [
+            ("afr", "af"),
+            ("alb", "sq"),
+            ("sqi", "sq"),
+            ("aze", "az"),
+            ("ben", "bn"),
+            ("bng", "bn"),
+            ("bos", "bs"),
+            ("geo", "ka"),
+            ("kat", "ka"),
+            ("gle", "ga"),
+            ("kan", "kn"),
+            ("mac", "mk"),
+            ("mkd", "mk"),
+            ("mal", "ml"),
+            ("mar", "mr"),
+            ("mon", "mn"),
+            ("roh", "rm"),
+            ("tam", "ta"),
+            ("tel", "te"),
+            ("tgl", "tl"),
+            ("urd", "ur"),
+            ("uzb", "uz"),
+        ] {
+            assert_eq!(two_letter(three), Some(two.to_owned()), "{three}");
+        }
     }
 }

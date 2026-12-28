@@ -719,6 +719,9 @@ async fn rerun_import(
     library_id: i32,
 ) -> Result<Json<RetryResult>, Problem> {
     let id = download.id;
+    // Read the settings before claiming the row so a settings failure leaves
+    // the download in `importFailed` instead of stuck in `importing`.
+    let plan = crate::importer::Plan::load(state).await.map_err(failed)?;
     // The conditional update arbitrates retries against one another.
     let Some((before, after)) = db::downloads::claim_import_retry(&state.db, id)
         .await
@@ -729,13 +732,14 @@ async fn rerun_import(
             "The download is no longer waiting to be imported",
         ));
     };
-    finish_rerun(state, before, after, movie_title, library_id).await
+    finish_rerun(state, &plan, before, after, movie_title, library_id).await
 }
 
 /// Runs an import already claimed by [`rerun_import`] or one of the atomic
 /// match claims, and reads the outcome back from the row.
 async fn finish_rerun(
     state: &AppState,
+    plan: &crate::importer::Plan,
     before: db::entities::downloads::Model,
     after: db::entities::downloads::Model,
     movie_title: &str,
@@ -745,8 +749,7 @@ async fn finish_rerun(
     state.publish_download_state_changed_in_library(id, &before.state, "importing", library_id);
     crate::downloads::refresh_content_path(state, &after).await;
 
-    let plan = crate::importer::Plan::load(state).await;
-    crate::importer::attempt(state, &plan, &after, movie_title, Some(library_id)).await;
+    crate::importer::attempt(state, plan, &after, movie_title, Some(library_id)).await;
 
     let after = db::downloads::find(&state.db, id)
         .await
@@ -853,7 +856,9 @@ pub async fn match_queue_item(
     };
 
     // Hold the claim across the writes and the import so a concurrent retry
-    // cannot write to the database while the import transaction runs.
+    // cannot write to the database while the import transaction runs. Read
+    // the settings first so a read failure leaves the row in `importFailed`.
+    let plan = crate::importer::Plan::load(&state).await.map_err(failed)?;
     let _claim = crate::importer::ImportClaim::try_new(&state, id).ok_or_else(|| {
         Problem::conflict(
             "not_import_failed",
@@ -880,7 +885,7 @@ pub async fn match_queue_item(
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
 
-    finish_rerun(&state, before, after, &movie.model.title, library_id).await
+    finish_rerun(&state, &plan, before, after, &movie.model.title, library_id).await
 }
 
 /// Points a failed show download at a show and maps each of its files to
@@ -977,15 +982,16 @@ async fn match_show_download(
         &download.release_title,
     )
     .await?;
+    let mapping = crate::importer::tv_mapping_plan(&mappings).map_err(|error| {
+        tracing::error!(%error, "queue show match: could not build the file mapping");
+        Problem::internal()
+    })?;
+    let plan = crate::importer::Plan::load(&state).await.map_err(failed)?;
     let _claim = crate::importer::ImportClaim::try_new(&state, download.id).ok_or_else(|| {
         Problem::conflict(
             "not_import_failed",
             "The download import is already in progress",
         )
-    })?;
-    let plan = crate::importer::tv_mapping_plan(&mappings).map_err(|error| {
-        tracing::error!(%error, "queue show match: could not build the file mapping");
-        Problem::internal()
     })?;
     let Some((before, after)) = db::downloads::claim_import_retry_for_show(
         &state.db,
@@ -993,7 +999,7 @@ async fn match_show_download(
         show.id,
         profile_id,
         &episode_ids,
-        Some(plan),
+        Some(mapping),
     )
     .await
     .map_err(failed)?
@@ -1012,7 +1018,7 @@ async fn match_show_download(
             "fileCount": files.len(),
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    finish_rerun(&state, before, after, &show.title, library_id).await
+    finish_rerun(&state, &plan, before, after, &show.title, library_id).await
 }
 
 #[cfg(test)]

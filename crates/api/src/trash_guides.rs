@@ -22,6 +22,7 @@ use crate::AppState;
 use crate::access::{ProfilesManage, ProfilesRead, Require, SystemTasks};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::profiles::ProfileQualitySize;
 
 pub const SYNC_TASK: &str = "trash.sync";
 pub const SYNC_INTERVAL_KEY: &str = "trash.sync_interval_hours";
@@ -195,6 +196,9 @@ struct ProfileSnapshot {
     min_upgrade_format_score: i32,
     /// Custom format trash id to score.
     format_scores: BTreeMap<String, i32>,
+    /// Size limits the profile sets, or absent to use the shared limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality_sizes: Option<Vec<ProfileQualitySize>>,
 }
 
 #[derive(Serialize)]
@@ -239,10 +243,76 @@ fn cf_snapshot(row: &custom_formats::Model) -> Value {
     .unwrap_or(Value::Null)
 }
 
+type SizeRows<'a> = HashMap<(String, String), &'a trash_guide_items::Model>;
+
+fn size_rows(rows: &[trash_guide_items::Model]) -> SizeRows<'_> {
+    rows.iter()
+        .filter(|item| item.kind == trash::QUALITY_SIZE)
+        .map(|item| ((item.media_kind.clone(), item.trash_id.clone()), item))
+        .collect()
+}
+
+fn referenced_size<'a>(
+    guide: &GuideProfile,
+    size_rows: &SizeRows<'a>,
+    media_kind: &str,
+) -> Option<&'a trash_guide_items::Model> {
+    guide
+        .trash_quality_definition
+        .values()
+        .find_map(|trash_id| {
+            size_rows
+                .get(&(media_kind.to_owned(), trash_id.clone()))
+                .copied()
+        })
+}
+
+fn guide_quality_sizes(
+    guide: &GuideProfile,
+    size_rows: &SizeRows<'_>,
+    media_kind: &str,
+) -> Result<Option<Vec<ProfileQualitySize>>, String> {
+    if guide.trash_quality_definition.is_empty() {
+        return Ok(None);
+    }
+    let Some(row) = referenced_size(guide, size_rows, media_kind) else {
+        return Ok(None);
+    };
+    let size = serde_json::from_value::<QualitySize>(row.data.clone())
+        .map_err(|_| "invalid quality size guide item".to_owned())?;
+    let mut seen = HashSet::new();
+    let mut sizes = Vec::new();
+    for entry in &size.qualities {
+        let Some(quality) = quality_by_name(&entry.quality, media_kind) else {
+            continue;
+        };
+        if !seen.insert(quality) {
+            return Err(format!("duplicate quality size for {}", quality.name()));
+        }
+        let limits = SizeLimits {
+            min: entry.min,
+            preferred: entry.preferred,
+            max: entry.max,
+        };
+        if limits.validate().is_err() {
+            return Err("invalid quality size limits".to_owned());
+        }
+        sizes.push(ProfileQualitySize {
+            quality_id: quality.id(),
+            min_size: entry.min,
+            preferred_size: entry.preferred,
+            max_size: entry.max,
+        });
+    }
+    sizes.sort_by_key(|entry| Quality::from_id(entry.quality_id));
+    Ok((!sizes.is_empty()).then_some(sizes))
+}
+
 fn guide_profile(
     guide: &GuideProfile,
     formats: &HashMap<String, GuideCustomFormat>,
     media_kind: &str,
+    size_rows: &SizeRows<'_>,
 ) -> Result<ProfileSnapshot, String> {
     let mut items = Vec::new();
     let mut next_group = GROUP_ID_MIN;
@@ -311,6 +381,7 @@ fn guide_profile(
         cutoff_format_score: guide.cutoff_format_score,
         min_upgrade_format_score: guide.min_upgrade_format_score,
         format_scores,
+        quality_sizes: guide_quality_sizes(guide, size_rows, media_kind)?,
     })
 }
 
@@ -341,6 +412,7 @@ async fn local_profile(
             (key.clone(), score)
         })
         .collect();
+    let quality_sizes = crate::profiles::stored_quality_sizes(row.quality_sizes.as_ref());
     Ok(ProfileSnapshot {
         name: row.name.clone(),
         upgrade_allowed: row.upgrade_allowed,
@@ -351,6 +423,7 @@ async fn local_profile(
         cutoff_format_score: row.cutoff_format_score,
         min_upgrade_format_score: row.min_upgrade_format_score,
         format_scores,
+        quality_sizes: (!quality_sizes.is_empty()).then_some(quality_sizes),
     })
 }
 
@@ -492,10 +565,12 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
             .filter(|item| item.kind == trash::CUSTOM_FORMAT)
             .map(|item| ((item.media_kind.clone(), item.trash_id.clone()), item))
             .collect();
+        let size_rows = size_rows(&rows);
         if let Ok(snapshot) = guide_profile(
             &guide,
             &format_map(&guide, &cf_rows, &row.media_kind),
             &row.media_kind,
+            &size_rows,
         ) {
             return Ok(trash::hash(&json!(snapshot)));
         }
@@ -507,7 +582,11 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
 /// produces, so the browser can diff one against the other. A profile keeps
 /// the name it was applied under, when it has one, so a targeted profile does
 /// not show a spurious rename.
-fn guide_snapshot(row: &trash_guide_items::Model, cf_rows: &CfRows<'_>) -> Option<Value> {
+fn guide_snapshot(
+    row: &trash_guide_items::Model,
+    cf_rows: &CfRows<'_>,
+    size_rows: &SizeRows<'_>,
+) -> Option<Value> {
     match Kind::parse(&row.kind)? {
         Kind::CustomFormat => {
             let guide = serde_json::from_value::<GuideCustomFormat>(row.data.clone()).ok()?;
@@ -519,6 +598,7 @@ fn guide_snapshot(row: &trash_guide_items::Model, cf_rows: &CfRows<'_>) -> Optio
                 &guide,
                 &format_map(&guide, cf_rows, &row.media_kind),
                 &row.media_kind,
+                size_rows,
             )
             .ok()?;
             if let Some(name) = row
@@ -528,6 +608,15 @@ fn guide_snapshot(row: &trash_guide_items::Model, cf_rows: &CfRows<'_>) -> Optio
                 .and_then(Value::as_str)
             {
                 snapshot.name = name.to_owned();
+            }
+            if snapshot.quality_sizes.is_none()
+                && let Some(sizes) = row
+                    .applied_local
+                    .as_ref()
+                    .and_then(|value| value.get("qualitySizes"))
+                && let Ok(sizes) = serde_json::from_value::<Vec<ProfileQualitySize>>(sizes.clone())
+            {
+                snapshot.quality_sizes = Some(sizes);
             }
             Some(json!(snapshot))
         }
@@ -601,6 +690,7 @@ struct ProfileValues {
     cutoff_format_score: i32,
     min_upgrade_format_score: i32,
     scores: BTreeMap<String, i32>,
+    quality_sizes: Option<Value>,
 }
 
 struct Planned {
@@ -755,6 +845,10 @@ fn cf_values(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the planner needs the guide item, caller options, reference maps and the shared plan list"
+)]
 async fn plan_profile(
     state: &AppState,
     row: &trash_guide_items::Model,
@@ -762,6 +856,7 @@ async fn plan_profile(
     force: bool,
     target_profile_id: Option<i32>,
     cf_rows: &CfRows<'_>,
+    size_rows: &SizeRows<'_>,
     planned: &mut Vec<Planned>,
 ) -> Result<(), Problem> {
     let invalid = |planned: &mut Vec<Planned>| planned.push(skip(row, keep, "invalid_guide_item"));
@@ -770,7 +865,7 @@ async fn plan_profile(
         return Ok(());
     };
     let formats = format_map(&guide, cf_rows, &row.media_kind);
-    let Ok(mut snapshot) = guide_profile(&guide, &formats, &row.media_kind) else {
+    let Ok(mut snapshot) = guide_profile(&guide, &formats, &row.media_kind, size_rows) else {
         invalid(planned);
         return Ok(());
     };
@@ -834,6 +929,15 @@ async fn plan_profile(
     let mut guide_named = snapshot.clone();
     guide_named.name = guide.name.clone();
     let full_hash = trash::hash(&json!(guide_named));
+
+    // A guide profile without a named size set leaves the profile's own
+    // sizes unchanged, as it does for the protocol preference.
+    if snapshot.quality_sizes.is_none()
+        && let Some(local) = &existing
+    {
+        let local_sizes = crate::profiles::stored_quality_sizes(local.quality_sizes.as_ref());
+        snapshot.quality_sizes = (!local_sizes.is_empty()).then_some(local_sizes);
+    }
 
     // Create the referenced custom formats that are missing. `present`
     // tracks formats that already exist locally before this apply, so the
@@ -933,6 +1037,13 @@ async fn plan_profile(
             })
             .collect()
     };
+    let quality_sizes = snapshot
+        .quality_sizes
+        .as_ref()
+        .filter(|sizes| !sizes.is_empty())
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(failed)?;
     let mut item = plan(
         row,
         keep,
@@ -955,6 +1066,7 @@ async fn plan_profile(
                 cutoff_format_score: snapshot.cutoff_format_score,
                 min_upgrade_format_score: snapshot.min_upgrade_format_score,
                 scores: snapshot.format_scores,
+                quality_sizes,
             },
         },
         None,
@@ -1076,6 +1188,7 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
         .filter(|row| row.kind == trash::CUSTOM_FORMAT)
         .map(|row| ((row.media_kind.clone(), row.trash_id.clone()), row))
         .collect();
+    let size_rows = size_rows(&rows);
     let mut requested = Vec::new();
     for item in items {
         let kind = Kind::parse(&item.kind)
@@ -1136,6 +1249,7 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                     force,
                     target_profile_id,
                     &cf_rows,
+                    &size_rows,
                     &mut planned,
                 )
                 .await?
@@ -1276,6 +1390,7 @@ async fn execute_in(
                     cutoff_format_score: values.cutoff_format_score,
                     min_upgrade_format_score: values.min_upgrade_format_score,
                     protocol_preference,
+                    quality_sizes: values.quality_sizes,
                     format_scores,
                 };
                 let saved = match id {
@@ -1435,6 +1550,7 @@ mod tests {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         };
         db::profiles::create(&db_conn, values("Taken"))
@@ -1508,6 +1624,7 @@ mod tests {
                         cutoff_format_score: 0,
                         min_upgrade_format_score: 1,
                         scores: BTreeMap::new(),
+                        quality_sizes: None,
                     },
                 },
                 None,
@@ -1557,6 +1674,7 @@ pub async fn list(
         .filter(|row| row.kind == trash::CUSTOM_FORMAT)
         .map(|row| ((row.media_kind.clone(), row.trash_id.clone()), row))
         .collect();
+    let size_rows = size_rows(&rows);
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let item_state = state_of(&state, row).await?;
@@ -1566,7 +1684,7 @@ pub async fn list(
         let (guide_data, applied_local, current_local) = if diffable {
             (
                 (item_state == "update_available")
-                    .then(|| guide_snapshot(row, &cf_rows))
+                    .then(|| guide_snapshot(row, &cf_rows, &size_rows))
                     .flatten(),
                 row.applied_local.clone(),
                 current_local(&state, row).await?,

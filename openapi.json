@@ -19294,6 +19294,13 @@
             ],
             "description": "Protocol preference of the new profile. Absent inherits the global\n`scoring.protocol_preference` setting."
           },
+          "qualitySizes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileQualitySize"
+            },
+            "description": "Size limits this profile sets. Absent or empty uses the shared limits."
+          },
           "upgradeAllowed": {
             "type": "boolean"
           }
@@ -19963,6 +19970,38 @@
         ],
         "description": "One entry of the ordered list, lowest quality first."
       },
+      "ProfileQualitySize": {
+        "type": "object",
+        "description": "Size limits a profile sets for one quality. A quality without an entry\nuses the shared limits of its media kind.",
+        "required": [
+          "qualityId",
+          "minSize"
+        ],
+        "properties": {
+          "maxSize": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "minSize": {
+            "type": "number",
+            "format": "double"
+          },
+          "preferredSize": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "qualityId": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "ProfileScoreResult": {
         "type": "object",
         "required": [
@@ -20185,6 +20224,7 @@
           "cutoffFormatScore",
           "minUpgradeFormatScore",
           "formatScores",
+          "qualitySizes",
           "createdAt",
           "updatedAt"
         ],
@@ -20243,6 +20283,13 @@
               "null"
             ],
             "description": "Protocol preference of this profile, or absent to inherit the global\n`scoring.protocol_preference` setting."
+          },
+          "qualitySizes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileQualitySize"
+            },
+            "description": "Size limits this profile sets. A quality absent from this list uses\nthe shared limits of the profile's media kind."
           },
           "updatedAt": {
             "type": "string"
@@ -20321,6 +20368,16 @@
               "null"
             ],
             "description": "Protocol preference of this profile. Absent keeps the stored value;\n`null` clears it back to inheriting the global setting."
+          },
+          "qualitySizes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ProfileQualitySize"
+            },
+            "description": "Size limits this profile sets. Absent keeps the stored sizes; `null`\nor an empty list clears them back to the shared limits."
           },
           "upgradeAllowed": {
             "type": [

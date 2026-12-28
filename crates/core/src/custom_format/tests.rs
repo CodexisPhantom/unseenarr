@@ -165,13 +165,71 @@ fn every_fixture_and_the_radarr_export_parse() {
             "{}: empty name",
             path.display()
         );
+        formats[0].validate().unwrap_or_else(|error| {
+            panic!("{}: {}: {}", path.display(), error.field, error.message)
+        });
     }
-    assert!(count >= 19, "expected at least 19 fixtures, found {count}");
+    assert!(count >= 20, "expected at least 20 fixtures, found {count}");
 
     let formats = radarr_export();
     assert_eq!(formats.len(), 2);
     assert_eq!(formats[0].name, "x265 (HD)");
     assert_eq!(formats[1].name, "Remux Tier 01");
+    for format in &formats {
+        format
+            .validate()
+            .unwrap_or_else(|error| panic!("{}: {}: {}", format.name, error.field, error.message));
+    }
+}
+
+#[test]
+fn the_trash_dual_audio_formats_match_and_keep_their_written_patterns() {
+    let anime_text = std::fs::read_to_string(fixture_path("anime-dual-audio.json")).unwrap();
+    assert!(anime_text.contains("[([]dual[])]"), "{anime_text}");
+    let anime = fixture("anime-dual-audio.json").remove(0);
+    let dubs = fixture("dubs-only.json").remove(0);
+    assert_eq!(anime.name, "Anime Dual Audio");
+    assert_eq!(dubs.name, "Dubs Only");
+    anime.validate().expect("Anime Dual Audio validates");
+    dubs.validate().expect("Dubs Only validates");
+    let stored = serde_json::to_value(&anime).unwrap().to_string();
+    assert!(stored.contains("[([]dual[])]"), "{stored}");
+
+    fn info<'a>(title: &'a str, languages: &'a [i32]) -> ReleaseInfo<'a> {
+        ReleaseInfo {
+            kind: MediaKind::Movie,
+            title,
+            release_group: Some("Group"),
+            edition: None,
+            languages,
+            source: Some(7),
+            resolution: Some(1080),
+            quality_modifier: Some(0),
+            size_bytes: 0,
+            indexer_flags: Some(&[]),
+            year: None,
+            movie_year: None,
+            release_type: None,
+        }
+    }
+    let languages = [8];
+    assert!(
+        anime.matches(&info(
+            "[Group] Example Show - 102 [dual] 1080p.WEB-DL.x264",
+            &languages
+        )),
+        "the bracketed [dual] branch matches"
+    );
+    assert!(!anime.matches(&info(
+        "[Group] Example Show - 102 1080p.WEB-DL.x264",
+        &languages
+    )));
+
+    assert!(dubs.matches(&info(
+        "Example.Show.S01E01.Dub.1080p.WEB-DL.x264",
+        &languages
+    )));
+    assert!(!dubs.matches(&info("Example.Show.S01E01.1080p.WEB-DL.x264", &languages)));
 }
 
 #[test]

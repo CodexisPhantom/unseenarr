@@ -122,6 +122,48 @@ describe('ShowPage', () => {
 		);
 	});
 
+	it('disables Remove on the primary profile and keeps the dialog open on failure', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows/{id}') {
+				return { data: show, error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/quality-profiles') {
+				return {
+					data: [
+						{ id: 10, name: 'Movies HD', mediaKind: 'movie' },
+						{ id: 11, name: 'TV HD', mediaKind: 'show' }
+					],
+					error: undefined
+				};
+			}
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/files') return { data: [], error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		del.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The show profile is still in use.' }
+		} as never);
+
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		const primaryRow = (await screen.findByText('TV HD')).closest('tr');
+		if (!primaryRow) throw new Error('The primary profile row did not render.');
+		const primaryRemove = within(primaryRow).getByRole('button', { name: 'Remove' });
+		expect((primaryRemove as HTMLButtonElement).disabled).toBe(true);
+
+		const otherRow = (await screen.findByText('Movies HD')).closest('tr');
+		if (!otherRow) throw new Error('The second profile row did not render.');
+		const otherRemove = within(otherRow).getByRole('button', { name: 'Remove' });
+		expect((otherRemove as HTMLButtonElement).disabled).toBe(false);
+
+		await fireEvent.click(otherRemove);
+		const dialog = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert.textContent).toContain('The show profile is still in use.');
+		expect(screen.getByRole('alertdialog')).toBe(dialog);
+	});
+
 	function answerGets() {
 		get.mockImplementation((async (path: string) =>
 			path === '/api/v1/shows/{id}'

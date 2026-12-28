@@ -985,6 +985,7 @@ impl Run<'_> {
                                 cutoff_format_score: item.cutoff_format_score,
                                 min_upgrade_format_score: min_upgrade,
                                 protocol_preference: None,
+                                quality_sizes: None,
                                 format_scores: scores,
                             },
                         )
@@ -2142,6 +2143,7 @@ impl SonarrRun<'_> {
                                 cutoff_format_score: item.cutoff_format_score,
                                 min_upgrade_format_score: min_upgrade,
                                 protocol_preference: None,
+                                quality_sizes: None,
                                 format_scores: Vec::new(),
                             },
                         )
@@ -2546,6 +2548,9 @@ impl SonarrRun<'_> {
                 imdb_id: non_empty(&series.imdb_id),
                 title: series.title.clone(),
                 original_title: non_empty(&series.original_title),
+                original_language: sonarr_map::language_code(&series.original_language).filter(
+                    |code| code != profile::LANGUAGE_ANY && code != profile::LANGUAGE_ORIGINAL,
+                ),
                 sort_title: unseenarr_core::naming::sort_title(&series.title),
                 year,
                 overview: non_empty(&series.overview),

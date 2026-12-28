@@ -173,7 +173,7 @@ trash id:
 |---|---|---|
 | `cf/` | `custom_format` | `trash_id`, `name`, `trash_scores` (quality profile trash id or `default` to an integer score), `includeCustomFormatWhenRenaming`, `specifications` (each with `name`, `implementation`, `negate`, `required` and `fields` as a map of field name to value) |
 | `cf-groups/` | `cf_group` | `trash_id`, `name`, `trash_description`, `custom_formats` (`name`, `trash_id`, `required`), `quality_profiles.include` (profile name to profile trash id) |
-| `quality-profiles/` | `quality_profile` | `trash_id`, `name`, `trash_description`, `upgradeAllowed`, `cutoff` (quality or group name), `minFormatScore`, `cutoffFormatScore`, `minUpgradeFormatScore`, `language`, `items` (quality name, `allowed`, optional nested `items` for a group), `formatItems` (format name to custom format trash id) |
+| `quality-profiles/` | `quality_profile` | `trash_id`, `name`, `trash_description`, `upgradeAllowed`, `cutoff` (quality or group name), `minFormatScore`, `cutoffFormatScore`, `minUpgradeFormatScore`, `language`, `items` (quality name, `allowed`, optional nested `items` for a group), `formatItems` (format name to custom format trash id), `trash_quality_definition` (optional map of size set type to quality size trash id) |
 | `quality-size/` | `quality_size` | `trash_id`, `type`, `qualities` (quality name, `min`, `preferred`, `max` in megabytes per minute). The file has no `name`; the file stem is the stored name |
 
 Groups are browse-only in both trees: applying one would write scores into
@@ -191,7 +191,9 @@ kind, kind, trash id, name, description, raw JSON and the guide commit.
 Applying is a plan followed by an execution: the plan lists `create`,
 `update` and `skip` changes and is returned unchanged for a dry run. Applying a
 custom format creates or updates it; applying a quality profile creates the
-custom formats it references when they are missing and sets their scores;
+custom formats it references when they are missing, sets their scores, and
+sets the profile's own quality sizes when the guide profile's
+`trash_quality_definition` names a synced quality size set;
 applying a quality size overwrites the listed quality definitions. The custom formats a profile apply creates inherit the
 profile's keep-in-sync flag. Quality names resolve in the naming of the
 item's own tree: a Sonarr item names `Bluray-2160p Remux` where a Radarr

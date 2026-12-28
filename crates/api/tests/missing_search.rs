@@ -748,6 +748,7 @@ async fn seed_wanted_show_episodes(app: &App, numbers: &[i32]) -> (i32, Vec<i32>
                 imdb_id: Some("tt0944947".into()),
                 title: "Example Show".into(),
                 original_title: None,
+                original_language: None,
                 sort_title: "example show".into(),
                 year: 2026,
                 overview: None,

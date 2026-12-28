@@ -55,6 +55,13 @@ the preferred size lies between them. A change that fails validation is
 refused with a 422 and nothing is stored; instance import skips a
 definition whose limits fail validation instead of storing it.
 
+A quality profile may also store its own limits per quality in
+`quality_sizes`. A quality in that list uses the profile's limits instead
+of the shared definition; qualities absent from it keep the shared limits.
+A profile without its own sizes therefore uses the shared definitions.
+Search, RSS sync and grab scoring use the effective limits of the profile
+they score for.
+
 ## Quality profile
 
 - An ordered list of qualities or quality groups, each allowed or not.
@@ -75,6 +82,11 @@ definition whose limits fail validation instead of storing it.
   the global `scoring.protocol_preference` setting (docs/10). The stored
   column is null in that case, and an explicit `none` on a profile beats
   a global preference that is not `none`.
+- `qualitySizes`: optional size limits per quality, each with `minSize`,
+  `preferredSize` and `maxSize`. An empty list uses the shared
+  `quality_definitions`. A show profile may set sizes only for TV
+  qualities. The profile editor shows each quality's effective limits and
+  whether they come from the profile or the shared definitions.
 
 Groups need at least two qualities, a unique name, and an id of 1000 or
 more. The profile editor edits the language and the format scores, and it
@@ -312,13 +324,16 @@ same quality and score. Choices the doc left open:
   A bracket group may contain spaces, dots, underscores and hyphens
   (`[YTS.MX]`, `[My Group]`); a bracket tag is no group.
 - A release with no language tag counts as the original language of the
-  movie. A `MULTI` release satisfies any language.
+  movie or show. A `MULTI` release satisfies any language.
 - A movie stores its original language (`movies.original_language`, from
-  TMDB at add and refresh time, migration m0037). Rows added before the
-  migration hold null until a refresh fills the column, and scoring then
-  gives an untagged release the benefit of the doubt. The parser reads
-  the English name tag of every language Radarr lists, so every code
-  profile validation accepts can be satisfied by a tagged release.
+  TMDB at add and refresh time, migration m0037). A show stores it too
+  (`shows.original_language`, from TMDB or TVDB at add and refresh time,
+  migration m0059). Rows added before the migration hold null until a
+  refresh fills the column, and scoring then gives an untagged release the
+  benefit of the doubt. The parser reads the English name tag of every
+  language Radarr lists, so every code profile validation accepts can be
+  satisfied by a tagged release. TVDB sends ISO 639-2 codes, which are
+  stored as their ISO 639-1 form.
 - A quality without size limits, a release without a size and a movie without
   a runtime skip the size check.
 - `search.minimum_seeders` (default 1 in [10-configuration.md](10-configuration.md),
@@ -441,6 +456,11 @@ Matching a parsed name to the show's episodes:
    with the reason.
 3. A name with a season and no episode is a season pack of that season.
 
+The target rules for a season in the show title and for scene mappings are in
+[Anime season and scene numbering](#anime-season-and-scene-numbering). The TV
+test table below asserts the parser as it is now. The design table in that
+section gives the target values for #793 and #795.
+
 ### Qualities for TV
 
 One `Quality` enum in `core` serves movies and shows, with the ids of
@@ -492,7 +512,9 @@ Units and validation are as for movies (megabytes per minute, editable with
 The size of a release is divided by the runtime of the episodes it covers:
 `size / (sum of runtimes)`. For a pack that is the average per episode, which
 is Sonarr's rule. The runtime of an episode is its own, else the show's; a
-covered episode without any runtime skips the check.
+covered episode without any runtime skips the check. A show profile's own
+`qualitySizes` replace the shared TV definitions for the qualities they
+list, as they do for movies.
 
 ### Custom formats for TV
 
@@ -705,6 +727,135 @@ Expected values verified against Sonarr's parsing rules (`Parser.cs`,
 | `The.Expanse.S03E04.1080p.WEB-DL.x264-NTb-Obfuscated` | The Expanse | S03E04 | WEBDL-1080p | NTb | repost suffix stripped |
 | `Band.of.Brothers.Part.01.1080p.BluRay.x264-GROUP` | Band of Brothers | S01E01 | Bluray-1080p | GROUP | mini-series Part 01 |
 | `The.Expanse.S03E04.HC.1080p.WEBRip.AV1-GROUP` | The Expanse | S03E04 | WEBRip-1080p | GROUP | hardcoded subs, AV1 |
+
+## Anime season and scene numbering
+
+Decided in #699. Follow-up issues: #793 for the title season, #794 for TheXEM
+storage and refresh, #795 for scene matching, #796 for manual corrections and
+#797 for the anime numbering provider default. The domain design is in
+[03-domain-model.md](03-domain-model.md#scene-numbering).
+
+The TV test table above asserts the stateless `tv_release::parse()`. It stays
+as it is because `parse()` does not know the show and leaves title-season
+suffixes in the title. The show-matched and scene-matching tables below give
+the target values for #793 and #795. The Rust doc test reads only the TV test
+table and stops at the next `##` heading, so it does not read these tables.
+
+### Season in the show title
+
+A season suffix at the end of the show title sets the season without a
+mapping service. The forms are `S<n>`, `Season <n>`, `1st Season` to
+`10th Season`, the words `First Season` to `Tenth Season` and uppercase Roman
+numerals `II` to `X`, where `II` is 2 and `X` is 10. A single `I` and
+lowercase Roman letters are not season markers.
+
+- The suffix applies to an anime single-episode name with one episode number
+  and no season token, such as `[Group] Show S2 - 07`, `[Group] Show 2nd
+  Season - 07` or `[Group] Show II - 07`. Season packs keep the current
+  `match_single_season` rules, which #793 does not change. The forms
+  `2nd Season [Batch]` and `II [Batch]` are not handled by #793.
+- `tv_release::parse()` stays stateless. It does not strip the suffix because
+  it cannot know which show the release is for. The show-matched resolver in
+  `crates/core/src/tv_release.rs` takes the parsed release with the show's
+  title, original title and aliases. When the base title matches one of them,
+  it strips the suffix, sets `title` to the base title, sets `seasons` to the
+  suffix number, moves the episode number from `absolute_episodes` to
+  `episodes` and leaves `absolute_episodes` empty.
+- The resolver strips the suffix before year extraction, or runs
+  `clean_tv_title` again on the base title, so `Ranma 1-2 (2024) 2nd Season -
+  04` gets title `Ranma 1-2` and year 2024.
+- The suffix applies only when the base title matches a show title, original
+  title or alias. An alias that ends in a season marker supplies that season
+  (#693). The alias `Mob Psycho 100 II` maps episode 7 to season 2 episode 7,
+  not season 1 episode 7. A name that matches only with the suffix stays as
+  it is.
+- A bare number (`Show 2 - 07`), `Part 2`, `Cour 2`, `Final Season` and
+  `(Season 2) - 33` keep their current parser rules. In particular
+  `(Season 2) - 33` stays season 2 with absolute 33, as in Sonarr.
+- `scoring::evaluate_tv` in `crates/core/src/scoring.rs` resolves the parsed
+  release against `TvContext::show` before `same_show` and
+  `matched_episode_ids`. `matches_show` in `crates/api/src/rss.rs` resolves
+  it against the show and aliases before comparing the title and year, and
+  RSS uses the resolved release for `matched_episode_ids`. Both use the
+  resolved release for title matching and episode coverage.
+- Matching tries the scene mapping first when `use_scene_numbering` is on,
+  then the provider's season and episode. If neither has the episode the
+  release is rejected by rule 2. A title-season release never falls back to
+  an absolute number.
+
+### Scene numbering matching
+
+TheXEM rows and manual corrections map scene season, episode and absolute
+number to provider episodes. See [03-domain-model.md](03-domain-model.md#scene-numbering)
+for the source, the limits on its use, storage, refresh and manual edits.
+Matching a release to episodes does this in order:
+
+1. Match the title and year as in TV rule 1.
+2. When `use_scene_numbering` is on and the show has a visible mapping, try the
+   scene coordinates first. A visible mapping has a non-null `episode_id`, and
+   its source is `manual` or `xem` with `scene.thexem_enabled` true.
+3. For a parsed season and episode, match the row with that scene season and
+   scene episode. For a season pack, cover every episode with a visible row
+   for that scene season; when no row exists for that season, use the
+   provider season.
+4. For an absolute-only name, match rows with that `scene_absolute`. Use the
+   result only when every matching row points to the same episode. Zero rows
+   or rows for more than one episode fall through to provider numbering.
+5. If no scene mapping matched, use provider numbering. That is season and
+   episode for a parsed season and episode, air date for `daily`, or absolute
+   number for `anime`. A title season from the resolver is season and episode,
+   so it uses the provider season and episode.
+
+The resulting episode set feeds the rejection rules, season-search coverage,
+upgrade checks and scoring unchanged. Rule 2 names whether scene numbering or
+provider numbering found no episode. The `WrongEpisode` reason is static
+today, and #795 changes it to name the numbering. The same matching runs in
+manual search, missing search, RSS sync, import match and grab recheck. With
+`use_scene_numbering` off, matching ignores every mapping of the show, while a
+refresh still stores them.
+
+TheXEM rows checked on 2026-12-27 from
+`https://thexem.info/map/all?id=<tvdb_id>&origin=tvdb`:
+
+| Show | TVDB id | Scene key | Provider episode |
+|---|---|---|---|
+| Fairy Tail | 114801 | S01E49 | S02E01 |
+| Mob Psycho 100 | 307375 | S02E07, absolute 7 | S02E07, absolute 19 |
+| Ranma 1-2 (2024) | 451479 | S02E04, absolute 4 | S02E04, absolute 16 |
+
+The Mob Psycho 100 and Ranma rows show scene absolute numbers that repeat in
+later seasons. The absolute-only rule skips such a conflict and falls through
+to provider numbering.
+
+#### Scene matching table
+
+Target values for #795. The release names were checked on Nyaa on 2026-12-28
+and the provider episodes come from the TheXEM rows above.
+
+| Release name | Show | Parsed numbering | Provider episode | Notes |
+|---|---|---|---|---|
+| `[HorribleSubs] Fairy Tail S2 - 49 [1080p].mkv` | Fairy Tail | S02E49 | S05E49 | `S2` in the title; TheXEM maps scene S02E49 to TVDB S05E49 |
+| `[HorribleSubs] Fairy Tail - 49 [720p].mkv` | Fairy Tail | absolute 49 | S02E01 | absolute-only; scene absolute 49 repeats in S01E49, S02E49 and S03E49, so it falls through to provider absolute 49 (TVDB S02E01); TheXEM maps scene S01E49 to TVDB S02E01 |
+| `[HorribleSubs] Mob Psycho 100 - 07 [720p].mkv` | Mob Psycho 100 | absolute 7 | S01E07 | absolute-only; scene absolute 7 repeats in S01E07, S02E07 and S03E07, so it falls through to provider absolute 7 (TVDB S01E07) |
+
+#### Show-matched test table
+
+Target values for #793 after show-matched title-season resolution. Every row
+uses a real release name. The Rust doc test does not read this table.
+
+| Release name | Title | Year | Numbering | Quality | Group | Notes |
+|---|---|---|---|---|---|---|
+| `[HorribleSubs] Mob Psycho 100 S2 - 07 [720p].mkv` | Mob Psycho 100 |  | S02E07 | HDTV-720p | HorribleSubs | `S2` in the title |
+| `[SubsPlease] Ao Ashi S2 - 05 (1080p) [6DCF3E95].mkv` | Ao Ashi |  | S02E05 | HDTV-1080p | SubsPlease | `S2` in the title, hash 6DCF3E95 |
+| `[Erai-raws] Kingdom 3rd Season - 20 [720p][Multiple Subtitle][4A0812CE].mkv` | Kingdom |  | S03E20 | HDTV-720p | Erai-raws | `3rd Season` in the title, hash 4A0812CE |
+| `[Erai-raws] Ranma 1-2 (2024) 2nd Season - 04 [1080p][Multiple Subtitle].mkv` | Ranma 1-2 | 2024 | S02E04 | HDTV-1080p | Erai-raws | `2nd Season` in the title, year 2024 |
+| `[Erai-raws] Tate no Yuusha no Nariagari Season 2 - 13 END [480p][Multiple Subtitle][88FBE91D].mkv` | Tate no Yuusha no Nariagari |  | S02E13 | SDTV | Erai-raws | `Season 2` in the title, `END` ignored, hash 88FBE91D |
+| `[LowPower-Raws] Mob Psycho 100 II - 07 (BD 1080P x264 FLACx2)` | Mob Psycho 100 |  | S02E07 | Bluray-1080p | LowPower-Raws | Roman `II` in the title |
+| `[Erai-raws] Diamond no Ace: Act II Second Season - 07 [1080p CR WEB-DL AVC AAC][MultiSub][907620A3]` | Diamond no Ace: Act II |  | S02E07 | WEBDL-1080p | Erai-raws | word ordinal `Second Season`, hash 907620A3 |
+| `[FFA] One Room Third Season - 01 [1080p][HEVC][Multiple Subtitle].mkv` | One Room |  | S03E01 | HDTV-1080p | FFA | word ordinal `Third Season` |
+| `[绿茶字幕组] 青之箱 第二季 / Ao no Hako S2 [05][WebRip][1080p][简繁日内封]` | 青之箱 第二季 / Ao no Hako |  | S02E05 | WEBRip-1080p | 绿茶字幕组 | bilingual alias, `S2` in the title, `[05]` form |
+| `[E-HARO Raws] Monogatari Series 2nd Season ep.07 [BD1080 x264 FLAC]` | Monogatari Series |  | S02E07 | Bluray-1080p | E-HARO Raws | `2nd Season` in the title, `ep.07` form |
+| `[Lilith-Raws] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S04 - 12 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4].mp4` | Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka |  | S04E12 | WEBDL-1080p | Lilith-Raws | `S04` in the title |
 
 ## Decisions (2026-11-15)
 

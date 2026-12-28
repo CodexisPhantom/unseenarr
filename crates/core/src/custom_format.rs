@@ -530,7 +530,8 @@ impl CustomFormat {
 
 /// Validates a `fancy_regex` pattern, reporting the position on failure.
 pub fn validate_regex(pattern: &str) -> Result<(), String> {
-    if let Err(error) = Regex::new(pattern) {
+    let normalized = normalized_pattern(pattern);
+    if let Err(error) = Regex::new(&normalized) {
         return Err(match error {
             fancy_regex::Error::ParseError(pos, inner) => {
                 format!("invalid regex at position {pos}: {inner}")
@@ -622,6 +623,56 @@ fn boolean_field(specification: &Specification, name: &str) -> Option<bool> {
     field(specification, name).and_then(Value::as_bool)
 }
 
+/// Escapes a bare `[` inside a character class, plus a leading `]`, so the
+/// pattern compiles in `fancy_regex` the way .NET reads it. The stored pattern
+/// is never changed.
+fn normalized_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    let mut class_has_content = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+                if in_class {
+                    class_has_content = true;
+                }
+            }
+            continue;
+        }
+        if in_class {
+            match ch {
+                '[' => {
+                    out.push_str("\\[");
+                    class_has_content = true;
+                }
+                ']' if !class_has_content => {
+                    out.push_str("\\]");
+                    class_has_content = true;
+                }
+                ']' => {
+                    out.push(ch);
+                    in_class = false;
+                }
+                '^' if !class_has_content => out.push(ch),
+                _ => {
+                    out.push(ch);
+                    class_has_content = true;
+                }
+            }
+        } else if ch == '[' {
+            out.push(ch);
+            in_class = true;
+            class_has_content = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn regex_matches(pattern: Option<&str>, text: Option<&str>) -> bool {
     let Some(pattern) = pattern.map(str::trim).filter(|pattern| !pattern.is_empty()) else {
         return false;
@@ -629,6 +680,7 @@ fn regex_matches(pattern: Option<&str>, text: Option<&str>) -> bool {
     let Some(text) = text else {
         return false;
     };
+    let pattern = normalized_pattern(pattern);
     Regex::new(&format!("(?i){pattern}"))
         .ok()
         .and_then(|regex| regex.is_match(text).ok())

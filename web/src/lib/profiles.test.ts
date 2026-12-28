@@ -19,6 +19,9 @@ import {
 	moveItem,
 	nextGroupId,
 	qualityName,
+	qualitySizePayload,
+	qualitySizeRows,
+	qualitySizesProblem,
 	renameGroup,
 	resolveCutoff,
 	setAllowed,
@@ -142,7 +145,8 @@ describe('draftProblem', () => {
 		minUpgradeFormatScore: 1,
 		language: 'any',
 		protocolPreference: null,
-		formatScores: [] as ProfileFormatScore[]
+		formatScores: [] as ProfileFormatScore[],
+		qualitySizes: []
 	};
 
 	it('accepts a complete draft', () => {
@@ -210,7 +214,15 @@ describe('draftOf', () => {
 			minUpgradeFormatScore: 25,
 			language: 'fr',
 			protocolPreference: 'only_torrent',
-			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }]
+			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }],
+			qualitySizes: [
+				{
+					qualityId: 7,
+					minSize: 5,
+					preferredSize: 95,
+					maxSize: 100
+				}
+			]
 		} as QualityProfile;
 		const draft = draftOf(profile, formats);
 		expect(draft).toMatchObject({
@@ -222,7 +234,15 @@ describe('draftOf', () => {
 			minUpgradeFormatScore: 25,
 			language: 'fr',
 			protocolPreference: 'only_torrent',
-			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }]
+			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }],
+			qualitySizes: [
+				{
+					qualityId: 7,
+					minSize: 5,
+					preferredSize: 95,
+					maxSize: 100
+				}
+			]
 		});
 		draft.items[0].allowed = false;
 		draft.formatScores[0].score = 0;
@@ -344,6 +364,101 @@ describe('groups', () => {
 				items: [quality(7, true), group, { ...group, id: 1003, name: 'web 1080p' }]
 			})
 		).toMatch(/Group names/);
+	});
+});
+
+describe('profile quality sizes', () => {
+	const shared = [
+		{
+			qualityId: 7,
+			name: 'Bluray-1080p',
+			minSize: 0,
+			preferredSize: 95,
+			maxSize: 130
+		},
+		{
+			qualityId: 3,
+			name: 'WEBDL-1080p',
+			minSize: 2,
+			preferredSize: 95,
+			maxSize: 100
+		}
+	];
+
+	it('validates limits and TV-only qualities', () => {
+		expect(qualitySizesProblem('movie', [])).toBe('');
+		expect(
+			qualitySizesProblem('movie', [
+				{ qualityId: 7, minSize: 5, preferredSize: 10, maxSize: 20 }
+			])
+		).toBe('');
+		expect(
+			qualitySizesProblem('movie', [
+				{ qualityId: 7, minSize: null, preferredSize: null, maxSize: null }
+			])
+		).toMatch(/minimum/);
+		expect(
+			qualitySizesProblem('movie', [
+				{ qualityId: 7, minSize: 10, preferredSize: 5, maxSize: null }
+			])
+		).toMatch(/preferred/);
+		expect(
+			qualitySizesProblem('show', [
+				{ qualityId: 25, minSize: 1, preferredSize: null, maxSize: null }
+			])
+		).toMatch(/TV qualities/);
+		expect(
+			qualitySizesProblem('movie', [
+				{ qualityId: 7, minSize: 1, preferredSize: null, maxSize: null },
+				{ qualityId: 7, minSize: 2, preferredSize: null, maxSize: null }
+			])
+		).toMatch(/appears twice/);
+	});
+
+	it('builds rows for allowed qualities and lists where each size comes from', () => {
+		const rows = qualitySizeRows(
+			[quality(7, true), quality(3, false)],
+			[
+				{
+					qualityId: 3,
+					minSize: 5,
+					preferredSize: null,
+					maxSize: 10
+				}
+			],
+			shared
+		);
+		expect(rows).toEqual([
+			{
+				qualityId: 7,
+				name: 'Bluray-1080p',
+				minSize: 0,
+				preferredSize: 95,
+				maxSize: 130,
+				source: 'shared'
+			},
+			{
+				qualityId: 3,
+				name: 'WEBDL-1080p',
+				minSize: 5,
+				preferredSize: null,
+				maxSize: 10,
+				source: 'profile'
+			}
+		]);
+	});
+
+	it('sends the profile sizes in the request shape', () => {
+		expect(
+			qualitySizePayload([
+				{ qualityId: 7, minSize: 5, preferredSize: null, maxSize: 20 }
+			])
+		).toEqual([{ qualityId: 7, minSize: 5, preferredSize: null, maxSize: 20 }]);
+		expect(() =>
+			qualitySizePayload([
+				{ qualityId: 7, minSize: null, preferredSize: null, maxSize: null }
+			])
+		).toThrow();
 	});
 });
 

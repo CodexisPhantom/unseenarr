@@ -739,6 +739,7 @@ async fn applying_to_a_target_profile_keeps_its_name_and_links_the_guide() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -813,6 +814,7 @@ async fn a_target_profile_id_is_validated() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -879,6 +881,74 @@ async fn applying_a_sonarr_profile_creates_a_show_profile_with_sonarr_quality_na
     assert_eq!(scores.len(), 1);
     assert_eq!(scores[0].custom_format_id, format.id);
     assert_eq!(scores[0].score, 500);
+
+    // The guide profile names the `series` size set, so the profile carries
+    // those sizes while the shared show definitions keep their seed values.
+    let sizes: Value = profile
+        .quality_sizes
+        .clone()
+        .expect("profile quality sizes");
+    assert_eq!(
+        sizes,
+        json!([
+            { "qualityId": 1, "minSize": 2.0, "preferredSize": 95.0, "maxSize": 100.0 },
+            { "qualityId": 3, "minSize": 15.0, "preferredSize": 995.0, "maxSize": 1000.0 },
+            { "qualityId": 31, "minSize": 187.4, "preferredSize": 995.0, "maxSize": 1000.0 }
+        ])
+    );
+    let shared = db::quality_definitions::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.quality_id == 31)
+        .unwrap();
+    assert_eq!(shared.min_size, 35.0);
+}
+
+#[tokio::test]
+async fn a_guide_profile_without_a_size_set_keeps_the_profiles_own_sizes() {
+    let (app, _server) = synced_app().await;
+    let target_id = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            media_kind: "movie".to_owned(),
+            name: "Mine".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            quality_sizes: Some(json!([
+                { "qualityId": 7, "minSize": 5.0, "preferredSize": null, "maxSize": 20.0 }
+            ])),
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [{
+                "kind": "quality_profile",
+                "trashId": PROFILE,
+                "targetProfileId": target_id
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{target_id}")).await;
+    assert_eq!(
+        profile["qualitySizes"],
+        json!([
+            { "qualityId": 7, "minSize": 5.0, "preferredSize": null, "maxSize": 20.0 }
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1098,6 +1168,7 @@ async fn force_overwrites_a_locally_edited_profile_score() {
             cutoff_format_score: profile.cutoff_format_score,
             min_upgrade_format_score: profile.min_upgrade_format_score,
             protocol_preference: profile.protocol_preference.clone(),
+            quality_sizes: None,
             format_scores: scores,
         },
     )
@@ -1325,4 +1396,238 @@ async fn a_sync_never_overwrites_a_locally_edited_item() {
     assert_eq!(specs[0]["fields"][0]["value"], "\\b(MINE)\\b");
     let items = get(&app, "/api/v1/trash-guides").await;
     assert_eq!(state_of(&items, HDR), "changed_locally");
+}
+
+#[tokio::test]
+async fn a_duplicate_quality_size_in_a_guide_profile_is_invalid() {
+    let server = MockServer::start().await;
+    let duplicate = json!({
+        "trash_id": SIZE_SHOW,
+        "type": "series",
+        "qualities": [
+            { "quality": "SDTV", "min": 2, "preferred": 95, "max": 100 },
+            { "quality": "SDTV", "min": 3, "preferred": 95, "max": 100 }
+        ]
+    })
+    .to_string();
+    let archive = zip_fixture(&[(
+        "docs/json/sonarr/quality-size/series.json",
+        duplicate.as_bytes(),
+    )]);
+    mount_guide(
+        &server,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "\"v1\"",
+        archive,
+    )
+    .await;
+    let app = App::new(source(&server)).await;
+    sync(&app).await;
+
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changes = reply["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{reply}");
+    assert_eq!(changes[0]["action"], "skip", "{reply}");
+    assert_eq!(changes[0]["reason"], "invalid_guide_item", "{reply}");
+}
+
+#[tokio::test]
+async fn a_guide_profile_without_a_size_set_keeps_sizes_in_the_guide_diff() {
+    let (app, server) = synced_app().await;
+    let target_id = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            media_kind: "movie".to_owned(),
+            name: "Mine".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            quality_sizes: Some(json!([
+                { "qualityId": 7, "minSize": 5.0, "preferredSize": null, "maxSize": 20.0 }
+            ])),
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [{
+                "kind": "quality_profile",
+                "trashId": PROFILE,
+                "targetProfileId": target_id
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    server.reset().await;
+    let original = std::fs::read_to_string(
+        fixtures_dir().join("docs/json/radarr/quality-profiles/hd-bluray-web.json"),
+    )
+    .unwrap();
+    let updated = original.replace(
+        "\"cutoffFormatScore\": 10000",
+        "\"cutoffFormatScore\": 9000",
+    );
+    assert_ne!(updated, original);
+    let archive = zip_fixture(&[(
+        "docs/json/radarr/quality-profiles/hd-bluray-web.json",
+        updated.as_bytes(),
+    )]);
+    mount_guide(
+        &server,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "\"v2\"",
+        archive,
+    )
+    .await;
+    sync(&app).await;
+
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, PROFILE), "update_available");
+    let item = guide_item(&items, PROFILE);
+    assert_eq!(
+        item["guideData"]["qualitySizes"],
+        json!([{ "qualityId": 7, "minSize": 5.0, "preferredSize": null, "maxSize": 20.0 }])
+    );
+    assert_eq!(
+        item["guideData"]["qualitySizes"],
+        item["appliedLocal"]["qualitySizes"]
+    );
+}
+
+#[tokio::test]
+async fn a_locally_edited_profile_size_marks_the_guide_item_changed_locally() {
+    let (app, _server) = synced_app().await;
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", PROFILE_SHOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = format!("/api/v1/quality-profiles/{}", profile.id);
+    let (status, edited) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "qualitySizes": [
+                    { "qualityId": 1, "minSize": 9.0, "preferredSize": 95.0, "maxSize": 100.0 }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, PROFILE_SHOW), "changed_locally");
+    let (status, dry) = apply(
+        &app,
+        json!({
+            "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show" }],
+            "dryRun": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["changes"][0]["action"], "skip", "{dry}");
+    assert_eq!(dry["changes"][0]["reason"], "changed_locally", "{dry}");
+
+    let (status, forced) = apply(
+        &app,
+        json!({
+            "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show", "force": true }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{forced}");
+    let restored = get(&app, &path).await;
+    assert_eq!(
+        restored["qualitySizes"],
+        json!([
+            { "qualityId": 1, "minSize": 2.0, "preferredSize": 95.0, "maxSize": 100.0 },
+            { "qualityId": 3, "minSize": 15.0, "preferredSize": 995.0, "maxSize": 1000.0 },
+            { "qualityId": 31, "minSize": 187.4, "preferredSize": 995.0, "maxSize": 1000.0 }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_quality_size_update_marks_the_profile_update_available_and_reapplies() {
+    let (app, server) = synced_app().await;
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile_id = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", PROFILE_SHOW)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    server.reset().await;
+    let original =
+        std::fs::read_to_string(fixtures_dir().join("docs/json/sonarr/quality-size/series.json"))
+            .unwrap();
+    let updated = original.replace("\"min\": 2,", "\"min\": 3.5,");
+    assert_ne!(updated, original);
+    let archive = zip_fixture(&[(
+        "docs/json/sonarr/quality-size/series.json",
+        updated.as_bytes(),
+    )]);
+    mount_guide(
+        &server,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "\"v2\"",
+        archive,
+    )
+    .await;
+    sync(&app).await;
+
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, PROFILE_SHOW), "update_available");
+    let item = guide_item(&items, PROFILE_SHOW);
+    assert_eq!(
+        item["guideData"]["qualitySizes"][0],
+        json!({ "qualityId": 1, "minSize": 3.5, "preferredSize": 95.0, "maxSize": 100.0 })
+    );
+
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let change = reply["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["kind"] == "quality_profile")
+        .expect("the profile update");
+    assert_eq!(change["action"], "update", "{reply}");
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{profile_id}")).await;
+    assert_eq!(
+        profile["qualitySizes"][0],
+        json!({ "qualityId": 1, "minSize": 3.5, "preferredSize": 95.0, "maxSize": 100.0 })
+    );
 }
