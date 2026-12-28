@@ -81,7 +81,14 @@ impl fmt::Display for DiscardSubtitlesError {
     }
 }
 
-impl std::error::Error for DiscardSubtitlesError {}
+impl std::error::Error for DiscardSubtitlesError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Discard(error) => Some(error),
+            Self::Lookup(_) | Self::UnsafePath(_) => None,
+        }
+    }
+}
 
 #[cfg(test)]
 static FAIL_NEXT_SUBTITLE_DISCARD: std::sync::atomic::AtomicBool =
@@ -491,19 +498,27 @@ impl SubtitleDiscard {
 
 /// The failure after the video file left the disk but its subtitle files
 /// could not follow. The stored rows stay so the delete can be retried.
-pub(crate) fn subtitle_discard_failed(error: impl fmt::Display) -> Problem {
+pub(crate) fn subtitle_discard_failed(error: DiscardSubtitlesError) -> Problem {
     tracing::error!(%error, "could not discard the subtitles of a deleted file");
     let mut problem = Problem::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "recycle_bin_discard_failed",
         "Could not discard the files",
     );
-    problem.detail = Some(
-        "The video file was discarded, but its subtitle files could not be moved to the \
-         recycle bin (or removed when the bin is off). The stored file rows were kept so \
-         the delete can be retried. Check the recycle bin path and permissions, then try again."
-            .into(),
-    );
+    let detail = match crate::recycle_bin::kept_copy_path(&error) {
+        Some(path) => format!(
+            "The video file was discarded, but a subtitle file could not be fully removed \
+             after it was copied. A full copy is kept in the recycle bin at {}. Check \
+             permissions and remove the rest of the original, or move the copy back by hand. \
+             The stored file rows were kept so the delete can be retried.",
+            path.display()
+        ),
+        None => "The video file was discarded, but its subtitle files could not be moved to the \
+                 recycle bin (or removed when the bin is off). The stored file rows were kept so \
+                 the delete can be retried. Check the recycle bin path and permissions, then try again."
+            .to_owned(),
+    };
+    problem.detail = Some(detail);
     problem
 }
 
