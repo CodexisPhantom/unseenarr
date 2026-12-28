@@ -123,8 +123,19 @@ describe('show-add-dialog', () => {
 		});
 		await fireEvent.submit(form);
 		await vi.waitFor(() => expect(onadded).toHaveBeenCalledWith(added));
-		const body = post.mock.calls[0][1]?.body as Record<string, unknown>;
-		expect(body).not.toHaveProperty('seriesType');
+		expect(post).toHaveBeenCalledWith('/api/v1/shows', {
+			body: {
+				tmdbId: 1001,
+				rootFolderId: 1,
+				qualityProfileIds: [2],
+				tags: [],
+				monitored: true,
+				searchOnAdd: false,
+				seasonFolder: true,
+				monitorOption: 'all',
+				monitorNewItems: 'all'
+			}
+		});
 		resolveDetails({ data: [], error: undefined });
 	});
 
