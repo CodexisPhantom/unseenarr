@@ -242,6 +242,7 @@ fn summary_from(v: &Value) -> ShowSummary {
         overview: s(v, &["overview"]).unwrap_or_default(),
         first_air_date,
         poster_path: s(v, &["image_url", "image", "poster", "poster_path"]),
+        genres: genres_from(v),
     }
 }
 
@@ -422,6 +423,8 @@ impl TvMetadataProvider for TvdbClient {
         let mut summary = summary_from(data);
         summary.tmdb_id = tmdb.unwrap_or(0);
         summary.tvdb_id = Some(tvdb_id);
+        let genres = genres_from(data);
+        summary.genres.clone_from(&genres);
         Ok(ShowDetails {
             summary,
             tvdb_id: Some(tvdb_id),
@@ -429,7 +432,8 @@ impl TvMetadataProvider for TvdbClient {
             status: status_str(data),
             runtime_minutes: runtime_from(data),
             network: network_str(data),
-            genres: genres_from(data),
+            genres,
+            keywords: Vec::new(),
             seasons: seasons_from(data),
         })
     }

@@ -46,6 +46,10 @@ describe('bulk bodies', () => {
 			monitorNewItems: 'none',
 			seasons: [{ seasonNumber: 1, monitored: false }]
 		});
+		expect(showBulkBody([4], { seriesType: 'anime' })).toEqual({
+			ids: [4],
+			seriesType: 'anime'
+		});
 		expect(movieBulkBody([1], {})).toEqual({ ids: [1] });
 	});
 
@@ -55,6 +59,7 @@ describe('bulk bodies', () => {
 		expect(movieEditHasChanges({ monitored: true })).toBe(true);
 		expect(showEditHasChanges({ seasons: [] })).toBe(false);
 		expect(showEditHasChanges({ qualityProfileId: 9 })).toBe(true);
+		expect(showEditHasChanges({ seriesType: 'anime' })).toBe(true);
 		expect(
 			showEditHasChanges({ seasons: [{ seasonNumber: 1, monitored: true }] })
 		).toBe(true);

@@ -21,7 +21,8 @@ const result: ShowLookup = {
 	overview: '',
 	year: 2020,
 	posterPath: null,
-	status: 'continuing'
+	status: 'continuing',
+	proposedSeriesType: 'standard'
 };
 
 const rootFolders = [{ id: 1, path: '/tv', libraryId: 10, accessible: true }];
@@ -50,14 +51,14 @@ function signIn(
 	};
 }
 
-async function renderDialog() {
+async function renderDialog(override: Partial<ShowLookup> = {}) {
 	const onadded = vi.fn();
 	render(
 		ShowAddDialog,
 		{
 			props: {
 				open: true,
-				result,
+				result: { ...result, ...override },
 				rootFolders,
 				profiles: [{ id: 2, name: 'Any' }],
 				tags: [],
@@ -84,6 +85,24 @@ afterEach(() => {
 });
 
 describe('show-add-dialog', () => {
+	it('starts from the proposed series type and sends the type the user picks', async () => {
+		signIn(['library:add']);
+		const { form, onadded } = await renderDialog({ proposedSeriesType: 'anime' });
+
+		const trigger = screen.getByRole('combobox', { name: 'Series type' });
+		expect(trigger.textContent).toContain('Anime');
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Daily' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.submit(form);
+
+		await vi.waitFor(() => expect(onadded).toHaveBeenCalledWith(added));
+		expect(post).toHaveBeenCalledWith('/api/v1/shows', {
+			body: expect.objectContaining({ seriesType: 'daily' })
+		});
+	});
+
 	it('sends searchOnAdd when the user asks for a search and may run it', async () => {
 		signIn(['library:add', 'search:run']);
 		const { form, onadded } = await renderDialog();

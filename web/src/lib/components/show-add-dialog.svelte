@@ -12,6 +12,7 @@
 	import {
 		monitorNewItemsNames,
 		monitorOptionNames,
+		seriesTypeNames,
 		showLookupYear,
 		type Show,
 		type ShowLookup
@@ -45,6 +46,7 @@
 	let monitored = $state(true);
 	let searchOnAdd = $state(false);
 	let seasonFolder = $state(true);
+	let seriesType = $state('standard');
 	let monitorOption = $state('all');
 	let monitorNewItems = $state('all');
 	let failure = $state('');
@@ -65,6 +67,7 @@
 		monitored = true;
 		searchOnAdd = false;
 		seasonFolder = true;
+		seriesType = result.proposedSeriesType ?? 'standard';
 		monitorOption = 'all';
 		monitorNewItems = 'all';
 		failure = '';
@@ -94,6 +97,7 @@
 					monitored,
 					searchOnAdd: effectiveSearchOnAdd(monitored, searchOnAdd, canSearch),
 					seasonFolder,
+					seriesType,
 					monitorOption,
 					monitorNewItems
 				}
@@ -110,7 +114,7 @@
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['rootFolderId', 'monitorOption', 'monitorNewItems', 'tags'],
+				fields: ['rootFolderId', 'monitorOption', 'monitorNewItems', 'seriesType', 'tags'],
 				aliases: { qualityProfileIds: 'profileId' }
 			});
 			fieldErrors = applied.fields;
@@ -224,6 +228,20 @@
 			<div class="flex items-center justify-between gap-4">
 				<Label for="add-show-season-folder">Season folders</Label>
 				<Switch id="add-show-season-folder" bind:checked={seasonFolder} />
+			</div>
+			<div class="grid gap-2">
+				<Label for="add-show-series-type">Series type</Label>
+				<Select.Root type="single" bind:value={seriesType}>
+					<Select.Trigger id="add-show-series-type" class="w-full">
+						{seriesTypeNames[seriesType] ?? seriesType}
+					</Select.Trigger>
+					<Select.Content>
+						{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+							<Select.Item {value} {label} />
+						{/each}
+					</Select.Content>
+				</Select.Root>
+				<FieldError message={fieldErrors.seriesType} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="add-show-monitor-option">Episodes</Label>

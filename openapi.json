@@ -7379,8 +7379,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -19390,8 +19390,11 @@
             "description": "Episode files sit in season folders. Default `true`."
           },
           "seriesType": {
-            "type": "string",
-            "description": "`standard`, `daily` or `anime`: how release names are matched to\nepisodes. Defaults to `standard`."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`standard`, `daily` or `anime`: how release names are matched to\nepisodes. Defaults to the type proposed from the show's metadata:\n`anime` for an animated show with Japanese as its original language\nor the TMDB keyword `anime`, else `standard`."
           },
           "tags": {
             "type": "array",
@@ -22271,7 +22274,8 @@
           "tmdbId",
           "title",
           "originalTitle",
-          "overview"
+          "overview",
+          "proposedSeriesType"
         ],
         "properties": {
           "firstAirDate": {
@@ -22300,6 +22304,10 @@
               "null"
             ],
             "description": "Path on TMDB's image host; the browser loads the image."
+          },
+          "proposedSeriesType": {
+            "type": "string",
+            "description": "`anime` for an animated show with Japanese as its original language\nor the TMDB keyword `anime`, else `standard`."
           },
           "status": {
             "type": [

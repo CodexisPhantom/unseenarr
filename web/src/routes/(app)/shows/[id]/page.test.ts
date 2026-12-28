@@ -451,6 +451,28 @@ describe('ShowPage', () => {
 		expect(within(pilotRow).queryByText('—')).toBeNull();
 	});
 
+	it('changes the series type without renaming files', async () => {
+		if (session.me) session.me.permissions = [...session.me.permissions, 'library:edit'];
+		answerGets();
+		const updated = { ...show, seriesType: 'anime' };
+		patch.mockResolvedValue({ data: updated, error: undefined } as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		const trigger = await screen.findByRole('combobox', { name: 'Series type' });
+		expect(trigger.textContent).toContain('Standard');
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Anime' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}', {
+				params: { path: { id: 7 } },
+				body: { seriesType: 'anime' }
+			})
+		);
+	});
+
 	it('shows Rename and Move with library:edit and hides them without it', async () => {
 		answerGets();
 		session.me!.permissions = ['library:read', 'library:edit'];

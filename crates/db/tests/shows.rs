@@ -32,7 +32,7 @@ async fn mount(server: &MockServer, route: &str, body: &str) {
 async fn mount_show(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/3/tv/1001"))
-        .and(query_param("append_to_response", "external_ids"))
+        .and(query_param("append_to_response", "external_ids,keywords"))
         .respond_with(json(SHOW))
         .mount(server)
         .await;
@@ -937,6 +937,7 @@ fn metadata(tmdb_id: i32, title: &str) -> db::shows::Metadata {
         status: "continuing".into(),
         network: None,
         poster_path: None,
+        proposed_series_type: "standard".into(),
         seasons: vec![db::shows::SeasonMetadata {
             season_number: 1,
             episodes: vec![db::shows::EpisodeMetadata {

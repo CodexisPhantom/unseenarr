@@ -343,10 +343,15 @@ async fn tmdb_show_for(server: &MockServer, id: i64) {
 }
 
 async fn tmdb_show_named(server: &MockServer, id: i64, title: &str) {
+    let details = show_details_named(id, title);
+    tmdb_show_with_details(server, id, &details).await;
+}
+
+async fn tmdb_show_with_details(server: &MockServer, id: i64, details: &Value) {
     Mock::given(method("GET"))
         .and(path(format!("/3/tv/{id}")))
-        .and(query_param("append_to_response", "external_ids"))
-        .respond_with(json_body(&show_details_named(id, title).to_string(), 200))
+        .and(query_param("append_to_response", "external_ids,keywords"))
+        .respond_with(json_body(&details.to_string(), 200))
         .mount(server)
         .await;
     // Episode TMDB ids are globally unique, so each show gets its own range.
@@ -376,6 +381,14 @@ async fn tmdb_show_named(server: &MockServer, id: i64, title: &str) {
             .mount(server)
             .await;
     }
+}
+
+async fn tmdb_anime_show(server: &MockServer) {
+    let mut details = show_details_named(1001, "Anime Show");
+    details["original_language"] = json!("ja");
+    details["genres"] = json!([{ "id": 16, "name": "Animation" }]);
+    details["keywords"] = json!({ "results": [] });
+    tmdb_show_with_details(server, 1001, &details).await;
 }
 
 async fn tmdb_show(server: &MockServer) {
@@ -535,6 +548,33 @@ async fn adding_a_show_stores_series_type_and_season_folder() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(one["seriesType"], "anime");
     assert_eq!(one["seasonFolder"], false);
+}
+
+#[tokio::test]
+async fn adding_an_anime_show_without_a_type_uses_the_proposed_type() {
+    let server = MockServer::start().await;
+    tmdb_anime_show(&server).await;
+    let lib = library(&server).await;
+
+    let (status, show) = lib
+        .app
+        .owner(Method::POST, SHOWS, Some(add_body(&lib)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    assert_eq!(show["seriesType"], "anime");
+}
+
+#[tokio::test]
+async fn adding_an_anime_show_stores_the_type_the_user_chose() {
+    let server = MockServer::start().await;
+    tmdb_anime_show(&server).await;
+    let lib = library(&server).await;
+    let mut body = add_body(&lib);
+    body["seriesType"] = json!("daily");
+
+    let (status, show) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    assert_eq!(show["seriesType"], "daily");
 }
 
 #[tokio::test]

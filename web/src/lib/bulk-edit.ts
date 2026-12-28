@@ -16,6 +16,7 @@ export interface BulkSeasonEdit {
 export interface BulkShowEdit {
 	monitored?: boolean;
 	monitorNewItems?: string;
+	seriesType?: string;
 	addTags?: number[];
 	removeTags?: number[];
 	qualityProfileId?: number;
@@ -62,6 +63,7 @@ export function showEditHasChanges(edit: BulkShowEdit): boolean {
 	return (
 		edit.monitored !== undefined ||
 		edit.monitorNewItems !== undefined ||
+		edit.seriesType !== undefined ||
 		(edit.seasons?.length ?? 0) > 0 ||
 		hasTagChange(edit)
 	);
@@ -94,6 +96,9 @@ export function showBulkBody(
 	if (edit.monitored !== undefined) body.monitored = edit.monitored;
 	if (edit.monitorNewItems !== undefined) {
 		body.monitorNewItems = edit.monitorNewItems;
+	}
+	if (edit.seriesType !== undefined) {
+		body.seriesType = edit.seriesType;
 	}
 	if (edit.addTags && edit.addTags.length > 0) body.addTags = [...edit.addTags];
 	if (edit.removeTags && edit.removeTags.length > 0) {

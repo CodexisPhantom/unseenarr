@@ -220,10 +220,6 @@ fn default_all() -> String {
     "all".to_owned()
 }
 
-fn default_series_type() -> String {
-    "standard".to_owned()
-}
-
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewShow {
@@ -238,9 +234,11 @@ pub struct NewShow {
     #[serde(default = "default_true")]
     season_folder: bool,
     /// `standard`, `daily` or `anime`: how release names are matched to
-    /// episodes. Defaults to `standard`.
-    #[serde(default = "default_series_type")]
-    series_type: String,
+    /// episodes. Defaults to the type proposed from the show's metadata:
+    /// `anime` for an animated show with Japanese as its original language
+    /// or the TMDB keyword `anime`, else `standard`.
+    #[serde(default)]
+    series_type: Option<String>,
     #[serde(default = "default_true")]
     monitored: bool,
     #[serde(default = "default_all")]
@@ -565,7 +563,9 @@ pub async fn create_show(
 ) -> Result<(StatusCode, Json<Show>), Problem> {
     check_monitor_option(&body.monitor_option)?;
     check_monitor_new_items(&body.monitor_new_items)?;
-    check_series_type(&body.series_type)?;
+    if let Some(value) = &body.series_type {
+        check_series_type(value)?;
+    }
     if body.tmdb_id.is_none() && body.tvdb_id.is_none() {
         return Err(Problem::validation(
             "tmdbId",
@@ -652,6 +652,9 @@ pub async fn create_show(
     // provider is the one the fetched episodes came from, not the id
     // kind asked with: a refresh later asks that provider only.
     let metadata_provider = metadata.numbering_provider(metadata_provider).to_owned();
+    let series_type = body
+        .series_type
+        .unwrap_or_else(|| metadata.proposed_series_type.clone());
     let series_facts = unseenarr_core::naming::SeriesFacts {
         title: metadata.title.clone(),
         imdb_id: metadata.imdb_id.clone(),
@@ -670,7 +673,7 @@ pub async fn create_show(
                 root_folder_id: root.id,
                 folder_name,
                 season_folder: body.season_folder,
-                series_type: body.series_type,
+                series_type,
                 monitored: body.monitored,
                 monitor_new_items: body.monitor_new_items,
                 monitor_option: body.monitor_option,

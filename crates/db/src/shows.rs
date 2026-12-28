@@ -1332,6 +1332,10 @@ pub struct Metadata {
     pub status: String,
     pub network: Option<String>,
     pub poster_path: Option<String>,
+    /// The series type proposed from the metadata: `anime` for an animated
+    /// show with Japanese as its original language or the `anime` keyword,
+    /// else `standard`.
+    pub proposed_series_type: String,
     pub seasons: Vec<SeasonMetadata>,
 }
 
@@ -1489,6 +1493,7 @@ impl Metadata {
     ) -> Result<Self, ShowError> {
         let summary = &details.summary;
         let year = summary.year().ok_or(ShowError::NoYear)?;
+        let proposed_series_type = details.proposed_series_type().to_owned();
         let mut seasons = seasons;
         seasons.sort_by_key(|season| season.season_number);
         // The TMDB client sets a real `tmdb_id` on every episode and never
@@ -1517,6 +1522,7 @@ impl Metadata {
             status: details.show_status().to_owned(),
             network: details.network.clone(),
             poster_path: summary.poster_path.clone(),
+            proposed_series_type,
             seasons,
         })
     }
@@ -2746,6 +2752,7 @@ mod tests {
                     overview: String::new(),
                     first_air_date: Some("2020-01-01".into()),
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 tvdb_id: None,
                 imdb_id: None,
@@ -2753,6 +2760,7 @@ mod tests {
                 runtime_minutes: None,
                 network: None,
                 genres: Vec::new(),
+                keywords: Vec::new(),
                 seasons: Vec::new(),
             })
         }
@@ -2791,6 +2799,7 @@ mod tests {
                     overview: String::new(),
                     first_air_date: Some("2020-01-01".into()),
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 tvdb_id: None,
                 imdb_id: None,
@@ -2798,6 +2807,7 @@ mod tests {
                 runtime_minutes: None,
                 network: None,
                 genres: Vec::new(),
+                keywords: Vec::new(),
                 seasons: vec![unseenarr_core::metadata::SeasonSummary {
                     season_number: 1,
                     title: "Season 1".into(),
@@ -3993,6 +4003,7 @@ mod tests {
                 status: "continuing".into(),
                 network: None,
                 poster_path: None,
+                proposed_series_type: "standard".into(),
                 seasons: Vec::new(),
             },
             metadata_provider: if tvdb_id.is_some() {

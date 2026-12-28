@@ -337,6 +337,7 @@ async fn seed_show(lib: &Library, tmdb_id: i32, title: &str, seasons: &[i32]) ->
                 status: "continuing".into(),
                 network: None,
                 poster_path: None,
+                proposed_series_type: "standard".into(),
                 seasons: season_meta,
             },
             metadata_provider: "tmdb".into(),

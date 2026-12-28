@@ -2558,6 +2558,7 @@ impl SonarrRun<'_> {
                 status: series_status_wire(series.status).to_owned(),
                 network: non_empty(&series.network),
                 poster_path: series_poster(series),
+                proposed_series_type: series.series_type.wire().to_owned(),
                 seasons: Self::season_metadata(series, episodes),
             },
             metadata_provider: metadata_provider.to_owned(),
