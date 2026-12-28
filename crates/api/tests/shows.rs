@@ -1840,6 +1840,27 @@ async fn show_aliases_can_be_added_and_removed() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "By Query" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/aliases?title=By%20Query"),
+            Some(&editor),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // Empty titles are rejected.
     let (status, _, reply) = lib
         .app

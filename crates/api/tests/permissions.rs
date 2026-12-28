@@ -653,6 +653,21 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::POST,
+                "/api/v1/shows/{id}/aliases",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/aliases",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/aliases/{title}",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
                 "/api/v1/shows/{id}/profiles",
                 Permission::LibraryAdd
             ),
