@@ -209,13 +209,16 @@ fn remote_ids(v: &Value) -> (Option<i32>, Option<String>) {
 }
 
 fn original_language_from(v: &Value) -> Option<String> {
-    let raw = s(v, &["originalLanguage", "original_language"])?;
+    let raw = s(
+        v,
+        &["originalLanguage", "original_language", "primary_language"],
+    )?;
     crate::subtitle::two_letter(&raw)
 }
 
 fn summary_from(v: &Value) -> ShowSummary {
     let (tmdb, _) = remote_ids(v);
-    let first_air_date = s(v, &["firstAired", "first_air_date"]).or_else(|| {
+    let first_air_date = s(v, &["firstAired", "first_air_date", "first_air_time"]).or_else(|| {
         v.get("year").and_then(|year| match year {
             Value::Number(_) | Value::String(_) => {
                 let text = if year.is_string() {
@@ -231,7 +234,7 @@ fn summary_from(v: &Value) -> ShowSummary {
     });
     ShowSummary {
         tmdb_id: tmdb.unwrap_or(0),
-        tvdb_id: v.get("id").and_then(i32_from),
+        tvdb_id: v.get("id").or_else(|| v.get("tvdb_id")).and_then(i32_from),
         title: s(v, &["name", "title"]).unwrap_or_default(),
         original_title: s(v, &["originalTitle", "original_title", "name", "title"])
             .unwrap_or_default(),

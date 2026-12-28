@@ -2422,6 +2422,29 @@ fn anime_dual_audio_matches_an_untagged_release_of_a_japanese_show() {
 }
 
 #[test]
+fn anime_dual_audio_does_not_match_an_english_show() {
+    let mut fixture = TvFixture::new();
+    fixture.show_original_language = Some("en");
+    let mut format = crate::custom_format::CustomFormat::from_json(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/custom_formats/anime-dual-audio.json"
+    )))
+    .expect("fixture parses")
+    .remove(0);
+    format.kind = MediaKind::Show;
+    fixture.custom_formats = vec![ScoredFormat { format, score: 25 }];
+
+    let decision = fixture.decide(
+        "[Group] Example Show - 102 [Dual Audio] 1080p.WEB-DL.x264",
+        3000,
+    );
+
+    assert!(decision.accepted(), "{:?}", decision.rejections);
+    assert!(decision.matched_formats().is_empty());
+    assert_eq!(decision.custom_format_score(), 0);
+}
+
+#[test]
 fn tv_protocol_preference_and_retention_reject_and_order() {
     use ProtocolPreference as P;
     // A torrent of S01E02 under OnlyUsenet is rejected for its protocol.

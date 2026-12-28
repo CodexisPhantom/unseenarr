@@ -23,6 +23,23 @@ pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<shows::Mo
     shows::Entity::find_by_id(id).one(db).await
 }
 
+/// Loads the shows with one of `ids`, by sort title then id (as [`list`]
+/// orders them). Ids with no row are skipped; an empty list loads nothing.
+pub async fn find_by_ids(
+    db: &impl ConnectionTrait,
+    ids: &[i32],
+) -> Result<Vec<shows::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    shows::Entity::find()
+        .filter(shows::Column::Id.is_in(ids.iter().copied()))
+        .order_by_asc(shows::Column::SortTitle)
+        .order_by_asc(shows::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Loads one show by its TVDB id.
 pub async fn find_by_tvdb_id(
     db: &impl ConnectionTrait,
@@ -2616,12 +2633,16 @@ pub async fn refresh(
         }
     }
 
-    let (kept_tvdb, kept_tmdb, kept_imdb) =
-        (current.tvdb_id, current.tmdb_id, current.imdb_id.clone());
+    let (kept_tvdb, kept_tmdb, kept_imdb, kept_language) = (
+        current.tvdb_id,
+        current.tmdb_id,
+        current.imdb_id.clone(),
+        current.original_language.clone(),
+    );
     let mut show: shows::ActiveModel = current.into();
     show.title = Set(meta.title);
     show.original_title = Set(meta.original_title);
-    show.original_language = Set(meta.original_language);
+    show.original_language = Set(meta.original_language.or(kept_language));
     show.sort_title = Set(meta.sort_title);
     show.year = Set(meta.year);
     show.overview = Set(meta.overview);
@@ -3075,6 +3096,23 @@ mod tests {
         assert!(set_monitored(&db, 999, false).await.unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn find_by_ids_loads_only_the_asked_shows_by_sort_title() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let zeta = show(&db, Some(1), Some(10), "zeta", root).await;
+        let alpha = show(&db, Some(2), Some(20), "alpha", root).await;
+        show(&db, Some(3), Some(30), "beta", root).await;
+
+        let found = find_by_ids(&db, &[zeta, 9999, alpha]).await.unwrap();
+
+        assert_eq!(
+            found.iter().map(|show| show.id).collect::<Vec<_>>(),
+            vec![alpha, zeta]
+        );
+        assert!(find_by_ids(&db, &[]).await.unwrap().is_empty());
+    }
+
     async fn profile(db: &DatabaseConnection, name: &str) -> i32 {
         quality_profiles::ActiveModel {
             name: Set(name.into()),
@@ -3456,6 +3494,28 @@ mod tests {
         let episodes = episodes_of(&db, tmdb_show).await.unwrap();
         assert_eq!(episodes[0].title, "tmdb episode");
         assert_eq!(episodes[0].tvdb_id, Some(99));
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_stored_original_language_when_the_answer_has_none() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show_with_provider(&db, "tvdb", Some(5), Some(10), root).await;
+        let row = find(&db, id).await.unwrap().unwrap();
+        let mut row: shows::ActiveModel = row.into();
+        row.original_language = Set(Some("ja".into()));
+        row.update(&db).await.unwrap();
+        let provider = NumberingProvider {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let refreshed = refresh(&db, &provider, id).await.unwrap();
+
+        assert_eq!(refreshed.original_language.as_deref(), Some("ja"));
+        assert_eq!(
+            provider.calls(),
+            ["show_details_by_tvdb_id", "season_by_tvdb_id"]
+        );
     }
 
     #[tokio::test]

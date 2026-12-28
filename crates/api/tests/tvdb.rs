@@ -141,6 +141,24 @@ async fn tvdb_search_maps_both_ids() {
 }
 
 #[tokio::test]
+async fn tvdb_search_shows_reads_primary_language() {
+    let server = MockServer::start().await;
+    mount_login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .and(query_param("type", "series"))
+        .respond_with(json_body(TVDB_SEARCH, 200))
+        .mount(&server)
+        .await;
+
+    let found = tvdb(&server).search_shows("Harbour").await.unwrap();
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].original_language.as_deref(), Some("ja"));
+    assert_eq!(found[0].first_air_date.as_deref(), Some("2020-03-15"));
+}
+
+#[tokio::test]
 async fn tvdb_details_by_tvdb_id_maps_external_ids() {
     let server = MockServer::start().await;
     mount_login(&server).await;
