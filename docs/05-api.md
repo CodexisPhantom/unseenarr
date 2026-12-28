@@ -15,7 +15,7 @@ This document explains the conventions. The compat APIs are in
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #693 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
 | Libraries | `/libraries`, `/libraries/{id}/request-limits`, `/assignable-libraries` | M11 (ADR 0012) |
@@ -108,7 +108,8 @@ Maximum `pageSize` is 500.
 The movie and show lists are the exceptions. They are not paged.
 `GET /movies` returns every movie visible to the caller, by sort title, with
 its tags and profiles inline. `GET /shows` returns every show visible to the
-caller, by sort title, with its seasons, episodes, tags and profiles inline.
+caller, by sort title, with its seasons, episodes, tags, profiles and aliases
+inline.
 Neither takes query parameters. The library page filters and sorts the movie
 list on the client, by text, monitored state, profile and tag, and by title,
 year or date added. A library of 2,000 movies is one request and one
@@ -127,6 +128,15 @@ primary profile. Detaching a profile with a download outside the final
 states (`imported`, `failed`, `removed`) answers 409 (`active_downloads`),
 and the profile stays attached. Finished downloads do not block the detach
 and keep their rows as history.
+
+`POST /shows/{id}/aliases` (`library:edit`) adds an alternative title from
+`{ "title": "..." }` and returns the changed show. An alias the show already
+has answers 409 (`alias_taken`); an empty title answers 422 on `title`.
+`DELETE /shows/{id}/aliases/{title}` and `DELETE /shows/{id}/aliases` with a
+`{ "title": "..." }` body or a `title` query parameter (`library:edit`) remove
+one alias and answer 204; a missing alias is 404. Both routes check the
+caller's access to the show's root folder. A metadata refresh replaces the
+provider aliases and keeps aliases added by a user.
 
 `DELETE /shows/{id}/profiles/{pid}` (`library:delete`) applies the same
 profile rules: the primary profile answers 409 (`primary_profile`) while

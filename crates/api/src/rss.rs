@@ -519,6 +519,23 @@ fn matches_show(
         && parsed.year.is_none_or(|year| i32::from(year) == show.year)
 }
 
+/// The aliases that belong to only one show in the library, by normalized
+/// title. An alias shared by two shows is ambiguous and matches neither.
+fn unambiguous_aliases(rows: &[db::entities::show_aliases::Model]) -> HashSet<String> {
+    let mut owners: HashMap<String, HashSet<i32>> = HashMap::new();
+    for row in rows {
+        let key = normalize_title(&row.title);
+        if !key.is_empty() {
+            owners.entry(key).or_default().insert(row.show_id);
+        }
+    }
+    owners
+        .into_iter()
+        .filter(|(_, show_ids)| show_ids.len() == 1)
+        .map(|(title, _)| title)
+        .collect()
+}
+
 /// Scores the candidates of one show season against each show profile and
 /// grabs each accepted release whose episodes are not yet covered for that
 /// profile. Automatic rules apply, so a pack only wins when every episode it
@@ -889,23 +906,36 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             episodes_by_show.insert(show.id, episodes);
         }
-        let show_ids: Vec<i32> = monitored_shows.iter().map(|show| show.id).collect();
-        let alias_rows = db::shows::aliases_of_shows(&state.db, &show_ids)
+        let all_show_ids: Vec<i32> = shows.iter().map(|show| show.id).collect();
+        let alias_rows = db::shows::aliases_of_shows(&state.db, &all_show_ids)
             .await
             .map_err(|error| error.to_string())?;
+        let unambiguous = unambiguous_aliases(&alias_rows);
         let mut aliases_by_show: HashMap<i32, Vec<String>> = HashMap::new();
         for row in alias_rows {
-            aliases_by_show
-                .entry(row.show_id)
-                .or_default()
-                .push(row.title);
+            if monitored_shows.iter().any(|show| show.id == row.show_id)
+                && unambiguous.contains(&normalize_title(&row.title))
+            {
+                aliases_by_show
+                    .entry(row.show_id)
+                    .or_default()
+                    .push(row.title);
+            }
         }
         let mut by_season: HashMap<(i32, i32), Vec<Candidate>> = HashMap::new();
         for feed in &fetched {
             for payload in &feed.payloads {
-                let parsed = unseenarr_core::tv_release::parse(payload.title());
+                let base_parsed = unseenarr_core::tv_release::parse(payload.title());
                 for show in &monitored_shows {
                     let aliases = aliases_by_show.get(&show.id).map_or(&[][..], Vec::as_slice);
+                    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+                    let parsed = unseenarr_core::tv_release::resolve_title_season(
+                        &base_parsed,
+                        &show.title,
+                        show.original_title.as_deref(),
+                        &alias_refs,
+                    )
+                    .unwrap_or_else(|| base_parsed.clone());
                     if !matches_show(show, aliases, &parsed) {
                         continue;
                     }
@@ -1161,6 +1191,33 @@ mod tests {
         let mut movie = movie_model("released", Some("2020-01-01"), None, None);
         movie.title = "...".into();
         assert!(!matches_movie(&movie, &release::parse("...")));
+    }
+
+    #[test]
+    fn an_alias_shared_by_two_shows_is_not_used_to_match_either() {
+        let rows = vec![
+            db::entities::show_aliases::Model {
+                id: 1,
+                show_id: 1,
+                title: "The Example".into(),
+                source: "metadata".into(),
+            },
+            db::entities::show_aliases::Model {
+                id: 2,
+                show_id: 2,
+                title: "The Example".into(),
+                source: "metadata".into(),
+            },
+            db::entities::show_aliases::Model {
+                id: 3,
+                show_id: 1,
+                title: "Unique Alias".into(),
+                source: "metadata".into(),
+            },
+        ];
+        let names = unambiguous_aliases(&rows);
+        assert!(!names.contains(&"example".to_owned()));
+        assert!(names.contains(&"uniquealias".to_owned()));
     }
 
     #[test]

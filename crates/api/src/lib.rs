@@ -766,6 +766,14 @@ pub fn routes() -> ApiRouter {
             routes!(shows::set_episode_monitored),
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
+        .require(
+            Permission::LibraryEdit,
+            routes!(shows::add_show_alias, shows::remove_show_alias),
+        )
+        .require(
+            Permission::LibraryEdit,
+            routes!(shows::remove_show_alias_by_title),
+        )
         .require(Permission::LibraryAdd, routes!(shows::add_show_profile))
         .require(
             Permission::LibraryDelete,

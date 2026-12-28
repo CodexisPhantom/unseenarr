@@ -11952,6 +11952,221 @@
         "x-permission": "library:edit"
       }
     },
+    "/api/v1/shows/{id}/aliases": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Adds an alternative title to a show (`library:edit`). The alias is used\nfor release matching and for the Sonarr `alternateTitles` list. A refresh\nkeeps aliases added by a user.",
+        "operationId": "add_show_alias",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShowAlias"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The show with the new alias",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The show has this alias already (`alias_taken`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      },
+      "delete": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Removes an alternative title from a show (`library:edit`). The title can\nbe given in the JSON body as `{ \"title\": \"...\" }` or as a `title` query\nparameter.",
+        "operationId": "remove_show_alias",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowAliasTitle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or alias",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/shows/{id}/aliases/{title}": {
+      "delete": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Removes an alternative title from a show by its title in the path\n(`library:edit`).",
+        "operationId": "remove_show_alias_by_title",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "title",
+            "in": "path",
+            "description": "Alias title",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or alias",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/shows/{id}/episodes/{episode_id}": {
       "patch": {
         "tags": [
@@ -19418,6 +19633,18 @@
           }
         }
       },
+      "NewShowAlias": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The alternative title to store."
+          }
+        }
+      },
       "NewShowProfile": {
         "type": "object",
         "required": [
@@ -22131,6 +22358,18 @@
               "$ref": "#/components/schemas/AdoptFailure"
             },
             "description": "Folders that were not adopted. The others are adopted anyway."
+          }
+        }
+      },
+      "ShowAliasTitle": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The alternative title to remove."
           }
         }
       },

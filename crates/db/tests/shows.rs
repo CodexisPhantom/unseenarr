@@ -32,7 +32,10 @@ async fn mount(server: &MockServer, route: &str, body: &str) {
 async fn mount_show(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/3/tv/1001"))
-        .and(query_param("append_to_response", "external_ids"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,alternative_titles",
+        ))
         .respond_with(json(SHOW))
         .mount(server)
         .await;
@@ -102,6 +105,10 @@ async fn fixture_creates_the_right_seasons_and_episodes() {
 
     let show = create_show(&db, &tmdb(&server)).await;
     assert_eq!(show.tvdb_id, Some(2001));
+    assert_eq!(
+        db::shows::aliases_of(&db, show.id).await.unwrap(),
+        ["Test Show (Original)", "Test Show Romaji"]
+    );
     assert_eq!(show.imdb_id.as_deref(), Some("tt1000001"));
     assert_eq!(show.original_language.as_deref(), Some("ja"));
     assert_eq!(show.status, "continuing");
@@ -181,6 +188,27 @@ async fn refresh_fills_a_missing_original_language() {
     let refreshed = db::shows::refresh(&db, &client, show.id).await.unwrap();
 
     assert_eq!(refreshed.original_language.as_deref(), Some("ja"));
+}
+
+#[tokio::test]
+async fn refresh_keeps_user_aliases_and_replaces_metadata_aliases() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+    db::shows::add_alias(&db, show.id, "My Alias")
+        .await
+        .unwrap();
+    db::shows::refresh(&db, &client, show.id).await.unwrap();
+    let aliases = db::shows::aliases_of(&db, show.id).await.unwrap();
+    assert!(aliases.contains(&"My Alias".to_owned()));
+    assert!(aliases.contains(&"Test Show Romaji".to_owned()));
+    db::shows::remove_alias(&db, show.id, "My Alias")
+        .await
+        .unwrap();
+    let aliases = db::shows::aliases_of(&db, show.id).await.unwrap();
+    assert!(!aliases.contains(&"My Alias".to_owned()));
 }
 
 #[tokio::test]
@@ -304,6 +332,10 @@ async fn create_show_from_tvdb_stores_both_ids() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        db::shows::aliases_of(&db, show.id).await.unwrap(),
+        ["Harbour Lights", "Harbour Lights Romaji"]
+    );
     let row = db::shows::find_by_tvdb_id(&db, 9001)
         .await
         .unwrap()
@@ -937,6 +969,7 @@ fn metadata(tmdb_id: i32, title: &str) -> db::shows::Metadata {
         status: "continuing".into(),
         network: None,
         poster_path: None,
+        alternative_titles: Vec::new(),
         seasons: vec![db::shows::SeasonMetadata {
             season_number: 1,
             episodes: vec![db::shows::EpisodeMetadata {

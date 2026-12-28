@@ -283,6 +283,20 @@ pub struct NewShowProfile {
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct NewShowAlias {
+    /// The alternative title to store.
+    title: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowAliasTitle {
+    /// The alternative title to remove.
+    title: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SeasonPatch {
     monitored: bool,
 }
@@ -367,6 +381,10 @@ fn show_error(error: ShowError) -> Problem {
         ShowError::TmdbTaken | ShowError::TvdbTaken => {
             Problem::conflict("show_exists", "The show is already added")
         }
+        ShowError::AliasTaken => {
+            Problem::conflict("alias_taken", "The show has this alias already")
+        }
+        ShowError::InvalidAlias => Problem::validation("title", "must not be empty"),
         ShowError::Excluded => {
             Problem::conflict("show_excluded", "The show is on the import exclusion list")
         }
@@ -1630,6 +1648,141 @@ pub async fn delete_episode_file(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Adds an alternative title to a show (`library:edit`). The alias is used
+/// for release matching and for the Sonarr `alternateTitles` list. A refresh
+/// keeps aliases added by a user.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/{id}/aliases",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    request_body = NewShowAlias,
+    responses(
+        (status = 201, description = "The show with the new alias", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+        (status = 409, description = "The show has this alias already (`alias_taken`)", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn add_show_alias(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<NewShowAlias>,
+) -> Result<(StatusCode, Json<Show>), Problem> {
+    let title = body.title.trim();
+    if title.is_empty() {
+        return Err(Problem::validation("title", "must not be empty"));
+    }
+    let stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        stored.root_folder_id,
+    )
+    .await?;
+    let updated = db::shows::add_alias(&state.db, id, title)
+        .await
+        .map_err(show_error)?;
+    let event = Event::new("show.alias_added")
+        .target("show", id)
+        .data(json!({ "title": title }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok((StatusCode::CREATED, Json(full(&state, updated).await?)))
+}
+
+async fn remove_alias_for(
+    caller: &crate::access::Caller,
+    state: &AppState,
+    ip: &ClientIp,
+    id: i32,
+    title: &str,
+) -> Result<StatusCode, Problem> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(Problem::validation("title", "must not be empty"));
+    }
+    let stored = load(state, id).await?;
+    let library_id = ensure_root_folder_access(
+        state,
+        caller,
+        Permission::LibraryEdit,
+        stored.root_folder_id,
+    )
+    .await?;
+    db::shows::remove_alias(&state.db, id, title)
+        .await
+        .map_err(show_error)?;
+    let event = Event::new("show.alias_removed")
+        .target("show", id)
+        .data(json!({ "title": title }));
+    record(state, &Actor::of(state, caller).await, ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes an alternative title from a show (`library:edit`). The title can
+/// be given in the JSON body as `{ "title": "..." }` or as a `title` query
+/// parameter.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/aliases",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    request_body = ShowAliasTitle,
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or alias", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn remove_show_alias(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Query(params): Query<HashMap<String, String>>,
+    body: Option<Json<ShowAliasTitle>>,
+) -> Result<StatusCode, Problem> {
+    let title = body
+        .map(|Json(body)| body.title)
+        .or_else(|| params.get("title").cloned())
+        .or_else(|| params.get("alias").cloned())
+        .unwrap_or_default();
+    remove_alias_for(&caller, &state, &ip, id, &title).await
+}
+
+/// Removes an alternative title from a show by its title in the path
+/// (`library:edit`).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/aliases/{title}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("title" = String, Path, description = "Alias title"),
+    ),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or alias", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn remove_show_alias_by_title(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, title)): Path<(i32, String)>,
+) -> Result<StatusCode, Problem> {
+    remove_alias_for(&caller, &state, &ip, id, &title).await
 }
 
 /// Attaches one more show quality profile to a show. It is not primary.

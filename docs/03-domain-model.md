@@ -262,6 +262,14 @@ Rules:
   show differently, and renumbering episodes would detach their files.
 - A lookup by `tvdb:{id}` in a library without TVDB access goes through
   TMDB's find by external id.
+- The alternative titles that the provider knows (TMDB's alternative titles
+  and TVDB's aliases) are stored as `show_aliases` rows with source
+  `metadata` on add and refresh. A user with `library:edit` adds and removes
+  aliases; those rows have source `user`. A refresh replaces only metadata
+  rows and keeps the user's aliases. Matching uses the title, original title
+  and aliases. An alias shared by two shows in the library is ignored in RSS
+  matching, so neither show is chosen at random. An alias that ends in a
+  season marker, such as `Mob Psycho 100 II`, resolves to that season.
 - Not for V1: changing the numbering provider of an existing show, TVDB's
   DVD and other orders, TMDB episode groups.
 

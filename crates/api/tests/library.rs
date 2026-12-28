@@ -1334,7 +1334,10 @@ async fn mount_show(
     });
     Mock::given(method("GET"))
         .and(path(format!("/3/tv/{id}")))
-        .and(query_param("append_to_response", "external_ids"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,alternative_titles",
+        ))
         .respond_with(json_body(&details.to_string(), 200))
         .mount(server)
         .await;

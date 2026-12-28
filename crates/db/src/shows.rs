@@ -585,6 +585,127 @@ pub async fn aliases_of(db: &DatabaseConnection, show_id: i32) -> Result<Vec<Str
         .collect())
 }
 
+fn clean_aliases(titles: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for title in titles {
+        let title = title.trim();
+        if title.is_empty()
+            || out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(title))
+        {
+            continue;
+        }
+        out.push(title.to_owned());
+    }
+    out
+}
+
+async fn insert_alias_rows(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    titles: &[String],
+    source: &str,
+) -> Result<(), DbErr> {
+    for title in titles {
+        let title = title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let existing = show_aliases::Entity::find()
+            .filter(show_aliases::Column::ShowId.eq(show_id))
+            .filter(show_aliases::Column::Title.eq(title))
+            .one(db)
+            .await?;
+        if existing.is_some() {
+            continue;
+        }
+        show_aliases::ActiveModel {
+            show_id: Set(show_id),
+            title: Set(title.to_owned()),
+            source: Set(source.to_owned()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Adds an alias to a show as a user alias. An alias the metadata provider
+/// supplied becomes a user alias instead, so a later refresh keeps it.
+pub async fn add_alias(
+    db: &DatabaseConnection,
+    show_id: i32,
+    title: &str,
+) -> Result<shows::Model, ShowError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(ShowError::InvalidAlias);
+    }
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    if let Some(existing) = show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .filter(show_aliases::Column::Title.eq(title))
+        .one(&txn)
+        .await?
+    {
+        if existing.source == "user" {
+            return Err(ShowError::AliasTaken);
+        }
+        let mut row: show_aliases::ActiveModel = existing.into();
+        row.source = Set("user".into());
+        row.update(&txn).await?;
+    } else {
+        show_aliases::ActiveModel {
+            show_id: Set(show_id),
+            title: Set(title.to_owned()),
+            source: Set("user".into()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+    }
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// Removes an alias of a show, whatever its source.
+pub async fn remove_alias(
+    db: &DatabaseConnection,
+    show_id: i32,
+    title: &str,
+) -> Result<shows::Model, ShowError> {
+    let title = title.trim();
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    let deleted = show_aliases::Entity::delete_many()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .filter(show_aliases::Column::Title.eq(title))
+        .exec(&txn)
+        .await?;
+    if deleted.rows_affected == 0 {
+        return Err(ShowError::NotFound);
+    }
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
+}
+
 /// The alias rows of the given shows.
 pub async fn aliases_of_shows(
     db: &DatabaseConnection,
@@ -1332,6 +1453,7 @@ pub struct Metadata {
     pub status: String,
     pub network: Option<String>,
     pub poster_path: Option<String>,
+    pub alternative_titles: Vec<String>,
     pub seasons: Vec<SeasonMetadata>,
 }
 
@@ -1398,6 +1520,10 @@ pub enum ShowError {
     NoNumberingId,
     /// The show is in the library already.
     TmdbTaken,
+    /// The show has this alias already.
+    AliasTaken,
+    /// The alias title is empty.
+    InvalidAlias,
     /// A show with the same TVDB id is in the library already.
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
@@ -1517,6 +1643,7 @@ impl Metadata {
             status: details.show_status().to_owned(),
             network: details.network.clone(),
             poster_path: summary.poster_path.clone(),
+            alternative_titles: clean_aliases(details.alternative_titles),
             seasons,
         })
     }
@@ -1916,6 +2043,7 @@ async fn insert_show<C: ConnectionTrait>(
     let tag_ids = new.tag_ids.clone();
     let mut meta = new.metadata;
     let seasons = std::mem::take(&mut meta.seasons);
+    let aliases = std::mem::take(&mut meta.alternative_titles);
     let mut episode_ids: HashMap<(i32, i32), i32> = HashMap::new();
     let show = shows::ActiveModel {
         tvdb_id: Set(meta.tvdb_id),
@@ -1976,6 +2104,7 @@ async fn insert_show<C: ConnectionTrait>(
         insert_profile(db, show.id, *profile_id, false).await?;
     }
     set_tags(db, show.id, &tag_ids).await?;
+    insert_alias_rows(db, show.id, &aliases, "metadata").await?;
     for season in &seasons {
         let override_flag = flag_overrides.get(&season.season_number).copied();
         let season_monitored = override_flag
@@ -2450,7 +2579,7 @@ pub async fn refresh(
     id: i32,
 ) -> Result<shows::Model, ShowError> {
     let initial = find(db, id).await?.ok_or(ShowError::NotFound)?;
-    let meta = match initial.metadata_provider.as_str() {
+    let mut meta = match initial.metadata_provider.as_str() {
         "tvdb" => {
             Metadata::fetch_by_tvdb_id(provider, initial.tvdb_id.ok_or(ShowError::NoNumberingId)?)
                 .await?
@@ -2461,6 +2590,7 @@ pub async fn refresh(
         _ => return Err(ShowError::NoNumberingId),
     };
 
+    let aliases = std::mem::take(&mut meta.alternative_titles);
     let txn = crate::begin_immediate(db).await?;
     let current = shows::Entity::find_by_id(id)
         .one(&txn)
@@ -2656,6 +2786,12 @@ pub async fn refresh(
     show.refreshed_at = Set(Some(now.clone()));
     show.updated_at = Set(now);
     let show = show.update(&txn).await?;
+    show_aliases::Entity::delete_many()
+        .filter(show_aliases::Column::ShowId.eq(id))
+        .filter(show_aliases::Column::Source.eq("metadata"))
+        .exec(&txn)
+        .await?;
+    insert_alias_rows(&txn, id, &aliases, "metadata").await?;
     txn.commit().await?;
     Ok(show)
 }
@@ -2753,6 +2889,7 @@ mod tests {
                 runtime_minutes: None,
                 network: None,
                 genres: Vec::new(),
+                alternative_titles: Vec::new(),
                 seasons: Vec::new(),
             })
         }
@@ -2798,6 +2935,7 @@ mod tests {
                 runtime_minutes: None,
                 network: None,
                 genres: Vec::new(),
+                alternative_titles: Vec::new(),
                 seasons: vec![unseenarr_core::metadata::SeasonSummary {
                     season_number: 1,
                     title: "Season 1".into(),
@@ -3993,6 +4131,7 @@ mod tests {
                 status: "continuing".into(),
                 network: None,
                 poster_path: None,
+                alternative_titles: Vec::new(),
                 seasons: Vec::new(),
             },
             metadata_provider: if tvdb_id.is_some() {

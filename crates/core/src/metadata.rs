@@ -209,6 +209,9 @@ pub struct ShowDetails {
     pub runtime_minutes: Option<u32>,
     pub network: Option<String>,
     pub genres: Vec<String>,
+    /// Other titles the provider knows for the show, such as a romaji title
+    /// or a translated title.
+    pub alternative_titles: Vec<String>,
     pub seasons: Vec<SeasonSummary>,
 }
 

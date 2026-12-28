@@ -1294,6 +1294,13 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     let protocol = release.protocol();
     let age_hours = ctx.now.and_then(|now| release.age_hours(now));
     let parsed = crate::tv_release::parse(release.title());
+    let parsed = crate::tv_release::resolve_title_season(
+        &parsed,
+        ctx.show.title,
+        ctx.show.original_title,
+        ctx.show.aliases,
+    )
+    .unwrap_or(parsed);
     let quality = parsed.quality;
     let item = find_item(ctx.profile, quality);
     let rank = item.map(|(index, _)| index);

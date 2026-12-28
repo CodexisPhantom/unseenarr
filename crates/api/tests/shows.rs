@@ -322,6 +322,11 @@ fn show_details_named(id: i64, title: &str) -> Value {
         "networks": [{ "id": 1, "name": "Test Network" }],
         "genres": [{ "id": 18, "name": "Drama" }],
         "external_ids": { "imdb_id": format!("tt100{id:04}"), "tvdb_id": 2000 + id as i32 },
+        "alternative_titles": {
+            "results": [
+                { "iso_3166_1": "JP", "title": format!("{title} Romaji"), "type": "" }
+            ]
+        },
         "seasons": [
             { "season_number": 0, "name": "Specials", "air_date": "2019-12-24" },
             { "season_number": 1, "name": "Season 1", "air_date": "2020-01-01" },
@@ -345,7 +350,10 @@ async fn tmdb_show_for(server: &MockServer, id: i64) {
 async fn tmdb_show_named(server: &MockServer, id: i64, title: &str) {
     Mock::given(method("GET"))
         .and(path(format!("/3/tv/{id}")))
-        .and(query_param("append_to_response", "external_ids"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,alternative_titles",
+        ))
         .respond_with(json_body(&show_details_named(id, title).to_string(), 200))
         .mount(server)
         .await;
@@ -494,6 +502,7 @@ async fn adding_a_show_fetches_metadata_and_names_the_folder() {
     assert_eq!(show["network"], "Test Network");
     assert_eq!(show["monitored"], true);
     assert_eq!(show["monitorNewItems"], "all");
+    assert_eq!(show["aliases"], json!(["Test Show 1001 Romaji"]));
     assert_eq!(show["seasons"].as_array().unwrap().len(), 3);
     // Adding creates nothing on disk.
     assert_eq!(std::fs::read_dir(lib.dir.path()).unwrap().count(), 0);
@@ -1699,6 +1708,20 @@ async fn every_route_needs_its_library_permission() {
             "library:delete",
             &deleter,
         ),
+        (
+            Method::POST,
+            format!("{path}/aliases"),
+            Some(json!({ "title": "Permission Check" })),
+            "library:edit",
+            &editor,
+        ),
+        (
+            Method::DELETE,
+            format!("{path}/aliases/Permission%20Check"),
+            None,
+            "library:edit",
+            &editor,
+        ),
     ];
     for (method, uri, body, permission, holder) in cases {
         // The permission holder passes the check (any status but 403).
@@ -1717,6 +1740,117 @@ async fn every_route_needs_its_library_permission() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
         assert_eq!(reply["requiredPermission"], permission, "{method} {uri}");
     }
+}
+
+#[tokio::test]
+async fn show_aliases_can_be_added_and_removed() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let id = show["id"].as_i64().unwrap();
+    let (_, editor, _) = lib.app.member("alias@example.com", &["library:edit"]).await;
+    let (_, reader, _) = lib
+        .app
+        .member("alias-read@example.com", &["library:read"])
+        .await;
+
+    // Adding stores the alias and the user must hold library:edit.
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&reader),
+            Some(json!({ "title": "Sousou no Frieren" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let (status, _, added) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "Sousou no Frieren" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert!(
+        added["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|alias| alias == "Sousou no Frieren")
+    );
+
+    // A duplicate is refused.
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "Sousou no Frieren" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "alias_taken");
+
+    // Removing by path and by body both work; a missing alias is 404.
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/aliases/Sousou%20no%20Frieren"),
+            Some(&editor),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/aliases/Sousou%20no%20Frieren"),
+            Some(&editor),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "By Body" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "By Body" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Empty titles are rejected.
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "   " })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
 }
 
 #[tokio::test]

@@ -333,6 +333,7 @@ fn good_details() -> ShowDetails {
         runtime_minutes: Some(45),
         network: None,
         genres: Vec::new(),
+        alternative_titles: Vec::new(),
         seasons: vec![SeasonSummary {
             season_number: 1,
             title: "Season 1".into(),
