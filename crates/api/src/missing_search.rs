@@ -719,6 +719,38 @@ pub(crate) async fn search_show_missing_for_profiles(
             .collect(),
         None => links,
     };
+    let address_present: HashSet<i32> = if allowed.is_some() {
+        let link_ids: HashSet<i32> = links.iter().map(|link| link.id).collect();
+        let files = match db::shows::files_of(&state.db, show.id).await {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(show_id = show.id, %error, "missing episode search could not read episode files");
+                return summary;
+            }
+        };
+        let file_ids: HashSet<i32> = files
+            .into_iter()
+            .filter(|file| {
+                file.show_profile_id
+                    .is_some_and(|link_id| link_ids.contains(&link_id))
+            })
+            .map(|file| file.id)
+            .collect();
+        let file_links = match db::shows::file_links_of(&state.db, &[show.id]).await {
+            Ok(links) => links,
+            Err(error) => {
+                tracing::warn!(show_id = show.id, %error, "missing episode search could not read episode files");
+                return summary;
+            }
+        };
+        file_links
+            .into_iter()
+            .filter(|link| file_ids.contains(&link.episode_file_id))
+            .map(|link| link.episode_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let choices: Vec<Option<i32>> = if links.is_empty() {
         if allowed.is_some() {
             Vec::new()
@@ -763,7 +795,10 @@ pub(crate) async fn search_show_missing_for_profiles(
                     continue;
                 }
             };
-        let wanted_ids = wanted_episode_ids(&episodes, &existing, &input, &today);
+        let wanted_ids: HashSet<i32> = wanted_episode_ids(&episodes, &existing, &input, &today)
+            .into_iter()
+            .filter(|episode_id| !address_present.contains(episode_id))
+            .collect();
         let mut by_season: BTreeMap<i32, Vec<db::entities::episodes::Model>> = BTreeMap::new();
         for episode in episodes
             .iter()

@@ -31,7 +31,7 @@ use crate::AppState;
 use crate::access::{Caller, LibraryEdit, LibraryRead};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{CompatError, CompatJson, RequireApiKey};
-use crate::compat_addresses::{CompatAddress, selected_series_link};
+use crate::compat_addresses::{CompatAddress, selected_series_link_with};
 use crate::dashboard::int_list;
 use crate::radarr_movies::query_param;
 
@@ -147,6 +147,7 @@ fn parse_profile(model: &db::entities::quality_profiles::Model) -> Result<Profil
 async fn load_show_formats(
     state: &AppState,
     show_ids: &[i32],
+    files: &[episode_files::Model],
     address: &CompatAddress,
 ) -> Result<HashMap<i32, ShowFormats>, CompatError> {
     if show_ids.is_empty() {
@@ -164,23 +165,30 @@ async fn load_show_formats(
         .map_err(db_failed)?;
     let mut chosen: HashMap<i32, i32> = HashMap::new();
     if address.named() {
-        let files = db::shows::files_of_shows(&state.db, show_ids)
-            .await
-            .map_err(db_failed)?;
         let mut links_by_show: HashMap<i32, Vec<show_profiles::Model>> = HashMap::new();
         for link in links {
             links_by_show.entry(link.show_id).or_default().push(link);
         }
-        let mut files_by_show: HashMap<i32, Vec<episode_files::Model>> = HashMap::new();
+        let mut file_profiles_by_show: HashMap<i32, std::collections::HashSet<i32>> =
+            HashMap::new();
         for file in files {
-            files_by_show.entry(file.show_id).or_default().push(file);
+            if let Some(link_id) = file.show_profile_id {
+                file_profiles_by_show
+                    .entry(file.show_id)
+                    .or_default()
+                    .insert(link_id);
+            }
         }
         for show_id in show_ids {
             let Some(show_links) = links_by_show.get(show_id) else {
                 continue;
             };
-            let show_files = files_by_show.get(show_id).map_or(&[][..], Vec::as_slice);
-            if let Some(link) = selected_series_link(show_links, show_files, *show_id, address) {
+            let with_file = file_profiles_by_show.get(show_id);
+            if let Some(link) = selected_series_link_with(
+                show_links,
+                |link| with_file.is_some_and(|ids| ids.contains(&link.id)),
+                address,
+            ) {
                 chosen.insert(*show_id, link.quality_profile_id);
             }
         }
@@ -301,7 +309,7 @@ pub(crate) async fn load_file_details(
     }
     let show_ids: BTreeSet<i32> = files.iter().map(|file| file.show_id).collect();
     let show_ids: Vec<i32> = show_ids.into_iter().collect();
-    let contexts = load_show_formats(state, &show_ids, address).await?;
+    let contexts = load_show_formats(state, &show_ids, files, address).await?;
     let mut episode_counts: HashMap<i32, usize> = HashMap::new();
     for link in links {
         *episode_counts.entry(link.episode_file_id).or_default() += 1;
@@ -371,25 +379,7 @@ pub(crate) async fn load_file_details(
     Ok(details)
 }
 
-/// The chosen show profile link of a show under a named address, if any.
-async fn chosen_series_link(
-    state: &AppState,
-    show_id: i32,
-    address: &CompatAddress,
-) -> Result<Option<show_profiles::Model>, CompatError> {
-    if !address.named() {
-        return Ok(None);
-    }
-    let links = db::shows::profiles_of(&state.db, show_id)
-        .await
-        .map_err(db_failed)?;
-    let files = db::shows::files_of(&state.db, show_id)
-        .await
-        .map_err(db_failed)?;
-    Ok(selected_series_link(&links, &files, show_id, address).cloned())
-}
-
-/// Narrows a batch of show files and links to each show's chosen profile on
+/// Narrows a batch of show files and links to the address's show profiles on
 /// a named address. The default mount keeps every file as it did.
 pub(crate) async fn scope_show_files(
     state: &AppState,
@@ -407,56 +397,55 @@ pub(crate) async fn scope_show_files(
     let profiles = db::shows::profiles_of_shows(&state.db, show_ids)
         .await
         .map_err(db_failed)?;
-    let mut profiles_by_show: HashMap<i32, Vec<show_profiles::Model>> = HashMap::new();
+    let mut allowed_profiles: HashMap<i32, std::collections::HashSet<i32>> = HashMap::new();
     for link in profiles {
-        profiles_by_show.entry(link.show_id).or_default().push(link);
-    }
-    let mut allowed: BTreeSet<i32> = BTreeSet::new();
-    for show_id in show_ids {
-        let Some(show_links) = profiles_by_show.get(show_id) else {
-            continue;
-        };
-        let show_files: Vec<episode_files::Model> = files
-            .iter()
-            .filter(|file| file.show_id == *show_id)
-            .cloned()
-            .collect();
-        if let Some(chosen) = selected_series_link(show_links, &show_files, *show_id, address) {
-            for file in show_files {
-                if file.show_profile_id == Some(chosen.id) {
-                    allowed.insert(file.id);
-                }
-            }
+        if address.contains(link.quality_profile_id) {
+            allowed_profiles
+                .entry(link.show_id)
+                .or_default()
+                .insert(link.id);
         }
     }
-    let files = files
+    let files: Vec<episode_files::Model> = files
         .into_iter()
-        .filter(|file| allowed.contains(&file.id))
+        .filter(|file| {
+            file.show_profile_id.is_some_and(|link_id| {
+                allowed_profiles
+                    .get(&file.show_id)
+                    .is_some_and(|links| links.contains(&link_id))
+            })
+        })
         .collect();
+    let allowed_files: BTreeSet<i32> = files.iter().map(|file| file.id).collect();
     let links = links
         .into_iter()
-        .filter(|link| allowed.contains(&link.episode_file_id))
+        .filter(|link| allowed_files.contains(&link.episode_file_id))
         .collect();
     Ok((files, links))
 }
 
-/// Narrows files and their episode links to the chosen show profile on a
+/// Narrows files and their episode links to the address's show profiles on a
 /// named address. The default mount keeps every file as it did.
 fn scope_series_files(
     files: Vec<episode_files::Model>,
     links: Vec<episode_file_episodes::Model>,
-    chosen: Option<&show_profiles::Model>,
+    profile_links: &[show_profiles::Model],
     address: &CompatAddress,
 ) -> (Vec<episode_files::Model>, Vec<episode_file_episodes::Model>) {
     if !address.named() {
         return (files, links);
     }
-    let Some(chosen) = chosen else {
-        return (Vec::new(), Vec::new());
-    };
+    let allowed_links: std::collections::HashSet<i32> = profile_links
+        .iter()
+        .filter(|link| address.contains(link.quality_profile_id))
+        .map(|link| link.id)
+        .collect();
     let files: Vec<episode_files::Model> = files
         .into_iter()
-        .filter(|file| file.show_profile_id == Some(chosen.id))
+        .filter(|file| {
+            file.show_profile_id
+                .is_some_and(|link_id| allowed_links.contains(&link_id))
+        })
         .collect();
     let ids: BTreeSet<i32> = files.iter().map(|file| file.id).collect();
     let links = links
@@ -572,8 +561,10 @@ pub async fn list_episodes(
         },
     )
     .map_err(db_failed)?;
-    let chosen = chosen_series_link(&state, show_id, &address).await?;
-    let (files, links) = scope_series_files(files, links, chosen.as_ref(), &address);
+    let profile_links = db::shows::profiles_of(&state.db, show_id)
+        .await
+        .map_err(db_failed)?;
+    let (files, links) = scope_series_files(files, links, &profile_links, &address);
     let series = if include_series {
         crate::sonarr_series::load_series_views(&state, std::slice::from_ref(&show), &address)
             .await?
@@ -659,8 +650,10 @@ pub async fn get_episode(
         db::shows::file_links_of(&state.db, &show_ids),
     )
     .map_err(db_failed)?;
-    let chosen = chosen_series_link(&state, show.id, &address).await?;
-    let (files, links) = scope_series_files(files, links, chosen.as_ref(), &address);
+    let profile_links = db::shows::profiles_of(&state.db, show.id)
+        .await
+        .map_err(db_failed)?;
+    let (files, links) = scope_series_files(files, links, &profile_links, &address);
     let file_details = load_file_details(&state, &files, &links, &address).await?;
     let files: HashMap<i32, episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
