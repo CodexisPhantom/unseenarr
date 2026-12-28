@@ -671,6 +671,7 @@ Endpoint list taken from Recyclarr's source (`recyclarr/recyclarr`, `src/Recycla
 Notes:
 
 - Recyclarr's version check reads only `version` from `GET /system/status`. It needs Radarr 5.9.0.9049 or later for the higher quality-definition limits (2000/1999); `system/status` reports the pinned 7.0.3.10918, so those limits apply.
+- Recyclarr uses the unnamed `/radarr/api/v3` address. `POST /qualityprofile` on a named address is refused with a `400` message because the address reads only the profiles assigned to it.
 - `GET /customformat/schema` returns the supported specification implementations and field definitions from `arr-compat` for Recyclarr's custom format sync.
 - `config/mediamanagement` and `config/naming` belong to Recyclarr's separate media-management and naming sync features. A sync of custom formats, quality profiles and quality definitions never calls them, so they keep the 501 fallback.
 - `DELETE /qualityprofile/{id}` and `PUT /qualitydefinition/{id}` exist in Radarr but Recyclarr does not call them; they are not implemented.
@@ -783,7 +784,8 @@ follow the pinned schema and fixtures.
 ### Named compatibility addresses (#691)
 
 A named address mounts the Radarr or Sonarr API at `/radarr/<slug>/api/v3` or
-`/sonarr/<slug>/api/v3`. In Seerr, enter the URL base `/radarr/<slug>` or
+`/sonarr/<slug>/api/v3`, and its calendar feed at `/radarr/<slug>/feed/v3` or
+`/sonarr/<slug>/feed/v3`. In Seerr, enter the URL base `/radarr/<slug>` or
 `/sonarr/<slug>`. Each address has one media kind (Radarr is `movie`, Sonarr is
 `show`) and one or more quality profiles of that kind, ordered. A quality
 profile belongs to at most one address. The unnamed `/radarr/api/v3` and
@@ -797,8 +799,9 @@ and profile names for Seerr. Removing a profile from an address or deleting the
 address touches no title and no file.
 
 Every route under a named address uses the same permission as the unnamed
-route, and an unknown slug answers `404`. `GET /system/status` reports the
-address URL base, such as `/radarr/4k` or `/sonarr/hd`. The address narrows
+route, and an unknown slug answers `404` to an authenticated key (`401` without
+one). `GET /system/status` reports the address URL base, such as `/radarr/4k` or
+`/sonarr/hd`. The address narrows
 the API to its profiles and files:
 
 - `GET /qualityprofile` lists only the address's profiles, in address order.
@@ -811,11 +814,16 @@ the API to its profiles and files:
 - `hasFile` is true when any of the address's profiles on the title has a
   file. The resource shows the address profile with a file first, then the
   address order; `movieFile` or the episode file shown is that profile's file.
-  On Sonarr the season counts and episode files are that profile's files.
+  On Sonarr the series resource keeps one selected profile for
+  `qualityProfileId` and its season counts, while episode views
+  (`GET /episode`, `GET /episode/{id}`), calendar files, `wanted/missing` and
+  `MissingEpisodeSearch` treat an episode as having a file when any of the
+  address's show profiles has one.
 - `POST /movie` or `POST /series` for a title that has none of the address's
   profiles attaches the requested profile to the existing title and returns
-  the title (`201`) instead of failing as a duplicate. A title that already
-  has an address profile still answers the duplicate `400`.
+  the title (`201`) instead of failing as a duplicate. Only the profile is
+  attached: shared fields and tags stay as stored. A title that already has an
+  address profile still answers the duplicate `400`.
 - `DELETE /movie/{id}` or `DELETE /series/{id}` detaches only the address's
   profiles from the title. With `deleteFiles=true` it removes only their
   managed files and leaves other profiles and files in place. The title itself
@@ -827,7 +835,13 @@ the API to its profiles and files:
   the dashboard reads and the calendar/wanted views under the address.
 - `PUT /movie` and the editors attach a profile from the address as non-primary
   as before, and on a named address refuse a profile the address does not
-  offer.
+  offer. On a named address the editors attach the profile without changing
+  which profile is primary; the unnamed mounts keep promoting it to primary.
+- `POST /qualityprofile` is refused on a named address with a `400` message
+  because a new profile is not assigned to that address. Use the unnamed
+  `/radarr/api/v3` address for Recyclarr. History rows are attributed to a
+  named address only by the `qualityProfileId` recorded when the row was
+  written; a row with no recorded profile stays out of every address.
 
 ## Known differences
 
@@ -859,8 +873,10 @@ the API to its profiles and files:
   many items in one transaction per request (docs/05-api.md, "Bulk
   editing"). `qualityProfileId` sets the primary profile, attaching it
   first when an item does not have it yet; an attach needs `library:add`
-  in the item's library. That differs from `PUT /movie`, which attaches
-  a new profile as non-primary for the Seerr second server flow. `tags`
+  in the item's library. On a named address the editor attaches the profile
+  as non-primary and keeps the current primary. That differs from
+  `PUT /movie`, which attaches a new profile as non-primary for the Seerr
+  second server flow. `tags`
   follows `applyTags` (`add`, `remove` or `replace`; absent means
   `replace`). `rootFolderPath`, `moveFiles`, `deleteFiles` and
   `addImportExclusion` on the editor resource are accepted and ignored,
