@@ -11128,4 +11128,48 @@ mod tests {
         assert!(error.to_string().contains("unsafe file path"), "{error}");
         assert!(db::shows::files_of(&db, show_id).await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn run_pending_changes_nothing_when_settings_cannot_be_read() {
+        let (db, _dir) = temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&state.db, "Read Error HD").await;
+        let (movie_id, profiles) = seed(&state.db, library.path(), &[profile]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = add_download(&state.db, movie_id, profiles[0], 7, &source).await;
+        state
+            .db
+            .execute_unprepared("DROP TABLE settings")
+            .await
+            .unwrap();
+
+        let summary = run_pending(&state).await;
+
+        assert_eq!(
+            summary,
+            Summary {
+                imported: 0,
+                failed: 0
+            }
+        );
+        let stored = db::downloads::find(&state.db, download)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, "completed");
+        assert_eq!(
+            stored.content_path.as_deref(),
+            Some(source.to_string_lossy().as_ref())
+        );
+        assert!(
+            db::movies::files_of(&state.db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!library.path().join("The Matrix (1999)").exists());
+    }
 }

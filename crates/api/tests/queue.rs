@@ -4,7 +4,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{quality_profiles, role_permissions, roles, root_folders, user_roles};
 use db::movies::{Metadata, NewMovie};
@@ -797,6 +797,70 @@ async fn retry_refuses_a_download_that_did_not_fail_to_import() {
         .owner(Method::POST, "/api/v1/queue/9999/retry", None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn a_settings_read_error_leaves_the_download_waiting_to_import() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let retry = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "retry-settings-error".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let matched = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "match-settings-error".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.state
+        .db
+        .execute_unprepared("DROP TABLE settings")
+        .await
+        .unwrap();
+
+    for (path, body) in [
+        (format!("/api/v1/queue/{}/retry", retry.id), None),
+        (
+            format!("/api/v1/queue/{}/match", matched.id),
+            Some(json!({ "movieId": movie_id })),
+        ),
+    ] {
+        let (status, reply) = app.owner(Method::POST, &path, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "internal", "{reply}");
+    }
+    for id in [retry.id, matched.id] {
+        let stored = db::downloads::find(&app.state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, "importFailed", "download {id}");
+    }
 }
 
 #[tokio::test]
