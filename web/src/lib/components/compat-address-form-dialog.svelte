@@ -4,7 +4,6 @@
 	import { api } from '#lib/api/client.js';
 	import {
 		availableProfiles,
-		mediaKindLabel,
 		moveProfile,
 		urlBase,
 		type CompatAddress,
@@ -194,9 +193,9 @@
 						aria-invalid={Boolean(errors.slug)}
 					/>
 					<FieldError message={errors.slug} />
-					<Field.Description>
+					<Field.FieldDescription>
 						The path after /radarr/ or /sonarr/. Lower case letters, digits and hyphens.
-					</Field.Description>
+					</Field.FieldDescription>
 				</Field.Field>
 				<Field.Field data-invalid={Boolean(errors.profileIds)}>
 					<Field.FieldLabel for="compat-address-add-profile">
@@ -284,9 +283,9 @@
 						</Select.Root>
 					</div>
 					<FieldError message={errors.profileIds} />
-					<Field.Description>
+					<Field.FieldDescription>
 						When a title has several of these profiles, the first one with a file is shown.
-					</Field.Description>
+					</Field.FieldDescription>
 				</Field.Field>
 			</Field.FieldGroup>
 			{#if failure}

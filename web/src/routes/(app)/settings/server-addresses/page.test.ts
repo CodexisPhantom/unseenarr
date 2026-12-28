@@ -90,6 +90,21 @@ describe('server addresses page', () => {
 		expect(get).not.toHaveBeenCalled();
 	});
 
+	it('disables New and Edit without profiles:read and explains why', async () => {
+		signIn(['settings:manage']);
+		mockGet();
+		render(ServerAddressesPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('/radarr/hd');
+		const newButton = screen.getByRole('button', { name: 'New address' }) as HTMLButtonElement;
+		expect(newButton.disabled).toBe(true);
+		const row = screen.getByText('/radarr/hd').closest('tr')!;
+		const edit = within(row).getByRole('button', { name: 'Edit' }) as HTMLButtonElement;
+		expect(edit.disabled).toBe(true);
+		expect(screen.getByText(/Creating or editing an address needs/).textContent).toContain(
+			'profiles:read'
+		);
+	});
+
 	it('lists addresses with profiles and copies the Seerr values', async () => {
 		signIn(['settings:read', 'settings:manage', 'profiles:read']);
 		mockGet();

@@ -17,6 +17,7 @@
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
+	const canReadProfiles = $derived(session.can('profiles:read'));
 
 	const addresses = createQuery(() => ({
 		queryKey: ['compat-addresses'],
@@ -30,7 +31,7 @@
 
 	const profiles = createQuery(() => ({
 		queryKey: ['quality-profiles'],
-		enabled: manage,
+		enabled: manage && canReadProfiles,
 		retry: false,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/quality-profiles');
@@ -38,6 +39,7 @@
 			return data;
 		}
 	}));
+	const canEdit = $derived(canReadProfiles && !profiles.isError);
 
 	let formOpen = $state(false);
 	let editing = $state.raw<CompatAddress | null>(null);
@@ -64,6 +66,9 @@
 			await navigator.clipboard.writeText(copyForSeerr(address));
 			copiedId = address.id;
 			failure = '';
+			setTimeout(() => {
+				if (copiedId === address.id) copiedId = null;
+			}, 2000);
 		} catch {
 			failure = 'The values could not be copied to the clipboard.';
 		}
@@ -80,6 +85,7 @@
 	<div class="flex items-center justify-between">
 		<h1 class="text-2xl font-semibold">Server addresses</h1>
 		<Button
+			disabled={!canEdit}
 			onclick={() => {
 				editing = null;
 				formOpen = true;
@@ -94,6 +100,12 @@
 		belongs to only one address. Removing an address or a profile from it changes no title and no
 		file.
 	</p>
+	{#if !canReadProfiles}
+		<p class="mt-1 text-sm text-muted-foreground">
+			Creating or editing an address needs <code>profiles:read</code> to choose its quality
+			profiles.
+		</p>
+	{/if}
 
 	{#if failure}
 		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
@@ -140,20 +152,23 @@
 								{copiedId === address.id ? 'Copied' : 'Copy for Seerr'}
 							</Button>
 						</Table.Cell>
-						<Table.Cell class="space-x-2 text-end">
-							<Button
-								variant="outline"
-								size="sm"
-								onclick={() => {
-									editing = address;
-									formOpen = true;
-								}}
-							>
-								Edit
-							</Button>
-							<Button variant="outline" size="sm" onclick={() => (deleting = address)}>
-								Delete
-							</Button>
+						<Table.Cell class="text-end">
+							<div class="flex justify-end gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={!canEdit}
+									onclick={() => {
+										editing = address;
+										formOpen = true;
+									}}
+								>
+									Edit
+								</Button>
+								<Button variant="outline" size="sm" onclick={() => (deleting = address)}>
+									Delete
+								</Button>
+							</div>
 						</Table.Cell>
 					</Table.Row>
 				{/each}
