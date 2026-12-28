@@ -72,7 +72,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0058IndexerSearchSwitches),
             Box::new(M0059ShowOriginalLanguage),
             Box::new(M0060ProfileQualitySizes),
-            Box::new(M0061CompatAddresses),
+            Box::new(M0062CompatAddresses),
         ]
     }
 }
@@ -4184,11 +4184,11 @@ impl MigrationTrait for M0060ProfileQualitySizes {
     }
 }
 
-struct M0061CompatAddresses;
+struct M0062CompatAddresses;
 
-impl MigrationName for M0061CompatAddresses {
+impl MigrationName for M0062CompatAddresses {
     fn name(&self) -> &str {
-        "m0061_compat_addresses"
+        "m0062_compat_addresses"
     }
 }
 
@@ -4198,7 +4198,7 @@ impl MigrationName for M0061CompatAddresses {
 /// kind only holds profiles of that kind. Removing an address profile link
 /// changes no title and no file; title profile links stay independent.
 #[async_trait::async_trait]
-impl MigrationTrait for M0061CompatAddresses {
+impl MigrationTrait for M0062CompatAddresses {
     fn use_transaction(&self) -> Option<bool> {
         Some(true)
     }
