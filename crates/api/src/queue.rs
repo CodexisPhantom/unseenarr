@@ -745,7 +745,7 @@ async fn finish_rerun(
     state.publish_download_state_changed_in_library(id, &before.state, "importing", library_id);
     crate::downloads::refresh_content_path(state, &after).await;
 
-    let plan = crate::importer::Plan::load(state).await;
+    let plan = crate::importer::Plan::load(state).await.map_err(failed)?;
     crate::importer::attempt(state, &plan, &after, movie_title, Some(library_id)).await;
 
     let after = db::downloads::find(&state.db, id)

@@ -1130,7 +1130,7 @@ pub async fn import_manual(
         }
     }
 
-    let plan = Plan::load(&state).await;
+    let plan = Plan::load(&state).await.map_err(failed)?;
     let context = plan.context(&state).ok_or_else(|| {
         Problem::conflict(
             "naming_unavailable",

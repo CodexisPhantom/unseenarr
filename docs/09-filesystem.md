@@ -654,7 +654,10 @@ row is `importFailed`, or claims the retry first.
   or at one of its ancestors cannot loop the copy. When the folder discard fails,
   the delete that asked for it removes nothing, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
-  record is not a silently lost delete. For the native
+  record is not a silently lost delete. A failed setting read stops the
+  discard before touching any file. When removing the source fails after a
+  full copy, the copy stays in the bin and the response detail names its
+  path. For the native
   `DELETE /api/v1/movies/{id}`, when an outside file discard fails after the
   folder or an earlier outside file was discarded, the request still fails
   with 500, the stored file rows whose files are gone are removed in one
