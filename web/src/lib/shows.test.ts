@@ -267,12 +267,12 @@ describe('unattachedShowProfiles', () => {
 });
 
 describe('searchSummaryText', () => {
-	it('counts searched episodes and grabbed releases', () => {
+	it('counts searches and grabbed releases', () => {
 		expect(searchSummaryText({ searched: 1, grabbed: 1 })).toBe(
-			'Searched 1 episode and grabbed 1 release.'
+			'Searched 1 search and grabbed 1 release.'
 		);
 		expect(searchSummaryText({ searched: 3, grabbed: 0 })).toBe(
-			'Searched 3 episodes and grabbed 0 releases.'
+			'Searched 3 searches and grabbed 0 releases.'
 		);
 	});
 });

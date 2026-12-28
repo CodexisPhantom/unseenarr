@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
@@ -390,6 +391,9 @@
 		onSettled: invalidateShow
 	}));
 
+	let searchGeneration = 0;
+	let searchShowId: number | null = null;
+
 	const searchMissing = createMutation(() => ({
 		mutationFn: async () => {
 			const { data, error } = await api.POST('/api/v1/shows/{id}/search', {
@@ -403,13 +407,33 @@
 		onMutate: () => {
 			failure = '';
 			searchSummary = '';
+			return { generation: searchGeneration, showId: id };
 		},
-		onSuccess: async (data) => {
+		onSuccess: async (data, _variables, context) => {
+			if (!context || context.generation !== searchGeneration || context.showId !== id) return;
 			searchSummary = searchSummaryText(data);
 			await queryClient.invalidateQueries({ queryKey: ['queue'] });
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error, _variables, context) => {
+			if (!context || context.generation !== searchGeneration || context.showId !== id) return;
+			failure = error.message;
+		}
 	}));
+
+	// A new show starts with clean search state; results of the old show are ignored.
+	$effect(() => {
+		const current = id;
+		if (searchShowId === current) return;
+		untrack(() => {
+			searchShowId = current;
+			searchGeneration += 1;
+			failure = '';
+			searchSummary = '';
+			searchTarget = null;
+			searchOpen = false;
+			searchMissing.reset();
+		});
+	});
 
 	const searchProfiles = $derived(
 		(show.data?.profiles ?? []).map((profile) => ({

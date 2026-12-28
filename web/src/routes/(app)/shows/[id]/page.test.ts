@@ -7,15 +7,17 @@ import { api } from '#lib/api/client.js';
 import { session } from '#lib/session.svelte.js';
 import type { Show } from '#lib/shows.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
+import { pageState } from '#lib/test-utils/page-state.svelte.js';
 import ShowPage from './+page.svelte';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)
 }));
-vi.mock('$app/state', () => ({
-	page: { params: { id: '7' }, url: new URL('http://localhost/shows/7') }
-}));
+vi.mock('$app/state', async () => {
+	const { pageState } = await import('#lib/test-utils/page-state.svelte.js');
+	return { page: pageState };
+});
 vi.mock('#lib/api/client.js', () => ({
 	api: { GET: vi.fn(), POST: vi.fn(), PATCH: vi.fn(), DELETE: vi.fn() }
 }));
@@ -57,6 +59,7 @@ const show: Show = {
 
 beforeEach(async () => {
 	await setup();
+	pageState.params.id = '7';
 	session.me = {
 		user: {
 			id: 'u1',
@@ -590,7 +593,7 @@ describe('ShowPage', () => {
 			})
 		);
 		const status = await screen.findByRole('status');
-		expect(status.textContent).toBe('Searched 3 episodes and grabbed 1 release.');
+		expect(status.textContent).toBe('Searched 3 searches and grabbed 1 release.');
 	});
 
 	it('opens the release search dialog for a season', async () => {
@@ -621,5 +624,52 @@ describe('ShowPage', () => {
 				params: { path: { episode_id: 101 }, query: { profileId: 11 } }
 			})
 		);
+	});
+
+	it('clears search state on show navigation and ignores a late search result', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'search:run'];
+		let resolveSearch!: (value: unknown) => void;
+		post.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveSearch = resolve;
+				}) as never
+		);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search missing' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/search', {
+				params: { path: { id: 7 } }
+			})
+		);
+		pageState.params.id = '8';
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Searching…' })).toBeNull()
+		);
+		resolveSearch({
+			data: { searched: 2, grabbed: 0 },
+			error: undefined,
+			response: { status: 200 }
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(screen.queryByRole('status')).toBeNull();
+	});
+
+	it('clears a failed search message when navigating to another show', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'search:run'];
+		post.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The search failed.' },
+			response: { status: 409 }
+		} as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search missing' }));
+		expect(await screen.findByText('The search failed.')).toBeTruthy();
+		pageState.params.id = '8';
+		await vi.waitFor(() => expect(screen.queryByText('The search failed.')).toBeNull());
 	});
 });

@@ -145,9 +145,9 @@ export function showLookupYear(result: ShowLookup): number | null {
 
 /** The status line after an automatic search of a show. */
 export function searchSummaryText(summary: { searched: number; grabbed: number }): string {
-	const episodes = summary.searched === 1 ? '1 episode' : `${summary.searched} episodes`;
+	const searches = summary.searched === 1 ? '1 search' : `${summary.searched} searches`;
 	const releases = summary.grabbed === 1 ? '1 release' : `${summary.grabbed} releases`;
-	return `Searched ${episodes} and grabbed ${releases}.`;
+	return `Searched ${searches} and grabbed ${releases}.`;
 }
 
 /** A copy of the show with a new monitored state. Never changes `show`. */
