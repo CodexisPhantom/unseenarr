@@ -570,7 +570,7 @@ in [03-domain-model.md](03-domain-model.md#tv-m7).
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `shows` | `id` int PK, `tvdb_id` int null, `tmdb_id` int null, `imdb_id` text null, `metadata_provider` text (`tvdb`, `tmdb`: the numbering provider), `title`, `original_title` null, `original_language` text null (ISO 639-1 code, migration m0059), `sort_title`, `year` int, `overview` null, `runtime` int null (minutes per episode), `status` text (`continuing`, `ended`, `upcoming`), `series_type` text (`standard`, `daily`, `anime`), `network` null, `poster_path` null, `season_folder` bool default true, `root_folder_id` int FK, `folder_name` text, `monitored` bool, `monitor_new_items` text (`all`, `none`) default `all`, `refreshed_at` null, `added_at`, `updated_at` | unique(`tvdb_id`); unique(`tmdb_id`); check `tvdb_id` or `tmdb_id` is not null; index(`root_folder_id`) |
-| `show_aliases` | `id` int PK, `show_id` int FK cascade, `title` text | unique(`show_id`, `title`) |
+| `show_aliases` | `id` int PK, `show_id` int FK cascade, `title` text, `source` text (`user`, `metadata`) default `user` (migration `m0061_show_alias_source`) | unique(`show_id`, `title`) |
 | `show_profiles` | `id` int PK, `show_id` int FK cascade, `quality_profile_id` int FK restrict, `is_primary` bool, `created_at` | unique(`show_id`, `quality_profile_id`); partial unique(`show_id`) where `is_primary` = 1; index(`quality_profile_id`) |
 | `show_tags` | `show_id` FK cascade, `tag_id` FK cascade | PK(`show_id`, `tag_id`); index(`tag_id`) |
 | `seasons` | `show_id` int FK cascade, `season_number` int (0 is the specials), `monitored` bool | PK(`show_id`, `season_number`) |

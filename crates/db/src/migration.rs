@@ -72,6 +72,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0058IndexerSearchSwitches),
             Box::new(M0059ShowOriginalLanguage),
             Box::new(M0060ProfileQualitySizes),
+            Box::new(M0061ShowAliasSource),
         ]
     }
 }
@@ -4180,5 +4181,38 @@ impl MigrationTrait for M0060ProfileQualitySizes {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "quality_profiles", "quality_sizes").await
+    }
+}
+
+struct M0061ShowAliasSource;
+
+impl MigrationName for M0061ShowAliasSource {
+    fn name(&self) -> &str {
+        "m0061_show_alias_source"
+    }
+}
+
+/// Tells an alias the metadata provider supplied from one a user added, so a
+/// refresh replaces only provider aliases and keeps the user's (issue #693).
+/// Rows stored before this migration default to `user`, so no existing alias
+/// is lost on the first refresh.
+#[async_trait::async_trait]
+impl MigrationTrait for M0061ShowAliasSource {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "show_aliases",
+            "source",
+            "ALTER TABLE show_aliases ADD COLUMN source text NOT NULL DEFAULT 'user' CHECK (source IN ('user', 'metadata'))",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "show_aliases", "source").await
     }
 }

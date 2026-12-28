@@ -7,6 +7,9 @@ pub struct Model {
     pub id: i32,
     pub show_id: i32,
     pub title: String,
+    /// `user` for an alias added by hand, `metadata` for one from the
+    /// metadata provider. A refresh replaces only `metadata` rows.
+    pub source: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

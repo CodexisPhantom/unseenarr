@@ -20,7 +20,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use db::entities::{
     downloads, episode_file_episodes, episode_files, episodes, media_requests, role_permissions,
-    roles, seasons, show_profiles, shows, user_role_libraries, user_roles,
+    roles, seasons, show_aliases, show_profiles, shows, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -2063,6 +2063,7 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
                     network: None,
                     poster_path: None,
                     proposed_series_type: "standard".into(),
+                    alternative_titles: Vec::new(),
                     seasons: vec![db::shows::SeasonMetadata {
                         season_number: 1,
                         episodes: vec![db::shows::EpisodeMetadata {
@@ -2401,6 +2402,14 @@ async fn series_list_maps_shows_with_season_statistics() {
         .unwrap();
 
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    show_aliases::ActiveModel {
+        show_id: Set(show_id),
+        title: Set("Breaking Bad Alias".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
     add_season(&app, show_id, 0).await;
     add_season(&app, show_id, 1).await;
     let first = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
@@ -2429,6 +2438,8 @@ async fn series_list_maps_shows_with_season_statistics() {
     assert_eq!(show.folder, "Breaking Bad");
     assert_eq!(show.quality_profile_id, 0);
     assert!(show.tags.is_empty());
+    assert_eq!(show.alternate_titles.len(), 1);
+    assert_eq!(show.alternate_titles[0].title, "Breaking Bad Alias");
 
     assert_eq!(show.seasons.len(), 2);
     assert_eq!(show.seasons[0].season_number, 0);

@@ -2860,6 +2860,52 @@ export interface paths {
         patch: operations["update_show"];
         trace?: never;
     };
+    "/api/v1/shows/{id}/aliases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Adds an alternative title to a show (`library:edit`). The alias is used
+         *     for release matching and for the Sonarr `alternateTitles` list. A refresh
+         *     keeps aliases added by a user.
+         */
+        post: operations["add_show_alias"];
+        /**
+         * Removes an alternative title from a show (`library:edit`). The title can
+         *     be given in the JSON body as `{ "title": "..." }` or as a `title` query
+         *     parameter.
+         */
+        delete: operations["remove_show_alias"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/aliases/{title}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Removes an alternative title from a show by its title in the path
+         *     (`library:edit`).
+         */
+        delete: operations["remove_show_alias_by_title"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/{id}/episodes/{episode_id}": {
         parameters: {
             query?: never;
@@ -5349,6 +5395,10 @@ export interface components {
              */
             tvdbId?: number | null;
         };
+        NewShowAlias: {
+            /** @description The alternative title to store. */
+            title: string;
+        };
         NewShowProfile: {
             /** Format: int32 */
             qualityProfileId: number;
@@ -6412,6 +6462,10 @@ export interface components {
             adopted: components["schemas"]["AdoptedShow"][];
             /** @description Folders that were not adopted. The others are adopted anyway. */
             failed: components["schemas"]["AdoptFailure"][];
+        };
+        ShowAliasTitle: {
+            /** @description The alternative title to remove. */
+            title: string;
         };
         ShowBulkPatch: {
             /** @description Tag ids added to every show's tag set. */
@@ -16558,6 +16612,171 @@ export interface operations {
                 };
             };
             /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_show_alias: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewShowAlias"];
+            };
+        };
+        responses: {
+            /** @description The show with the new alias */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The show has this alias already (`alias_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_show_alias: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShowAliasTitle"];
+            };
+        };
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or alias */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_show_alias_by_title: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Alias title */
+                title: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or alias */
             404: {
                 headers: {
                     [name: string]: unknown;

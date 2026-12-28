@@ -448,12 +448,17 @@ Forms the parser reads:
 Matching a parsed name to the show's episodes:
 
 1. Find the show by its normalised title (lower case, no punctuation, no
-   leading "the", no year) among its title and its aliases. A year in the name
-   must equal the show's year. This is the movie rule, with aliases.
+   leading "the", no year) among its title, original title and its aliases.
+   A year in the name must equal the show's year. This is the movie rule, with
+   aliases. An alias shared by two shows in the library is not used in RSS
+   matching, so the release matches neither show at random.
 2. Find the episodes by the series type: season and episode number for
    `standard` (and for any show when the name has them), air date for `daily`,
    absolute number for `anime`. A name that matches no episode is rejected
-   with the reason.
+   with the reason. When an alias ends in a season marker such as `II`, `S2`,
+   `Season 2` or `2nd Season` and its base matches a show title, original title
+   or another alias, the release is matched by that season and episode instead
+   of its absolute number.
 3. A name with a season and no episode is a season pack of that season.
 
 The target rules for a season in the show title and for scene mappings are in

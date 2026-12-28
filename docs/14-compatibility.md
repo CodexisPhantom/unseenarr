@@ -465,7 +465,8 @@ Notes:
   titles as `alternateTitles`, and `0` for `languageProfileId` while
   `/languageprofile` is an empty stub. `originalLanguage` stays
   `{ id: 0, name: "Unknown" }` because show metadata stores no original
-  language, and `alternateTitles` stays empty until an alias is stored.
+  language. `alternateTitles` lists the aliases stored from the metadata
+  provider and those added by a user.
   `GET /qualityprofile` lists only show quality profiles. `POST /series`
   requires `qualityProfileId` to name an existing show quality profile; an
   unknown or movie profile id returns a `400` validation error on

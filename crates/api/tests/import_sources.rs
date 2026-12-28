@@ -2055,7 +2055,10 @@ async fn a_mixed_refresh_without_a_tvdb_key_keeps_sonarr_numbering_and_refreshes
         .await;
     Mock::given(method("GET"))
         .and(path("/3/tv/1001"))
-        .and(query_param("append_to_response", "external_ids,keywords"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,keywords,alternative_titles",
+        ))
         .respond_with(json_body(
             &json!({
                 "id": 1001,

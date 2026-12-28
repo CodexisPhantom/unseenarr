@@ -1139,6 +1139,8 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
         | ShowError::ProfileTaken
         | ShowError::PrimaryProfile
         | ShowError::LastProfile
+        | ShowError::AliasTaken
+        | ShowError::InvalidAlias
         | ShowError::ActiveDownloads(_) => ("provider_unavailable", "A metadata provider failed"),
     };
     failure(folder_name, code, message)

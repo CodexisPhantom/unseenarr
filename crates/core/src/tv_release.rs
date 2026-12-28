@@ -577,6 +577,153 @@ pub fn parse(name: &str) -> ParsedTvRelease {
     }
 }
 
+fn split_last_title_word(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_end();
+    let space = trimmed.rfind(char::is_whitespace)?;
+    let base = trimmed[..space].trim_end();
+    let token = trimmed[space..].trim_start();
+    (!base.is_empty() && !token.is_empty()).then_some((base, token))
+}
+
+fn roman_title_season(token: &str) -> Option<u16> {
+    Some(match token {
+        "II" => 2,
+        "III" => 3,
+        "IV" => 4,
+        "V" => 5,
+        "VI" => 6,
+        "VII" => 7,
+        "VIII" => 8,
+        "IX" => 9,
+        "X" => 10,
+        _ => return None,
+    })
+}
+
+fn number_or_ordinal_title_season(token: &str) -> Option<u16> {
+    if let Ok(number) = token.parse::<u16>() {
+        return (number > 0).then_some(number);
+    }
+    let lower = token.to_ascii_lowercase();
+    let word = match lower.as_str() {
+        "first" => Some(1),
+        "second" => Some(2),
+        "third" => Some(3),
+        "fourth" => Some(4),
+        "fifth" => Some(5),
+        "sixth" => Some(6),
+        "seventh" => Some(7),
+        "eighth" => Some(8),
+        "ninth" => Some(9),
+        "tenth" => Some(10),
+        _ => None,
+    };
+    if word.is_some() {
+        return word;
+    }
+    for suffix in ["st", "nd", "rd", "th"] {
+        if let Some(digits) = lower.strip_suffix(suffix)
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(number) = digits.parse::<u16>()
+            && number > 0
+        {
+            return Some(number);
+        }
+    }
+    None
+}
+
+/// Splits a season suffix from the end of a show or alias title, such as
+/// `Mob Psycho 100 II`, `Show S2`, `Show Season 2` or `Show 2nd Season`.
+pub fn split_title_season_suffix(title: &str) -> Option<(&str, u16)> {
+    let trimmed = title.trim();
+    let (base, token) = split_last_title_word(trimmed)?;
+    if let Some(season) = roman_title_season(token) {
+        return Some((base, season));
+    }
+    if let Some(digits) = token.strip_prefix('S').or_else(|| token.strip_prefix('s'))
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(season) = digits.parse::<u16>()
+        && season > 0
+    {
+        return Some((base, season));
+    }
+    if token.eq_ignore_ascii_case("season") {
+        let (prefix, number) = split_last_title_word(base)?;
+        let season = number_or_ordinal_title_season(number)?;
+        return Some((prefix, season));
+    }
+    if let Some((prefix, previous)) = split_last_title_word(base)
+        && previous.eq_ignore_ascii_case("season")
+        && let Some(season) = number_or_ordinal_title_season(token)
+    {
+        return Some((prefix, season));
+    }
+    None
+}
+
+/// Resolves a release title that matches a show or alias with a season suffix
+/// (`Mob Psycho 100 II`) to that season's episode instead of its absolute
+/// number. The suffix applies only when its base matches the show title,
+/// original title or an alias.
+pub fn resolve_title_season(
+    parsed: &ParsedTvRelease,
+    show_title: &str,
+    original_title: Option<&str>,
+    aliases: &[&str],
+) -> Option<ParsedTvRelease> {
+    if !parsed.seasons.is_empty()
+        || !parsed.episodes.is_empty()
+        || parsed.air_date.is_some()
+        || (parsed.absolute_episodes.is_empty() && parsed.release_type != TvReleaseType::SeasonPack)
+    {
+        return None;
+    }
+    let parsed_title = crate::naming::normalize_title(&parsed.title);
+    if parsed_title.is_empty() {
+        return None;
+    }
+    let mut titles: Vec<&str> = vec![show_title];
+    if let Some(original) = original_title {
+        titles.push(original);
+    }
+    titles.extend_from_slice(aliases);
+    let base_matches = |base: &str| {
+        let base = crate::naming::normalize_title(base);
+        !base.is_empty()
+            && titles
+                .iter()
+                .any(|title| crate::naming::normalize_title(title) == base)
+    };
+    for title in &titles {
+        if crate::naming::normalize_title(title) != parsed_title {
+            continue;
+        }
+        let Some((base, season)) = split_title_season_suffix(title) else {
+            continue;
+        };
+        if !base_matches(base) {
+            continue;
+        }
+        let mut resolved = parsed.clone();
+        resolved.title = base.trim().to_owned();
+        resolved.seasons = vec![season];
+        if !parsed.absolute_episodes.is_empty() {
+            resolved.episodes = parsed.absolute_episodes.clone();
+            resolved.absolute_episodes.clear();
+            resolved.release_type = if resolved.episodes.len() == 1 {
+                TvReleaseType::Episode
+            } else {
+                TvReleaseType::MultiEpisode
+            };
+        }
+        return Some(resolved);
+    }
+    None
+}
+
 /// Parses an episode file name where a folder names the season.
 ///
 /// Normal parsing wins when the name has a season, episode, absolute episode

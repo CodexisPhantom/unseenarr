@@ -335,6 +335,7 @@ fn good_details() -> ShowDetails {
         network: None,
         genres: Vec::new(),
         keywords: Vec::new(),
+        alternative_titles: Vec::new(),
         seasons: vec![SeasonSummary {
             season_number: 1,
             title: "Season 1".into(),

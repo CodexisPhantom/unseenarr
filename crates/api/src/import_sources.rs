@@ -2559,6 +2559,11 @@ impl SonarrRun<'_> {
                 network: non_empty(&series.network),
                 poster_path: series_poster(series),
                 proposed_series_type: series.series_type.wire().to_owned(),
+                alternative_titles: series
+                    .alternate_titles
+                    .iter()
+                    .map(|title| title.title.clone())
+                    .collect(),
                 seasons: Self::season_metadata(series, episodes),
             },
             metadata_provider: metadata_provider.to_owned(),

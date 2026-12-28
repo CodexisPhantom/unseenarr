@@ -757,6 +757,7 @@ async fn seed_wanted_show_episodes(app: &App, numbers: &[i32]) -> (i32, Vec<i32>
                 network: None,
                 poster_path: None,
                 proposed_series_type: "standard".into(),
+                alternative_titles: Vec::new(),
                 seasons: vec![db::shows::SeasonMetadata {
                     season_number: 1,
                     episodes,

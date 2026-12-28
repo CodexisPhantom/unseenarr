@@ -1057,6 +1057,40 @@ fn odd_and_adversarial_inputs_never_panic() {
 /// Deterministic fuzz test: every random combination of TV tokens must never
 /// panic and must always produce a valid TV quality.
 #[test]
+fn title_season_suffix_is_split_from_aliases() {
+    assert_eq!(
+        split_title_season_suffix("Mob Psycho 100 II"),
+        Some(("Mob Psycho 100", 2))
+    );
+    assert_eq!(
+        split_title_season_suffix("Mob Psycho 100 S02"),
+        Some(("Mob Psycho 100", 2))
+    );
+    assert_eq!(
+        split_title_season_suffix("Mob Psycho 100 Season 2"),
+        Some(("Mob Psycho 100", 2))
+    );
+    assert_eq!(
+        split_title_season_suffix("Mob Psycho 100 2nd Season"),
+        Some(("Mob Psycho 100", 2))
+    );
+    assert_eq!(split_title_season_suffix("Frieren"), None);
+}
+
+#[test]
+fn alias_with_a_season_suffix_resolves_to_that_season() {
+    let parsed = parse("[LowPower-Raws] Mob Psycho 100 II - 07 (BD 1080P x264 FLACx2)");
+    assert_eq!(parsed.title, "Mob Psycho 100 II");
+    assert_eq!(parsed.absolute_episodes, [7]);
+    let resolved = resolve_title_season(&parsed, "Mob Psycho 100", None, &["Mob Psycho 100 II"])
+        .expect("alias suffix supplies the season");
+    assert_eq!(resolved.title, "Mob Psycho 100");
+    assert_eq!(resolved.seasons, [2]);
+    assert_eq!(resolved.episodes, [7]);
+    assert!(resolved.absolute_episodes.is_empty());
+}
+
+#[test]
 fn random_tv_names_never_panic_and_always_yield_tv_quality() {
     const PARTS: &[&str] = &[
         "The",

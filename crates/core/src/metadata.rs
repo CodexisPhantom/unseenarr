@@ -223,6 +223,9 @@ pub struct ShowDetails {
     pub genres: Vec<String>,
     /// Keyword names from the provider, such as TMDB's `anime` keyword.
     pub keywords: Vec<String>,
+    /// Other titles the provider knows for the show, such as a romaji title
+    /// or a translated title.
+    pub alternative_titles: Vec<String>,
     pub seasons: Vec<SeasonSummary>,
 }
 
@@ -662,6 +665,7 @@ mod tests {
                 .iter()
                 .map(|keyword| (*keyword).to_owned())
                 .collect(),
+            alternative_titles: Vec::new(),
             seasons: Vec::new(),
         }
     }

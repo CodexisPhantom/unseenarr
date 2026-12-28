@@ -308,6 +308,33 @@ fn network_str(v: &Value) -> Option<String> {
     }
 }
 
+fn aliases_from(v: &Value) -> Vec<String> {
+    let mut titles: Vec<String> = Vec::new();
+    if let Some(items) = v.get("aliases").and_then(Value::as_array) {
+        for item in items {
+            let text = match item {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(_) => item
+                    .get("name")
+                    .or_else(|| item.get("title"))
+                    .or_else(|| item.get("alias"))
+                    .and_then(Value::as_str),
+                _ => None,
+            };
+            let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            if !titles
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(text))
+            {
+                titles.push(text.to_owned());
+            }
+        }
+    }
+    titles
+}
+
 fn genres_from(v: &Value) -> Vec<String> {
     v.get("genres")
         .and_then(Value::as_array)
@@ -434,6 +461,7 @@ impl TvMetadataProvider for TvdbClient {
             network: network_str(data),
             genres,
             keywords: Vec::new(),
+            alternative_titles: aliases_from(data),
             seasons: seasons_from(data),
         })
     }

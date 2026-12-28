@@ -416,6 +416,8 @@ struct RawShowDetails {
     #[serde(default)]
     external_ids: Option<RawShowIds>,
     #[serde(default)]
+    alternative_titles: Option<RawAlternativeTitles>,
+    #[serde(default)]
     seasons: Vec<RawSeasonSummary>,
 }
 
@@ -423,6 +425,18 @@ struct RawShowDetails {
 struct RawKeywordResults {
     #[serde(default)]
     results: Vec<RawNamed>,
+}
+
+#[derive(Deserialize)]
+struct RawAlternativeTitles {
+    #[serde(default)]
+    results: Vec<RawAlternativeTitle>,
+}
+
+#[derive(Deserialize)]
+struct RawAlternativeTitle {
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -462,6 +476,21 @@ impl From<RawShowDetails> for ShowDetails {
                     .collect()
             })
             .unwrap_or_default();
+        let mut alternative_titles: Vec<String> = Vec::new();
+        for title in raw
+            .alternative_titles
+            .map(|titles| titles.results)
+            .unwrap_or_default()
+        {
+            let title = title.title.trim();
+            if !title.is_empty()
+                && !alternative_titles
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(title))
+            {
+                alternative_titles.push(title.to_owned());
+            }
+        }
         let mut summary: ShowSummary = raw.show.into();
         summary.genres.clone_from(&genre_names);
         Self {
@@ -479,6 +508,7 @@ impl From<RawShowDetails> for ShowDetails {
             network: raw.networks.into_iter().next().map(|network| network.name),
             genres: genre_names,
             keywords,
+            alternative_titles,
             seasons: raw
                 .seasons
                 .into_iter()
@@ -555,7 +585,7 @@ impl TvMetadataProvider for TmdbClient {
         let raw: RawShowDetails = self
             .get(
                 &format!("/3/tv/{tmdb_id}"),
-                &[("append_to_response", "external_ids,keywords")],
+                &[("append_to_response", "external_ids,keywords,alternative_titles")],
             )
             .await?;
         Ok(raw.into())
@@ -647,7 +677,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/3/tv/1001"))
-            .and(query_param("append_to_response", "external_ids,keywords"))
+            .and(query_param(
+                "append_to_response",
+                "external_ids,keywords,alternative_titles",
+            ))
             .respond_with(json(TV))
             .expect(1)
             .mount(&server)
@@ -664,6 +697,10 @@ mod tests {
         assert_eq!(details.runtime_minutes, Some(45));
         assert_eq!(details.network.as_deref(), Some("Test Network"));
         assert_eq!(details.genres, ["Drama"]);
+        assert_eq!(
+            details.alternative_titles,
+            ["Test Show (Original)", "Test Show Romaji"]
+        );
         assert_eq!(details.show_status(), "continuing");
         assert_eq!(details.seasons.len(), 2);
         assert_eq!(details.seasons[0].season_number, 1);
@@ -676,7 +713,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/3/tv/7"))
-            .and(query_param("append_to_response", "external_ids,keywords"))
+            .and(query_param(
+                "append_to_response",
+                "external_ids,keywords,alternative_titles",
+            ))
             .respond_with(json(
                 r#"{
                     "id": 7,
