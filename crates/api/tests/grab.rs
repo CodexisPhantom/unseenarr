@@ -1839,3 +1839,103 @@ async fn a_release_outside_the_profiles_sizes_is_refused_at_grab() {
         "the refused grab keeps the cached release"
     );
 }
+
+#[tokio::test]
+async fn a_movie_grab_rejects_a_release_above_the_profiles_max_size() {
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let link = movie_profiles::Entity::find_by_id(movie_profile_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(link.quality_profile_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 7,
+        "minSize": 0.0,
+        "preferredSize": null,
+        "maxSize": 20.0
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+
+    // 4 GB over 136 minutes is 28.7 MiB/min, above the profile's 20.
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("maximum size"),
+        "{reply}"
+    );
+    assert!(
+        app.state.search_cache.get("rel1").is_some(),
+        "the refused grab keeps the cached release"
+    );
+}
+
+#[tokio::test]
+async fn a_movie_grab_uses_the_profiles_sizes_over_the_shared_ones() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let link = movie_profiles::Entity::find_by_id(movie_profile_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(link.quality_profile_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+
+    // 20 GB over 136 minutes is 140.2 MiB/min. The shared WEBDL-1080p
+    // definition allows at most 100, so the grab refuses the release.
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.title = "The.Matrix.1999.1080p.WEBDL.x264-GROUP".into();
+    release.quality_id = 3;
+    release.size = Some(20_000_000_000);
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("maximum size"),
+        "{reply}"
+    );
+
+    // The profile's own 200 maximum accepts the same cached release.
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 3,
+        "minSize": 0.0,
+        "preferredSize": null,
+        "maxSize": 200.0
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}

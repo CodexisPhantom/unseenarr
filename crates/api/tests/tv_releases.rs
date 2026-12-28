@@ -7567,6 +7567,107 @@ async fn tv_search_and_grab_use_the_profile_sizes() {
 }
 
 #[tokio::test]
+async fn rss_sync_uses_each_show_profiles_own_sizes() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-sized",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-rss-sized").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (_primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 3).await;
+    set_show_profile_quality(&app.state, second_quality, 3).await;
+
+    // 5 GB over 60 minutes is 79.5 MiB/min: the primary's own 100 minimum
+    // rejects it while the second profile keeps the shared show sizes.
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(primary_quality)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 3,
+        "minSize": 100.0,
+        "preferredSize": null,
+        "maxSize": null
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "only the profile whose sizes accept grabs");
+    assert_eq!(rows[0].show_id, Some(show_id));
+    assert_eq!(rows[0].show_profile_id, Some(second));
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_season_pack_grab_checks_sizes_against_the_total_runtime() {
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-pack-runtime").await;
+    add_client(&app.state, &qbittorrent).await;
+    let (link, quality_profile_id) = attach_show_profile(&app, show_id, None).await;
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(quality_profile_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    profile.quality_sizes = Set(Some(json!([{
+        "qualityId": 3,
+        "minSize": 0.0,
+        "preferredSize": null,
+        "maxSize": 80.0
+    }])));
+    profile.update(&app.state.db).await.unwrap();
+
+    // The pack covers three 60 minute episodes: 12 GB over 180 minutes is
+    // 63.6 MiB/min, under the 80 maximum. One episode's runtime alone would
+    // be 190.7 MiB/min and refuse the pack.
+    let mut release = cached_tv_release(
+        show_id,
+        episode_ids.clone(),
+        quality_profile_id,
+        Some(link),
+        HASH_ONE,
+        "Example.Show.S01.1080p.WEBDL.x264-GRP",
+    );
+    release.quality_id = 3;
+    release.size = Some(12_000_000_000);
+    app.state.search_cache.insert("pack".into(), release);
+    let (status, reply) = grab_cached(&app, "pack").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let linked = db::shows::episodes_of_download(&app.state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+        episode_ids
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn two_tv_searches_share_one_caps_request() {
     let torznab = MockServer::start().await;
     mount_torznab_tvsearch(

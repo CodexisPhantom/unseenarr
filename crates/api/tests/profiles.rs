@@ -666,12 +666,29 @@ async fn quality_sizes_round_trip_validate_and_clear_to_shared() {
     let id = created["id"].as_i64().unwrap();
     let path = format!("{PATH}/{id}");
 
-    // An absent field keeps the stored sizes; null clears them.
+    // An absent field keeps the stored sizes; an empty list or null clears
+    // them back to the shared sizes.
     let (status, kept) = app
         .owner(Method::PATCH, &path, Some(json!({ "language": "any" })))
         .await;
     assert_eq!(status, StatusCode::OK, "{kept}");
     assert_eq!(kept["qualitySizes"].as_array().unwrap().len(), 2);
+    let (status, emptied) = app
+        .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": [] })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{emptied}");
+    assert_eq!(emptied["qualitySizes"], json!([]));
+    let (status, restored) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "qualitySizes": [
+                { "qualityId": 7, "minSize": 5.0, "preferredSize": 20.0, "maxSize": 50.0 }
+            ] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["qualitySizes"].as_array().unwrap().len(), 1);
     let (status, cleared) = app
         .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": null })))
         .await;
@@ -688,6 +705,8 @@ async fn quality_sizes_round_trip_validate_and_clear_to_shared() {
         json!([{ "qualityId": 7, "minSize": -1.0 }]),
         json!([{ "qualityId": 7, "minSize": 10.0, "maxSize": 5.0 }]),
         json!([{ "qualityId": 7, "minSize": 10.0, "preferredSize": 5.0 }]),
+        json!([{ "qualityId": 7, "minSize": 1.0, "preferredSize": 20.0, "maxSize": 10.0 }]),
+        json!([{ "qualityId": 7, "minSize": 0.0, "maxSize": 0.0 }]),
     ] {
         let (status, reply) = app
             .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": sizes })))
@@ -715,4 +734,40 @@ async fn quality_sizes_round_trip_validate_and_clear_to_shared() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(reply["errors"][0]["field"], "qualitySizes");
+}
+
+#[tokio::test]
+async fn quality_sizes_changes_are_audited() {
+    let app = App::new().await;
+    let mut profile = body("Audited sizes");
+    profile["qualitySizes"] = json!([
+        { "qualityId": 7, "minSize": 5.0, "preferredSize": 20.0, "maxSize": 50.0 }
+    ]);
+    let (status, created) = app.owner(Method::POST, PATH, Some(profile)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+    let (status, cleared) = app
+        .owner(Method::PATCH, &path, Some(json!({ "qualitySizes": [] })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+
+    let (status, log) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=quality_profile.updated",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let row = &log["items"][0];
+    assert_eq!(row["targetKind"], "quality_profile");
+    assert_eq!(row["targetId"], id.to_string());
+    assert_eq!(
+        row["data"]["qualitySizes"],
+        json!({
+            "old": [{ "qualityId": 7, "minSize": 5.0, "preferredSize": 20.0, "maxSize": 50.0 }],
+            "new": []
+        })
+    );
 }
