@@ -1265,6 +1265,33 @@ pub fn router(state: AppState) -> Router {
                     &named_state,
                     "radarr",
                     db::profiles::MOVIE,
+                    "feed",
+                    radarr_feed.clone(),
+                )
+                .await
+                {
+                    Ok(response) => return response,
+                    Err(req) => req,
+                };
+                let req = match compat_addresses::route_named(
+                    req,
+                    &named_state,
+                    "sonarr",
+                    db::profiles::SHOW,
+                    "feed",
+                    sonarr_feed.clone(),
+                )
+                .await
+                {
+                    Ok(response) => return response,
+                    Err(req) => req,
+                };
+                let req = match compat_addresses::route_named(
+                    req,
+                    &named_state,
+                    "radarr",
+                    db::profiles::MOVIE,
+                    "api",
                     radarr.clone(),
                 )
                 .await
@@ -1277,6 +1304,7 @@ pub fn router(state: AppState) -> Router {
                     &named_state,
                     "sonarr",
                     db::profiles::SHOW,
+                    "api",
                     sonarr.clone(),
                 )
                 .await

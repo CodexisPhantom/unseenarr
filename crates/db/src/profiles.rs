@@ -152,6 +152,20 @@ pub async fn find(
     quality_profiles::Entity::find_by_id(id).one(db).await
 }
 
+/// The profiles among `ids` that exist, in no particular order.
+pub async fn find_by_ids(
+    db: &impl ConnectionTrait,
+    ids: &[i32],
+) -> Result<Vec<quality_profiles::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+}
+
 pub async fn find_by_trash_id(
     db: &impl ConnectionTrait,
     trash_id: &str,

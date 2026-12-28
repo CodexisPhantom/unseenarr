@@ -410,9 +410,15 @@ async fn quality_profile_schema(
 async fn create_quality_profile(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<QualityProfileResource>, CompatError>,
 ) -> Result<(StatusCode, Json<QualityProfileResource>), CompatError> {
+    if address.named() {
+        return Err(CompatError::bad_request(
+            "Quality profiles cannot be created through a named server address because the address reads only the profiles assigned to it. Use the unnamed /radarr/api/v3 address for Recyclarr.",
+        ));
+    }
     let CompatJson(body) = body?;
     let values = profile_values(&body)?;
     let created = db::profiles::create(&state.db, values)

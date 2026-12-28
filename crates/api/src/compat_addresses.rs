@@ -18,7 +18,7 @@ use tower::ServiceExt;
 use utoipa::ToSchema;
 
 use crate::AppState;
-use crate::access::{Require, SettingsManage, SettingsRead};
+use crate::access::{Require, SettingsManage};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{CompatError, CompatService, dispatch_prefix};
 use crate::error::Problem;
@@ -77,15 +77,15 @@ impl FromRequestParts<AppState> for CompatAddress {
     }
 }
 
-/// Matches `/radarr/<slug>/api/v3[/...]` or `/sonarr/<slug>/api/v3[/...]`
-/// case-insensitively and returns the lower-case slug with the original prefix
-/// to strip.
-fn named_prefix(path: &str, app: &str) -> Option<(String, String)> {
+/// Matches `/radarr/<slug>/<section>/v3[/...]` or
+/// `/sonarr/<slug>/<section>/v3[/...]` case-insensitively and returns the
+/// lower-case slug with the original prefix to strip.
+fn named_prefix(path: &str, app: &str, section: &str) -> Option<(String, String)> {
     let trimmed = path.strip_prefix('/')?;
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.len() < 4
         || !segments[0].eq_ignore_ascii_case(app)
-        || !segments[2].eq_ignore_ascii_case("api")
+        || !segments[2].eq_ignore_ascii_case(section)
         || !segments[3].eq_ignore_ascii_case("v3")
     {
         return None;
@@ -115,11 +115,17 @@ pub(crate) async fn route_named(
     state: &AppState,
     app: &str,
     media_kind: &str,
+    section: &str,
     service: CompatService,
 ) -> Result<Response, Request> {
-    let Some((slug, prefix)) = named_prefix(req.uri().path(), app) else {
+    let Some((slug, prefix)) = named_prefix(req.uri().path(), app, section) else {
         return Err(req);
     };
+    let (mut parts, body) = req.into_parts();
+    if let Err(error) = crate::compat::authenticate_api_key(&mut parts, state).await {
+        return Ok(error.into_response());
+    }
+    let req = Request::from_parts(parts, body);
     let address = match db::compat_addresses::find_by_kind_slug(&state.db, media_kind, &slug).await
     {
         Ok(Some(address)) => address,
@@ -226,15 +232,33 @@ pub(crate) fn selected_series_link<'a>(
             .find(|link| link.is_primary)
             .or_else(|| links.first());
     }
+    let with_file: std::collections::HashSet<i32> = files
+        .iter()
+        .filter(|file| file.show_id == show_id)
+        .filter_map(|file| file.show_profile_id)
+        .collect();
+    selected_series_link_with(links, |link| with_file.contains(&link.id), address)
+}
+
+/// The address's chosen show profile link when the caller already knows which
+/// links have a file.
+pub(crate) fn selected_series_link_with<'a>(
+    links: &'a [show_profiles::Model],
+    has_file: impl Fn(&show_profiles::Model) -> bool,
+    address: &CompatAddress,
+) -> Option<&'a show_profiles::Model> {
+    if !address.named() {
+        return links
+            .iter()
+            .find(|link| link.is_primary)
+            .or_else(|| links.first());
+    }
     links
         .iter()
         .filter(|link| address.contains(link.quality_profile_id))
         .min_by_key(|link| {
-            let has_file = files
-                .iter()
-                .any(|file| file.show_id == show_id && file.show_profile_id == Some(link.id));
             (
-                !has_file,
+                !has_file(link),
                 address
                     .position(link.quality_profile_id)
                     .unwrap_or(usize::MAX),
@@ -285,6 +309,10 @@ fn address_error(error: AddressError) -> Problem {
         AddressError::SlugTaken => {
             Problem::conflict("slug_taken", "A server address with this name exists")
         }
+        AddressError::KindChange => Problem::validation(
+            "mediaKind",
+            "cannot be changed after the address is created",
+        ),
         AddressError::InvalidKind => Problem::validation("mediaKind", "must be `movie` or `show`"),
         AddressError::InvalidSlug(message) => Problem::validation("slug", message),
         AddressError::EmptyProfiles => {
@@ -308,24 +336,55 @@ fn address_error(error: AddressError) -> Problem {
     }
 }
 
-async fn resource(state: &AppState, address: Address) -> Result<CompatAddressResource, Problem> {
-    let mut profiles = Vec::with_capacity(address.profile_ids.len());
-    for id in &address.profile_ids {
-        if let Some(model) = db::profiles::find(&state.db, *id).await.map_err(failed)? {
-            profiles.push(AddressProfile {
-                id: model.id,
-                name: model.name,
-            });
-        }
+async fn resources(
+    state: &AppState,
+    addresses: Vec<Address>,
+) -> Result<Vec<CompatAddressResource>, Problem> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(CompatAddressResource {
-        id: address.id,
-        media_kind: address.media_kind,
-        slug: address.slug,
-        profiles,
-        created_at: address.created_at,
-        updated_at: address.updated_at,
-    })
+    let profile_ids: Vec<i32> = {
+        let mut ids: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+        for address in &addresses {
+            ids.extend(address.profile_ids.iter().copied());
+        }
+        ids.into_iter().collect()
+    };
+    let profiles: std::collections::HashMap<i32, String> =
+        db::profiles::find_by_ids(&state.db, &profile_ids)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|profile| (profile.id, profile.name))
+            .collect();
+    Ok(addresses
+        .into_iter()
+        .map(|address| CompatAddressResource {
+            id: address.id,
+            media_kind: address.media_kind,
+            slug: address.slug,
+            profiles: address
+                .profile_ids
+                .iter()
+                .filter_map(|id| {
+                    profiles.get(id).map(|name| AddressProfile {
+                        id: *id,
+                        name: name.clone(),
+                    })
+                })
+                .collect(),
+            created_at: address.created_at,
+            updated_at: address.updated_at,
+        })
+        .collect())
+}
+
+async fn resource(state: &AppState, address: Address) -> Result<CompatAddressResource, Problem> {
+    resources(state, vec![address])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(Problem::internal)
 }
 
 /// Every named compatibility address, by kind then slug.
@@ -339,17 +398,13 @@ async fn resource(state: &AppState, address: Address) -> Result<CompatAddressRes
     )
 )]
 pub async fn list_addresses(
-    _: Require<SettingsRead>,
+    _: Require<SettingsManage>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<CompatAddressResource>>, Problem> {
     let addresses = db::compat_addresses::list(&state.db)
         .await
         .map_err(failed)?;
-    let mut resources = Vec::with_capacity(addresses.len());
-    for address in addresses {
-        resources.push(resource(&state, address).await?);
-    }
-    Ok(Json(resources))
+    Ok(Json(resources(&state, addresses).await?))
 }
 
 /// Creates a named compatibility address.

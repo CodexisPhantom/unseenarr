@@ -26,6 +26,7 @@ pub struct Address {
 pub enum AddressError {
     NotFound,
     SlugTaken,
+    KindChange,
     InvalidKind,
     InvalidSlug(&'static str),
     EmptyProfiles,
@@ -39,6 +40,11 @@ pub enum AddressError {
 impl From<DbErr> for AddressError {
     fn from(error: DbErr) -> Self {
         match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(message))
+                if message.contains("compat_address_profiles") =>
+            {
+                Self::ProfileTaken
+            }
             Some(SqlErr::UniqueConstraintViolation(_)) => Self::SlugTaken,
             _ => Self::Db(error),
         }
@@ -177,21 +183,30 @@ async fn check_profiles(
     except_address_id: Option<i32>,
 ) -> Result<(), AddressError> {
     validate_profile_ids(profile_ids)?;
-    for id in profile_ids {
-        let profile = quality_profiles::Entity::find_by_id(*id)
-            .one(db)
-            .await?
-            .ok_or(AddressError::ProfileNotFound)?;
-        if profile.media_kind != media_kind {
-            return Err(AddressError::ProfileWrongKind);
-        }
-        let owner = compat_address_profiles::Entity::find()
-            .filter(compat_address_profiles::Column::QualityProfileId.eq(*id))
-            .one(db)
-            .await?;
-        if owner.is_some_and(|link| Some(link.address_id) != except_address_id) {
-            return Err(AddressError::ProfileTaken);
-        }
+    let profiles = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Id.is_in(profile_ids.iter().copied()))
+        .all(db)
+        .await?;
+    if profiles.len() != profile_ids.len() {
+        return Err(AddressError::ProfileNotFound);
+    }
+    if profiles
+        .iter()
+        .any(|profile| profile.media_kind != media_kind)
+    {
+        return Err(AddressError::ProfileWrongKind);
+    }
+    let owners = compat_address_profiles::Entity::find()
+        .filter(
+            compat_address_profiles::Column::QualityProfileId.is_in(profile_ids.iter().copied()),
+        )
+        .all(db)
+        .await?;
+    if owners
+        .iter()
+        .any(|link| Some(link.address_id) != except_address_id)
+    {
+        return Err(AddressError::ProfileTaken);
     }
     Ok(())
 }
@@ -265,6 +280,9 @@ pub async fn update(
         .one(&txn)
         .await?
         .ok_or(AddressError::NotFound)?;
+    if current.media_kind != media_kind {
+        return Err(AddressError::KindChange);
+    }
     if slug_taken(&txn, media_kind, &slug, Some(id)).await? {
         return Err(AddressError::SlugTaken);
     }
@@ -375,5 +393,22 @@ mod tests {
             Err(AddressError::NotFound)
         ));
         assert_eq!(profiles::find(&db, hd).await.unwrap().unwrap().id, hd);
+
+        let first = create(&db, profiles::MOVIE, "first".into(), &[hd])
+            .await
+            .unwrap();
+        let error = compat_address_profiles::ActiveModel {
+            address_id: Set(first.id),
+            quality_profile_id: Set(hd),
+            position: Set(0),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            AddressError::from(error),
+            AddressError::ProfileTaken
+        ));
     }
 }

@@ -714,7 +714,7 @@ can be rebuilt at any time.
 | `compat_addresses` | `id` int PK, `media_kind` text (`movie`, `show`), `slug` text, `created_at`, `updated_at` | unique(`media_kind`, `slug`) |
 | `compat_address_profiles` | `id` int PK, `address_id` int FK cascade, `quality_profile_id` int unique FK cascade, `position` int check >= 0 | unique(`address_id`, `quality_profile_id`); index(`address_id`, `position`) |
 
-Migration `m0059_compat_addresses` adds both tables. A named Radarr or Sonarr
+Migration `m0062_compat_addresses` adds both tables. A named Radarr or Sonarr
 compatibility address (`/radarr/<slug>/api/v3`, `/sonarr/<slug>/api/v3`) holds
 one or more ordered quality profiles of its own media kind. The unique
 `quality_profile_id` makes a profile belong to at most one address. Removing a
