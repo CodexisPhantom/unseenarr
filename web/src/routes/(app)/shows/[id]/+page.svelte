@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
@@ -9,6 +10,7 @@
 	import ShowDeleteDialog from '#lib/components/show-delete-dialog.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
 	import TitleFilesDialog from '#lib/components/title-files-dialog.svelte';
+	import TvSearchDialog from '#lib/components/tv-search-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -26,12 +28,16 @@
 		isValidShowId,
 		monitorNewItemsNames,
 		monitoredEpisodes,
+		searchSummaryText,
+		seriesTypeNames,
 		seasonLabel,
 		unattachedShowProfiles,
 		withEpisodeMonitored,
 		withSeasonMonitored,
+		type Episode,
 		type EpisodeFile,
-		type Show
+		type Show,
+		type TvSearchTarget
 	} from '#lib/shows.js';
 
 	const id = $derived(Number(page.params.id));
@@ -41,6 +47,7 @@
 	const add = $derived(session.can('library:add'));
 	const remove = $derived(session.can('library:delete'));
 	const canReadProfiles = $derived(session.can('profiles:read'));
+	const search = $derived(session.can('search:run'));
 
 	const show = createQuery(() => ({
 		queryKey: ['show', id],
@@ -97,6 +104,9 @@
 	}));
 
 	let failure = $state('');
+	let searchOpen = $state(false);
+	let searchTarget = $state<TvSearchTarget | null>(null);
+	let searchSummary = $state('');
 	let deleteOpen = $state(false);
 	let filesOpen = $state(false);
 	let filesMode = $state<'rename' | 'move'>('rename');
@@ -104,6 +114,21 @@
 	function openFiles(mode: 'rename' | 'move') {
 		filesMode = mode;
 		filesOpen = true;
+	}
+
+	function openEpisodeSearch(episode: Episode) {
+		searchTarget = {
+			kind: 'episode',
+			episodeId: episode.id,
+			label: `${episodeCode(episode)} ${episode.title}`
+		};
+		searchOpen = true;
+	}
+
+	function openSeasonSearch(seasonNumber: number) {
+		const label = seasonLabel(seasonNumber);
+		searchTarget = { kind: 'season', seasonNumber, label };
+		searchOpen = true;
 	}
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
@@ -320,6 +345,29 @@
 		onSettled: invalidateShow
 	}));
 
+	const seriesType = createMutation(() => ({
+		mutationFn: async (value: string) => {
+			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
+				params: { path: { id } },
+				body: { seriesType: value }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The show could not be updated.');
+			return data;
+		},
+		onMutate: async (value: string) => {
+			await queryClient.cancelQueries({ queryKey: ['show', id] });
+			const previous = queryClient.getQueryData<Show>(['show', id]);
+			if (previous) patchShow({ ...previous, seriesType: value });
+			return { previous };
+		},
+		onSuccess: (data) => patchShow(data),
+		onError: (error, _value, context) => {
+			if (context?.previous) patchShow(context.previous);
+			failure = error.message;
+		},
+		onSettled: invalidateShow
+	}));
+
 	const newItems = createMutation(() => ({
 		mutationFn: async (monitorNewItems: string) => {
 			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
@@ -342,6 +390,59 @@
 		},
 		onSettled: invalidateShow
 	}));
+
+	let searchGeneration = 0;
+	let searchShowId: number | null = null;
+
+	const searchMissing = createMutation(() => ({
+		mutationFn: async () => {
+			const { data, error } = await api.POST('/api/v1/shows/{id}/search', {
+				params: { path: { id } }
+			});
+			if (!data) {
+				throw new Error(error?.detail ?? error?.title ?? 'The search could not be started.');
+			}
+			return data;
+		},
+		onMutate: () => {
+			failure = '';
+			searchSummary = '';
+			return { generation: searchGeneration, showId: id };
+		},
+		onSuccess: async (data, _variables, context) => {
+			if (!context || context.generation !== searchGeneration || context.showId !== id) return;
+			searchSummary = searchSummaryText(data);
+			await queryClient.invalidateQueries({ queryKey: ['queue'] });
+		},
+		onError: (error, _variables, context) => {
+			if (!context || context.generation !== searchGeneration || context.showId !== id) return;
+			failure = error.message;
+		}
+	}));
+
+	// A new show starts with clean search state; results of the old show are ignored.
+	$effect(() => {
+		const current = id;
+		if (searchShowId === current) return;
+		untrack(() => {
+			searchShowId = current;
+			searchGeneration += 1;
+			failure = '';
+			searchSummary = '';
+			searchTarget = null;
+			searchOpen = false;
+			searchMissing.reset();
+		});
+	});
+
+	const searchProfiles = $derived(
+		(show.data?.profiles ?? []).map((profile) => ({
+			id: profile.qualityProfileId,
+			name:
+				allProfiles.data?.find((entry) => entry.id === profile.qualityProfileId)?.name ??
+				`Profile ${profile.qualityProfileId}`
+		}))
+	);
 </script>
 
 <svelte:head>
@@ -378,6 +479,15 @@
 						{s.title} <span class="font-normal text-muted-foreground">({s.year})</span>
 					</h1>
 					<div class="flex gap-2">
+						{#if search}
+							<Button
+								size="sm"
+								disabled={searchMissing.isPending}
+								onclick={() => searchMissing.mutate()}
+							>
+								{searchMissing.isPending ? 'Searching…' : 'Search missing'}
+							</Button>
+						{/if}
 						{#if edit}
 							<Button variant="outline" size="sm" onclick={() => openFiles('rename')}>Rename</Button>
 							<Button variant="outline" size="sm" onclick={() => openFiles('move')}>Move</Button>
@@ -393,6 +503,9 @@
 				{#if failure}
 					<p role="alert" class="mt-2 text-sm text-destructive">{failure}</p>
 				{/if}
+				{#if searchSummary}
+					<p role="status" class="mt-2 text-sm text-muted-foreground">{searchSummary}</p>
+				{/if}
 
 				<dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-sm">
 					<dt class="text-muted-foreground">Monitored</dt>
@@ -402,7 +515,30 @@
 					<dt class="text-muted-foreground">Network</dt>
 					<dd>{s.network ?? '—'}</dd>
 					<dt class="text-muted-foreground">Series type</dt>
-					<dd class="capitalize">{s.seriesType}</dd>
+					<dd>
+						{#if edit}
+							<Select.Root
+								type="single"
+								value={s.seriesType}
+								onValueChange={(value) => {
+									if (value && value !== s.seriesType) seriesType.mutate(value);
+								}}
+							>
+								<Select.Trigger class="w-52" aria-label="Series type">
+									{seriesTypeNames[s.seriesType] ?? s.seriesType}
+								</Select.Trigger>
+								<Select.Content>
+									<Select.Group>
+										{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+											<Select.Item {value} {label} />
+										{/each}
+									</Select.Group>
+								</Select.Content>
+							</Select.Root>
+						{:else}
+							<span class="capitalize">{s.seriesType}</span>
+						{/if}
+					</dd>
 					<dt class="text-muted-foreground">Runtime</dt>
 					<dd>{formatRuntime(s.runtime)}</dd>
 					<dt class="text-muted-foreground">New items</dt>
@@ -581,14 +717,26 @@
 									{monitoredEpisodes(season)} of {season.episodes.length} monitored
 								</span>
 							</button>
-							<Switch
-								size="sm"
-								aria-label={`Monitor ${seasonLabel(season.seasonNumber)} of ${s.title}`}
-								checked={season.monitored}
-								disabled={!edit}
-								onCheckedChange={(on) =>
-									seasonToggle.mutate({ seasonNumber: season.seasonNumber, monitored: on })}
-							/>
+							<div class="flex items-center gap-2">
+								{#if search}
+									<Button
+										variant="outline"
+										size="sm"
+										aria-label={`Search ${seasonLabel(season.seasonNumber)} releases`}
+										onclick={() => openSeasonSearch(season.seasonNumber)}
+									>
+										Search
+									</Button>
+								{/if}
+								<Switch
+									size="sm"
+									aria-label={`Monitor ${seasonLabel(season.seasonNumber)} of ${s.title}`}
+									checked={season.monitored}
+									disabled={!edit}
+									onCheckedChange={(on) =>
+										seasonToggle.mutate({ seasonNumber: season.seasonNumber, monitored: on })}
+								/>
+							</div>
 						</div>
 						{#if open}
 							{#if season.episodes.length === 0}
@@ -603,6 +751,9 @@
 											<Table.Head>Air date</Table.Head>
 											<Table.Head>Runtime</Table.Head>
 											<Table.Head class="text-end">Monitored</Table.Head>
+											{#if search}
+												<Table.Head><span class="sr-only">Search</span></Table.Head>
+											{/if}
 										</Table.Row>
 									</Table.Header>
 									<Table.Body>
@@ -698,6 +849,18 @@
 															episodeToggle.mutate({ episodeId: episode.id, monitored: on })}
 													/>
 												</Table.Cell>
+												{#if search}
+													<Table.Cell class="text-end">
+														<Button
+															variant="outline"
+															size="sm"
+															aria-label={`Search ${episodeCode(episode)} releases`}
+															onclick={() => openEpisodeSearch(episode)}
+														>
+															Search
+														</Button>
+													</Table.Cell>
+												{/if}
 											</Table.Row>
 										{/each}
 									</Table.Body>
@@ -720,6 +883,14 @@
 		{/if}
 		{#if remove}
 			<ShowDeleteDialog bind:open={deleteOpen} show={s} />
+		{/if}
+		{#if search && searchTarget}
+			<TvSearchDialog
+				bind:open={searchOpen}
+				show={s}
+				target={searchTarget}
+				profileNames={searchProfiles}
+			/>
 		{/if}
 	{/if}
 

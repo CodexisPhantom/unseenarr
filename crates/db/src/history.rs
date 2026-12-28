@@ -4,12 +4,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Select, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Select, Set,
     sea_query::{Expr, ExprTrait, Query},
 };
 
-use crate::entities::{history, movies, shows};
+use crate::entities::{downloads, history, movie_profiles, movies, show_profiles, shows};
 
 /// Records that a release was sent to a download client. `data` is the JSON
 /// payload the activity view shows.
@@ -200,6 +200,9 @@ pub struct Filter {
     /// `showId`, else the show of the resolved episode, else the payload
     /// download's show. Show rows only; an empty list does not narrow.
     pub series_ids: Vec<i32>,
+    /// Rows whose resolved quality profile id is in this list (the named
+    /// compatibility address's profiles). An empty list does not narrow.
+    pub quality_profile_ids: Vec<i32>,
 }
 
 /// SQL for a show history row's resolved episode id (see
@@ -228,6 +231,23 @@ fn resolved_series_sql() -> String {
 const RESOLVED_CLIENT_DOWNLOAD_SQL: &str = "COALESCE(\
     NULLIF(json_extract(data, '$.clientDownloadId'), ''), \
     (SELECT downloads.client_download_id FROM downloads \
+    WHERE downloads.id = json_extract(data, '$.downloadId')))";
+
+/// SQL for a history row's quality profile id: the `qualityProfileId`
+/// recorded in the payload, else the profile behind the payload's profile
+/// link id or internal download id. Rows that carry none of those cannot be
+/// attributed for sure and match no named compatibility address.
+const RESOLVED_QUALITY_PROFILE_SQL: &str = "COALESCE(\
+    json_extract(data, '$.qualityProfileId'), \
+    (SELECT movie_profiles.quality_profile_id FROM movie_profiles \
+    WHERE movie_profiles.id = json_extract(data, '$.movieProfileId')), \
+    (SELECT show_profiles.quality_profile_id FROM show_profiles \
+    WHERE show_profiles.id = json_extract(data, '$.showProfileId')), \
+    (SELECT movie_profiles.quality_profile_id FROM downloads \
+    JOIN movie_profiles ON movie_profiles.id = downloads.movie_profile_id \
+    WHERE downloads.id = json_extract(data, '$.downloadId')), \
+    (SELECT show_profiles.quality_profile_id FROM downloads \
+    JOIN show_profiles ON show_profiles.id = downloads.show_profile_id \
     WHERE downloads.id = json_extract(data, '$.downloadId')))";
 
 impl Filter {
@@ -271,6 +291,12 @@ impl Filter {
         if let Some(client_download_id) = &self.client_download_id {
             query = query
                 .filter(Expr::cust(RESOLVED_CLIENT_DOWNLOAD_SQL).eq(client_download_id.clone()));
+        }
+        if !self.quality_profile_ids.is_empty() {
+            query = query.filter(
+                Expr::cust(RESOLVED_QUALITY_PROFILE_SQL)
+                    .is_in(self.quality_profile_ids.iter().copied()),
+            );
         }
         query
     }
@@ -449,6 +475,7 @@ async fn record_target(
     event: &str,
     data: String,
 ) -> Result<history::Model, DbErr> {
+    let data = enrich_profile_id(db, data).await;
     history::ActiveModel {
         movie_id: Set(movie_id),
         show_id: Set(show_id),
@@ -461,6 +488,81 @@ async fn record_target(
     }
     .insert(db)
     .await
+}
+
+/// Records the quality profile id in the history payload when the event
+/// names a download or profile link but the caller did not include it. The
+/// named compatibility addresses need it to filter history by profile.
+async fn enrich_profile_id(db: &impl ConnectionTrait, data: String) -> String {
+    let Ok(serde_json::Value::Object(mut payload)) =
+        serde_json::from_str::<serde_json::Value>(&data)
+    else {
+        return data;
+    };
+    if payload.contains_key("qualityProfileId") {
+        return data;
+    }
+    let profile_id = if let Some(profile_id) = payload
+        .get("movieProfileId")
+        .or_else(|| payload.get("showProfileId"))
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|id| i32::try_from(id).ok())
+    {
+        if payload.contains_key("movieProfileId") {
+            movie_profiles::Entity::find_by_id(profile_id)
+                .one(db)
+                .await
+                .ok()
+                .flatten()
+                .map(|link| link.quality_profile_id)
+        } else {
+            show_profiles::Entity::find_by_id(profile_id)
+                .one(db)
+                .await
+                .ok()
+                .flatten()
+                .map(|link| link.quality_profile_id)
+        }
+    } else if let Some(download_id) = payload
+        .get("downloadId")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|id| i32::try_from(id).ok())
+    {
+        match downloads::Entity::find_by_id(download_id)
+            .one(db)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(download) => {
+                if let Some(link_id) = download.movie_profile_id {
+                    movie_profiles::Entity::find_by_id(link_id)
+                        .one(db)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|link| link.quality_profile_id)
+                } else if let Some(link_id) = download.show_profile_id {
+                    show_profiles::Entity::find_by_id(link_id)
+                        .one(db)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|link| link.quality_profile_id)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let Some(profile_id) = profile_id else {
+        return data;
+    };
+    payload.insert("qualityProfileId".into(), profile_id.into());
+    serde_json::Value::Object(payload).to_string()
 }
 
 #[cfg(test)]

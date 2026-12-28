@@ -5,7 +5,7 @@
 //! ICS feed mounted outside `/api/v3`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use arr_compat::sonarr::dto::{
     DiskSpaceResource, DownloadProtocol, EpisodeHistoryEventType, EpisodeResource,
@@ -24,6 +24,7 @@ use unseenarr_core::permission::Permission;
 
 use crate::AppState;
 use crate::compat::{ApiKeyCaller, CompatError, CompatRouter};
+use crate::compat_addresses::CompatAddress;
 use crate::dashboard::{
     Direction, IcsDate, IcsEvent, bool_param_or_default, feed_window, flag, int_list, page_slice,
     paging, parse_instant, window,
@@ -152,18 +153,31 @@ async fn diskspace(
 async fn scoped_shows(
     state: &AppState,
     caller: &ApiKeyCaller,
+    address: &CompatAddress,
 ) -> Result<HashMap<i32, StoredShow>, CompatError> {
     let allowed = allowed_folders_for_read(state, caller, Permission::LibraryRead).await?;
     let shows = db::shows::list(&state.db).await.map_err(failed)?;
-    Ok(shows
+    let mut shows: Vec<StoredShow> = shows
         .into_iter()
         .filter(|show| {
             allowed
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&show.root_folder_id))
         })
-        .map(|show| (show.id, show))
-        .collect())
+        .collect();
+    if address.named() {
+        let ids: Vec<i32> = shows.iter().map(|show| show.id).collect();
+        let links = db::shows::profiles_of_shows(&state.db, &ids)
+            .await
+            .map_err(failed)?;
+        let in_address: HashSet<i32> = links
+            .into_iter()
+            .filter(|link| address.contains(link.quality_profile_id))
+            .map(|link| link.show_id)
+            .collect();
+        shows.retain(|show| in_address.contains(&show.id));
+    }
+    Ok(shows.into_iter().map(|show| (show.id, show)).collect())
 }
 
 fn air_instant(episode: &StoredEpisode) -> Option<DateTime<Utc>> {
@@ -185,6 +199,7 @@ fn asked_tags(params: &HashMap<String, String>) -> bool {
 async fn calendar(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<EpisodeResource>>, CompatError> {
     let window = window(&params)?;
@@ -194,7 +209,7 @@ async fn calendar(
     let include_unmonitored = flag(&params, "unmonitored");
     let include_series = flag(&params, "includeSeries");
     let include_episode_file = flag(&params, "includeEpisodeFile");
-    let shows = scoped_shows(&state, &caller).await?;
+    let shows = scoped_shows(&state, &caller, &address).await?;
     let show_ids: Vec<i32> = shows.keys().copied().collect();
     let mut episodes = db::shows::episodes_of_shows(&state.db, &show_ids)
         .await
@@ -215,6 +230,7 @@ async fn calendar(
             &episodes,
             include_series,
             include_episode_file,
+            &address,
         )
         .await?,
     ))
@@ -230,6 +246,7 @@ async fn episode_resources(
     episodes: &[StoredEpisode],
     include_series: bool,
     include_episode_file: bool,
+    address: &CompatAddress,
 ) -> Result<Vec<EpisodeResource>, CompatError> {
     let show_ids: Vec<i32> = episodes
         .iter()
@@ -242,7 +259,7 @@ async fn episode_resources(
             .iter()
             .filter_map(|id| shows.get(id).cloned())
             .collect();
-        load_series_views(state, &present)
+        load_series_views(state, &present, address)
             .await?
             .into_iter()
             .map(|view| (view.id, map::series_resource(&view)))
@@ -259,7 +276,10 @@ async fn episode_resources(
     } else {
         (Vec::new(), Vec::new())
     };
-    let file_details = crate::sonarr_episodes::load_file_details(state, &files, &links).await?;
+    let (files, links) =
+        crate::sonarr_episodes::scope_show_files(state, &show_ids, files, links, address).await?;
+    let file_details =
+        crate::sonarr_episodes::load_file_details(state, &files, &links, address).await?;
     let files: HashMap<i32, db::entities::episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
     let file_of_episode: HashMap<i32, i32> = links
@@ -303,18 +323,30 @@ async fn episode_resources(
 async fn wanted_missing(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<arr_compat::sonarr::dto::EpisodeResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
     let monitored = bool_param_or_default(&params, "monitored", true)?;
     let include_series = flag(&params, "includeSeries");
-    let shows = scoped_shows(&state, &caller).await?;
+    let shows = scoped_shows(&state, &caller, &address).await?;
     let show_ids: Vec<i32> = shows.keys().copied().collect();
     let (episodes, links) = tokio::try_join!(
         db::shows::episodes_of_shows(&state.db, &show_ids),
         db::shows::file_links_of(&state.db, &show_ids),
     )
     .map_err(failed)?;
+    let links = if address.named() {
+        let files = db::shows::files_of_shows(&state.db, &show_ids)
+            .await
+            .map_err(failed)?;
+        let (_, links) =
+            crate::sonarr_episodes::scope_show_files(&state, &show_ids, files, links, &address)
+                .await?;
+        links
+    } else {
+        links
+    };
     let with_file: BTreeSet<i32> = links.iter().map(|link| link.episode_id).collect();
     let mut episodes: Vec<StoredEpisode> = episodes
         .into_iter()
@@ -353,7 +385,7 @@ async fn wanted_missing(
     });
     let total = i32::try_from(episodes.len()).unwrap_or(i32::MAX);
     let page = page_slice(&episodes, paging.page, paging.page_size);
-    let records = episode_resources(&state, &shows, page, include_series, false).await?;
+    let records = episode_resources(&state, &shows, page, include_series, false, &address).await?;
     Ok(Json(map::page(
         records,
         paging.page,
@@ -401,6 +433,7 @@ fn payload_ints(payload: &serde_json::Value, key: &str) -> Vec<i32> {
 async fn history(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<HistoryResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
@@ -443,6 +476,11 @@ async fn history(
         client_download_id: download_id,
         episode_id: episode_filter,
         series_ids,
+        quality_profile_ids: if address.named() {
+            address.profile_ids.clone()
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     };
     let (rows, db_total) = db::history::list_page(
@@ -544,7 +582,7 @@ async fn history(
     let total = i32::try_from(db_total).unwrap_or(i32::MAX);
     let mut page_views = views;
     if include_episode || include_series {
-        let shows = scoped_shows(&state, &caller).await?;
+        let shows = scoped_shows(&state, &caller, &address).await?;
         if include_episode {
             let present: Vec<StoredEpisode> = page_views
                 .iter()
@@ -561,8 +599,11 @@ async fn history(
                 db::shows::file_links_of(&state.db, &show_ids),
             )
             .map_err(failed)?;
+            let (files, links) =
+                crate::sonarr_episodes::scope_show_files(&state, &show_ids, files, links, &address)
+                    .await?;
             let file_details =
-                crate::sonarr_episodes::load_file_details(&state, &files, &links).await?;
+                crate::sonarr_episodes::load_file_details(&state, &files, &links, &address).await?;
             let files: HashMap<i32, db::entities::episode_files::Model> =
                 files.into_iter().map(|file| (file.id, file)).collect();
             let file_of_episode: HashMap<i32, i32> = links
@@ -589,11 +630,12 @@ async fn history(
                 .iter()
                 .filter_map(|view| shows.get(&view.series_id).cloned())
                 .collect();
-            let by_id: HashMap<i32, map::SeriesView> = load_series_views(&state, &present)
-                .await?
-                .into_iter()
-                .map(|view| (view.id, view))
-                .collect();
+            let by_id: HashMap<i32, map::SeriesView> =
+                load_series_views(&state, &present, &address)
+                    .await?
+                    .into_iter()
+                    .map(|view| (view.id, view))
+                    .collect();
             for view in &mut page_views {
                 view.series = by_id.get(&view.series_id).cloned();
             }
@@ -642,6 +684,7 @@ fn queue_statuses(
 async fn load_queue_views(
     caller: &ApiKeyCaller,
     state: &AppState,
+    address: &CompatAddress,
 ) -> Result<Vec<QueueView>, CompatError> {
     let allowed = allowed_folders_for_read(state, caller, Permission::QueueRead).await?;
     let rows = db::downloads::list_active(&state.db)
@@ -655,6 +698,31 @@ async fn load_queue_views(
                 .is_none_or(|allowed| allowed.contains(&row.root_folder_id))
         })
         .collect::<Vec<_>>();
+    let rows: Vec<_> = if address.named() {
+        let show_ids: Vec<i32> = rows
+            .iter()
+            .filter_map(|row| row.show_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let profiles = db::shows::profiles_of_shows(&state.db, &show_ids)
+            .await
+            .map_err(failed)?;
+        let allowed_links: HashSet<i32> = profiles
+            .into_iter()
+            .filter(|link| address.contains(link.quality_profile_id))
+            .map(|link| link.id)
+            .collect();
+        rows.into_iter()
+            .filter(|row| {
+                row.download
+                    .show_profile_id
+                    .is_some_and(|link| allowed_links.contains(&link))
+            })
+            .collect()
+    } else {
+        rows
+    };
     let rows_by_id: HashMap<i32, db::downloads::QueuedDownload> = rows
         .iter()
         .map(|row| (row.download.id, row.clone()))
@@ -675,7 +743,7 @@ async fn load_queue_views(
         .map(|show| (show.id, show))
         .collect();
     let series_by_id: HashMap<i32, map::SeriesView> =
-        load_series_views(state, &shows.values().cloned().collect::<Vec<_>>())
+        load_series_views(state, &shows.values().cloned().collect::<Vec<_>>(), address)
             .await?
             .into_iter()
             .map(|view| (view.id, view))
@@ -696,7 +764,10 @@ async fn load_queue_views(
         .into_iter()
         .map(|episode| (episode.id, episode))
         .collect();
-    let file_details = crate::sonarr_episodes::load_file_details(state, &files, &links).await?;
+    let (files, links) =
+        crate::sonarr_episodes::scope_show_files(state, &show_ids, files, links, address).await?;
+    let file_details =
+        crate::sonarr_episodes::load_file_details(state, &files, &links, address).await?;
     let files: HashMap<i32, db::entities::episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
     let file_of_episode: HashMap<i32, i32> = links
@@ -831,12 +902,13 @@ fn queue_resources(
 async fn list_queue(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<QueueResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
     let include_series = flag(&params, "includeSeries");
     let include_episode = flag(&params, "includeEpisode");
-    let mut views = load_queue_views(&caller, &state).await?;
+    let mut views = load_queue_views(&caller, &state, &address).await?;
     sort_queue(
         &mut views,
         &paging.sort_key,
@@ -859,9 +931,10 @@ async fn list_queue(
 async fn queue_details(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<QueueResource>>, CompatError> {
-    let views = load_queue_views(&caller, &state).await?;
+    let views = load_queue_views(&caller, &state, &address).await?;
     Ok(Json(queue_resources(
         &views,
         flag(&params, "includeSeries"),
@@ -875,8 +948,9 @@ async fn queue_details(
 async fn queue_status(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
 ) -> Result<Json<QueueStatusResource>, CompatError> {
-    let views = load_queue_views(&caller, &state).await?;
+    let views = load_queue_views(&caller, &state, &address).await?;
     use arr_compat::sonarr::dto::TrackedDownloadStatus;
     let known = |view: &QueueView| view.series.is_some();
     let is_error = |view: &QueueView| view.tracked_status == TrackedDownloadStatus::Error;
@@ -900,6 +974,7 @@ async fn queue_status(
 async fn feed_calendar(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, CompatError> {
     let include_unmonitored = flag(&params, "unmonitored");
@@ -913,13 +988,24 @@ async fn feed_calendar(
         return ics(Vec::new());
     }
     let (start_date, end_date) = feed_window(&params)?;
-    let shows = scoped_shows(&state, &caller).await?;
+    let shows = scoped_shows(&state, &caller, &address).await?;
     let show_ids: Vec<i32> = shows.keys().copied().collect();
     let (episodes, links) = tokio::try_join!(
         db::shows::episodes_of_shows(&state.db, &show_ids),
         db::shows::file_links_of(&state.db, &show_ids),
     )
     .map_err(failed)?;
+    let links = if address.named() {
+        let files = db::shows::files_of_shows(&state.db, &show_ids)
+            .await
+            .map_err(failed)?;
+        let (_, links) =
+            crate::sonarr_episodes::scope_show_files(&state, &show_ids, files, links, &address)
+                .await?;
+        links
+    } else {
+        links
+    };
     let with_file: BTreeSet<i32> = links.iter().map(|link| link.episode_id).collect();
     let mut episodes: Vec<StoredEpisode> = episodes
         .into_iter()

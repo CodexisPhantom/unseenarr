@@ -23,6 +23,7 @@ const CATEGORY: &str = "unseenarr";
 const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
 const HASH2: &str = "1111222233334444555566667777888899990000";
 const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+const TEXT_CAPS: &str = include_str!("../../../fixtures/torznab/prowlarr_caps_no_imdb.xml");
 
 struct App {
     router: Router,
@@ -229,6 +230,77 @@ async fn seed_show_titled(
             title: Set(format!("Episode {number}")),
             air_date: Set(Some(format!("2026-01-{number:02}"))),
             runtime: Set(Some(60)),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        episode_ids.push(episode.id);
+    }
+    (show.id, episode_ids)
+}
+
+/// A monitored show with the given seasons, episodes and absolute numbers.
+/// Returns the show id and the episode ids in the order given.
+async fn seed_custom_show(
+    state: &AppState,
+    root_path: &str,
+    title: &str,
+    tvdb_id: i32,
+    episodes_spec: &[(i32, i32, Option<i32>)],
+) -> (i32, Vec<i32>) {
+    let folder = root_folders::ActiveModel {
+        path: Set(root_path.to_owned()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(tvdb_id)),
+        tmdb_id: Set(Some(tvdb_id)),
+        metadata_provider: Set("tvdb".into()),
+        title: Set(title.into()),
+        sort_title: Set(unseenarr_core::naming::sort_title(title)),
+        year: Set(2026),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(folder.id),
+        folder_name: Set(title.into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let mut seasons_seen: Vec<i32> = Vec::new();
+    let mut episode_ids = Vec::new();
+    for &(season, number, absolute) in episodes_spec {
+        if !seasons_seen.contains(&season) {
+            seasons_seen.push(season);
+            seasons::ActiveModel {
+                show_id: Set(show.id),
+                season_number: Set(season),
+                monitored: Set(true),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+        }
+        let episode = episodes::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(season),
+            episode_number: Set(number),
+            absolute_number: Set(absolute),
+            title: Set(format!("Episode {season}-{number}")),
+            air_date: Set(Some("2026-01-01".into())),
             monitored: Set(true),
             added_at: Set(db::now()),
             updated_at: Set(db::now()),
@@ -694,6 +766,142 @@ async fn an_episode_search_scores_the_release_and_the_grab_links_the_episode() {
     assert_eq!(items[0]["showTitle"], "Example Show");
     assert_eq!(items[0]["episodeIds"], json!([episode_id]));
     assert!(items[0]["movieId"].is_null(), "{queue}");
+}
+
+#[tokio::test]
+async fn tv_title_search_merges_alias_queries_and_dedupes_titles() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(TEXT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("q", "Example Show"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-title",
+            5_000_000_000,
+        )))
+        .with_priority(1)
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("q", "Example Show Alias"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "Example.Show.Alias.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-alias",
+            5_000_000_000,
+        )))
+        .with_priority(1)
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .with_priority(2)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-alias-search").await;
+    for title in [
+        "Example Show Alias",
+        "example show alias",
+        "The Example Show",
+        "Zeta One",
+        "Zeta Two",
+        "Zeta Three",
+    ] {
+        show_aliases::ActiveModel {
+            show_id: Set(show_id),
+            title: Set(title.into()),
+            source: Set("metadata".into()),
+            ..Default::default()
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    add_indexer(&app.state, &torznab).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[0]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 2, "{reply}");
+    assert!(
+        releases
+            .iter()
+            .any(|release| release["guid"] == "guid-title"),
+        "{reply}"
+    );
+    assert!(
+        releases
+            .iter()
+            .any(|release| release["guid"] == "guid-alias"),
+        "{reply}"
+    );
+
+    let requests = torznab.received_requests().await.unwrap();
+    let queries: Vec<String> = requests
+        .iter()
+        .filter_map(|request| {
+            let pairs: Vec<(String, String)> = request
+                .url
+                .query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            if pairs
+                .iter()
+                .any(|(key, value)| key == "t" && value == "tvsearch")
+            {
+                pairs
+                    .into_iter()
+                    .find(|(key, _)| key == "q")
+                    .map(|(_, value)| value)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        queries,
+        [
+            "Example Show",
+            "Example Show Alias",
+            "Zeta One",
+            "Zeta Three"
+        ],
+        "the title plus three aliases"
+    );
+    assert!(
+        !queries
+            .iter()
+            .any(|query| query.contains("The Example Show")),
+        "a normalized duplicate of the show title is skipped: {queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|query| query.contains("Zeta Two")),
+        "the query limit stops after three aliases: {queries:?}"
+    );
+    let lower: std::collections::HashSet<String> =
+        queries.iter().map(|query| query.to_lowercase()).collect();
+    assert_eq!(lower.len(), queries.len(), "queries are deduplicated");
+    torznab.verify().await;
 }
 
 #[tokio::test]
@@ -2536,6 +2744,163 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
 }
 
 #[tokio::test]
+async fn rss_sync_ignores_an_alias_that_is_another_shows_title() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Target.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-alias-shared",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (alias_show, _) = seed_custom_show(
+        &state,
+        "/shows-rss-alias-shared-a",
+        "Other Show",
+        78811,
+        &[(1, 1, Some(1))],
+    )
+    .await;
+    let (target_show, target_episodes) = seed_custom_show(
+        &state,
+        "/shows-rss-alias-shared-b",
+        "Target Show",
+        78812,
+        &[(1, 1, Some(1))],
+    )
+    .await;
+    show_aliases::ActiveModel {
+        show_id: Set(alias_show),
+        title: Set("Target Show".into()),
+        source: Set("metadata".into()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "only the show whose title matches grabs");
+    assert_eq!(rows[0].show_id, Some(target_show));
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        target_episodes
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_matches_a_season_suffixed_alias_to_that_season() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Show.II.S01E07.1080p.WEBDL.x264-GRP",
+            "guid-rss-alias-season",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &state,
+        "/shows-rss-alias-season",
+        "Show",
+        78813,
+        &[(1, 7, Some(7)), (2, 7, Some(19))],
+    )
+    .await;
+    show_aliases::ActiveModel {
+        show_id: Set(show_id),
+        title: Set("Show II".into()),
+        source: Set("metadata".into()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "the alias release is grabbed");
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[1]],
+        "season one on the alias title maps to the alias season"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_matches_a_decomposed_non_latin_alias() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "がっこう.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-alias-kana",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &state,
+        "/shows-rss-alias-kana",
+        "English Show",
+        78814,
+        &[(1, 1, Some(1))],
+    )
+    .await;
+    show_aliases::ActiveModel {
+        show_id: Set(show_id),
+        title: Set("か\u{3099}っこう".into()),
+        source: Set("metadata".into()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "the non-Latin alias release is grabbed");
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(linked.iter().map(|e| e.id).collect::<Vec<_>>(), episode_ids);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn rss_sync_grabs_both_single_episode_releases_of_one_season() {
     let torznab = MockServer::start().await;
     mount_rss_torznab(
@@ -3533,6 +3898,122 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
         .one(&state.db)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_import_resolves_a_season_suffixed_alias_to_its_season() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let folder = root_folders::ActiveModel {
+        path: Set(library.path().to_string_lossy().into_owned()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(78810)),
+        tmdb_id: Set(Some(1390)),
+        metadata_provider: Set("tvdb".into()),
+        title: Set("Show".into()),
+        sort_title: Set("show".into()),
+        year: Set(2026),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(folder.id),
+        folder_name: Set("Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    for (season, absolute) in [(1, 7), (2, 19)] {
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(season),
+            monitored: Set(true),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        episodes::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(season),
+            episode_number: Set(7),
+            absolute_number: Set(Some(absolute)),
+            title: Set(format!("Episode {season}-7")),
+            air_date: Set(Some("2026-01-01".into())),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+    }
+    show_aliases::ActiveModel {
+        show_id: Set(show.id),
+        title: Set("Show II".into()),
+        source: Set("metadata".into()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let season_two = db::shows::episodes_of(&state.db, show.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|episode| episode.season_number == 2 && episode.episode_number == 7)
+        .unwrap();
+    let profile_id = attach_import_show_profile(&state, show.id).await;
+    let pack = downloads_dir.path();
+    std::fs::write(pack.join("Show II - 07.mkv"), "season two episode seven").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id: show.id,
+            episode_ids: vec![season_two.id],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-season-alias".into(),
+            release_title: "Show.II.-.07.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &pack.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let files = db::shows::files_of(&state.db, show.id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    let linked = db::shows::episodes_of_file(&state.db, files[0].id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, season_two.id);
 }
 
 #[tokio::test]

@@ -669,6 +669,31 @@ pub(crate) async fn search_show_missing(
     delay_first: bool,
     actor: &str,
 ) -> SearchSummary {
+    search_show_missing_for_profiles(
+        state,
+        show,
+        max_searches,
+        delay_ms,
+        delay_first,
+        actor,
+        None,
+    )
+    .await
+}
+
+/// [`search_show_missing`] limited to the given show quality profile ids
+/// when `allowed` is set (a named compatibility address). `Some(&[])`
+/// searches nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_show_missing_for_profiles(
+    state: &AppState,
+    show: &db::entities::shows::Model,
+    max_searches: usize,
+    delay_ms: u64,
+    delay_first: bool,
+    actor: &str,
+    allowed: Option<&[i32]>,
+) -> SearchSummary {
     let mut summary = SearchSummary::default();
     if max_searches == 0 {
         return summary;
@@ -687,8 +712,51 @@ pub(crate) async fn search_show_missing(
             return summary;
         }
     };
+    let links: Vec<_> = match allowed {
+        Some(ids) => links
+            .into_iter()
+            .filter(|link| ids.contains(&link.quality_profile_id))
+            .collect(),
+        None => links,
+    };
+    let address_present: HashSet<i32> = if allowed.is_some() {
+        let link_ids: HashSet<i32> = links.iter().map(|link| link.id).collect();
+        let files = match db::shows::files_of(&state.db, show.id).await {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(show_id = show.id, %error, "missing episode search could not read episode files");
+                return summary;
+            }
+        };
+        let file_ids: HashSet<i32> = files
+            .into_iter()
+            .filter(|file| {
+                file.show_profile_id
+                    .is_some_and(|link_id| link_ids.contains(&link_id))
+            })
+            .map(|file| file.id)
+            .collect();
+        let file_links = match db::shows::file_links_of(&state.db, &[show.id]).await {
+            Ok(links) => links,
+            Err(error) => {
+                tracing::warn!(show_id = show.id, %error, "missing episode search could not read episode files");
+                return summary;
+            }
+        };
+        file_links
+            .into_iter()
+            .filter(|link| file_ids.contains(&link.episode_file_id))
+            .map(|link| link.episode_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let choices: Vec<Option<i32>> = if links.is_empty() {
-        vec![None]
+        if allowed.is_some() {
+            Vec::new()
+        } else {
+            vec![None]
+        }
     } else {
         links
             .iter()
@@ -727,7 +795,10 @@ pub(crate) async fn search_show_missing(
                     continue;
                 }
             };
-        let wanted_ids = wanted_episode_ids(&episodes, &existing, &input, &today);
+        let wanted_ids: HashSet<i32> = wanted_episode_ids(&episodes, &existing, &input, &today)
+            .into_iter()
+            .filter(|episode_id| !address_present.contains(episode_id))
+            .collect();
         let mut by_season: BTreeMap<i32, Vec<db::entities::episodes::Model>> = BTreeMap::new();
         for episode in episodes
             .iter()
@@ -1168,6 +1239,18 @@ pub(crate) async fn search_movie(
     movie: &db::movies::Movie,
     actor: &str,
 ) -> Result<SearchSummary, Problem> {
+    search_movie_for_profiles(state, movie, actor, None).await
+}
+
+/// [`search_movie`] limited to the given movie quality profile ids when
+/// `allowed` is set (a named compatibility address). `Some(&[])` searches
+/// nothing.
+pub(crate) async fn search_movie_for_profiles(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    actor: &str,
+    allowed: Option<&[i32]>,
+) -> Result<SearchSummary, Problem> {
     let today = today();
     if !is_available(
         &movie.model.minimum_availability,
@@ -1180,6 +1263,9 @@ pub(crate) async fn search_movie(
     }
     let mut summary = SearchSummary::default();
     for profile in &movie.profiles {
+        if allowed.is_some_and(|ids| !ids.contains(&profile.quality_profile_id)) {
+            continue;
+        }
         if !profile_wanted(state, movie, profile).await? {
             continue;
         }

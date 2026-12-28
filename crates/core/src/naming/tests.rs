@@ -771,6 +771,16 @@ fn normalize_title_folds_diacritics_before_dropping_the() {
 }
 
 #[test]
+fn normalize_title_keeps_non_latin_combining_marks() {
+    // Decomposed and precomposed Japanese kana normalize to the same key.
+    assert_eq!(normalize_title("か\u{3099}"), normalize_title("が"));
+    assert_eq!(normalize_title("が"), "が");
+    // Combining marks with no precomposed form stay inside the word.
+    let hindi = "हिन्दी";
+    assert_eq!(normalize_title(hindi), hindi);
+}
+
+#[test]
 fn sort_titles_drop_leading_articles() {
     assert_eq!(sort_title("The Matrix"), "matrix");
     assert_eq!(sort_title("A Quiet Place"), "quiet place");

@@ -321,6 +321,7 @@ fn good_summary() -> ShowSummary {
         overview: String::new(),
         first_air_date: Some("2020-03-15".into()),
         poster_path: None,
+        genres: Vec::new(),
     }
 }
 
@@ -333,6 +334,8 @@ fn good_details() -> ShowDetails {
         runtime_minutes: Some(45),
         network: None,
         genres: Vec::new(),
+        keywords: Vec::new(),
+        alternative_titles: Vec::new(),
         seasons: vec![SeasonSummary {
             season_number: 1,
             title: "Season 1".into(),

@@ -1176,6 +1176,7 @@ pub async fn bulk_update_movies(
             add_tags,
             remove_tags,
             quality_profile_id: body.quality_profile_id,
+            keep_primary_profile: false,
         },
     )
     .await
@@ -1837,7 +1838,8 @@ pub async fn delete_file(
         .grabs
         .acquire(&crate::grab::movie_title_lock_key(id))
         .await;
-    let movie = load(&state, id).await?.model;
+    let stored = load(&state, id).await?;
+    let movie = &stored.model;
     let library_id = ensure_root_folder_access(
         &state,
         &caller,
@@ -1849,18 +1851,54 @@ pub async fn delete_file(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    let root = root_path(&state, &movie).await?;
+    let quality_profile_id = match file.movie_profile_id {
+        Some(link) => db::movies::link_quality_profile_id(&state.db, link)
+            .await
+            .map_err(failed)?,
+        None => None,
+    };
+    delete_movie_file(&state, &caller, movie, &file, quality_profile_id).await?;
+    let event = Event::new("movie.file_deleted")
+        .target("movie", id)
+        .data(json!({ "relativePath": file.relative_path }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_movie_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A stored movie file resolved and checked for deletion, before anything on
+/// disk or in the database changes.
+pub(crate) struct PreparedMovieFileDelete {
+    pub(crate) file_id: i32,
+    pub(crate) relative_path: String,
+    quality_id: i32,
+    resolved: ResolvedStoredFile,
+    subtitles: crate::subtitles::SubtitleDiscard,
+}
+
+/// Resolves a stored movie file and checks its roots, the caller's permission
+/// and its subtitles without deleting anything. Call
+/// [`execute_movie_file_delete`] afterwards, or preflight every file of a
+/// partial delete first and execute only when all passed.
+pub(crate) async fn prepare_movie_file_delete(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    movie: &movies::Model,
+    file: &movie_files::Model,
+) -> Result<PreparedMovieFileDelete, Problem> {
+    let root = root_path(state, movie).await?;
     let dir = movie_dir(&root, &movie.folder_name);
     let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
     let resolve_roots = roots.clone();
     let resolve_root = root.clone();
     let resolve_dir = dir.clone();
     let resolve_relative = file.relative_path.clone();
+    let movie_root_folder_id = movie.root_folder_id;
     let resolved = tokio::task::spawn_blocking(move || {
         resolve_stored_movie_file(
             &resolve_roots,
             &resolve_root,
-            movie.root_folder_id,
+            movie_root_folder_id,
             resolve_dir.as_deref(),
             &resolve_relative,
         )
@@ -1870,8 +1908,8 @@ pub async fn delete_file(
     .ok_or_else(|| file_outside_library(&file.relative_path))?;
     if resolved.root_folder_id != movie.root_folder_id {
         ensure_root_folder_access(
-            &state,
-            &caller,
+            state,
+            caller,
             Permission::LibraryDelete,
             resolved.root_folder_id,
         )
@@ -1885,13 +1923,13 @@ pub async fn delete_file(
         movie.root_folder_id,
         dir.as_deref(),
         crate::subtitles::VideoFile {
-            target: db::subtitles::Target::MovieFile(fid),
+            target: db::subtitles::Target::MovieFile(file.id),
             relative_path: &file.relative_path,
             added_at: &file.added_at,
         },
         crate::subtitles::HistoryOwner::Movie(movie.id),
         &[],
-        crate::subtitles::DiscardTarget::State(&state),
+        crate::subtitles::DiscardTarget::State(state),
     )
     .await
     .map_err(|error| match error {
@@ -1900,9 +1938,34 @@ pub async fn delete_file(
         }
         error => failed(error),
     })?;
-    subtitles.ensure_delete_roots(&state, &caller).await?;
+    subtitles.ensure_delete_roots(state, caller).await?;
+    Ok(PreparedMovieFileDelete {
+        file_id: file.id,
+        relative_path: file.relative_path.clone(),
+        quality_id: file.quality_id,
+        resolved,
+        subtitles,
+    })
+}
+
+/// Discards a prepared movie file from disk and the library and records its
+/// deleted history row. On failure after the video left the disk, the stored
+/// row stays so the delete can be retried.
+pub(crate) async fn execute_movie_file_delete(
+    state: &AppState,
+    movie: &movies::Model,
+    prepared: PreparedMovieFileDelete,
+    quality_profile_id: Option<i32>,
+) -> Result<(), Problem> {
+    let PreparedMovieFileDelete {
+        file_id,
+        relative_path,
+        quality_id,
+        resolved,
+        subtitles,
+    } = prepared;
     let prune_path = resolved.path.clone();
-    crate::recycle_bin::discard_in_root(&state, &resolved.root, resolved.path, &file.relative_path)
+    crate::recycle_bin::discard_in_root(state, &resolved.root, resolved.path, &relative_path)
         .await?;
     subtitles
         .execute()
@@ -1913,26 +1976,40 @@ pub async fn delete_file(
         .clone()
         .unwrap_or_else(|| PathBuf::from(&resolved.root));
     prune_empty_parents(&prune_path, &prune_base);
-    let deleted = db::movies::delete_file(&state.db, fid)
+    let deleted = db::movies::delete_file(&state.db, file_id)
         .await
         .map_err(failed)?;
     if !deleted {
         return Err(Problem::not_found());
     }
-    let history = json!({
-        "fileId": fid,
-        "relativePath": file.relative_path,
-        "qualityId": file.quality_id,
+    let mut history = json!({
+        "fileId": file_id,
+        "relativePath": relative_path,
+        "qualityId": quality_id,
     });
-    if let Err(error) = db::history::record_file_deleted(&state.db, id, history.to_string()).await {
-        tracing::warn!(movie_id = id, file = fid, %error, "could not record the file delete in history");
+    if let Some(profile_id) = quality_profile_id {
+        history["qualityProfileId"] = json!(profile_id);
     }
-    let event = Event::new("movie.file_deleted")
-        .target("movie", id)
-        .data(json!({ "relativePath": file.relative_path }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    state.publish_movie_changed_in_library(id, library_id);
-    Ok(StatusCode::NO_CONTENT)
+    if let Err(error) =
+        db::history::record_file_deleted(&state.db, movie.id, history.to_string()).await
+    {
+        tracing::warn!(movie_id = movie.id, file = file_id, %error, "could not record the file delete in history");
+    }
+    Ok(())
+}
+
+/// Discards one stored movie file from disk and from the library, then
+/// records its deleted history row. The caller has already checked access
+/// to the movie's root folder.
+pub(crate) async fn delete_movie_file(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    movie: &movies::Model,
+    file: &movie_files::Model,
+    quality_profile_id: Option<i32>,
+) -> Result<(), Problem> {
+    let prepared = prepare_movie_file_delete(state, caller, movie, file).await?;
+    execute_movie_file_delete(state, movie, prepared, quality_profile_id).await
 }
 
 #[cfg(test)]

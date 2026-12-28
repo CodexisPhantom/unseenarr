@@ -11,6 +11,7 @@ import {
 	monitorOptionNames,
 	monitoredEpisodes,
 	noShowFilters,
+	searchSummaryText,
 	seasonLabel,
 	showLookupYear,
 	unattachedShowProfiles,
@@ -262,6 +263,17 @@ describe('unattachedShowProfiles', () => {
 			target
 		);
 		expect(offered.map((profile) => profile.id)).toEqual([3]);
+	});
+});
+
+describe('searchSummaryText', () => {
+	it('counts searches and grabbed releases', () => {
+		expect(searchSummaryText({ searched: 1, grabbed: 1 })).toBe(
+			'Searched 1 search and grabbed 1 release.'
+		);
+		expect(searchSummaryText({ searched: 3, grabbed: 0 })).toBe(
+			'Searched 3 searches and grabbed 0 releases.'
+		);
 	});
 });
 

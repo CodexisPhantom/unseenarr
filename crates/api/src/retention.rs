@@ -1,7 +1,8 @@
-//! Retention for audit log, history and AI chat rows (issue #372, issue
-//! #529, docs/10-configuration.md, docs/11-security.md).
+//! Retention for audit log, history, AI chat, event and AI rule run rows
+//! (issue #372, issue #529, issue #674, docs/10-configuration.md,
+//! docs/11-security.md).
 //!
-//! Audit log and history settings default to 0, which keeps every row. The
+//! Every setting except AI chats defaults to 0, which keeps every row. The
 //! AI chat setting defaults to 90 days. A value above zero is a number of
 //! days: the daily prune tasks delete rows older than that.
 
@@ -22,7 +23,12 @@ pub const AUDIT_RETENTION_KEY: &str = "audit_log.retention_days";
 pub const HISTORY_RETENTION_KEY: &str = "history.retention_days";
 /// Setting for how long AI chat threads are kept, in days. Zero keeps them all.
 pub const CHAT_RETENTION_KEY: &str = "ai.chat_retention_days";
-/// Default retention for audit log and history, in days. Zero means keep forever.
+/// Setting for how long events are kept, in days. Zero keeps them all.
+pub const EVENTS_RETENTION_KEY: &str = "events.retention_days";
+/// Setting for how long AI rule runs are kept, in days. Zero keeps them all.
+pub const RULE_RUN_RETENTION_KEY: &str = "ai.rule_run_retention_days";
+/// Default retention for audit log, history, events and rule runs, in days.
+/// Zero means keep forever.
 pub const DEFAULT_RETENTION_DAYS: i64 = 0;
 /// Default retention for AI chat threads, in days.
 pub const DEFAULT_CHAT_RETENTION_DAYS: i64 = 90;
@@ -32,8 +38,13 @@ pub const AUDIT_PRUNE_TASK: &str = "audit_log.prune";
 pub const HISTORY_PRUNE_TASK: &str = "history.prune";
 /// The name of the AI chat prune task.
 pub const CHAT_PRUNE_TASK: &str = "ai.chats.prune";
+/// The name of the event prune task.
+pub const EVENTS_PRUNE_TASK: &str = "events.prune";
+/// The name of the AI rule run prune task.
+pub const RULE_RUN_PRUNE_TASK: &str = "ai.rule_runs.prune";
 
-/// The retention settings for audit log, history and AI chat rows.
+/// The retention settings for audit log, history, AI chat, event and AI rule
+/// run rows.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionSettings {
@@ -43,6 +54,10 @@ pub struct RetentionSettings {
     history_retention_days: i64,
     /// Days AI chat threads are kept. Zero keeps them all.
     chat_retention_days: i64,
+    /// Days events are kept. Zero keeps them all.
+    events_retention_days: i64,
+    /// Days finished AI rule runs are kept. Zero keeps them all.
+    rule_run_retention_days: i64,
     /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
     /// read-only: a change is refused with 409 `setting_overridden`.
     overridden: Vec<&'static str>,
@@ -55,12 +70,16 @@ pub struct RetentionPatch {
     audit_log_retention_days: Option<i64>,
     history_retention_days: Option<i64>,
     chat_retention_days: Option<i64>,
+    events_retention_days: Option<i64>,
+    rule_run_retention_days: Option<i64>,
 }
 
-const FIELDS: [(&str, &str); 3] = [
+const FIELDS: [(&str, &str); 5] = [
     ("auditLogRetentionDays", AUDIT_RETENTION_KEY),
     ("historyRetentionDays", HISTORY_RETENTION_KEY),
     ("chatRetentionDays", CHAT_RETENTION_KEY),
+    ("eventsRetentionDays", EVENTS_RETENTION_KEY),
+    ("ruleRunRetentionDays", RULE_RUN_RETENTION_KEY),
 ];
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -90,6 +109,16 @@ pub async fn history_retention_days(state: &AppState) -> i64 {
 /// How long AI chat threads are kept, in days. Zero keeps them all.
 pub async fn chat_retention_days(state: &AppState) -> i64 {
     days(state, CHAT_RETENTION_KEY, DEFAULT_CHAT_RETENTION_DAYS).await
+}
+
+/// How long events are kept, in days. Zero keeps them all.
+pub async fn events_retention_days(state: &AppState) -> i64 {
+    days(state, EVENTS_RETENTION_KEY, DEFAULT_RETENTION_DAYS).await
+}
+
+/// How long finished AI rule runs are kept, in days. Zero keeps them all.
+pub async fn rule_run_retention_days(state: &AppState) -> i64 {
+    days(state, RULE_RUN_RETENTION_KEY, DEFAULT_RETENTION_DAYS).await
 }
 
 /// The cutoff for a retention window, in the stored timestamp format.
@@ -137,6 +166,42 @@ pub async fn prune_history(state: &AppState) -> Result<u64, String> {
     Ok(removed)
 }
 
+/// Deletes events older than `events.retention_days` and returns how many
+/// were removed. A zero setting deletes nothing. Events that a pending or
+/// running run still points to stay. Finished runs keep their dedupe key and
+/// have `event_id` set null.
+pub async fn prune_events(state: &AppState) -> Result<u64, String> {
+    let retention_days = events_retention_days(state).await;
+    let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
+        return Ok(0);
+    };
+    let removed = db::events::prune_older_than(&state.db, &cutoff)
+        .await
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(removed, retention_days, "pruned events");
+    }
+    Ok(removed)
+}
+
+/// Deletes finished AI rule runs that finished before
+/// `ai.rule_run_retention_days` and returns how many were removed. A zero
+/// setting deletes nothing. A run without `finished_at` uses its `created_at`.
+/// Pending and running runs are never removed.
+pub async fn prune_rule_runs(state: &AppState) -> Result<u64, String> {
+    let retention_days = rule_run_retention_days(state).await;
+    let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
+        return Ok(0);
+    };
+    let removed = db::ai_rules::prune_runs_older_than(&state.db, &cutoff)
+        .await
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(removed, retention_days, "pruned AI rule runs");
+    }
+    Ok(removed)
+}
+
 /// Deletes AI chat threads whose `updated_at` is older than
 /// `ai.chat_retention_days` and returns how many were removed. A zero setting
 /// deletes no threads. Their messages and approvals cascade, open streams
@@ -172,6 +237,8 @@ async fn current(state: &AppState) -> RetentionSettings {
         audit_log_retention_days: audit_retention_days(state).await,
         history_retention_days: history_retention_days(state).await,
         chat_retention_days: chat_retention_days(state).await,
+        events_retention_days: events_retention_days(state).await,
+        rule_run_retention_days: rule_run_retention_days(state).await,
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
@@ -180,7 +247,8 @@ async fn current(state: &AppState) -> RetentionSettings {
     }
 }
 
-/// The retention settings for audit log rows, history rows and AI chats.
+/// The retention settings for audit log rows, history rows, AI chats, events
+/// and AI rule runs.
 #[utoipa::path(
     get,
     path = "/api/v1/settings/retention",
@@ -198,8 +266,8 @@ pub async fn get_settings(
     Json(current(&state).await)
 }
 
-/// Changes the retention settings for audit log rows, history rows and AI
-/// chats, then prunes with the new windows right away.
+/// Changes the retention settings for audit log rows, history rows, AI chats,
+/// events and AI rule runs, then prunes with the new windows right away.
 #[utoipa::path(
     put,
     path = "/api/v1/settings/retention",
@@ -223,6 +291,8 @@ pub async fn update_settings(
         body.audit_log_retention_days,
         body.history_retention_days,
         body.chat_retention_days,
+        body.events_retention_days,
+        body.rule_run_retention_days,
     ]) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
@@ -249,6 +319,16 @@ pub async fn update_settings(
             .await
             .map_err(failed)?;
     }
+    if let Some(value) = body.events_retention_days {
+        db::settings::set_i64(&state.db, EVENTS_RETENTION_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.rule_run_retention_days {
+        db::settings::set_i64(&state.db, RULE_RUN_RETENTION_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
     // Prune before recording the change, so the audit row for this change
     // is never a candidate for its own prune.
     if let Err(error) = prune_audit(&state).await {
@@ -259,6 +339,12 @@ pub async fn update_settings(
     }
     if let Err(error) = prune_chats(&state).await {
         tracing::warn!(%error, "prune AI chat threads after a settings change failed");
+    }
+    if let Err(error) = prune_rule_runs(&state).await {
+        tracing::warn!(%error, "prune AI rule runs after a settings change failed");
+    }
+    if let Err(error) = prune_events(&state).await {
+        tracing::warn!(%error, "prune events after a settings change failed");
     }
     let after = current(&state).await;
 
@@ -277,6 +363,16 @@ pub async fn update_settings(
             "chatRetentionDays",
             before.chat_retention_days,
             after.chat_retention_days,
+        )
+        .field(
+            "eventsRetentionDays",
+            before.events_retention_days,
+            after.events_retention_days,
+        )
+        .field(
+            "ruleRunRetentionDays",
+            before.rule_run_retention_days,
+            after.rule_run_retention_days,
         );
     let event = Event::new("setting.updated")
         .target("setting", "retention")

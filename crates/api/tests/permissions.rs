@@ -653,6 +653,21 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::POST,
+                "/api/v1/shows/{id}/aliases",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/aliases",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/aliases/{title}",
+                Permission::LibraryEdit
+            ),
+            profiles(
+                Method::POST,
                 "/api/v1/shows/{id}/profiles",
                 Permission::LibraryAdd
             ),
@@ -1072,6 +1087,26 @@ fn app_router_passes_route_coverage() {
                 Method::GET,
                 "/api/v1/root-folders",
                 Permission::SettingsRead
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/compat-addresses",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/compat-addresses",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/compat-addresses/{id}",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/compat-addresses/{id}",
+                Permission::SettingsManage
             ),
             profiles(
                 Method::GET,

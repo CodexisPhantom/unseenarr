@@ -8,9 +8,10 @@ import type { Show, ShowLookup } from '#lib/shows.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 
 vi.mock('#lib/api/client.js', () => ({
-	api: { POST: vi.fn() }
+	api: { GET: vi.fn(), POST: vi.fn() }
 }));
 
+const get = vi.mocked(api.GET);
 const post = vi.mocked(api.POST);
 
 const result: ShowLookup = {
@@ -21,7 +22,8 @@ const result: ShowLookup = {
 	overview: '',
 	year: 2020,
 	posterPath: null,
-	status: 'continuing'
+	status: 'continuing',
+	proposedSeriesType: 'standard'
 };
 
 const rootFolders = [{ id: 1, path: '/tv', libraryId: 10, accessible: true }];
@@ -50,14 +52,14 @@ function signIn(
 	};
 }
 
-async function renderDialog() {
+async function renderDialog(override: Partial<ShowLookup> = {}) {
 	const onadded = vi.fn();
 	render(
 		ShowAddDialog,
 		{
 			props: {
 				open: true,
-				result,
+				result: { ...result, ...override },
 				rootFolders,
 				profiles: [{ id: 2, name: 'Any' }],
 				tags: [],
@@ -74,6 +76,7 @@ async function renderDialog() {
 
 beforeEach(async () => {
 	await setup();
+	get.mockResolvedValue({ data: [], error: undefined } as never);
 	post.mockResolvedValue({ data: added, error: undefined } as never);
 });
 
@@ -84,6 +87,111 @@ afterEach(() => {
 });
 
 describe('show-add-dialog', () => {
+	it('starts from the proposed series type and sends the type the user picks', async () => {
+		signIn(['library:add']);
+		const { form, onadded } = await renderDialog({ proposedSeriesType: 'anime' });
+
+		const trigger = screen.getByRole('combobox', { name: 'Series type' });
+		expect(trigger.textContent).toContain('Anime');
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Daily' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.submit(form);
+
+		await vi.waitFor(() => expect(onadded).toHaveBeenCalledWith(added));
+		expect(post).toHaveBeenCalledWith('/api/v1/shows', {
+			body: expect.objectContaining({ seriesType: 'daily' })
+		});
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('fetches tmdb details for a summary lookup and omits seriesType until they load', async () => {
+		signIn(['library:add']);
+		let resolveDetails!: (value: unknown) => void;
+		const detailsPromise = new Promise((resolve) => {
+			resolveDetails = resolve;
+		});
+		get.mockReturnValue(detailsPromise as never);
+		const { form, onadded } = await renderDialog({
+			status: null,
+			proposedSeriesType: 'standard'
+		});
+
+		expect(get).toHaveBeenCalledWith('/api/v1/shows/lookup', {
+			params: { query: { term: 'tmdb:1001' } }
+		});
+		await fireEvent.submit(form);
+		await vi.waitFor(() => expect(onadded).toHaveBeenCalledWith(added));
+		expect(post).toHaveBeenCalledWith('/api/v1/shows', {
+			body: {
+				tmdbId: 1001,
+				rootFolderId: 1,
+				qualityProfileIds: [2],
+				tags: [],
+				monitored: true,
+				searchOnAdd: false,
+				seasonFolder: true,
+				monitorOption: 'all',
+				monitorNewItems: 'all'
+			}
+		});
+		resolveDetails({ data: [], error: undefined });
+	});
+
+	it('uses the detailed proposed series type once tmdb details load', async () => {
+		signIn(['library:add']);
+		get.mockResolvedValue({
+			data: [
+				{
+					...result,
+					status: 'continuing',
+					proposedSeriesType: 'anime'
+				}
+			],
+			error: undefined
+		} as never);
+		const { form, onadded } = await renderDialog({
+			status: null,
+			proposedSeriesType: 'standard'
+		});
+
+		await vi.waitFor(() =>
+			expect(screen.getByRole('combobox', { name: 'Series type' }).textContent).toContain('Anime')
+		);
+		await fireEvent.submit(form);
+		await vi.waitFor(() => expect(onadded).toHaveBeenCalledWith(added));
+		expect(post).toHaveBeenCalledWith('/api/v1/shows', {
+			body: expect.objectContaining({ seriesType: 'anime' })
+		});
+	});
+
+	it('sends a series type the user picks before details load', async () => {
+		signIn(['library:add']);
+		let resolveDetails!: (value: unknown) => void;
+		const detailsPromise = new Promise((resolve) => {
+			resolveDetails = resolve;
+		});
+		get.mockReturnValue(detailsPromise as never);
+		const { form, onadded } = await renderDialog({
+			status: null,
+			proposedSeriesType: 'standard'
+		});
+
+		const trigger = screen.getByRole('combobox', { name: 'Series type' });
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Daily' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.submit(form);
+
+		await vi.waitFor(() => expect(onadded).toHaveBeenCalledWith(added));
+		expect(post).toHaveBeenCalledWith('/api/v1/shows', {
+			body: expect.objectContaining({ seriesType: 'daily' })
+		});
+		resolveDetails({ data: [], error: undefined });
+	});
+
 	it('sends searchOnAdd when the user asks for a search and may run it', async () => {
 		signIn(['library:add', 'search:run']);
 		const { form, onadded } = await renderDialog();

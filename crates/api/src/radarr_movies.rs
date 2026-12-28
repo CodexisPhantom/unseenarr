@@ -30,7 +30,8 @@ use unseenarr_core::release;
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure, from_problem};
+use crate::compat_addresses::{CompatAddress, movie_in_address, selected_movie_profile};
 use crate::tmdb;
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -139,13 +140,10 @@ fn build_movie_view(
     collections: &HashMap<i32, MovieCollectionResource>,
     files: &HashMap<i32, movie_files::Model>,
     formats: &ProfileFormats,
+    address: &CompatAddress,
 ) -> MovieView {
     let model = &stored.model;
-    let primary = stored
-        .profiles
-        .iter()
-        .find(|profile| profile.is_primary)
-        .or_else(|| stored.profiles.first());
+    let primary = selected_movie_profile(stored, address);
     let quality_profile_id = primary.map_or(0, |profile| profile.quality_profile_id);
     let file = primary
         .and_then(|profile| profile.file_id)
@@ -203,6 +201,7 @@ fn build_movie_view(
 pub(crate) async fn load_movie_views(
     state: &AppState,
     movies: &[StoredMovie],
+    address: &CompatAddress,
 ) -> Result<Vec<MovieView>, CompatError> {
     if movies.is_empty() {
         return Ok(Vec::new());
@@ -211,12 +210,7 @@ pub(crate) async fn load_movie_views(
     let primary_file_ids: Vec<i32> = movies
         .iter()
         .filter_map(|movie| {
-            movie
-                .profiles
-                .iter()
-                .find(|profile| profile.is_primary)
-                .or_else(|| movie.profiles.first())
-                .and_then(|profile| profile.file_id)
+            selected_movie_profile(movie, address).and_then(|profile| profile.file_id)
         })
         .collect();
 
@@ -244,27 +238,32 @@ pub(crate) async fn load_movie_views(
         })
         .collect();
 
-    let formats = load_profile_formats(state, movies).await?;
+    let formats = load_profile_formats(state, movies, address).await?;
 
     Ok(movies
         .iter()
-        .map(|movie| build_movie_view(movie, &root_folder_map, &collection_map, &files, &formats))
+        .map(|movie| {
+            build_movie_view(
+                movie,
+                &root_folder_map,
+                &collection_map,
+                &files,
+                &formats,
+                address,
+            )
+        })
         .collect())
 }
 
 async fn load_profile_formats(
     state: &AppState,
     movies: &[StoredMovie],
+    address: &CompatAddress,
 ) -> Result<ProfileFormats, CompatError> {
     let profile_ids: BTreeSet<i32> = movies
         .iter()
         .filter_map(|movie| {
-            movie
-                .profiles
-                .iter()
-                .find(|profile| profile.is_primary)
-                .or_else(|| movie.profiles.first())
-                .map(|profile| profile.quality_profile_id)
+            selected_movie_profile(movie, address).map(|profile| profile.quality_profile_id)
         })
         .collect();
 
@@ -419,6 +418,7 @@ async fn summary_resources(
     caller: &ApiKeyCaller,
     summaries: &[MovieSummary],
     imdb_id: Option<&str>,
+    address: &CompatAddress,
 ) -> Result<Vec<LookupMovieResource>, CompatError> {
     let now = db::now();
     let mut out = Vec::with_capacity(summaries.len());
@@ -431,8 +431,11 @@ async fn summary_resources(
             None
         };
         match stored {
-            Some(stored) if movie_visible(state, caller, &stored).await? => {
-                let views = load_movie_views(state, &[stored]).await?;
+            Some(stored)
+                if movie_in_address(&stored, address)
+                    && movie_visible(state, caller, &stored).await? =>
+            {
+                let views = load_movie_views(state, &[stored], address).await?;
                 out.extend(views.iter().map(|view| lookup_movie_resource(view, &now)));
             }
             _ => out.push(lookup_movie_resource(
@@ -474,6 +477,7 @@ pub(crate) async fn allowed_folders_for_read(
 pub async fn list_movies(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<MovieResource>>, CompatError> {
     let allowed = allowed_folders_for_read(&state, &caller, Permission::LibraryRead).await?;
@@ -493,16 +497,18 @@ pub async fn list_movies(
         }
         _ => db::movies::list(&state.db).await.map_err(db_failed)?,
     };
-    let movies: Vec<_> = match allowed {
-        None => movies,
-        Some(allowed) => movies
-            .into_iter()
-            .filter(|movie| allowed.contains(&movie.model.root_folder_id))
-            .collect(),
-    };
+    let movies: Vec<_> = movies
+        .into_iter()
+        .filter(|movie| movie_in_address(movie, &address))
+        .filter(|movie| {
+            allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&movie.model.root_folder_id))
+        })
+        .collect();
 
     let now = db::now();
-    let views = load_movie_views(&state, &movies).await?;
+    let views = load_movie_views(&state, &movies, &address).await?;
     let resources = views
         .iter()
         .map(|view| movie_resource(view, &now))
@@ -514,6 +520,7 @@ pub async fn list_movies(
 pub async fn get_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Path(raw_id): Path<String>,
 ) -> Result<Json<MovieResource>, CompatError> {
     let id = raw_id
@@ -525,6 +532,7 @@ pub async fn get_movie(
     let stored = db::movies::find(&state.db, id)
         .await
         .map_err(db_failed)?
+        .filter(|stored| movie_in_address(stored, &address))
         .ok_or_else(CompatError::not_found)?;
     if !caller.has_all_libraries(Permission::LibraryRead) {
         let library_id =
@@ -537,7 +545,7 @@ pub async fn get_movie(
         }
     }
     let now = db::now();
-    let views = load_movie_views(&state, &[stored]).await?;
+    let views = load_movie_views(&state, &[stored], &address).await?;
     let view = views.first().ok_or_else(CompatError::not_found)?;
     Ok(Json(movie_resource(view, &now)))
 }
@@ -554,6 +562,7 @@ pub async fn get_movie(
 pub async fn lookup_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<LookupMovieResource>>, CompatError> {
     let raw_term = query_param(&params, "term").unwrap_or_default();
@@ -565,7 +574,7 @@ pub async fn lookup_movie(
             let provider = lookup_provider(&state).await?;
             match provider.search(&text).await {
                 Ok(summaries) => Ok(Json(
-                    summary_resources(&state, &caller, &summaries, None).await?,
+                    summary_resources(&state, &caller, &summaries, None, &address).await?,
                 )),
                 Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
                 Err(error) => {
@@ -578,7 +587,8 @@ pub async fn lookup_movie(
             let provider = lookup_provider(&state).await?;
             match provider.find_by_imdb_id(&imdb_id).await {
                 Ok(summaries) => Ok(Json(
-                    summary_resources(&state, &caller, &summaries, Some(&imdb_id)).await?,
+                    summary_resources(&state, &caller, &summaries, Some(&imdb_id), &address)
+                        .await?,
                 )),
                 Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
                 Err(error) => {
@@ -587,7 +597,7 @@ pub async fn lookup_movie(
                 }
             }
         }
-        LookupTerm::Tmdb(tmdb_id) => lookup_by_tmdb_id(&state, &caller, tmdb_id).await,
+        LookupTerm::Tmdb(tmdb_id) => lookup_by_tmdb_id(&state, &caller, tmdb_id, &address).await,
     }
 }
 
@@ -604,14 +614,16 @@ async fn lookup_by_tmdb_id(
     state: &AppState,
     caller: &ApiKeyCaller,
     tmdb_id: i32,
+    address: &CompatAddress,
 ) -> Result<Json<Vec<LookupMovieResource>>, CompatError> {
     let now = db::now();
     if let Some(stored) = db::movies::find_movie_by_tmdb_id(&state.db, tmdb_id)
         .await
         .map_err(db_failed)?
+        && movie_in_address(&stored, address)
         && movie_visible(state, caller, &stored).await?
     {
-        let views = load_movie_views(state, &[stored]).await?;
+        let views = load_movie_views(state, &[stored], address).await?;
         let resources = views
             .iter()
             .map(|view| lookup_movie_resource(view, &now))
@@ -730,12 +742,22 @@ async fn check_tags_compat(state: &AppState, ids: &[i32]) -> Result<(), CompatEr
     Ok(())
 }
 
-async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
+async fn check_profile_compat(
+    state: &AppState,
+    address: &CompatAddress,
+    id: i32,
+) -> Result<(), CompatError> {
     let found = db::profiles::find(&state.db, id).await.map_err(db_failed)?;
     if !found.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
         return Err(CompatError::validation(
             "qualityProfileId",
             "must be the id of an existing movie quality profile",
+        ));
+    }
+    if address.named() && !address.contains(id) {
+        return Err(CompatError::validation(
+            "qualityProfileId",
+            "must be a profile offered by this server address",
         ));
     }
     Ok(())
@@ -744,9 +766,10 @@ async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatErr
 async fn movie_resource_of(
     state: &AppState,
     stored: &StoredMovie,
+    address: &CompatAddress,
 ) -> Result<MovieResource, CompatError> {
     let now = db::now();
-    let views = load_movie_views(state, std::slice::from_ref(stored)).await?;
+    let views = load_movie_views(state, std::slice::from_ref(stored), address).await?;
     let view = views.into_iter().next().ok_or_else(|| {
         tracing::error!("radarr compat movie: stored movie vanished from view");
         CompatError::internal()
@@ -758,6 +781,7 @@ async fn movie_resource_of(
 pub async fn create_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<MovieRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
@@ -771,14 +795,60 @@ pub async fn create_movie(
         db::profiles::MOVIE,
     )
     .await?;
-    check_profile_compat(&state, add.quality_profile_id).await?;
+    check_profile_compat(&state, &address, add.quality_profile_id).await?;
     check_tags_compat(&state, &add.tags).await?;
-    if db::movies::find_movie_by_tmdb_id(&state.db, add.tmdb_id)
+    if let Some(existing) = db::movies::find_movie_by_tmdb_id(&state.db, add.tmdb_id)
         .await
         .map_err(db_failed)?
-        .is_some()
     {
-        return Err(duplicate_tmdb(add.tmdb_id));
+        if !address.named() || movie_in_address(&existing, &address) {
+            return Err(duplicate_tmdb(add.tmdb_id));
+        }
+        // A named address sees the title as missing when it has none of the
+        // address's profiles: attach the requested one instead of refusing
+        // the add as a duplicate.
+        let existing_library = library_of_folder(
+            &state,
+            &caller,
+            Permission::LibraryAdd,
+            existing.model.root_folder_id,
+        )
+        .await?;
+        let updated = db::movies::attach_address_profile(
+            &state.db,
+            existing.model.id,
+            add.quality_profile_id,
+            &address.profile_ids,
+        )
+        .await
+        .map_err(|error| match error {
+            db::movies::MovieError::NotFound => CompatError::not_found(),
+            db::movies::MovieError::ProfileTaken => duplicate_tmdb(add.tmdb_id),
+            db::movies::MovieError::Db(error) => db_failed(error),
+            other => {
+                tracing::error!(?other, "radarr compat movie add: attach failed");
+                CompatError::internal()
+            }
+        })?;
+        let actor = Actor::of(&state, &caller).await;
+        let event = Event::new("movie.profile_added")
+            .target("movie", updated.model.id)
+            .data(json!({ "qualityProfileId": add.quality_profile_id }));
+        record(&state, &actor, &ip, event).await;
+        state.publish_movie_changed_in_library(updated.model.id, existing_library);
+        if add.search_for_movie && updated.model.monitored {
+            spawn_movie_search_on_add(
+                &state,
+                &caller,
+                &updated,
+                existing_library,
+                address.named().then(|| address.profile_ids.clone()),
+            );
+        }
+        return Ok((
+            StatusCode::CREATED,
+            Json(movie_resource_of(&state, &updated, &address).await?),
+        ));
     }
     if db::import_exclusions::is_movie_excluded(&state.db, add.tmdb_id)
         .await
@@ -872,71 +942,95 @@ pub async fn create_movie(
     .await;
     state.publish_movie_changed_in_library(created.model.id, library_id);
     if add.search_for_movie && created.model.monitored {
-        if caller.allows_in_library(Permission::SearchRun, library_id) {
-            let state = state.clone();
-            let created = created.clone();
-            let search_actor = crate::events::actor_of(&caller);
-            let shutdown = state.shutdown.clone();
-            tokio::spawn(async move {
-                if shutdown.is_cancelled() {
-                    tracing::info!(
-                        movie_id = created.model.id,
-                        "radarr compat search on add skipped because shutdown has begun"
-                    );
-                    return;
-                }
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => {
-                        tracing::info!(
-                            movie_id = created.model.id,
-                            "radarr compat search on add interrupted by shutdown"
-                        );
-                    }
-                    () = async {
-                        if crate::automation::paused(&state).await {
-                            tracing::info!(
-                                movie_id = created.model.id,
-                                "radarr compat search on add skipped because automation is paused"
-                            );
-                            return;
-                        }
-                        if let Err(problem) =
-                            crate::missing_search::search_movie(&state, &created, &search_actor).await
-                        {
-                            tracing::warn!(
-                                movie_id = created.model.id,
-                                detail = %problem.title,
-                                "search on add failed"
-                            );
-                        }
-                    } => {}
-                }
-            });
-        } else {
-            tracing::warn!(
-                movie_id = created.model.id,
-                "radarr compat movie add: search skipped, key lacks `search:run` in the movie's library"
-            );
-        }
+        spawn_movie_search_on_add(
+            &state,
+            &caller,
+            &created,
+            library_id,
+            address.named().then(|| address.profile_ids.clone()),
+        );
     }
 
     Ok((
         StatusCode::CREATED,
-        Json(movie_resource_of(&state, &created).await?),
+        Json(movie_resource_of(&state, &created, &address).await?),
     ))
+}
+
+/// Starts the search-on-add task for a newly added or newly attached movie
+/// profile, limited to the named address's profiles when there is one.
+fn spawn_movie_search_on_add(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    movie: &StoredMovie,
+    library_id: i32,
+    allowed_quality_profiles: Option<Vec<i32>>,
+) {
+    if !caller.allows_in_library(Permission::SearchRun, library_id) {
+        tracing::warn!(
+            movie_id = movie.model.id,
+            "radarr compat movie add: search skipped, key lacks `search:run` in the movie's library"
+        );
+        return;
+    }
+    let state = state.clone();
+    let movie = movie.clone();
+    let search_actor = crate::events::actor_of(caller);
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        if shutdown.is_cancelled() {
+            tracing::info!(
+                movie_id = movie.model.id,
+                "radarr compat search on add skipped because shutdown has begun"
+            );
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                tracing::info!(
+                    movie_id = movie.model.id,
+                    "radarr compat search on add interrupted by shutdown"
+                );
+            }
+            () = async {
+                if crate::automation::paused(&state).await {
+                    tracing::info!(
+                        movie_id = movie.model.id,
+                        "radarr compat search on add skipped because automation is paused"
+                    );
+                    return;
+                }
+                if let Err(problem) = crate::missing_search::search_movie_for_profiles(
+                    &state,
+                    &movie,
+                    &search_actor,
+                    allowed_quality_profiles.as_deref(),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        movie_id = movie.model.id,
+                        detail = %problem.title,
+                        "search on add failed"
+                    );
+                }
+            } => {}
+        }
+    });
 }
 
 /// `PUT /radarr/api/v3/movie` (the id travels in the body, no `/{id}`).
 pub async fn update_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<MovieRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
     let CompatJson(request) = body?;
     let update = request.into_update().map_err(map_error)?;
-    apply_movie_update(caller, state, ip, update).await
+    apply_movie_update(caller, state, address, ip, update).await
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -952,6 +1046,7 @@ pub(crate) struct UpdateMovieByIdQuery {
 pub async fn update_movie_by_id(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     Path(raw_id): Path<String>,
     Query(query): Query<UpdateMovieByIdQuery>,
@@ -972,18 +1067,20 @@ pub async fn update_movie_by_id(
     }
     request.id = Some(id);
     let update = request.into_update().map_err(map_error)?;
-    apply_movie_update(caller, state, ip, update).await
+    apply_movie_update(caller, state, address, ip, update).await
 }
 
 async fn apply_movie_update(
     caller: ApiKeyCaller,
     state: AppState,
+    address: CompatAddress,
     ip: ClientIp,
     update: UpdateMovie,
 ) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
     let stored = db::movies::find(&state.db, update.id)
         .await
         .map_err(db_failed)?
+        .filter(|stored| movie_in_address(stored, &address))
         .ok_or_else(CompatError::not_found)?;
     let library_id = library_of_folder(
         &state,
@@ -999,7 +1096,7 @@ async fn apply_movie_update(
         check_tags_compat(&state, tags).await?;
     }
     if let Some(profile_id) = update.quality_profile_id {
-        check_profile_compat(&state, profile_id).await?;
+        check_profile_compat(&state, &address, profile_id).await?;
     }
     // Attaching a new profile is an add, as in native `POST
     // /movies/{id}/profiles` (`library:add`): an edit-only key must not gain
@@ -1070,7 +1167,7 @@ async fn apply_movie_update(
     // Upstream `PUT /movie/{id}` answers 202; Seerr's body-id form keeps it.
     Ok((
         StatusCode::ACCEPTED,
-        Json(movie_resource_of(&state, &stored).await?),
+        Json(movie_resource_of(&state, &stored, &address).await?),
     ))
 }
 
@@ -1087,6 +1184,7 @@ async fn apply_movie_update(
 pub async fn bulk_update_movies(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<MovieEditorRequest>, CompatError>,
 ) -> Result<Json<Vec<MovieResource>>, CompatError> {
@@ -1103,12 +1201,16 @@ pub async fn bulk_update_movies(
     tag_ids.extend(update.remove_tags.iter().copied());
     check_tags_compat(&state, &tag_ids).await?;
     if let Some(profile_id) = update.quality_profile_id {
-        check_profile_compat(&state, profile_id).await?;
+        check_profile_compat(&state, &address, profile_id).await?;
     }
     let stored = db::movies::find_by_ids(&state.db, &ids)
         .await
         .map_err(db_failed)?;
-    if stored.len() != ids.len() {
+    if stored.len() != ids.len()
+        || stored
+            .iter()
+            .any(|movie| !movie_in_address(movie, &address))
+    {
         return Err(CompatError::not_found());
     }
     let mut by_id: HashMap<i32, StoredMovie> = stored
@@ -1152,6 +1254,7 @@ pub async fn bulk_update_movies(
             add_tags: update.add_tags.clone(),
             remove_tags: update.remove_tags.clone(),
             quality_profile_id: update.quality_profile_id,
+            keep_primary_profile: address.named(),
         },
     )
     .await
@@ -1207,7 +1310,7 @@ pub async fn bulk_update_movies(
         state.publish_movie_changed_in_library(stored.model.id, library_ids[index]);
     }
     let now = db::now();
-    let views = load_movie_views(&state, &updated).await?;
+    let views = load_movie_views(&state, &updated, &address).await?;
     Ok(Json(
         views
             .iter()
@@ -1229,6 +1332,7 @@ pub(crate) struct DeleteMovieQuery {
 pub async fn delete_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     Path(raw_id): Path<String>,
     Query(params): Query<DeleteMovieQuery>,
@@ -1243,11 +1347,12 @@ pub async fn delete_movie(
         .grabs
         .acquire(&crate::grab::movie_title_lock_key(id))
         .await;
-    let movie = db::movies::find(&state.db, id)
+    let stored = db::movies::find(&state.db, id)
         .await
         .map_err(db_failed)?
-        .ok_or_else(CompatError::not_found)?
-        .model;
+        .filter(|stored| movie_in_address(stored, &address))
+        .ok_or_else(CompatError::not_found)?;
+    let movie = stored.model.clone();
     let library_id = library_of_folder(
         &state,
         &caller,
@@ -1255,6 +1360,102 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
+    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
+    let delete_files = params.delete_files.unwrap_or(false);
+    let address_links: Vec<_> = stored
+        .profiles
+        .iter()
+        .filter(|profile| address.contains(profile.quality_profile_id))
+        .collect();
+    let keeps_other_profiles = address_links.len() < stored.profiles.len();
+    if address.named() && keeps_other_profiles {
+        let mut active = Vec::new();
+        for link in &address_links {
+            active.extend(
+                db::downloads::list_active_for_movie_profile(&state.db, link.id)
+                    .await
+                    .map_err(db_failed)?,
+            );
+        }
+        if !active.is_empty() {
+            return Err(CompatError::conflict(
+                crate::downloads::active_downloads_detail("movie", &active),
+            ));
+        }
+        let actor = Actor::of(&state, &caller).await;
+        if delete_files {
+            let file_ids: Vec<i32> = address_links
+                .iter()
+                .filter_map(|link| link.file_id)
+                .collect();
+            let files = db::movies::files_by_ids(&state.db, &file_ids)
+                .await
+                .map_err(db_failed)?;
+            let mut prepared = Vec::with_capacity(address_links.len());
+            for link in &address_links {
+                let Some(file_id) = link.file_id else {
+                    continue;
+                };
+                let Some(file) = files.get(&file_id) else {
+                    continue;
+                };
+                let entry = crate::movies::prepare_movie_file_delete(&state, &caller, &movie, file)
+                    .await
+                    .map_err(|problem| {
+                        tracing::error!(
+                            movie_id = id,
+                            code = %problem.code,
+                            detail = ?problem.detail,
+                            "radarr compat movie delete: could not check a profile file"
+                        );
+                        from_problem(problem)
+                    })?;
+                prepared.push((entry, link.quality_profile_id));
+            }
+            for (entry, quality_profile_id) in prepared {
+                let relative_path = entry.relative_path.clone();
+                crate::movies::execute_movie_file_delete(
+                    &state,
+                    &movie,
+                    entry,
+                    Some(quality_profile_id),
+                )
+                .await
+                .map_err(|problem| {
+                    tracing::error!(
+                        movie_id = id,
+                        code = %problem.code,
+                        detail = ?problem.detail,
+                        "radarr compat movie delete: could not delete a profile file"
+                    );
+                    from_problem(problem)
+                })?;
+                let event = Event::new("movie.file_deleted")
+                    .target("movie", id)
+                    .data(json!({ "relativePath": relative_path }));
+                record(&state, &actor, &ip, event).await;
+            }
+        }
+        let link_ids: Vec<i32> = address_links.iter().map(|link| link.id).collect();
+        db::movies::detach_profiles(&state.db, id, &link_ids, &[])
+            .await
+            .map_err(|error| match error {
+                db::movies::MovieError::NotFound => CompatError::not_found(),
+                db::movies::MovieError::Db(error) => db_failed(error),
+                other => {
+                    tracing::error!(?other, "radarr compat movie delete: detach failed");
+                    CompatError::internal()
+                }
+            })?;
+        for link in &address_links {
+            let event = Event::new("movie.profile_removed")
+                .target("movie", id)
+                .data(json!({ "movieProfileId": link.id }));
+            record(&state, &actor, &ip, event).await;
+        }
+        state.publish_movie_changed_in_library(id, library_id);
+        return Ok(StatusCode::OK);
+    }
     let active = db::downloads::list_active_for_movie(&state.db, id)
         .await
         .map_err(db_failed)?;
@@ -1263,8 +1464,6 @@ pub async fn delete_movie(
             crate::downloads::active_downloads_detail("movie", &active),
         ));
     }
-    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
-    let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
     let mut outside_files = Vec::new();
     let target = if delete_files {

@@ -1057,8 +1057,12 @@ pub struct BulkPatch {
     /// Tag ids removed from every movie's tag set.
     pub remove_tags: Vec<i32>,
     /// A `quality_profiles` id made the primary profile of every movie,
-    /// attached first when the movie does not have it yet.
+    /// attached first when the movie does not have it yet. With
+    /// `keep_primary_profile` the profile is attached as non-primary instead
+    /// and the current primary stays.
     pub quality_profile_id: Option<i32>,
+    /// Attach `quality_profile_id` without changing which profile is primary.
+    pub keep_primary_profile: bool,
 }
 
 /// Applies `patch` to every movie in `ids` in one transaction: either every
@@ -1108,15 +1112,21 @@ pub async fn bulk_update(
                 .filter(movie_profiles::Column::QualityProfileId.eq(quality_profile_id))
                 .one(&txn)
                 .await?;
-            match existing {
-                Some(link) => make_primary(&txn, id, link.id).await?,
-                None => {
-                    movie_profiles::Entity::update_many()
-                        .col_expr(movie_profiles::Column::IsPrimary, false.into())
-                        .filter(movie_profiles::Column::MovieId.eq(id))
-                        .exec(&txn)
-                        .await?;
-                    insert_profile(&txn, id, quality_profile_id, true).await?;
+            if patch.keep_primary_profile {
+                if existing.is_none() {
+                    insert_profile(&txn, id, quality_profile_id, false).await?;
+                }
+            } else {
+                match existing {
+                    Some(link) => make_primary(&txn, id, link.id).await?,
+                    None => {
+                        movie_profiles::Entity::update_many()
+                            .col_expr(movie_profiles::Column::IsPrimary, false.into())
+                            .filter(movie_profiles::Column::MovieId.eq(id))
+                            .exec(&txn)
+                            .await?;
+                        insert_profile(&txn, id, quality_profile_id, true).await?;
+                    }
                 }
             }
         }
@@ -1184,6 +1194,41 @@ pub async fn add_profile(
     Ok(movie)
 }
 
+/// Attaches a quality profile from a named compatibility address to a movie
+/// as a non-primary profile, after checking inside the transaction that the
+/// movie still has none of the address's profiles. Returns
+/// [`MovieError::ProfileTaken`] when any of them is already attached or the
+/// requested one is.
+pub async fn attach_address_profile(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    quality_profile_id: i32,
+    address_profile_ids: &[i32],
+) -> Result<Movie, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    if movies::Entity::find_by_id(movie_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(MovieError::NotFound);
+    }
+    let profiles = movie_profiles::Entity::find()
+        .filter(movie_profiles::Column::MovieId.eq(movie_id))
+        .all(&txn)
+        .await?;
+    if profiles
+        .iter()
+        .any(|profile| address_profile_ids.contains(&profile.quality_profile_id))
+    {
+        return Err(MovieError::ProfileTaken);
+    }
+    insert_profile(&txn, movie_id, quality_profile_id, false).await?;
+    let movie = find(&txn, movie_id).await?.ok_or(MovieError::NotFound)?;
+    txn.commit().await?;
+    Ok(movie)
+}
+
 /// Detaches a profile. Its file, if any, stays as an unmanaged file. The
 /// primary profile cannot go while another exists, and the last one never.
 /// Refused while a download outside the final states references the profile;
@@ -1215,6 +1260,69 @@ pub async fn remove_profile(
     movie_profiles::Entity::delete_by_id(movie_profile_id)
         .exec(&txn)
         .await?;
+    let movie = find(&txn, movie_id).await?.ok_or(MovieError::NotFound)?;
+    txn.commit().await?;
+    Ok(movie)
+}
+
+/// The quality profile id behind a `movie_profiles` link, when the link
+/// still exists.
+pub async fn link_quality_profile_id(
+    db: &impl ConnectionTrait,
+    link_id: i32,
+) -> Result<Option<i32>, DbErr> {
+    Ok(movie_profiles::Entity::find_by_id(link_id)
+        .one(db)
+        .await?
+        .map(|link| link.quality_profile_id))
+}
+
+/// Detaches the given profile links of a movie in one transaction and
+/// deletes the listed managed files of those profiles. Links of other
+/// profiles and their files stay. When the primary link is detached, the
+/// first remaining link by id becomes primary. A link id that is not of
+/// this movie is ignored.
+pub async fn detach_profiles(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    profile_link_ids: &[i32],
+    delete_file_ids: &[i32],
+) -> Result<Movie, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    if movies::Entity::find_by_id(movie_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(MovieError::NotFound);
+    }
+    if !delete_file_ids.is_empty() {
+        movie_files::Entity::delete_many()
+            .filter(movie_files::Column::MovieId.eq(movie_id))
+            .filter(movie_files::Column::Id.is_in(delete_file_ids.iter().copied()))
+            .exec(&txn)
+            .await?;
+    }
+    if !profile_link_ids.is_empty() {
+        movie_profiles::Entity::delete_many()
+            .filter(movie_profiles::Column::MovieId.eq(movie_id))
+            .filter(movie_profiles::Column::Id.is_in(profile_link_ids.iter().copied()))
+            .exec(&txn)
+            .await?;
+    }
+    let remaining = movie_profiles::Entity::find()
+        .filter(movie_profiles::Column::MovieId.eq(movie_id))
+        .order_by_asc(movie_profiles::Column::Id)
+        .all(&txn)
+        .await?;
+    if !remaining.is_empty() && !remaining.iter().any(|link| link.is_primary) {
+        let primary_id = remaining[0].id;
+        movie_profiles::Entity::update_many()
+            .col_expr(movie_profiles::Column::IsPrimary, true.into())
+            .filter(movie_profiles::Column::Id.eq(primary_id))
+            .exec(&txn)
+            .await?;
+    }
     let movie = find(&txn, movie_id).await?.ok_or(MovieError::NotFound)?;
     txn.commit().await?;
     Ok(movie)

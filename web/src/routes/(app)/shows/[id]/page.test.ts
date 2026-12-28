@@ -7,20 +7,23 @@ import { api } from '#lib/api/client.js';
 import { session } from '#lib/session.svelte.js';
 import type { Show } from '#lib/shows.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
+import { pageState } from '#lib/test-utils/page-state.svelte.js';
 import ShowPage from './+page.svelte';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)
 }));
-vi.mock('$app/state', () => ({
-	page: { params: { id: '7' }, url: new URL('http://localhost/shows/7') }
-}));
+vi.mock('$app/state', async () => {
+	const { pageState } = await import('#lib/test-utils/page-state.svelte.js');
+	return { page: pageState };
+});
 vi.mock('#lib/api/client.js', () => ({
 	api: { GET: vi.fn(), POST: vi.fn(), PATCH: vi.fn(), DELETE: vi.fn() }
 }));
 
 const get = vi.mocked(api.GET);
+const post = vi.mocked(api.POST);
 const patch = vi.mocked(api.PATCH);
 const del = vi.mocked(api.DELETE);
 
@@ -56,6 +59,7 @@ const show: Show = {
 
 beforeEach(async () => {
 	await setup();
+	pageState.params.id = '7';
 	session.me = {
 		user: {
 			id: 'u1',
@@ -451,6 +455,28 @@ describe('ShowPage', () => {
 		expect(within(pilotRow).queryByText('—')).toBeNull();
 	});
 
+	it('changes the series type without renaming files', async () => {
+		if (session.me) session.me.permissions = [...session.me.permissions, 'library:edit'];
+		answerGets();
+		const updated = { ...show, seriesType: 'anime' };
+		patch.mockResolvedValue({ data: updated, error: undefined } as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		const trigger = await screen.findByRole('combobox', { name: 'Series type' });
+		expect(trigger.textContent).toContain('Standard');
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Anime' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}', {
+				params: { path: { id: 7 } },
+				body: { seriesType: 'anime' }
+			})
+		);
+	});
+
 	it('shows Rename and Move with library:edit and hides them without it', async () => {
 		answerGets();
 		session.me!.permissions = ['library:read', 'library:edit'];
@@ -466,5 +492,184 @@ describe('ShowPage', () => {
 		await screen.findByRole('heading', { name: /Pilot Show/ });
 		expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Move' })).toBeNull();
+	});
+
+	const tvSearchResponse = {
+		showId: 7,
+		episodeId: 101,
+		seasonNumber: null,
+		qualityProfileId: 11,
+		showProfileId: 8,
+		indexerErrors: [],
+		releases: [
+			{
+				id: 'rel-1',
+				guid: 'rel-1',
+				title: 'Pilot.S01E01.1080p',
+				indexerId: 1,
+				indexerName: 'Indexer',
+				qualityId: 7,
+				qualityName: 'WEBDL-1080p',
+				size: 1000,
+				seeders: 10,
+				leechers: 0,
+				publishedAt: null,
+				ageHours: 5,
+				protocol: 'torrent',
+				languages: ['en'],
+				releaseGroup: null,
+				proper: false,
+				repack: false,
+				accepted: true,
+				rejections: [],
+				score: {
+					rank: 1,
+					qualityRank: 1,
+					customFormatScore: 0,
+					revision: 1,
+					indexerPriority: 25,
+					seederScore: 1,
+					preferredSizeDistance: null
+				},
+				episodeIds: [101],
+				releaseType: 'episode'
+			}
+		]
+	};
+
+	function answerEpisodeGetsWithReleases() {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows/{id}') {
+				return { data: episodeShow, error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/shows/{id}/files') {
+				return { data: [episodeFile], error: undefined };
+			}
+			if (path === '/api/v1/quality-profiles') {
+				return {
+					data: [
+						{ id: 10, name: 'TV SD', mediaKind: 'show' },
+						{ id: 11, name: 'TV HD', mediaKind: 'show' }
+					],
+					error: undefined
+				};
+			}
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (
+				path === '/api/v1/episodes/{episode_id}/releases' ||
+				path === '/api/v1/shows/{id}/seasons/{season_number}/releases'
+			) {
+				return { data: tvSearchResponse, error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+	}
+
+	it('hides the search buttons without search:run', async () => {
+		answerEpisodeGetsWithReleases();
+		session.me!.permissions = ['library:read', 'profiles:read'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /Pilot Show/ });
+
+		expect(screen.queryByRole('button', { name: 'Search missing' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Search Season 1 releases' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Search S01E01 releases' })).toBeNull();
+	});
+
+	it('starts an automatic search for the whole show with search:run', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'search:run'];
+		post.mockResolvedValue({
+			data: { searched: 3, grabbed: 1 },
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search missing' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/search', {
+				params: { path: { id: 7 } }
+			})
+		);
+		const status = await screen.findByRole('status');
+		expect(status.textContent).toBe('Searched 3 searches and grabbed 1 release.');
+	});
+
+	it('opens the release search dialog for a season', async () => {
+		answerEpisodeGetsWithReleases();
+		session.me!.permissions = ['library:read', 'search:run', 'profiles:read', 'release:grab'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search Season 1 releases' }));
+		expect(await screen.findByText('Search releases for Season 1')).toBeTruthy();
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/shows/{id}/seasons/{season_number}/releases', {
+				params: { path: { id: 7, season_number: 1 }, query: { profileId: 11 } }
+			})
+		);
+		expect(await screen.findByText('Pilot.S01E01.1080p')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Grab Pilot.S01E01.1080p' })).toBeTruthy();
+	});
+
+	it('opens the release search dialog for an episode', async () => {
+		answerEpisodeGetsWithReleases();
+		session.me!.permissions = ['library:read', 'search:run', 'profiles:read'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search S01E01 releases' }));
+		expect(await screen.findByText('Search releases for S01E01 Pilot')).toBeTruthy();
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/episodes/{episode_id}/releases', {
+				params: { path: { episode_id: 101 }, query: { profileId: 11 } }
+			})
+		);
+	});
+
+	it('clears search state on show navigation and ignores a late search result', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'search:run'];
+		let resolveSearch!: (value: unknown) => void;
+		post.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveSearch = resolve;
+				}) as never
+		);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search missing' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/search', {
+				params: { path: { id: 7 } }
+			})
+		);
+		pageState.params.id = '8';
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Searching…' })).toBeNull()
+		);
+		resolveSearch({
+			data: { searched: 2, grabbed: 0 },
+			error: undefined,
+			response: { status: 200 }
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(screen.queryByRole('status')).toBeNull();
+	});
+
+	it('clears a failed search message when navigating to another show', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'search:run'];
+		post.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The search failed.' },
+			response: { status: 409 }
+		} as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search missing' }));
+		expect(await screen.findByText('The search failed.')).toBeTruthy();
+		pageState.params.id = '8';
+		await vi.waitFor(() => expect(screen.queryByText('The search failed.')).toBeNull());
 	});
 });

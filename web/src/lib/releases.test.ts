@@ -10,7 +10,8 @@ import {
 	rejectionText,
 	sortReleases,
 	type Problem,
-	type Release
+	type Release,
+	type TvRelease
 } from './releases.js';
 
 function release(id: string, overrides: Partial<Release> = {}): Release {
@@ -49,7 +50,7 @@ function release(id: string, overrides: Partial<Release> = {}): Release {
 	};
 }
 
-const ids = (releases: readonly Release[]) => releases.map((r) => r.id);
+const ids = <T extends { id: string }>(releases: readonly T[]) => releases.map((r) => r.id);
 
 describe('sortReleases', () => {
 	const a = release('a', { size: 300, seeders: 5, title: 'B movie' });
@@ -198,10 +199,61 @@ describe('grabProblemMessage', () => {
 			'This release is no longer available. Search again.'
 		);
 		expect(grabProblemMessage(undefined, 409)).toContain('already active');
+		expect(grabProblemMessage(undefined, 409)).not.toContain('movie');
 		expect(grabProblemMessage(undefined, 422)).toBe('The quality profile rejected this release.');
 		expect(grabProblemMessage(undefined, 502)).toBe(
 			'The download client did not accept this release.'
 		);
 		expect(grabProblemMessage(undefined, 500)).toBe('The release could not be grabbed.');
+	});
+});
+
+describe('TV releases', () => {
+	const first: TvRelease = {
+		id: 'first',
+		guid: 'first',
+		title: 'Pilot.S01E01',
+		indexerId: 1,
+		indexerName: 'Indexer',
+		qualityId: 7,
+		qualityName: 'WEBDL-1080p',
+		size: 1000,
+		seeders: 10,
+		publishedAt: null,
+		ageHours: 5,
+		protocol: 'torrent',
+		languages: ['en'],
+		releaseGroup: null,
+		proper: false,
+		repack: false,
+		accepted: true,
+		rejections: [],
+		score: {
+			rank: 1,
+			qualityRank: 1,
+			customFormatScore: 0,
+			revision: 1,
+			indexerPriority: 25,
+			seederScore: 1,
+			preferredSizeDistance: null
+		},
+		episodeIds: [101],
+		releaseType: 'episode'
+	};
+	const rejected: TvRelease = {
+		...first,
+		id: 'rejected',
+		guid: 'rejected',
+		title: 'Pilot.S01E01.BAD',
+		accepted: false,
+		rejections: [{ code: 'quality_not_allowed', reason: 'Quality is not allowed' }]
+	};
+
+	it('sorts, filters and formats them with the shared helpers', () => {
+		expect(qualityChoices([first]).map((choice) => choice.name)).toEqual(['WEBDL-1080p']);
+		expect(ids(filterByQuality([first], 7))).toEqual(['first']);
+		expect(ids(sortReleases([rejected, first], 'title', 'asc'))).toEqual(['first', 'rejected']);
+		expect(rejectionText(rejected)).toBe('Quality is not allowed');
+		expect(isGrabDisabled(rejected, false, false)).toBe(true);
 	});
 });

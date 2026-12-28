@@ -53,12 +53,42 @@
 		'settings/indexers': SearchIcon,
 		'settings/notifications': BellIcon,
 		'settings/language-profiles': CaptionsIcon,
+		'settings/server-addresses': ServerIcon,
 		'settings/subtitles': LanguagesIcon,
 		'settings/tags': TagIcon,
 		users: UsersIcon,
 		roles: ShieldIcon,
 		system: ServerIcon,
 		'system/tasks': ClockIcon
+	} as const;
+
+	const hrefs = {
+		'library': resolve('library'),
+		'shows': resolve('shows'),
+		'collections': resolve('collections'),
+		'add': resolve('add'),
+		'assistant': resolve('assistant'),
+		'automations': resolve('automations'),
+		'approvals': resolve('approvals'),
+		'my-requests': resolve('my-requests'),
+		'requests': resolve('requests'),
+		'import': resolve('import'),
+		'activity': resolve('activity'),
+		'settings': resolve('settings'),
+		'settings/profiles': resolve('settings/profiles'),
+		'settings/quality-sizes': resolve('settings/quality-sizes'),
+		'settings/custom-formats': resolve('settings/custom-formats'),
+		'settings/trash-guides': resolve('settings/trash-guides'),
+		'settings/indexers': resolve('settings/indexers'),
+		'settings/notifications': resolve('settings/notifications'),
+		'settings/language-profiles': resolve('settings/language-profiles'),
+		'settings/server-addresses': resolve('settings/server-addresses'),
+		'settings/subtitles': resolve('settings/subtitles'),
+		'settings/tags': resolve('settings/tags'),
+		'users': resolve('users'),
+		'roles': resolve('roles'),
+		'system': resolve('system'),
+		'system/tasks': resolve('system/tasks'),
 	} as const;
 
 	// Presentation only: hidden entries still answer 403 from the API.
@@ -120,7 +150,7 @@
 								>
 									{#snippet child({ props })}
 										<a
-											href={resolve(entry.path as keyof typeof icons)}
+											href={hrefs[entry.path as keyof typeof icons]}
 											aria-current={current ? 'page' : undefined}
 											{...props}
 										>

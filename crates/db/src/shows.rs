@@ -8,7 +8,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, TransactionTrait,
 };
-use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
+use unseenarr_core::metadata::{MetadataError, TvMetadataProvider, usable_alias};
 use unseenarr_core::naming;
 use unseenarr_core::root_folder;
 
@@ -583,6 +583,200 @@ pub async fn aliases_of(db: &DatabaseConnection, show_id: i32) -> Result<Vec<Str
         .into_iter()
         .map(|alias| alias.title)
         .collect())
+}
+
+fn alias_key(title: &str) -> String {
+    title.trim().to_lowercase()
+}
+
+fn clean_aliases(titles: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for title in titles {
+        let title = title.trim();
+        if title.is_empty() || !usable_alias(title) || !seen.insert(alias_key(title)) {
+            continue;
+        }
+        out.push(title.to_owned());
+    }
+    out
+}
+
+/// The aliases of every show that no other show claims by title, original
+/// title or alias. Compared by normalized title, so case, punctuation and
+/// diacritics do not hide a collision. Only shows with an alias appear.
+pub fn matching_aliases_by_show(
+    show_rows: &[shows::Model],
+    alias_rows: &[show_aliases::Model],
+) -> HashMap<i32, Vec<String>> {
+    let mut owners: HashMap<String, HashSet<i32>> = HashMap::new();
+    let mut claim = |title: &str, id: i32| {
+        let key = naming::normalize_title(title);
+        if !key.is_empty() {
+            owners.entry(key).or_default().insert(id);
+        }
+    };
+    for show in show_rows {
+        claim(&show.title, show.id);
+        if let Some(original) = &show.original_title {
+            claim(original, show.id);
+        }
+    }
+    for row in alias_rows {
+        claim(&row.title, row.show_id);
+    }
+    let mut seen: HashMap<i32, HashSet<String>> = HashMap::new();
+    let mut by_show: HashMap<i32, Vec<String>> = HashMap::new();
+    for row in alias_rows {
+        let key = naming::normalize_title(&row.title);
+        if key.is_empty() || !seen.entry(row.show_id).or_default().insert(key.clone()) {
+            continue;
+        }
+        if owners
+            .get(&key)
+            .is_some_and(|ids| ids.iter().all(|id| *id == row.show_id))
+        {
+            by_show
+                .entry(row.show_id)
+                .or_default()
+                .push(row.title.clone());
+        }
+    }
+    by_show
+}
+
+/// The aliases of `show_id` that no other show claims by title, original
+/// title or alias.
+pub fn matching_aliases(
+    show_id: i32,
+    show_rows: &[shows::Model],
+    alias_rows: &[show_aliases::Model],
+) -> Vec<String> {
+    matching_aliases_by_show(show_rows, alias_rows)
+        .remove(&show_id)
+        .unwrap_or_default()
+}
+
+/// The unambiguous aliases of one show, loaded with every show in the
+/// library so a collision with another show's titles or aliases is excluded.
+pub async fn unambiguous_aliases_of(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<String>, DbErr> {
+    let show_rows = list(db).await?;
+    let ids: Vec<i32> = show_rows.iter().map(|show| show.id).collect();
+    let alias_rows = aliases_of_shows(db, &ids).await?;
+    Ok(matching_aliases(show_id, &show_rows, &alias_rows))
+}
+
+async fn insert_alias_rows(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    titles: &[String],
+    source: &str,
+) -> Result<(), DbErr> {
+    let existing = show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .all(db)
+        .await?;
+    let mut existing_keys: HashSet<String> =
+        existing.iter().map(|row| alias_key(&row.title)).collect();
+    for title in clean_aliases(titles.iter().cloned()) {
+        if !existing_keys.insert(alias_key(&title)) {
+            continue;
+        }
+        show_aliases::ActiveModel {
+            show_id: Set(show_id),
+            title: Set(title),
+            source: Set(source.to_owned()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Adds an alias to a show as a user alias. An alias the metadata provider
+/// supplied becomes a user alias instead, so a later refresh keeps it.
+pub async fn add_alias(
+    db: &DatabaseConnection,
+    show_id: i32,
+    title: &str,
+) -> Result<shows::Model, ShowError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(ShowError::InvalidAlias);
+    }
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    let key = alias_key(title);
+    let rows = show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .all(&txn)
+        .await?;
+    if let Some(existing) = rows.into_iter().find(|row| alias_key(&row.title) == key) {
+        if existing.source == "user" {
+            return Err(ShowError::AliasTaken);
+        }
+        let mut row: show_aliases::ActiveModel = existing.into();
+        row.source = Set("user".into());
+        row.update(&txn).await?;
+    } else {
+        show_aliases::ActiveModel {
+            show_id: Set(show_id),
+            title: Set(title.to_owned()),
+            source: Set("user".into()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+    }
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// Removes an alias of a show, whatever its source.
+pub async fn remove_alias(
+    db: &DatabaseConnection,
+    show_id: i32,
+    title: &str,
+) -> Result<shows::Model, ShowError> {
+    let title = title.trim();
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    let key = alias_key(title);
+    let ids: Vec<i32> = show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .filter(|row| alias_key(&row.title) == key)
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
+        return Err(ShowError::NotFound);
+    }
+    show_aliases::Entity::delete_many()
+        .filter(show_aliases::Column::Id.is_in(ids))
+        .exec(&txn)
+        .await?;
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
 }
 
 /// The alias rows of the given shows.
@@ -1246,6 +1440,69 @@ pub async fn unlink_episodes(
     Ok(())
 }
 
+/// The quality profile id behind a `show_profiles` link, when the link
+/// still exists.
+pub async fn link_quality_profile_id(
+    db: &impl ConnectionTrait,
+    link_id: i32,
+) -> Result<Option<i32>, DbErr> {
+    Ok(show_profiles::Entity::find_by_id(link_id)
+        .one(db)
+        .await?
+        .map(|link| link.quality_profile_id))
+}
+
+/// Detaches the given show profile links of a show in one transaction and
+/// deletes the listed episode files managed by those profiles. Links of
+/// other profiles and their files stay. When the primary link is detached,
+/// the first remaining link by id becomes primary. A link id that is not
+/// of this show is ignored.
+pub async fn detach_profiles(
+    db: &DatabaseConnection,
+    show_id: i32,
+    profile_link_ids: &[i32],
+    delete_file_ids: &[i32],
+) -> Result<shows::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    if !delete_file_ids.is_empty() {
+        episode_files::Entity::delete_many()
+            .filter(episode_files::Column::ShowId.eq(show_id))
+            .filter(episode_files::Column::Id.is_in(delete_file_ids.iter().copied()))
+            .exec(&txn)
+            .await?;
+    }
+    if !profile_link_ids.is_empty() {
+        show_profiles::Entity::delete_many()
+            .filter(show_profiles::Column::ShowId.eq(show_id))
+            .filter(show_profiles::Column::Id.is_in(profile_link_ids.iter().copied()))
+            .exec(&txn)
+            .await?;
+    }
+    let remaining = show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .order_by_asc(show_profiles::Column::Id)
+        .all(&txn)
+        .await?;
+    if !remaining.is_empty() && !remaining.iter().any(|link| link.is_primary) {
+        let primary_id = remaining[0].id;
+        show_profiles::Entity::update_many()
+            .col_expr(show_profiles::Column::IsPrimary, true.into())
+            .filter(show_profiles::Column::Id.eq(primary_id))
+            .exec(&txn)
+            .await?;
+    }
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
+}
+
 /// Every episode a download targets, by season then episode number.
 pub async fn episodes_of_download(
     db: &DatabaseConnection,
@@ -1332,6 +1589,11 @@ pub struct Metadata {
     pub status: String,
     pub network: Option<String>,
     pub poster_path: Option<String>,
+    /// The series type proposed from the metadata: `anime` for an animated
+    /// show with Japanese as its original language or the `anime` keyword,
+    /// else `standard`.
+    pub proposed_series_type: String,
+    pub alternative_titles: Vec<String>,
     pub seasons: Vec<SeasonMetadata>,
 }
 
@@ -1398,6 +1660,10 @@ pub enum ShowError {
     NoNumberingId,
     /// The show is in the library already.
     TmdbTaken,
+    /// The show has this alias already.
+    AliasTaken,
+    /// The alias title is empty.
+    InvalidAlias,
     /// A show with the same TVDB id is in the library already.
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
@@ -1489,6 +1755,7 @@ impl Metadata {
     ) -> Result<Self, ShowError> {
         let summary = &details.summary;
         let year = summary.year().ok_or(ShowError::NoYear)?;
+        let proposed_series_type = details.proposed_series_type().to_owned();
         let mut seasons = seasons;
         seasons.sort_by_key(|season| season.season_number);
         // The TMDB client sets a real `tmdb_id` on every episode and never
@@ -1517,6 +1784,8 @@ impl Metadata {
             status: details.show_status().to_owned(),
             network: details.network.clone(),
             poster_path: summary.poster_path.clone(),
+            proposed_series_type,
+            alternative_titles: clean_aliases(details.alternative_titles),
             seasons,
         })
     }
@@ -1916,6 +2185,7 @@ async fn insert_show<C: ConnectionTrait>(
     let tag_ids = new.tag_ids.clone();
     let mut meta = new.metadata;
     let seasons = std::mem::take(&mut meta.seasons);
+    let aliases = clean_aliases(std::mem::take(&mut meta.alternative_titles));
     let mut episode_ids: HashMap<(i32, i32), i32> = HashMap::new();
     let show = shows::ActiveModel {
         tvdb_id: Set(meta.tvdb_id),
@@ -1976,6 +2246,7 @@ async fn insert_show<C: ConnectionTrait>(
         insert_profile(db, show.id, *profile_id, false).await?;
     }
     set_tags(db, show.id, &tag_ids).await?;
+    insert_alias_rows(db, show.id, &aliases, "metadata").await?;
     for season in &seasons {
         let override_flag = flag_overrides.get(&season.season_number).copied();
         let season_monitored = override_flag
@@ -2117,6 +2388,41 @@ pub async fn add_profile(
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
     add_profile_in(&txn, show_id, quality_profile_id).await?;
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// Attaches a quality profile from a named compatibility address to a show
+/// as a non-primary profile, after checking inside the transaction that the
+/// show still has none of the address's profiles. Returns
+/// [`ShowError::ProfileTaken`] when any of them is already attached or the
+/// requested one is.
+pub async fn attach_address_profile(
+    db: &DatabaseConnection,
+    show_id: i32,
+    quality_profile_id: i32,
+    address_profile_ids: &[i32],
+) -> Result<shows::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
+        return Err(ShowError::NotFound);
+    }
+    let profiles = show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .all(&txn)
+        .await?;
+    if profiles
+        .iter()
+        .any(|profile| address_profile_ids.contains(&profile.quality_profile_id))
+    {
+        return Err(ShowError::ProfileTaken);
+    }
+    insert_profile(&txn, show_id, quality_profile_id, false).await?;
     let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
     txn.commit().await?;
     Ok(show)
@@ -2283,8 +2589,12 @@ pub struct BulkPatch {
     /// removed (the caller validates that the lists hold existing tag ids).
     pub remove_tags: Vec<i32>,
     /// A `quality_profiles` id made the primary profile of every show,
-    /// attached first when the show does not have it yet.
+    /// attached first when the show does not have it yet. With
+    /// `keep_primary_profile` the profile is attached as non-primary instead
+    /// and the current primary stays.
     pub quality_profile_id: Option<i32>,
+    /// Attach `quality_profile_id` without changing which profile is primary.
+    pub keep_primary_profile: bool,
     /// `standard`, `daily` or `anime`, set on every show.
     pub series_type: Option<String>,
 }
@@ -2351,15 +2661,21 @@ pub async fn bulk_update(
                 .filter(show_profiles::Column::QualityProfileId.eq(quality_profile_id))
                 .one(&txn)
                 .await?;
-            match existing {
-                Some(link) => make_primary(&txn, id, link.id).await?,
-                None => {
-                    show_profiles::Entity::update_many()
-                        .col_expr(show_profiles::Column::IsPrimary, false.into())
-                        .filter(show_profiles::Column::ShowId.eq(id))
-                        .exec(&txn)
-                        .await?;
-                    insert_profile(&txn, id, quality_profile_id, true).await?;
+            if patch.keep_primary_profile {
+                if existing.is_none() {
+                    insert_profile(&txn, id, quality_profile_id, false).await?;
+                }
+            } else {
+                match existing {
+                    Some(link) => make_primary(&txn, id, link.id).await?,
+                    None => {
+                        show_profiles::Entity::update_many()
+                            .col_expr(show_profiles::Column::IsPrimary, false.into())
+                            .filter(show_profiles::Column::ShowId.eq(id))
+                            .exec(&txn)
+                            .await?;
+                        insert_profile(&txn, id, quality_profile_id, true).await?;
+                    }
                 }
             }
         }
@@ -2450,7 +2766,7 @@ pub async fn refresh(
     id: i32,
 ) -> Result<shows::Model, ShowError> {
     let initial = find(db, id).await?.ok_or(ShowError::NotFound)?;
-    let meta = match initial.metadata_provider.as_str() {
+    let mut meta = match initial.metadata_provider.as_str() {
         "tvdb" => {
             Metadata::fetch_by_tvdb_id(provider, initial.tvdb_id.ok_or(ShowError::NoNumberingId)?)
                 .await?
@@ -2461,6 +2777,7 @@ pub async fn refresh(
         _ => return Err(ShowError::NoNumberingId),
     };
 
+    let aliases = clean_aliases(std::mem::take(&mut meta.alternative_titles));
     let txn = crate::begin_immediate(db).await?;
     let current = shows::Entity::find_by_id(id)
         .one(&txn)
@@ -2656,6 +2973,12 @@ pub async fn refresh(
     show.refreshed_at = Set(Some(now.clone()));
     show.updated_at = Set(now);
     let show = show.update(&txn).await?;
+    show_aliases::Entity::delete_many()
+        .filter(show_aliases::Column::ShowId.eq(id))
+        .filter(show_aliases::Column::Source.eq("metadata"))
+        .exec(&txn)
+        .await?;
+    insert_alias_rows(&txn, id, &aliases, "metadata").await?;
     txn.commit().await?;
     Ok(show)
 }
@@ -2746,6 +3069,7 @@ mod tests {
                     overview: String::new(),
                     first_air_date: Some("2020-01-01".into()),
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 tvdb_id: None,
                 imdb_id: None,
@@ -2753,6 +3077,8 @@ mod tests {
                 runtime_minutes: None,
                 network: None,
                 genres: Vec::new(),
+                keywords: Vec::new(),
+                alternative_titles: Vec::new(),
                 seasons: Vec::new(),
             })
         }
@@ -2791,6 +3117,7 @@ mod tests {
                     overview: String::new(),
                     first_air_date: Some("2020-01-01".into()),
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 tvdb_id: None,
                 imdb_id: None,
@@ -2798,6 +3125,8 @@ mod tests {
                 runtime_minutes: None,
                 network: None,
                 genres: Vec::new(),
+                keywords: Vec::new(),
+                alternative_titles: Vec::new(),
                 seasons: vec![unseenarr_core::metadata::SeasonSummary {
                     season_number: 1,
                     title: "Season 1".into(),
@@ -3993,6 +4322,8 @@ mod tests {
                 status: "continuing".into(),
                 network: None,
                 poster_path: None,
+                proposed_series_type: "standard".into(),
+                alternative_titles: Vec::new(),
                 seasons: Vec::new(),
             },
             metadata_provider: if tvdb_id.is_some() {

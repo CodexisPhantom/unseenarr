@@ -16,6 +16,7 @@ mod base_path;
 mod blocklist;
 mod bulk_edit;
 mod collections;
+mod compat_addresses;
 mod compose_example;
 mod custom_formats;
 mod dashboard_compat;

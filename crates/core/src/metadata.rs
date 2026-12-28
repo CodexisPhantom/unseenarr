@@ -179,11 +179,23 @@ pub struct ShowSummary {
     pub first_air_date: Option<String>,
     /// Path on the provider's image host; the browser loads the image.
     pub poster_path: Option<String>,
+    /// The genres the search answer names, when it names any.
+    pub genres: Vec<String>,
 }
 
 impl ShowSummary {
     pub fn year(&self) -> Option<i32> {
         self.first_air_date.as_deref()?.get(..4)?.parse().ok()
+    }
+
+    /// The series type to offer for this show: `anime` when it is animated
+    /// and its original language is Japanese, else `standard`.
+    pub fn proposed_series_type(&self) -> &'static str {
+        if is_animated(&self.genres) && is_japanese(self.original_language.as_deref()) {
+            "anime"
+        } else {
+            "standard"
+        }
     }
 }
 
@@ -209,6 +221,11 @@ pub struct ShowDetails {
     pub runtime_minutes: Option<u32>,
     pub network: Option<String>,
     pub genres: Vec<String>,
+    /// Keyword names from the provider, such as TMDB's `anime` keyword.
+    pub keywords: Vec<String>,
+    /// Other titles the provider knows for the show, such as a romaji title
+    /// or a translated title.
+    pub alternative_titles: Vec<String>,
     pub seasons: Vec<SeasonSummary>,
 }
 
@@ -222,6 +239,43 @@ impl ShowDetails {
             _ => "upcoming",
         }
     }
+
+    /// The series type to offer for this show: `anime` when it is animated
+    /// with Japanese as its original language or it carries the TMDB
+    /// keyword `anime`, else `standard`.
+    pub fn proposed_series_type(&self) -> &'static str {
+        let animated_japanese =
+            is_animated(&self.genres) && is_japanese(self.summary.original_language.as_deref());
+        let anime_keyword = self
+            .keywords
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case("anime"));
+        if animated_japanese || anime_keyword {
+            "anime"
+        } else {
+            "standard"
+        }
+    }
+}
+
+/// Whether a provider alias is specific enough to match a release title.
+/// Aliases with fewer than three letters or digits after normalization are
+/// skipped: they match too many unrelated names.
+pub fn usable_alias(title: &str) -> bool {
+    crate::naming::normalize_title(title).chars().count() >= 3
+}
+
+fn is_animated(genres: &[String]) -> bool {
+    genres
+        .iter()
+        .any(|genre| genre.eq_ignore_ascii_case("animation"))
+}
+
+fn is_japanese(code: Option<&str>) -> bool {
+    matches!(
+        code.map(str::to_ascii_lowercase).as_deref(),
+        Some("ja" | "jpn" | "japanese")
+    )
 }
 
 /// One episode of a season.
@@ -593,6 +647,64 @@ mod tests {
         assert_eq!(ReleaseKind::from_code(4), Some(ReleaseKind::Digital));
         assert_eq!(ReleaseKind::from_code(0), None);
         assert_eq!(ReleaseKind::from_code(7), None);
+    }
+
+    fn show_details(language: Option<&str>, genres: &[&str], keywords: &[&str]) -> ShowDetails {
+        ShowDetails {
+            summary: ShowSummary {
+                tmdb_id: 1,
+                tvdb_id: None,
+                title: "Show".into(),
+                original_title: "Show".into(),
+                original_language: language.map(str::to_owned),
+                overview: String::new(),
+                first_air_date: None,
+                poster_path: None,
+                genres: genres.iter().map(|genre| (*genre).to_owned()).collect(),
+            },
+            tvdb_id: None,
+            imdb_id: None,
+            status: String::new(),
+            runtime_minutes: None,
+            network: None,
+            genres: genres.iter().map(|genre| (*genre).to_owned()).collect(),
+            keywords: keywords
+                .iter()
+                .map(|keyword| (*keyword).to_owned())
+                .collect(),
+            alternative_titles: Vec::new(),
+            seasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn proposed_series_type_detects_anime() {
+        let japanese_animation = show_details(Some("ja"), &["Animation", "Drama"], &[]);
+        assert_eq!(japanese_animation.summary.proposed_series_type(), "anime");
+        assert_eq!(japanese_animation.proposed_series_type(), "anime");
+
+        let anime_keyword = show_details(Some("en"), &["Drama"], &["Anime"]);
+        assert_eq!(anime_keyword.summary.proposed_series_type(), "standard");
+        assert_eq!(anime_keyword.proposed_series_type(), "anime");
+
+        let non_japanese_animation = show_details(Some("en"), &["Animation"], &[]);
+        assert_eq!(non_japanese_animation.proposed_series_type(), "standard");
+
+        let japanese_drama = show_details(Some("ja"), &["Drama"], &[]);
+        assert_eq!(japanese_drama.proposed_series_type(), "standard");
+
+        let unknown = show_details(None, &[], &[]);
+        assert_eq!(unknown.proposed_series_type(), "standard");
+    }
+
+    #[test]
+    fn provider_aliases_need_three_normalized_characters() {
+        assert!(!usable_alias(""));
+        assert!(!usable_alias("A"));
+        assert!(!usable_alias("TV"));
+        assert!(!usable_alias("..."));
+        assert!(usable_alias("Mob"));
+        assert!(usable_alias("The"));
     }
 
     #[test]

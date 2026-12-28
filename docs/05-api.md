@@ -15,7 +15,7 @@ This document explains the conventions. The compat APIs are in
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #693 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
 | Libraries | `/libraries`, `/libraries/{id}/request-limits`, `/assignable-libraries` | M11 (ADR 0012) |
@@ -108,7 +108,8 @@ Maximum `pageSize` is 500.
 The movie and show lists are the exceptions. They are not paged.
 `GET /movies` returns every movie visible to the caller, by sort title, with
 its tags and profiles inline. `GET /shows` returns every show visible to the
-caller, by sort title, with its seasons, episodes, tags and profiles inline.
+caller, by sort title, with its seasons, episodes, tags, profiles and aliases
+inline. Each alias is `{ "title": "...", "source": "user" | "metadata" }`.
 Neither takes query parameters. The library page filters and sorts the movie
 list on the client, by text, monitored state, profile and tag, and by title,
 year or date added. A library of 2,000 movies is one request and one
@@ -127,6 +128,16 @@ primary profile. Detaching a profile with a download outside the final
 states (`imported`, `failed`, `removed`) answers 409 (`active_downloads`),
 and the profile stays attached. Finished downloads do not block the detach
 and keep their rows as history.
+
+`POST /shows/{id}/aliases` (`library:edit`) adds an alternative title from
+`{ "title": "..." }` and returns the changed show. An alias the show already
+has, ignoring case, answers 409 (`alias_taken`); an empty title answers 422 on
+`title`. `DELETE /shows/{id}/aliases/{title}` and
+`DELETE /shows/{id}/aliases` with an optional `{ "title": "..." }` body or a
+`title` query parameter (`library:edit`) remove one alias, ignoring case, and
+answer 204; a missing alias is 404. Both routes check the caller's access to
+the show's root folder. A metadata refresh replaces the provider aliases and
+keeps aliases added by a user.
 
 `DELETE /shows/{id}/profiles/{pid}` (`library:delete`) applies the same
 profile rules: the primary profile answers 409 (`primary_profile`) while
@@ -567,16 +578,23 @@ reason `daily_token_cap` or `global_token_cap`, makes no further provider
 call, and writes `ai.budget_exceeded` with `limit` `rule` or `global`.
 
 `GET /api/v1/settings/retention` and `PUT /api/v1/settings/retention` manage
-`auditLogRetentionDays` (default 0), `historyRetentionDays` (default 0) and
-`chatRetentionDays` (`ai.chat_retention_days`, default 90; zero keeps all).
-All accept 0 to 3650. The daily prune tasks delete rows or threads older than
-the stored window, and a `PUT` prunes with the new windows at once. Deleting
-old chat threads deletes their messages and approvals, closes open streams
-and prunes `ai_token_usage` rows older than the current UTC day. Because the
-chat default is 90 days, the first startup after an upgrade deletes existing
-chat threads older than 90 days. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0`
-or store `ai.chat_retention_days` as 0 before starting the new version to keep
-them.
+`auditLogRetentionDays` (default 0), `historyRetentionDays` (default 0),
+`chatRetentionDays` (`ai.chat_retention_days`, default 90),
+`eventsRetentionDays` (`events.retention_days`, default 0) and
+`ruleRunRetentionDays` (`ai.rule_run_retention_days`, default 0). Zero keeps
+every row. All accept 0 to 3650. The daily prune tasks delete rows or
+threads older than the stored window, and a `PUT` prunes with the new windows
+at once. Events that a pending or running rule run points to stay. Deleting
+an event sets `ai_rule_runs.event_id` null and leaves the run's dedupe key;
+it also resets notification dedupe. The rule run prune judges a finished run
+by its finish time, or its creation time when it has none, and deletes only
+`ok`, `failed` and `skipped` runs, never pending or running runs; deleting a
+finished run resets its rule dedupe. Deleting old chat threads deletes their
+messages and approvals, closes open streams and prunes `ai_token_usage` rows
+older than the current UTC day. Because the chat default is 90 days, the
+first startup after an upgrade deletes existing chat threads older than 90
+days. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` or store
+`ai.chat_retention_days` as 0 before starting the new version to keep them.
 
 ## AI providers (#521)
 

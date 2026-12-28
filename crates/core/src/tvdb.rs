@@ -242,6 +242,7 @@ fn summary_from(v: &Value) -> ShowSummary {
         overview: s(v, &["overview"]).unwrap_or_default(),
         first_air_date,
         poster_path: s(v, &["image_url", "image", "poster", "poster_path"]),
+        genres: genres_from(v),
     }
 }
 
@@ -305,6 +306,34 @@ fn network_str(v: &Value) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+fn aliases_from(v: &Value) -> Vec<String> {
+    let mut titles: Vec<String> = Vec::new();
+    if let Some(items) = v.get("aliases").and_then(Value::as_array) {
+        for item in items {
+            let text = match item {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(_) => item
+                    .get("name")
+                    .or_else(|| item.get("title"))
+                    .or_else(|| item.get("alias"))
+                    .and_then(Value::as_str),
+                _ => None,
+            };
+            let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            if crate::metadata::usable_alias(text)
+                && !titles
+                    .iter()
+                    .any(|existing| existing.to_lowercase() == text.to_lowercase())
+            {
+                titles.push(text.to_owned());
+            }
+        }
+    }
+    titles
 }
 
 fn genres_from(v: &Value) -> Vec<String> {
@@ -422,6 +451,7 @@ impl TvMetadataProvider for TvdbClient {
         let mut summary = summary_from(data);
         summary.tmdb_id = tmdb.unwrap_or(0);
         summary.tvdb_id = Some(tvdb_id);
+        let genres = summary.genres.clone();
         Ok(ShowDetails {
             summary,
             tvdb_id: Some(tvdb_id),
@@ -429,7 +459,9 @@ impl TvMetadataProvider for TvdbClient {
             status: status_str(data),
             runtime_minutes: runtime_from(data),
             network: network_str(data),
-            genres: genres_from(data),
+            genres,
+            keywords: Vec::new(),
+            alternative_titles: aliases_from(data),
             seasons: seasons_from(data),
         })
     }

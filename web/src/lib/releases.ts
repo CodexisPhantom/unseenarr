@@ -1,14 +1,31 @@
 import type { components } from './api/schema.js';
 
 export type Release = components['schemas']['Release'];
+export type TvRelease = components['schemas']['TvRelease'];
 export type MovieReleases = components['schemas']['MovieReleases'];
+export type TvReleases = components['schemas']['TvReleases'];
 export type Problem = components['schemas']['Problem'];
+
+/** The fields every scored release of a manual search carries. */
+export interface ReleaseLike {
+	id: string;
+	title: string;
+	indexerName: string;
+	qualityId: number;
+	qualityName: string;
+	size?: number | null;
+	seeders?: number | null;
+	ageHours?: number | null;
+	accepted: boolean;
+	rejections: readonly { code: string; reason: string }[];
+	score: { customFormatScore: number };
+}
 
 export type SortKey = 'title' | 'indexer' | 'quality' | 'size' | 'seeders' | 'age' | 'score';
 export type SortDirection = 'asc' | 'desc';
 
 /** The value of a release in a column. `null` means the indexer did not report it. */
-const value: Record<SortKey, (release: Release) => string | number | null> = {
+const value: Record<SortKey, (release: ReleaseLike) => string | number | null> = {
 	title: (r) => r.title.toLowerCase(),
 	indexer: (r) => r.indexerName.toLowerCase(),
 	quality: (r) => r.qualityId,
@@ -23,11 +40,11 @@ const value: Record<SortKey, (release: Release) => string | number | null> = {
  * server ranked it. A missing value sorts last in both directions. Never
  * changes `releases`.
  */
-export function sortReleases(
-	releases: readonly Release[],
+export function sortReleases<T extends ReleaseLike>(
+	releases: readonly T[],
 	key: SortKey | null,
 	direction: SortDirection
-): Release[] {
+): T[] {
 	if (key === null) return [...releases];
 	const sign = direction === 'asc' ? 1 : -1;
 	const read = value[key];
@@ -45,24 +62,24 @@ export function sortReleases(
 }
 
 /** The qualities that occur in `releases`, best first. */
-export function qualityChoices(releases: readonly Release[]): { id: number; name: string }[] {
+export function qualityChoices(releases: readonly ReleaseLike[]): { id: number; name: string }[] {
 	const found = new Map<number, string>();
 	for (const release of releases) found.set(release.qualityId, release.qualityName);
 	return [...found].map(([id, name]) => ({ id, name })).sort((a, b) => b.id - a.id);
 }
 
 /** The releases of one quality, or all of them for `null`. */
-export function filterByQuality(
-	releases: readonly Release[],
+export function filterByQuality<T extends ReleaseLike>(
+	releases: readonly T[],
 	qualityId: number | null
-): Release[] {
+): T[] {
 	return qualityId === null
 		? [...releases]
 		: releases.filter((release) => release.qualityId === qualityId);
 }
 
 /** The reasons a release is rejected, one per line. */
-export function rejectionText(release: Release): string {
+export function rejectionText(release: Pick<ReleaseLike, 'rejections'>): string {
 	return release.rejections.map((rejection) => rejection.reason).join('\n');
 }
 
@@ -86,7 +103,11 @@ export function formatScore(score: number): string {
  * cache id, any pending grab blocks a second one, and the server refuses a
  * release the profile rejected (422), so the button never invites that error.
  */
-export function isGrabDisabled(release: Release, grabbed: boolean, grabPending: boolean): boolean {
+export function isGrabDisabled(
+	release: Pick<ReleaseLike, 'accepted'>,
+	grabbed: boolean,
+	grabPending: boolean
+): boolean {
 	return grabbed || grabPending || !release.accepted;
 }
 
@@ -119,7 +140,7 @@ export function grabProblemMessage(problem: Problem | undefined, status: number)
 		case 404:
 			return 'This release is no longer available. Search again.';
 		case 409:
-			return 'A download is already active for this profile, or no download client serves this movie.';
+			return 'A download is already active for this profile, or no download client serves this release.';
 		case 422:
 			return 'The quality profile rejected this release.';
 		case 502:

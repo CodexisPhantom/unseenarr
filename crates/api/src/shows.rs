@@ -92,6 +92,15 @@ impl From<show_profiles::Model> for ShowProfile {
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct ShowAlias {
+    title: String,
+    /// `user` for an alias a user added, `metadata` for one the provider
+    /// supplied.
+    source: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Show {
     id: i32,
     tmdb_id: Option<i32>,
@@ -117,7 +126,7 @@ pub struct Show {
     tags: Vec<i32>,
     /// The primary profile first.
     profiles: Vec<ShowProfile>,
-    aliases: Vec<String>,
+    aliases: Vec<ShowAlias>,
     seasons: Vec<Season>,
     added_at: String,
     updated_at: String,
@@ -149,12 +158,15 @@ fn assemble(
             .or_default()
             .push(link.tag_id);
     }
-    let mut aliases_by_show: HashMap<i32, Vec<String>> = HashMap::new();
+    let mut aliases_by_show: HashMap<i32, Vec<ShowAlias>> = HashMap::new();
     for alias in aliases {
         aliases_by_show
             .entry(alias.show_id)
             .or_default()
-            .push(alias.title);
+            .push(ShowAlias {
+                title: alias.title,
+                source: alias.source,
+            });
     }
     let mut episodes_by_season: HashMap<(i32, i32), Vec<episodes::Model>> = HashMap::new();
     for episode in episodes {
@@ -220,10 +232,6 @@ fn default_all() -> String {
     "all".to_owned()
 }
 
-fn default_series_type() -> String {
-    "standard".to_owned()
-}
-
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewShow {
@@ -238,9 +246,11 @@ pub struct NewShow {
     #[serde(default = "default_true")]
     season_folder: bool,
     /// `standard`, `daily` or `anime`: how release names are matched to
-    /// episodes. Defaults to `standard`.
-    #[serde(default = "default_series_type")]
-    series_type: String,
+    /// episodes. Defaults to the type proposed from the show's metadata:
+    /// `anime` for an animated show with Japanese as its original language
+    /// or the TMDB keyword `anime`, else `standard`.
+    #[serde(default)]
+    series_type: Option<String>,
     #[serde(default = "default_true")]
     monitored: bool,
     #[serde(default = "default_all")]
@@ -279,6 +289,27 @@ pub struct ShowPatch {
 #[serde(rename_all = "camelCase")]
 pub struct NewShowProfile {
     quality_profile_id: i32,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NewShowAlias {
+    /// The alternative title to store.
+    title: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowAliasTitle {
+    /// The alternative title to remove.
+    title: String,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ShowAliasParams {
+    /// The alternative title to remove.
+    title: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -367,6 +398,10 @@ fn show_error(error: ShowError) -> Problem {
         ShowError::TmdbTaken | ShowError::TvdbTaken => {
             Problem::conflict("show_exists", "The show is already added")
         }
+        ShowError::AliasTaken => {
+            Problem::conflict("alias_taken", "The show has this alias already")
+        }
+        ShowError::InvalidAlias => Problem::validation("title", "must not be empty"),
         ShowError::Excluded => {
             Problem::conflict("show_excluded", "The show is on the import exclusion list")
         }
@@ -565,7 +600,9 @@ pub async fn create_show(
 ) -> Result<(StatusCode, Json<Show>), Problem> {
     check_monitor_option(&body.monitor_option)?;
     check_monitor_new_items(&body.monitor_new_items)?;
-    check_series_type(&body.series_type)?;
+    if let Some(value) = &body.series_type {
+        check_series_type(value)?;
+    }
     if body.tmdb_id.is_none() && body.tvdb_id.is_none() {
         return Err(Problem::validation(
             "tmdbId",
@@ -652,6 +689,9 @@ pub async fn create_show(
     // provider is the one the fetched episodes came from, not the id
     // kind asked with: a refresh later asks that provider only.
     let metadata_provider = metadata.numbering_provider(metadata_provider).to_owned();
+    let series_type = body
+        .series_type
+        .unwrap_or_else(|| metadata.proposed_series_type.clone());
     let series_facts = unseenarr_core::naming::SeriesFacts {
         title: metadata.title.clone(),
         imdb_id: metadata.imdb_id.clone(),
@@ -670,7 +710,7 @@ pub async fn create_show(
                 root_folder_id: root.id,
                 folder_name,
                 season_folder: body.season_folder,
-                series_type: body.series_type,
+                series_type,
                 monitored: body.monitored,
                 monitor_new_items: body.monitor_new_items,
                 monitor_option: body.monitor_option,
@@ -1008,6 +1048,7 @@ pub async fn bulk_update_shows(
             add_tags,
             remove_tags,
             quality_profile_id: body.quality_profile_id,
+            keep_primary_profile: false,
         },
         &season_flags,
     )
@@ -1543,83 +1584,14 @@ pub async fn delete_episode_file(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    let covered = db::shows::episodes_of_file(&state.db, fid)
-        .await
-        .map_err(failed)?;
-    let episode_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
-    let root = root_path(&state, &show).await?;
-    let dir = crate::movies::movie_dir(&root, &show.folder_name);
-    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
-    let resolved = resolve_episode_file_for(
-        &state,
-        &caller,
-        Permission::LibraryDelete,
-        &show,
-        &root,
-        dir.as_deref(),
-        &roots,
-        &file,
-    )
-    .await?;
-    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
-    let subtitles = crate::subtitles::SubtitleDiscard::prepare_episode_stored(
-        &state.db,
-        &roots,
-        &root,
-        show.root_folder_id,
-        dir.as_deref(),
-        crate::subtitles::VideoFile {
-            target: db::subtitles::Target::EpisodeFile(fid),
-            relative_path: &file.relative_path,
-            added_at: &file.added_at,
-        },
-        crate::subtitles::HistoryOwner::Show(show.id),
-        &[],
-        crate::subtitles::DiscardTarget::State(&state),
-    )
-    .await
-    .map_err(|error| match error {
-        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
-            crate::recycle_bin::discard_failed(error)
-        }
-        error => failed(error),
-    })?;
-    subtitles.ensure_delete_roots(&state, &caller).await?;
-    let prune_path = resolved.path.clone();
-    crate::recycle_bin::discard_in_root(&state, &resolved.root, resolved.path, &file.relative_path)
-        .await?;
-    subtitles
-        .execute()
-        .await
-        .map_err(crate::subtitles::subtitle_discard_failed)?;
-    let prune_base = resolved
-        .folder_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&resolved.root));
-    crate::movies::prune_empty_parents(&prune_path, &prune_base);
-    let deleted = db::shows::delete_episode_file(&state.db, fid)
-        .await
-        .map_err(failed)?;
-    if !deleted {
-        return Err(Problem::not_found());
-    }
-    let history = json!({
-        "fileId": fid,
-        "relativePath": &file.relative_path,
-        "qualityId": file.quality_id,
-        "showId": id,
-        "episodeIds": &episode_ids,
-    });
-    if let Err(error) = db::history::record_file_deleted_show(
-        &state.db,
-        id,
-        episode_ids.first().copied(),
-        history.to_string(),
-    )
-    .await
-    {
-        tracing::warn!(show_id = id, file = fid, %error, "could not record the file delete in history");
-    }
+    let quality_profile_id = match file.show_profile_id {
+        Some(link) => db::shows::link_quality_profile_id(&state.db, link)
+            .await
+            .map_err(failed)?,
+        None => None,
+    };
+    let episode_ids =
+        delete_episode_file_now(&state, &caller, &show, &file, quality_profile_id).await?;
     let event = Event::new("show.file_deleted")
         .target("show", id)
         .data(json!({
@@ -1630,6 +1602,283 @@ pub async fn delete_episode_file(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Adds an alternative title to a show (`library:edit`). The alias is used
+/// for release matching and for the Sonarr `alternateTitles` list. A refresh
+/// keeps aliases added by a user.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/{id}/aliases",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    request_body = NewShowAlias,
+    responses(
+        (status = 201, description = "The show with the new alias", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+        (status = 409, description = "The show has this alias already (`alias_taken`)", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn add_show_alias(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<NewShowAlias>,
+) -> Result<(StatusCode, Json<Show>), Problem> {
+    let title = body.title.trim();
+    if title.is_empty() {
+        return Err(Problem::validation("title", "must not be empty"));
+    }
+    let stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        stored.root_folder_id,
+    )
+    .await?;
+    let updated = db::shows::add_alias(&state.db, id, title)
+        .await
+        .map_err(show_error)?;
+    let event = Event::new("show.alias_added")
+        .target("show", id)
+        .data(json!({ "title": title }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok((StatusCode::CREATED, Json(full(&state, updated).await?)))
+}
+
+async fn remove_alias_for(
+    caller: &crate::access::Caller,
+    state: &AppState,
+    ip: &ClientIp,
+    id: i32,
+    title: &str,
+) -> Result<StatusCode, Problem> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(Problem::validation("title", "must not be empty"));
+    }
+    let stored = load(state, id).await?;
+    let library_id = ensure_root_folder_access(
+        state,
+        caller,
+        Permission::LibraryEdit,
+        stored.root_folder_id,
+    )
+    .await?;
+    db::shows::remove_alias(&state.db, id, title)
+        .await
+        .map_err(show_error)?;
+    let event = Event::new("show.alias_removed")
+        .target("show", id)
+        .data(json!({ "title": title }));
+    record(state, &Actor::of(state, caller).await, ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes an alternative title from a show (`library:edit`). The title can
+/// be given in the JSON body as `{ "title": "..." }` or as a `title` query
+/// parameter; the body is optional.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/aliases",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id"), ShowAliasParams),
+    request_body = Option<ShowAliasTitle>,
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or alias", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn remove_show_alias(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Query(params): Query<ShowAliasParams>,
+    body: Option<Json<ShowAliasTitle>>,
+) -> Result<StatusCode, Problem> {
+    let title = body
+        .map(|Json(body)| body.title)
+        .or(params.title)
+        .unwrap_or_default();
+    remove_alias_for(&caller, &state, &ip, id, &title).await
+}
+
+/// Removes an alternative title from a show by its title in the path
+/// (`library:edit`).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/aliases/{title}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("title" = String, Path, description = "Alias title"),
+    ),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or alias", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn remove_show_alias_by_title(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, title)): Path<(i32, String)>,
+) -> Result<StatusCode, Problem> {
+    remove_alias_for(&caller, &state, &ip, id, &title).await
+}
+
+/// A stored episode file resolved and checked for deletion, before anything
+/// on disk or in the database changes.
+pub(crate) struct PreparedEpisodeFileDelete {
+    pub(crate) file_id: i32,
+    pub(crate) relative_path: String,
+    pub(crate) episode_ids: Vec<i32>,
+    quality_id: i32,
+    resolved: crate::movies::ResolvedStoredFile,
+    subtitles: crate::subtitles::SubtitleDiscard,
+}
+
+/// Resolves a stored episode file and checks its roots, the caller's
+/// permission and its subtitles without deleting anything.
+pub(crate) async fn prepare_episode_file_delete(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    show: &shows::Model,
+    file: &episode_files::Model,
+) -> Result<PreparedEpisodeFileDelete, Problem> {
+    let covered = db::shows::episodes_of_file(&state.db, file.id)
+        .await
+        .map_err(failed)?;
+    let episode_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
+    let root = root_path(state, show).await?;
+    let dir = crate::movies::movie_dir(&root, &show.folder_name);
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let resolved = resolve_episode_file_for(
+        state,
+        caller,
+        Permission::LibraryDelete,
+        show,
+        &root,
+        dir.as_deref(),
+        &roots,
+        file,
+    )
+    .await?;
+    crate::recycle_bin::ensure_root_for_source(&resolved.root, &resolved.path).await?;
+    let subtitles = crate::subtitles::SubtitleDiscard::prepare_episode_stored(
+        &state.db,
+        &roots,
+        &root,
+        show.root_folder_id,
+        dir.as_deref(),
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::EpisodeFile(file.id),
+            relative_path: &file.relative_path,
+            added_at: &file.added_at,
+        },
+        crate::subtitles::HistoryOwner::Show(show.id),
+        &[],
+        crate::subtitles::DiscardTarget::State(state),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
+            crate::recycle_bin::discard_failed(error)
+        }
+        error => failed(error),
+    })?;
+    subtitles.ensure_delete_roots(state, caller).await?;
+    Ok(PreparedEpisodeFileDelete {
+        file_id: file.id,
+        relative_path: file.relative_path.clone(),
+        episode_ids,
+        quality_id: file.quality_id,
+        resolved,
+        subtitles,
+    })
+}
+
+/// Discards a prepared episode file from disk and the library and records its
+/// deleted history row. Returns the ids of the episodes it covered.
+pub(crate) async fn execute_episode_file_delete(
+    state: &AppState,
+    show: &shows::Model,
+    prepared: PreparedEpisodeFileDelete,
+    quality_profile_id: Option<i32>,
+) -> Result<Vec<i32>, Problem> {
+    let PreparedEpisodeFileDelete {
+        file_id,
+        relative_path,
+        episode_ids,
+        quality_id,
+        resolved,
+        subtitles,
+    } = prepared;
+    let prune_path = resolved.path.clone();
+    crate::recycle_bin::discard_in_root(state, &resolved.root, resolved.path, &relative_path)
+        .await?;
+    subtitles
+        .execute()
+        .await
+        .map_err(crate::subtitles::subtitle_discard_failed)?;
+    let prune_base = resolved
+        .folder_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&resolved.root));
+    crate::movies::prune_empty_parents(&prune_path, &prune_base);
+    let deleted = db::shows::delete_episode_file(&state.db, file_id)
+        .await
+        .map_err(failed)?;
+    if !deleted {
+        return Err(Problem::not_found());
+    }
+    let mut history = json!({
+        "fileId": file_id,
+        "relativePath": relative_path,
+        "qualityId": quality_id,
+        "showId": show.id,
+        "episodeIds": &episode_ids,
+    });
+    if let Some(profile_id) = quality_profile_id {
+        history["qualityProfileId"] = json!(profile_id);
+    }
+    if let Err(error) = db::history::record_file_deleted_show(
+        &state.db,
+        show.id,
+        episode_ids.first().copied(),
+        history.to_string(),
+    )
+    .await
+    {
+        tracing::warn!(show_id = show.id, file = file_id, %error, "could not record the file delete in history");
+    }
+    Ok(episode_ids)
+}
+
+/// Discards one stored episode file from disk and from the library, then
+/// records its deleted history row. Returns the ids of the episodes the
+/// file covered. The caller has already checked access to the show's root
+/// folder.
+pub(crate) async fn delete_episode_file_now(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    show: &shows::Model,
+    file: &episode_files::Model,
+    quality_profile_id: Option<i32>,
+) -> Result<Vec<i32>, Problem> {
+    let prepared = prepare_episode_file_delete(state, caller, show, file).await?;
+    execute_episode_file_delete(state, show, prepared, quality_profile_id).await
 }
 
 /// Attaches one more show quality profile to a show. It is not primary.

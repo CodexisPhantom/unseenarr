@@ -4,7 +4,7 @@
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, Statement,
 };
 use serde_json::Value;
 
@@ -469,6 +469,35 @@ pub async fn cancel_running_runs(db: &DatabaseConnection, now: &str) -> Result<u
     Ok(result.rows_affected)
 }
 
+/// Deletes finished runs whose finish time is before `cutoff`, in the stored
+/// timestamp format (`crate::now`), in bounded batches. A run without
+/// `finished_at` uses its `created_at`. Pending and running runs are never
+/// removed. Returns the number of rows deleted.
+pub async fn prune_runs_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    const PRUNE_BATCH: i64 = 500;
+    let mut removed = 0u64;
+    loop {
+        let result = db
+            .execute_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "DELETE FROM ai_rule_runs WHERE id IN (\
+                    SELECT id FROM ai_rule_runs \
+                    WHERE status IN ('ok', 'failed', 'skipped') \
+                      AND COALESCE(finished_at, created_at) < ? \
+                    ORDER BY id LIMIT ?\
+                )",
+                [cutoff.to_owned().into(), PRUNE_BATCH.into()],
+            ))
+            .await?;
+        let batch = result.rows_affected();
+        removed += batch;
+        if batch < PRUNE_BATCH.unsigned_abs() {
+            break;
+        }
+    }
+    Ok(removed)
+}
+
 /// Marks runs a killed process left at `running` as failed. Returns how
 /// many rows changed.
 pub async fn recover_stale_runs(db: &DatabaseConnection, now: &str) -> Result<u64, DbErr> {
@@ -735,5 +764,80 @@ mod tests {
             find_run(&db, run.id).await.unwrap().unwrap().thread_id,
             Some(thread.id)
         );
+    }
+
+    #[tokio::test]
+    async fn prune_uses_finish_time_and_keeps_pending_and_running_runs() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let rule = create(&db, "u1", values("Prune")).await.unwrap();
+        let cutoff = "2026-12-01T00:00:00.000Z";
+        let old = "2026-11-30T23:59:59.999Z";
+        let fresh = "2026-12-01T00:00:00.001Z";
+        let insert = |key: &str, status: &str, created_at: String, finished_at: Option<String>| {
+            let db = db.clone();
+            let key = key.to_owned();
+            let status = status.to_owned();
+            async move {
+                ai_rule_runs::ActiveModel {
+                    rule_id: Set(rule.id),
+                    dedupe_key: Set(key),
+                    status: Set(status),
+                    due_at: Set(created_at.clone()),
+                    finished_at: Set(finished_at),
+                    created_at: Set(created_at),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await
+                .unwrap()
+                .id
+            }
+        };
+        let fresh_finish = insert(
+            "fresh-finish",
+            STATUS_OK,
+            old.to_owned(),
+            Some(fresh.to_owned()),
+        )
+        .await;
+        let old_finish = insert(
+            "old-finish",
+            STATUS_FAILED,
+            fresh.to_owned(),
+            Some(old.to_owned()),
+        )
+        .await;
+        let at_cutoff = insert(
+            "at-cutoff",
+            STATUS_OK,
+            old.to_owned(),
+            Some(cutoff.to_owned()),
+        )
+        .await;
+        let before_cutoff = insert(
+            "before-cutoff",
+            STATUS_SKIPPED,
+            old.to_owned(),
+            Some(old.to_owned()),
+        )
+        .await;
+        let no_finish = insert("no-finish", STATUS_OK, old.to_owned(), None).await;
+        let pending = insert("pending", STATUS_PENDING, old.to_owned(), None).await;
+        let running = insert("running", STATUS_RUNNING, old.to_owned(), None).await;
+
+        assert_eq!(prune_runs_older_than(&db, cutoff).await.unwrap(), 3);
+        for kept in [fresh_finish, at_cutoff, pending, running] {
+            assert!(
+                find_run(&db, kept).await.unwrap().is_some(),
+                "missing {kept}"
+            );
+        }
+        for removed in [old_finish, before_cutoff, no_finish] {
+            assert!(
+                find_run(&db, removed).await.unwrap().is_none(),
+                "kept {removed}"
+            );
+        }
     }
 }

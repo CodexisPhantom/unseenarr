@@ -24,6 +24,7 @@ pub mod api_keys;
 pub mod audit;
 pub mod backfill;
 pub mod collections;
+pub mod compat_addresses;
 pub mod custom_formats;
 pub mod download_clients;
 pub mod downloads;
@@ -3057,5 +3058,76 @@ mod tests {
             .try_get("", "count")
             .unwrap();
         assert_eq!(remaining, existing);
+    }
+
+    #[tokio::test]
+    async fn m0061_show_alias_source_defaults_existing_aliases_to_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0061_show_alias_source")
+            .expect("the show alias source migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        assert!(
+            !table_columns(&db, "show_aliases")
+                .await
+                .contains(&"source".to_owned())
+        );
+        for sql in [
+            "INSERT INTO root_folders (id, path, media_kind, library_id, created_at) \
+             VALUES (1, '/tv', 'show', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Imported Show', 'imported show', 2026, 'continuing', 'standard', 1, 'Imported Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO show_aliases (id, show_id, title) VALUES (1, 1, 'Old Alias')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "show_aliases")
+                .await
+                .contains(&"source".to_owned())
+        );
+        let source: String = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT source FROM show_aliases WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "source")
+            .unwrap();
+        assert_eq!(source, "user");
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO show_aliases (show_id, title, source) VALUES (1, 'Provider Alias', 'metadata')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "show_aliases")
+                .await
+                .contains(&"source".to_owned())
+        );
+        let count: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM show_aliases".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "count")
+            .unwrap();
+        assert_eq!(count, 2, "down keeps every alias row");
     }
 }

@@ -1139,6 +1139,8 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
         | ShowError::ProfileTaken
         | ShowError::PrimaryProfile
         | ShowError::LastProfile
+        | ShowError::AliasTaken
+        | ShowError::InvalidAlias
         | ShowError::ActiveDownloads(_) => ("provider_unavailable", "A metadata provider failed"),
     };
     failure(folder_name, code, message)
@@ -1361,6 +1363,7 @@ pub async fn adopt_shows(
         let season_folder = files
             .iter()
             .any(|file| in_season_folder(&file.relative_path));
+        let series_type = metadata.proposed_series_type.clone();
         let file_count = stored.len();
         let show = {
             let _folder_guard = state
@@ -1375,8 +1378,8 @@ pub async fn adopt_shows(
                     root_folder_id: body.root_folder_id,
                     folder_name: item.folder_name.clone(),
                     // Adoption keeps the file layout it found on disk; the
-                    // series type is `standard` until the user changes it.
-                    series_type: "standard".to_owned(),
+                    // series type is the type proposed from the metadata.
+                    series_type,
                     season_folder,
                     monitored: body.monitored,
                     monitor_new_items: body.monitor_new_items.clone(),

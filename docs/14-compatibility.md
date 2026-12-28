@@ -275,6 +275,7 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | Recyclarr endpoints (custom formats, quality profiles, quality definitions) | M11 | Recyclarr | `profiles:read`, `profiles:manage` |
 | `/notification`, `/config/*`, `/indexer`, `/downloadclient` writes | Never | | |
 | `/sonarr/api/v3/*` | M8 | Seerr | See the Sonarr table below |
+| `/radarr/<slug>/api/v3/*`, `/sonarr/<slug>/api/v3/*` | #691 | Seerr entries for separate HD, 4K and anime profiles | Same permissions as the unnamed route they mirror |
 
 `POST /movie` with `addOptions.searchForMovie = true` also needs
 `search:run` in the movie's library. Decided: the add succeeds and the search
@@ -465,7 +466,8 @@ Notes:
   titles as `alternateTitles`, and `0` for `languageProfileId` while
   `/languageprofile` is an empty stub. `originalLanguage` stays
   `{ id: 0, name: "Unknown" }` because show metadata stores no original
-  language, and `alternateTitles` stays empty until an alias is stored.
+  language. `alternateTitles` lists the aliases stored from the metadata
+  provider and those added by a user.
   `GET /qualityprofile` lists only show quality profiles. `POST /series`
   requires `qualityProfileId` to name an existing show quality profile; an
   unknown or movie profile id returns a `400` validation error on
@@ -669,6 +671,7 @@ Endpoint list taken from Recyclarr's source (`recyclarr/recyclarr`, `src/Recycla
 Notes:
 
 - Recyclarr's version check reads only `version` from `GET /system/status`. It needs Radarr 5.9.0.9049 or later for the higher quality-definition limits (2000/1999); `system/status` reports the pinned 7.0.3.10918, so those limits apply.
+- Recyclarr uses the unnamed `/radarr/api/v3` address. `POST /qualityprofile` on a named address is refused with a `400` message because the address reads only the profiles assigned to it.
 - `GET /customformat/schema` returns the supported specification implementations and field definitions from `arr-compat` for Recyclarr's custom format sync.
 - `config/mediamanagement` and `config/naming` belong to Recyclarr's separate media-management and naming sync features. A sync of custom formats, quality profiles and quality definitions never calls them, so they keep the 501 fallback.
 - `DELETE /qualityprofile/{id}` and `PUT /qualitydefinition/{id}` exist in Radarr but Recyclarr does not call them; they are not implemented.
@@ -778,14 +781,79 @@ folder.
 Root folder resources are mapped above. Quality profile, tag and queue resources
 follow the pinned schema and fixtures.
 
+### Named compatibility addresses (#691)
+
+A named address mounts the Radarr or Sonarr API at `/radarr/<slug>/api/v3` or
+`/sonarr/<slug>/api/v3`, and its calendar feed at `/radarr/<slug>/feed/v3` or
+`/sonarr/<slug>/feed/v3`. In Seerr, enter the URL base `/radarr/<slug>` or
+`/sonarr/<slug>`. Each address has one media kind (Radarr is `movie`, Sonarr is
+`show`) and one or more quality profiles of that kind, ordered. A quality
+profile belongs to at most one address. The unnamed `/radarr/api/v3` and
+`/sonarr/api/v3` mounts keep their existing behaviour and show every profile of
+their kind.
+
+Manage addresses under Settings, Server addresses (needs `settings:manage`), or
+through `/api/v1/compat-addresses` (all methods need `settings:manage`). The
+page creates and edits an address, orders its profiles, and copies the URL base
+and profile names for Seerr. Removing a profile from an address or deleting the
+address touches no title and no file.
+
+Every route under a named address uses the same permission as the unnamed
+route, and an unknown slug answers `404` to an authenticated key (`401` without
+one). `GET /system/status` reports the address URL base, such as `/radarr/4k` or
+`/sonarr/hd`. The address narrows
+the API to its profiles and files:
+
+- `GET /qualityprofile` lists only the address's profiles, in address order.
+  An add or editor update whose `qualityProfileId` is outside the address
+  returns a `400` validation error on `qualityProfileId`.
+- List, get and lookup report a title as present when it has at least one of
+  the address's profiles. A title with none is absent from the list and lookup
+  returns the outside-library result (or `404` on `GET /movie/{id}` or
+  `GET /series/{id}`).
+- `hasFile` is true when any of the address's profiles on the title has a
+  file. The resource shows the address profile with a file first, then the
+  address order; `movieFile` or the episode file shown is that profile's file.
+  On Sonarr the series resource keeps one selected profile for
+  `qualityProfileId` and its season counts, while episode views
+  (`GET /episode`, `GET /episode/{id}`), calendar files, `wanted/missing` and
+  `MissingEpisodeSearch` treat an episode as having a file when any of the
+  address's show profiles has one.
+- `POST /movie` or `POST /series` for a title that has none of the address's
+  profiles attaches the requested profile to the existing title and returns
+  the title (`201`) instead of failing as a duplicate. Only the profile is
+  attached: shared fields and tags stay as stored. A title that already has an
+  address profile still answers the duplicate `400`.
+- `DELETE /movie/{id}` or `DELETE /series/{id}` detaches only the address's
+  profiles from the title. With `deleteFiles=true` it removes only their
+  managed files and leaves other profiles and files in place. The title itself
+  is deleted only when no profile remains. Removing an address profile changes
+  no title and no file.
+- `GET /queue`, `/queue/details`, `/queue/status`, `/history` and the search
+  commands (`MoviesSearch`, `MissingEpisodeSearch`) and search-on-add cover
+  all of the address's profiles and no others. The same scoping applies to
+  the dashboard reads and the calendar/wanted views under the address.
+- `PUT /movie` and the editors attach a profile from the address as non-primary
+  as before, and on a named address refuse a profile the address does not
+  offer. On a named address the editors attach the profile without changing
+  which profile is primary; the unnamed mounts keep promoting it to primary.
+- `POST /qualityprofile` is refused on a named address with a `400` message
+  because a new profile is not assigned to that address. Use the unnamed
+  `/radarr/api/v3` address for Recyclarr. History rows are attributed to a
+  named address only by the `qualityProfileId` recorded when the row was
+  written; a row with no recorded profile stays out of every address.
+
 ## Known differences
 
 - One Unseenarr serves what used to be several instances. A companion tool that
   needs "4K server" and "1080p server" entries points both at Unseenarr and
-  chooses a different quality profile.
+  chooses a different quality profile (or uses named addresses for separate
+  profiles and statuses).
 - Ids differ from the imported instances.
-- A movie can have several profiles and files; the compat API shows the
-  primary one.
+- A movie or show can have several profiles and files. The unnamed compat
+  mount shows the primary profile and its file. A named address shows the
+  address's profile and file, preferring a profile with a file and then the
+  address order.
 - Custom formats are exposed through the Recyclarr compat endpoints (M11); movie
   resources still show no custom formats, only movie files do.
 - On the Radarr mount, commands other than `MoviesSearch` and
@@ -805,8 +873,10 @@ follow the pinned schema and fixtures.
   many items in one transaction per request (docs/05-api.md, "Bulk
   editing"). `qualityProfileId` sets the primary profile, attaching it
   first when an item does not have it yet; an attach needs `library:add`
-  in the item's library. That differs from `PUT /movie`, which attaches
-  a new profile as non-primary for the Seerr second server flow. `tags`
+  in the item's library. On a named address the editor attaches the profile
+  as non-primary and keeps the current primary. That differs from
+  `PUT /movie`, which attaches a new profile as non-primary for the Seerr
+  second server flow. `tags`
   follows `applyTags` (`add`, `remove` or `replace`; absent means
   `replace`). `rootFolderPath`, `moveFiles`, `deleteFiles` and
   `addImportExclusion` on the editor resource are accepted and ignored,
@@ -822,7 +892,9 @@ follow the pinned schema and fixtures.
   validation runs before any write and every entry is applied in one
   transaction, so a failed entry changes nothing.
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
-  Radarr validation array (`MovieExistsValidator`), not a `409`.
+  Radarr validation array (`MovieExistsValidator`), not a `409`. On a named
+  address an existing title with none of the address's profiles attaches the
+  requested one instead. `POST /series` follows the same rule.
 - Compat adds bypass the native request flow (ADR 0013): `POST /movie` on
   the Radarr mount and `POST /series` on the Sonarr mount add directly
   under a key holding `library:add`, as Seerr needs, and they never create

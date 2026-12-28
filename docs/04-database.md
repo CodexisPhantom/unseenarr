@@ -366,7 +366,7 @@ Created by migration `m0055_ai_rules` (#526, ADR 0015). Migration
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `ai_rules` | `id` int PK, `name` text, `enabled` bool default true, `event_kind` text (`schedule` for a cron rule), `schedule` text null, `next_run_at` text null, `filters` json, `prompt_template` text, `provider_id` int null FK `ai_providers` set null, `tools` json, `auto_approve` json, `debounce_seconds` int default 0, `cooldown_seconds` int default 0, `max_runs_per_hour` int default 60, `max_tokens_per_day` int default 100000 (migration `m0056_ai_budgets`, zero turns the cap off), `created_by` text FK `user` cascade, `created_at`, `updated_at` | unique(`name`); index(`event_kind`, `enabled`); partial index(`next_run_at`) where `event_kind = 'schedule'` and `enabled = 1`; checks: `debounce_seconds >= 0`, `cooldown_seconds >= 0`, `max_runs_per_hour >= 1`, `max_tokens_per_day >= 0` |
-| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `thread_id` int null FK `ai_threads` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`); index(`thread_id`) |
+| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `thread_id` int null FK `ai_threads` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`); index(`thread_id`); index(`event_id`); index(`status`, `created_at`) |
 
 `filters` is a JSON object of event field paths to conditions. A condition is
 a literal for equality or an object of declarative operators: `eq`, `ne`,
@@ -430,6 +430,14 @@ request and tool call. A run left `running` by a killed process is marked
 `failed` on startup; scheduler shutdown marks `running` runs skipped
 `cancelled`. Deleting a rule or its creator removes the rule's runs.
 
+The daily `ai.rule_runs.prune` task deletes `ok`, `failed` and `skipped` runs
+whose `COALESCE(finished_at, created_at)` is older than
+`ai.rule_run_retention_days` (default 0, zero keeps all), in bounded batches.
+Pending and running runs are never removed. Deleting a finished run also
+deletes its `(rule_id, dedupe_key)` entry, so a later event with the same kind
+and dedupe key can create a new run for that rule. The daily tasks prune rule
+runs before events.
+
 ## AI token usage
 
 Created by migration `m0056_ai_budgets` (issue #529, ADR 0015).
@@ -471,7 +479,7 @@ Created by migration `m0042_domain_events` (ADR 0015).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`) |
+| `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`); index(`created_at`) |
 
 Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
 `download.completed`, `download.failed`, `import.completed`, `import.failed`
@@ -483,6 +491,16 @@ maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
 `download.failed` and `import.failed` to `failed`, and `movie.requested` to
 `request_created`. The other kinds store only the event row. An actor caused
 by an AI agent starts with `agent:`; such events never trigger rules.
+
+The daily `events.prune` task deletes events whose `created_at` is older than
+`events.retention_days` (default 0, zero keeps all), in bounded batches. It
+skips an event that a pending or running AI rule run still points to. Deleting
+an event sets `ai_rule_runs.event_id` null and leaves the run, so a finished
+run keeps its dedupe key and a re-emitted event with the same key cannot
+trigger the rule twice while that run exists. Deleting an event also removes
+its `(kind, dedupe_key)` entry, so an event with the same kind and dedupe key
+emitted after the prune is stored as a new event and queues its notifications
+again. The daily tasks prune rule runs before events.
 
 ## Request tables (M11)
 
@@ -561,7 +579,7 @@ in [03-domain-model.md](03-domain-model.md#tv-m7).
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `shows` | `id` int PK, `tvdb_id` int null, `tmdb_id` int null, `imdb_id` text null, `metadata_provider` text (`tvdb`, `tmdb`: the numbering provider), `title`, `original_title` null, `original_language` text null (ISO 639-1 code, migration m0059), `sort_title`, `year` int, `overview` null, `runtime` int null (minutes per episode), `status` text (`continuing`, `ended`, `upcoming`), `series_type` text (`standard`, `daily`, `anime`), `network` null, `poster_path` null, `season_folder` bool default true, `root_folder_id` int FK, `folder_name` text, `monitored` bool, `monitor_new_items` text (`all`, `none`) default `all`, `refreshed_at` null, `added_at`, `updated_at` | unique(`tvdb_id`); unique(`tmdb_id`); check `tvdb_id` or `tmdb_id` is not null; index(`root_folder_id`) |
-| `show_aliases` | `id` int PK, `show_id` int FK cascade, `title` text | unique(`show_id`, `title`) |
+| `show_aliases` | `id` int PK, `show_id` int FK cascade, `title` text, `source` text (`user`, `metadata`) default `user` (migration `m0061_show_alias_source`) | unique(`show_id`, `title`) |
 | `show_profiles` | `id` int PK, `show_id` int FK cascade, `quality_profile_id` int FK restrict, `is_primary` bool, `created_at` | unique(`show_id`, `quality_profile_id`); partial unique(`show_id`) where `is_primary` = 1; index(`quality_profile_id`) |
 | `show_tags` | `show_id` FK cascade, `tag_id` FK cascade | PK(`show_id`, `tag_id`); index(`tag_id`) |
 | `seasons` | `show_id` int FK cascade, `season_number` int (0 is the specials), `monitored` bool | PK(`show_id`, `season_number`) |
@@ -689,6 +707,22 @@ that matches, by TMDB id for movies and by TMDB or TVDB id for shows.
 `trash_guide_items` is a local copy of the published TRaSH guide data; it
 can be rebuilt at any time.
 
+## Compatibility address tables
+
+| Table | Columns | Keys |
+|---|---|---|
+| `compat_addresses` | `id` int PK, `media_kind` text (`movie`, `show`), `slug` text, `created_at`, `updated_at` | unique(`media_kind`, `slug`) |
+| `compat_address_profiles` | `id` int PK, `address_id` int FK cascade, `quality_profile_id` int unique FK cascade, `position` int check >= 0 | unique(`address_id`, `quality_profile_id`); index(`address_id`, `position`) |
+
+Migration `m0062_compat_addresses` adds both tables. A named Radarr or Sonarr
+compatibility address (`/radarr/<slug>/api/v3`, `/sonarr/<slug>/api/v3`) holds
+one or more ordered quality profiles of its own media kind. The unique
+`quality_profile_id` makes a profile belong to at most one address. Removing a
+profile from an address, or deleting an address, deletes only its link rows:
+titles, their profile links and files are unchanged. Titles, files and
+downloads keep referencing the quality profiles directly, so the same title
+can have files under several addresses' profiles.
+
 ## ER diagram
 
 ```mermaid
@@ -742,6 +776,8 @@ erDiagram
   tags ||--o{ import_list_tags : ""
   movies ||--o{ import_list_items : "added by"
   shows ||--o{ import_list_items : "added by"
+  compat_addresses ||--|{ compat_address_profiles : ""
+  quality_profiles ||--o| compat_address_profiles : ""
   user ||--o{ ai_threads : ""
   ai_providers ||--o{ ai_threads : ""
   ai_threads ||--o{ ai_messages : ""

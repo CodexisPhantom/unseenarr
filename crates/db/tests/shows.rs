@@ -32,7 +32,10 @@ async fn mount(server: &MockServer, route: &str, body: &str) {
 async fn mount_show(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/3/tv/1001"))
-        .and(query_param("append_to_response", "external_ids"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,keywords,alternative_titles",
+        ))
         .respond_with(json(SHOW))
         .mount(server)
         .await;
@@ -102,6 +105,10 @@ async fn fixture_creates_the_right_seasons_and_episodes() {
 
     let show = create_show(&db, &tmdb(&server)).await;
     assert_eq!(show.tvdb_id, Some(2001));
+    assert_eq!(
+        db::shows::aliases_of(&db, show.id).await.unwrap(),
+        ["Test Show (Original)", "Test Show Romaji"]
+    );
     assert_eq!(show.imdb_id.as_deref(), Some("tt1000001"));
     assert_eq!(show.original_language.as_deref(), Some("ja"));
     assert_eq!(show.status, "continuing");
@@ -181,6 +188,84 @@ async fn refresh_fills_a_missing_original_language() {
     let refreshed = db::shows::refresh(&db, &client, show.id).await.unwrap();
 
     assert_eq!(refreshed.original_language.as_deref(), Some("ja"));
+}
+
+#[tokio::test]
+async fn refresh_keeps_user_aliases_and_replaces_metadata_aliases() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+    db::shows::add_alias(&db, show.id, "My Alias")
+        .await
+        .unwrap();
+    db::shows::refresh(&db, &client, show.id).await.unwrap();
+    let aliases = db::shows::aliases_of(&db, show.id).await.unwrap();
+    assert!(aliases.contains(&"My Alias".to_owned()));
+    assert!(aliases.contains(&"Test Show Romaji".to_owned()));
+    db::shows::remove_alias(&db, show.id, "My Alias")
+        .await
+        .unwrap();
+    let aliases = db::shows::aliases_of(&db, show.id).await.unwrap();
+    assert!(!aliases.contains(&"My Alias".to_owned()));
+}
+
+#[tokio::test]
+async fn refresh_drops_a_metadata_alias_and_keeps_a_promoted_one() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+
+    // Promoting a provider alias makes it a user alias. Adding it again with
+    // different case is refused instead of storing a second row.
+    db::shows::add_alias(&db, show.id, "test show romaji")
+        .await
+        .unwrap();
+    assert!(matches!(
+        db::shows::add_alias(&db, show.id, "TEST SHOW ROMAJI").await,
+        Err(db::shows::ShowError::AliasTaken)
+    ));
+
+    let mut changed: serde_json::Value = serde_json::from_str(SHOW).unwrap();
+    changed["alternative_titles"]["results"] =
+        serde_json::json!([{ "iso_3166_1": "US", "title": "Test Show New", "type": "" }]);
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,keywords,alternative_titles",
+        ))
+        .respond_with(json(&changed.to_string()))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    db::shows::refresh(&db, &client, show.id).await.unwrap();
+    let rows = db::shows::aliases_of_shows(&db, &[show.id]).await.unwrap();
+    let mut aliases: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|row| (row.title, row.source))
+        .collect();
+    aliases.sort();
+    assert_eq!(
+        aliases,
+        [
+            ("Test Show New".to_owned(), "metadata".to_owned()),
+            ("Test Show Romaji".to_owned(), "user".to_owned()),
+        ]
+    );
+
+    // Removing a promoted alias matches without regard to case.
+    db::shows::remove_alias(&db, show.id, "TEST SHOW ROMAJI")
+        .await
+        .unwrap();
+    assert_eq!(
+        db::shows::aliases_of(&db, show.id).await.unwrap(),
+        ["Test Show New"]
+    );
 }
 
 #[tokio::test]
@@ -304,6 +389,10 @@ async fn create_show_from_tvdb_stores_both_ids() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        db::shows::aliases_of(&db, show.id).await.unwrap(),
+        ["Harbour Lights", "Harbour Lights Romaji"]
+    );
     let row = db::shows::find_by_tvdb_id(&db, 9001)
         .await
         .unwrap()
@@ -319,6 +408,40 @@ async fn create_show_from_tvdb_stores_both_ids() {
     let absolute: Vec<Option<i32>> = eps.iter().map(|e| e.absolute_number).collect();
     assert_eq!(absolute, [Some(1), Some(3)]);
     assert_eq!(eps[1].air_date_utc.as_deref(), Some("2020-03-22T00:00:00Z"));
+}
+
+#[tokio::test]
+async fn tvdb_japanese_animation_proposes_the_anime_series_type() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json(TVDB_LOGIN))
+        .mount(&server)
+        .await;
+    let mut extended: serde_json::Value = serde_json::from_str(TVDB_EXTENDED).unwrap();
+    extended["data"]["originalLanguage"] = serde_json::json!("jpn");
+    extended["data"]["genres"] = serde_json::json!([{ "name": "Animation" }]);
+    Mock::given(method("GET"))
+        .and(path("/series/9001/extended"))
+        .respond_with(json(&extended.to_string()))
+        .mount(&server)
+        .await;
+    for season in ["1", "2"] {
+        Mock::given(method("GET"))
+            .and(path("/series/9001/episodes/default"))
+            .and(query_param("season", season))
+            .respond_with(json(r#"{"status":"success","data":{"episodes":[]}}"#))
+            .mount(&server)
+            .await;
+    }
+    let client = unseenarr_core::tvdb::TvdbClient::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "test-key",
+    );
+    let metadata = Metadata::fetch_by_tvdb_id(&client, 9001).await.unwrap();
+    assert_eq!(metadata.original_language.as_deref(), Some("ja"));
+    assert_eq!(metadata.proposed_series_type, "anime");
 }
 
 #[tokio::test]
@@ -937,6 +1060,8 @@ fn metadata(tmdb_id: i32, title: &str) -> db::shows::Metadata {
         status: "continuing".into(),
         network: None,
         poster_path: None,
+        proposed_series_type: "standard".into(),
+        alternative_titles: Vec::new(),
         seasons: vec![db::shows::SeasonMetadata {
             season_number: 1,
             episodes: vec![db::shows::EpisodeMetadata {

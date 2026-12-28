@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -11,7 +12,7 @@ use db::root_folders::RootFolderError;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::permission::Permission;
-use unseenarr_core::root_folder::{self, Overlap};
+use unseenarr_core::root_folder;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
@@ -137,7 +138,32 @@ fn root_folder_error(error: RootFolderError) -> Problem {
         RootFolderError::InvalidKind => {
             Problem::validation("mediaKind", "must be `movie` or `show`")
         }
+        RootFolderError::LibraryNotFound => {
+            Problem::validation("libraryId", "must be the id of a library")
+        }
         RootFolderError::Db(error) => failed(error),
+    }
+}
+
+fn create_root_error(error: db::root_folders::CreateRootError) -> Problem {
+    match error {
+        db::root_folders::CreateRootError::InvalidKind => {
+            Problem::validation("mediaKind", "must be `movie` or `show`")
+        }
+        db::root_folders::CreateRootError::LibraryNotFound => {
+            Problem::validation("libraryId", "must be the id of a library")
+        }
+        db::root_folders::CreateRootError::NoLibrary => {
+            Problem::validation("libraryId", "no library exists")
+        }
+        db::root_folders::CreateRootError::Inside(folder) => Problem::validation(
+            "path",
+            &format!("is inside the root folder {}", folder.path),
+        ),
+        db::root_folders::CreateRootError::Contains(folder) => {
+            Problem::validation("path", &format!("contains the root folder {}", folder.path))
+        }
+        db::root_folders::CreateRootError::Db(error) => failed(error),
     }
 }
 
@@ -197,6 +223,8 @@ fn clean(path: &str) -> Result<PathBuf, Problem> {
     Ok(path.components().collect())
 }
 
+static PROBE_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Checks that `path` is a directory Unseenarr can write to and returns its
 /// canonical form, for comparison.
 fn inspect(path: &Path) -> Result<PathBuf, &'static str> {
@@ -207,7 +235,11 @@ fn inspect(path: &Path) -> Result<PathBuf, &'static str> {
     if !meta.is_dir() {
         return Err("is not a directory");
     }
-    let probe = path.join(format!(".unseenarr-write-test-{}", std::process::id()));
+    let probe = path.join(format!(
+        ".unseenarr-write-test-{}-{}",
+        std::process::id(),
+        PROBE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -350,93 +382,52 @@ pub async fn create_root_folder(
             "must be `movie` or `show`",
         ));
     }
-    let library_id = match body.library_id {
-        Some(id) => {
-            if !caller.allows_in_library(Permission::SettingsManage, id) {
-                return Err(Problem::not_found());
-            }
-            if db::libraries::find(&state.db, id)
-                .await
-                .map_err(failed)?
-                .is_none()
-            {
-                return Err(Problem::validation(
-                    "libraryId",
-                    "must be the id of a library",
-                ));
-            }
-            id
-        }
-        None => {
-            let id = db::libraries::default_id(&state.db)
-                .await
-                .map_err(failed)?
-                .ok_or_else(|| Problem::validation("libraryId", "no library exists"))?;
-            if !caller.allows_in_library(Permission::SettingsManage, id) {
-                return Err(Problem::not_found());
-            }
-            id
-        }
-    };
-    let path = clean(&body.path)?;
-    let existing = db::root_folders::list(&state.db).await.map_err(failed)?;
-    let checked = {
-        let path = path.clone();
-        blocking(move || {
-            let canonical = inspect(&path)?;
-            // A stored folder that is gone is compared as written.
-            let others: Vec<(PathBuf, String)> = existing
-                .iter()
-                .map(|other| {
-                    let stored = PathBuf::from(&other.path);
-                    (
-                        std::fs::canonicalize(&stored).unwrap_or(stored),
-                        other.path.clone(),
-                    )
-                })
-                .collect();
-            let clash = root_folder::overlap(
-                &canonical,
-                others.iter().map(|(canonical, _)| canonical.as_path()),
-            )
-            .map(|overlap| {
-                let shown = |found: &Path| {
-                    others
-                        .iter()
-                        .find(|(canonical, _)| canonical == found)
-                        .map_or_else(String::new, |(_, stored)| stored.clone())
-                };
-                match overlap {
-                    Overlap::Same(_) => Err(None),
-                    Overlap::Inside(other) => {
-                        Err(Some(format!("is inside the root folder {}", shown(other))))
-                    }
-                    Overlap::Contains(other) => {
-                        Err(Some(format!("contains the root folder {}", shown(other))))
-                    }
-                }
-            });
-            Ok::<_, &'static str>(clash.unwrap_or(Ok(())))
-        })
-        .await?
-    };
-    match checked {
-        Err(message) => return Err(Problem::validation("path", message)),
-        Ok(Err(None)) => return Err(root_folder_error(RootFolderError::PathTaken)),
-        Ok(Err(Some(message))) => return Err(Problem::validation("path", &message)),
-        Ok(Ok(())) => {}
+    if let Some(id) = body.library_id
+        && !caller.allows_in_library(Permission::SettingsManage, id)
+    {
+        return Err(Problem::not_found());
     }
+    if body.library_id.is_none() {
+        let id = db::libraries::default_id(&state.db)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| Problem::validation("libraryId", "no library exists"))?;
+        if !caller.allows_in_library(Permission::SettingsManage, id) {
+            return Err(Problem::not_found());
+        }
+    }
+    let path = clean(&body.path)?;
     let shown = path
         .to_str()
-        .ok_or_else(|| Problem::validation("path", "must be valid text"))?;
-    let created = db::root_folders::create_with_kind(
+        .ok_or_else(|| Problem::validation("path", "must be valid text"))?
+        .to_owned();
+    let existing = db::root_folders::list(&state.db).await.map_err(failed)?;
+    let check = blocking({
+        let path = path.clone();
+        move || {
+            let canonical = inspect(&path)?;
+            Ok::<_, &'static str>(db::root_folders::RootFolderCheck::from_canonical(
+                canonical, &existing,
+            ))
+        }
+    })
+    .await?
+    .map_err(|message| Problem::validation("path", message))?;
+    let created = match db::root_folders::create_checked(
         &state.db,
-        shown.to_owned(),
-        library_id,
+        shown,
         &body.media_kind,
+        body.library_id,
+        check,
     )
     .await
-    .map_err(root_folder_error)?;
+    .map_err(create_root_error)?
+    {
+        db::root_folders::CheckedRoot::Created(folder) => folder,
+        db::root_folders::CheckedRoot::Existing(_) => {
+            return Err(root_folder_error(RootFolderError::PathTaken));
+        }
+    };
     let event = Event::new("root_folder.created")
         .target("root_folder", created.id)
         .data(json!({ "path": created.path, "libraryId": created.library_id, "mediaKind": created.media_kind }));
@@ -474,16 +465,6 @@ pub async fn update_root_folder(
         || !caller.allows_in_library(Permission::SettingsManage, body.library_id)
     {
         return Err(Problem::not_found());
-    }
-    if db::libraries::find(&state.db, body.library_id)
-        .await
-        .map_err(failed)?
-        .is_none()
-    {
-        return Err(Problem::validation(
-            "libraryId",
-            "must be the id of a library",
-        ));
     }
     let updated = db::root_folders::set_library(&state.db, id, body.library_id)
         .await

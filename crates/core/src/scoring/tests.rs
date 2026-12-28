@@ -361,6 +361,52 @@ fn tv_title_matching_accepts_a_show_alias() {
 }
 
 #[test]
+fn tv_alias_with_a_later_season_matches_that_season_not_season_one() {
+    let show = TvShow {
+        title: "Mob Psycho 100",
+        original_title: None,
+        original_language: None,
+        aliases: &["Mob Psycho 100 II"],
+        year: Some(2016),
+        runtime_minutes: None,
+        tags: &[],
+    };
+    let parsed =
+        crate::tv_release::parse("[LowPower-Raws] Mob Psycho 100 II - 07 (BD 1080P x264 FLACx2)");
+    let parsed = crate::tv_release::resolve_title_season(
+        &parsed,
+        show.title,
+        show.original_title,
+        show.aliases,
+    )
+    .unwrap_or(parsed);
+    assert!(super::same_show(&show, &parsed));
+    let episodes = [
+        crate::scoring::TvEpisode {
+            id: 1,
+            season: 1,
+            episode: 7,
+            absolute: Some(7),
+            air_date: None,
+            air_date_utc: None,
+            runtime_minutes: None,
+            monitored: true,
+        },
+        crate::scoring::TvEpisode {
+            id: 2,
+            season: 2,
+            episode: 7,
+            absolute: Some(19),
+            air_date: None,
+            air_date_utc: None,
+            runtime_minutes: None,
+            monitored: true,
+        },
+    ];
+    assert_eq!(super::matched_episode_ids(&parsed, &episodes), [2]);
+}
+
+#[test]
 fn tv_title_matching_rejects_an_alias_release_with_the_wrong_year() {
     let show = TvShow {
         title: "Example Show",

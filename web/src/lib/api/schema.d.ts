@@ -522,6 +522,42 @@ export interface paths {
         patch: operations["update_collection"];
         trace?: never;
     };
+    "/api/v1/compat-addresses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every named compatibility address, by kind then slug. */
+        get: operations["list_addresses"];
+        put?: never;
+        /** Creates a named compatibility address. */
+        post: operations["create_address"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compat-addresses/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Replaces a named compatibility address's name and ordered profiles. */
+        put: operations["update_address"];
+        post?: never;
+        /** Deletes a named compatibility address. Titles and files stay. */
+        delete: operations["delete_address"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/custom-formats": {
         parameters: {
             query?: never;
@@ -2615,11 +2651,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The retention settings for audit log rows, history rows and AI chats. */
+        /**
+         * The retention settings for audit log rows, history rows, AI chats, events
+         *     and AI rule runs.
+         */
         get: operations["get_retention_settings"];
         /**
-         * Changes the retention settings for audit log rows, history rows and AI
-         *     chats, then prunes with the new windows right away.
+         * Changes the retention settings for audit log rows, history rows, AI chats,
+         *     events and AI rule runs, then prunes with the new windows right away.
          */
         put: operations["update_retention_settings"];
         post?: never;
@@ -2855,6 +2894,52 @@ export interface paths {
         head?: never;
         /** Changes the monitored state of a show. */
         patch: operations["update_show"];
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/aliases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Adds an alternative title to a show (`library:edit`). The alias is used
+         *     for release matching and for the Sonarr `alternateTitles` list. A refresh
+         *     keeps aliases added by a user.
+         */
+        post: operations["add_show_alias"];
+        /**
+         * Removes an alternative title from a show (`library:edit`). The title can
+         *     be given in the JSON body as `{ "title": "..." }` or as a `title` query
+         *     parameter; the body is optional.
+         */
+        delete: operations["remove_show_alias"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/aliases/{title}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Removes an alternative title from a show by its title in the path
+         *     (`library:edit`).
+         */
+        delete: operations["remove_show_alias_by_title"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/shows/{id}/episodes/{episode_id}": {
@@ -3380,6 +3465,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AddressProfile: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
         AdoptFailure: {
             /**
              * @description `folder_not_found`, `no_video_file`, `movie_exists`, `folder_taken`,
@@ -3853,6 +3943,28 @@ export interface components {
             qualityProfileId?: number | null;
             /** Format: int32 */
             rootFolderId?: number | null;
+        };
+        CompatAddressBody: {
+            /** @description `movie` or `show`. */
+            mediaKind: string;
+            /**
+             * @description Quality profile ids in shown order. A profile belongs to only one
+             *     address.
+             */
+            profileIds: number[];
+            /** @description The URL path segment. Lower case letters, digits and `-`. */
+            slug: string;
+        };
+        CompatAddressResource: {
+            createdAt: string;
+            /** Format: int32 */
+            id: number;
+            /** @description `movie` for a Radarr address, `show` for a Sonarr address. */
+            mediaKind: string;
+            /** @description The address's quality profiles in shown order. */
+            profiles: components["schemas"]["AddressProfile"][];
+            slug: string;
+            updatedAt: string;
         };
         /** @description What a source's URL and key reach. Nothing is stored. */
         Connection: {
@@ -5329,9 +5441,11 @@ export interface components {
             seasonFolder?: boolean;
             /**
              * @description `standard`, `daily` or `anime`: how release names are matched to
-             *     episodes. Defaults to `standard`.
+             *     episodes. Defaults to the type proposed from the show's metadata:
+             *     `anime` for an animated show with Japanese as its original language
+             *     or the TMDB keyword `anime`, else `standard`.
              */
-            seriesType?: string;
+            seriesType?: string | null;
             tags?: number[];
             /**
              * Format: int32
@@ -5343,6 +5457,10 @@ export interface components {
              * @description TVDB id of the show. Required unless `tmdb_id` is given.
              */
             tvdbId?: number | null;
+        };
+        NewShowAlias: {
+            /** @description The alternative title to store. */
+            title: string;
         };
         NewShowProfile: {
             /** Format: int32 */
@@ -6069,9 +6187,16 @@ export interface components {
             /** Format: int64 */
             chatRetentionDays?: number | null;
             /** Format: int64 */
+            eventsRetentionDays?: number | null;
+            /** Format: int64 */
             historyRetentionDays?: number | null;
+            /** Format: int64 */
+            ruleRunRetentionDays?: number | null;
         };
-        /** @description The retention settings for audit log, history and AI chat rows. */
+        /**
+         * @description The retention settings for audit log, history, AI chat, event and AI rule
+         *     run rows.
+         */
         RetentionSettings: {
             /**
              * Format: int64
@@ -6085,6 +6210,11 @@ export interface components {
             chatRetentionDays: number;
             /**
              * Format: int64
+             * @description Days events are kept. Zero keeps them all.
+             */
+            eventsRetentionDays: number;
+            /**
+             * Format: int64
              * @description Days history rows are kept. Zero keeps them all.
              */
             historyRetentionDays: number;
@@ -6093,6 +6223,11 @@ export interface components {
              *     read-only: a change is refused with 409 `setting_overridden`.
              */
             overridden: string[];
+            /**
+             * Format: int64
+             * @description Days finished AI rule runs are kept. Zero keeps them all.
+             */
+            ruleRunRetentionDays: number;
         };
         /** @description What a manual import retry did. */
         RetryResult: {
@@ -6317,7 +6452,7 @@ export interface components {
         };
         Show: {
             addedAt: string;
-            aliases: string[];
+            aliases: components["schemas"]["ShowAlias"][];
             folderName: string;
             /** Format: int32 */
             id: number;
@@ -6391,6 +6526,18 @@ export interface components {
             /** @description Folders that were not adopted. The others are adopted anyway. */
             failed: components["schemas"]["AdoptFailure"][];
         };
+        ShowAlias: {
+            /**
+             * @description `user` for an alias a user added, `metadata` for one the provider
+             *     supplied.
+             */
+            source: string;
+            title: string;
+        };
+        ShowAliasTitle: {
+            /** @description The alternative title to remove. */
+            title: string;
+        };
         ShowBulkPatch: {
             /** @description Tag ids added to every show's tag set. */
             addTags?: number[] | null;
@@ -6444,6 +6591,11 @@ export interface components {
             overview: string;
             /** @description Path on TMDB's image host; the browser loads the image. */
             posterPath?: string | null;
+            /**
+             * @description `anime` for an animated show with Japanese as its original language
+             *     or the TMDB keyword `anime`, else `standard`.
+             */
+            proposedSeriesType: string;
             /** @description `continuing`, `ended` or `upcoming`, for a `tmdb:` lookup. */
             status?: string | null;
             title: string;
@@ -8773,6 +8925,188 @@ export interface operations {
             };
             /** @description TMDB failed or refused the key */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_addresses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The addresses */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompatAddressResource"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_address: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompatAddressBody"];
+            };
+        };
+        responses: {
+            /** @description The new address */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompatAddressResource"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name or a profile is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_address: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Address id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompatAddressBody"];
+            };
+        };
+        responses: {
+            /** @description The changed address */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompatAddressResource"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such address */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name or a profile is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_address: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Address id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such address */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16531,6 +16865,174 @@ export interface operations {
                 };
             };
             /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_show_alias: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewShowAlias"];
+            };
+        };
+        responses: {
+            /** @description The show with the new alias */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The show has this alias already (`alias_taken`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_show_alias: {
+        parameters: {
+            query?: {
+                /** @description The alternative title to remove. */
+                title?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ShowAliasTitle"] | null;
+            };
+        };
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or alias */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_show_alias_by_title: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Alias title */
+                title: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or alias */
             404: {
                 headers: {
                     [name: string]: unknown;

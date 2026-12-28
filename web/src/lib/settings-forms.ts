@@ -268,19 +268,25 @@ export interface RetentionDraft {
 	auditLogRetentionDays: NumberInput;
 	historyRetentionDays: NumberInput;
 	chatRetentionDays: NumberInput;
+	eventsRetentionDays: NumberInput;
+	ruleRunRetentionDays: NumberInput;
 }
 
 export const RETENTION_NUMBER_FIELDS = [
 	'auditLogRetentionDays',
 	'historyRetentionDays',
-	'chatRetentionDays'
+	'chatRetentionDays',
+	'eventsRetentionDays',
+	'ruleRunRetentionDays'
 ] as const;
 
 export function retentionDraftOf(settings: RetentionSettings): RetentionDraft {
 	return {
 		auditLogRetentionDays: settings.auditLogRetentionDays,
 		historyRetentionDays: settings.historyRetentionDays,
-		chatRetentionDays: settings.chatRetentionDays
+		chatRetentionDays: settings.chatRetentionDays,
+		eventsRetentionDays: settings.eventsRetentionDays,
+		ruleRunRetentionDays: settings.ruleRunRetentionDays
 	};
 }
 
@@ -290,6 +296,8 @@ export function retentionChanges(draft: RetentionDraft, settings: RetentionSetti
 		auditLogRetentionDays?: number;
 		historyRetentionDays?: number;
 		chatRetentionDays?: number;
+		eventsRetentionDays?: number;
+		ruleRunRetentionDays?: number;
 	} = {};
 	for (const field of RETENTION_NUMBER_FIELDS) {
 		const value = draft[field];

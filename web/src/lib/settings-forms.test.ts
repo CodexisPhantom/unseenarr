@@ -73,6 +73,8 @@ const retention: RetentionSettings = {
 	auditLogRetentionDays: 0,
 	historyRetentionDays: 0,
 	chatRetentionDays: 90,
+	eventsRetentionDays: 0,
+	ruleRunRetentionDays: 0,
 	overridden: []
 };
 
@@ -185,10 +187,21 @@ describe('retentionChanges', () => {
 		const settings = { ...retention, overridden: ['historyRetentionDays'] };
 		expect(
 			retentionChanges(
-				{ auditLogRetentionDays: 30, historyRetentionDays: 7, chatRetentionDays: 14 },
+				{
+					auditLogRetentionDays: 30,
+					historyRetentionDays: 7,
+					chatRetentionDays: 14,
+					eventsRetentionDays: 21,
+					ruleRunRetentionDays: 11
+				},
 				settings
 			)
-		).toEqual({ auditLogRetentionDays: 30, chatRetentionDays: 14 });
+		).toEqual({
+			auditLogRetentionDays: 30,
+			chatRetentionDays: 14,
+			eventsRetentionDays: 21,
+			ruleRunRetentionDays: 11
+		});
 	});
 });
 

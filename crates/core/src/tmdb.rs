@@ -198,6 +198,8 @@ struct RawDetails {
 
 #[derive(Deserialize)]
 struct RawNamed {
+    #[serde(default)]
+    id: Option<i32>,
     name: String,
 }
 
@@ -343,10 +345,40 @@ struct RawShow {
     first_air_date: Option<String>,
     #[serde(default)]
     poster_path: Option<String>,
+    #[serde(default)]
+    genre_ids: Vec<i32>,
+}
+
+fn tv_genre_name(id: i32) -> Option<&'static str> {
+    Some(match id {
+        10759 => "Action & Adventure",
+        16 => "Animation",
+        35 => "Comedy",
+        80 => "Crime",
+        99 => "Documentary",
+        18 => "Drama",
+        10751 => "Family",
+        10762 => "Kids",
+        9648 => "Mystery",
+        10763 => "News",
+        10764 => "Reality",
+        10765 => "Sci-Fi & Fantasy",
+        10766 => "Soap",
+        10767 => "Talk",
+        10768 => "War & Politics",
+        37 => "Western",
+        _ => return None,
+    })
 }
 
 impl From<RawShow> for ShowSummary {
     fn from(raw: RawShow) -> Self {
+        let genres = raw
+            .genre_ids
+            .iter()
+            .filter_map(|id| tv_genre_name(*id))
+            .map(str::to_owned)
+            .collect();
         Self {
             tmdb_id: raw.id,
             tvdb_id: None,
@@ -357,6 +389,7 @@ impl From<RawShow> for ShowSummary {
             overview: raw.overview.unwrap_or_default(),
             first_air_date: non_empty(raw.first_air_date),
             poster_path: raw.poster_path,
+            genres,
         }
     }
 }
@@ -381,9 +414,31 @@ struct RawShowDetails {
     #[serde(default)]
     genres: Vec<RawNamed>,
     #[serde(default)]
+    keywords: Option<RawKeywordResults>,
+    #[serde(default)]
     external_ids: Option<RawShowIds>,
     #[serde(default)]
+    alternative_titles: Option<RawAlternativeTitles>,
+    #[serde(default)]
     seasons: Vec<RawSeasonSummary>,
+}
+
+#[derive(Deserialize)]
+struct RawKeywordResults {
+    #[serde(default)]
+    results: Vec<RawNamed>,
+}
+
+#[derive(Deserialize)]
+struct RawAlternativeTitles {
+    #[serde(default)]
+    results: Vec<RawAlternativeTitle>,
+}
+
+#[derive(Deserialize)]
+struct RawAlternativeTitle {
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -412,8 +467,45 @@ struct RawSeasonSummary {
 impl From<RawShowDetails> for ShowDetails {
     fn from(raw: RawShowDetails) -> Self {
         let ids = raw.external_ids;
+        let genre_names: Vec<String> = raw
+            .genres
+            .into_iter()
+            .map(|genre| {
+                genre
+                    .id
+                    .and_then(tv_genre_name)
+                    .map_or(genre.name, str::to_owned)
+            })
+            .collect();
+        let keywords = raw
+            .keywords
+            .map(|keywords| {
+                keywords
+                    .results
+                    .into_iter()
+                    .map(|keyword| keyword.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut alternative_titles: Vec<String> = Vec::new();
+        for title in raw
+            .alternative_titles
+            .map(|titles| titles.results)
+            .unwrap_or_default()
+        {
+            let title = title.title.trim();
+            if crate::metadata::usable_alias(title)
+                && !alternative_titles
+                    .iter()
+                    .any(|existing: &String| existing.to_lowercase() == title.to_lowercase())
+            {
+                alternative_titles.push(title.to_owned());
+            }
+        }
+        let mut summary: ShowSummary = raw.show.into();
+        summary.genres.clone_from(&genre_names);
         Self {
-            summary: raw.show.into(),
+            summary,
             tvdb_id: ids
                 .as_ref()
                 .and_then(|ids| ids.tvdb_id)
@@ -425,7 +517,9 @@ impl From<RawShowDetails> for ShowDetails {
                 .into_iter()
                 .find(|minutes| *minutes > 0),
             network: raw.networks.into_iter().next().map(|network| network.name),
-            genres: raw.genres.into_iter().map(|genre| genre.name).collect(),
+            genres: genre_names,
+            keywords,
+            alternative_titles,
             seasons: raw
                 .seasons
                 .into_iter()
@@ -502,7 +596,10 @@ impl TvMetadataProvider for TmdbClient {
         let raw: RawShowDetails = self
             .get(
                 &format!("/3/tv/{tmdb_id}"),
-                &[("append_to_response", "external_ids")],
+                &[(
+                    "append_to_response",
+                    "external_ids,keywords,alternative_titles",
+                )],
             )
             .await?;
         Ok(raw.into())
@@ -594,7 +691,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/3/tv/1001"))
-            .and(query_param("append_to_response", "external_ids"))
+            .and(query_param(
+                "append_to_response",
+                "external_ids,keywords,alternative_titles",
+            ))
             .respond_with(json(TV))
             .expect(1)
             .mount(&server)
@@ -603,16 +703,95 @@ mod tests {
         let details = client(&server).show_details(1001).await.unwrap();
         assert_eq!(details.summary.original_title, "Test Show (Original)");
         assert_eq!(details.summary.original_language.as_deref(), Some("ja"));
+        assert_eq!(details.summary.proposed_series_type(), "standard");
+        assert_eq!(details.proposed_series_type(), "standard");
+        assert_eq!(details.keywords, ["robot"]);
         assert_eq!(details.tvdb_id, Some(2001));
         assert_eq!(details.imdb_id.as_deref(), Some("tt1000001"));
         assert_eq!(details.runtime_minutes, Some(45));
         assert_eq!(details.network.as_deref(), Some("Test Network"));
         assert_eq!(details.genres, ["Drama"]);
+        assert_eq!(
+            details.alternative_titles,
+            ["Test Show (Original)", "Test Show Romaji"]
+        );
         assert_eq!(details.show_status(), "continuing");
         assert_eq!(details.seasons.len(), 2);
         assert_eq!(details.seasons[0].season_number, 1);
         assert_eq!(details.seasons[0].episode_count, 2);
         assert_eq!(details.seasons[1].air_date.as_deref(), Some("2021-01-01"));
+    }
+
+    #[tokio::test]
+    async fn show_details_reads_original_language_genres_and_keywords() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/tv/7"))
+            .and(query_param(
+                "append_to_response",
+                "external_ids,keywords,alternative_titles",
+            ))
+            .respond_with(json(
+                r#"{
+                    "id": 7,
+                    "name": "Anime Show",
+                    "original_language": "ja",
+                    "genres": [{"id": 16, "name": "Animation"}],
+                    "keywords": {"results": [{"id": 210024, "name": "anime"}]}
+                }"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let details = client(&server).show_details(7).await.unwrap();
+        assert_eq!(details.summary.original_language.as_deref(), Some("ja"));
+        assert_eq!(details.summary.genres, ["Animation"]);
+        assert_eq!(details.genres, ["Animation"]);
+        assert_eq!(details.keywords, ["anime"]);
+        assert_eq!(details.proposed_series_type(), "anime");
+    }
+
+    #[tokio::test]
+    async fn show_details_maps_localized_genre_names_by_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/tv/7"))
+            .respond_with(json(
+                r#"{
+                    "id": 7,
+                    "name": "Anime Show",
+                    "original_language": "ja",
+                    "genres": [{"id": 16, "name": "アニメーション"}]
+                }"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let details = client(&server).show_details(7).await.unwrap();
+        assert_eq!(details.summary.genres, ["Animation"]);
+        assert_eq!(details.genres, ["Animation"]);
+        assert_eq!(details.proposed_series_type(), "anime");
+    }
+
+    #[tokio::test]
+    async fn search_shows_reads_the_language_and_genre_ids_for_a_proposal() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/search/tv"))
+            .respond_with(json(
+                r#"{"results": [
+                    {"id": 8, "name": "Anime Search", "original_language": "ja", "genre_ids": [16, 18]},
+                    {"id": 9, "name": "Drama Search", "original_language": "en", "genre_ids": [18]}
+                ]}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let found = client(&server).search_shows("search").await.unwrap();
+        assert_eq!(found[0].original_language.as_deref(), Some("ja"));
+        assert_eq!(found[0].genres, ["Animation", "Drama"]);
+        assert_eq!(found[0].proposed_series_type(), "anime");
+        assert_eq!(found[1].proposed_series_type(), "standard");
     }
 
     #[test]

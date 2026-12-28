@@ -2255,6 +2255,230 @@
         "x-permission": "library:edit"
       }
     },
+    "/api/v1/compat-addresses": {
+      "get": {
+        "tags": [
+          "compat-addresses"
+        ],
+        "summary": "Every named compatibility address, by kind then slug.",
+        "operationId": "list_addresses",
+        "responses": {
+          "200": {
+            "description": "The addresses",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CompatAddressResource"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "post": {
+        "tags": [
+          "compat-addresses"
+        ],
+        "summary": "Creates a named compatibility address.",
+        "operationId": "create_address",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompatAddressBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompatAddressResource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name or a profile is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/compat-addresses/{id}": {
+      "put": {
+        "tags": [
+          "compat-addresses"
+        ],
+        "summary": "Replaces a named compatibility address's name and ordered profiles.",
+        "operationId": "update_address",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Address id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompatAddressBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompatAddressResource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name or a profile is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "delete": {
+        "tags": [
+          "compat-addresses"
+        ],
+        "summary": "Deletes a named compatibility address. Titles and files stay.",
+        "operationId": "delete_address",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Address id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/custom-formats": {
       "get": {
         "tags": [
@@ -10818,7 +11042,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "The retention settings for audit log rows, history rows and AI chats.",
+        "summary": "The retention settings for audit log rows, history rows, AI chats, events\nand AI rule runs.",
         "operationId": "get_retention_settings",
         "responses": {
           "200": {
@@ -10848,7 +11072,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the retention settings for audit log rows, history rows and AI\nchats, then prunes with the new windows right away.",
+        "summary": "Changes the retention settings for audit log rows, history rows, AI chats,\nevents and AI rule runs, then prunes with the new windows right away.",
         "operationId": "update_retention_settings",
         "requestBody": {
           "content": {
@@ -11930,6 +12154,236 @@
           },
           "404": {
             "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/shows/{id}/aliases": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Adds an alternative title to a show (`library:edit`). The alias is used\nfor release matching and for the Sonarr `alternateTitles` list. A refresh\nkeeps aliases added by a user.",
+        "operationId": "add_show_alias",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShowAlias"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The show with the new alias",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The show has this alias already (`alias_taken`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      },
+      "delete": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Removes an alternative title from a show (`library:edit`). The title can\nbe given in the JSON body as `{ \"title\": \"...\" }` or as a `title` query\nparameter; the body is optional.",
+        "operationId": "remove_show_alias",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "title",
+            "in": "query",
+            "description": "The alternative title to remove.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ShowAliasTitle"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or alias",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/shows/{id}/aliases/{title}": {
+      "delete": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Removes an alternative title from a show by its title in the path\n(`library:edit`).",
+        "operationId": "remove_show_alias_by_title",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "title",
+            "in": "path",
+            "description": "Alias title",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or alias",
             "content": {
               "application/json": {
                 "schema": {
@@ -14089,6 +14543,22 @@
   },
   "components": {
     "schemas": {
+      "AddressProfile": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "AdoptFailure": {
         "type": "object",
         "required": [
@@ -15462,6 +15932,69 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "CompatAddressBody": {
+        "type": "object",
+        "required": [
+          "mediaKind",
+          "slug",
+          "profileIds"
+        ],
+        "properties": {
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "profileIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Quality profile ids in shown order. A profile belongs to only one\naddress."
+          },
+          "slug": {
+            "type": "string",
+            "description": "The URL path segment. Lower case letters, digits and `-`."
+          }
+        }
+      },
+      "CompatAddressResource": {
+        "type": "object",
+        "required": [
+          "id",
+          "mediaKind",
+          "slug",
+          "profiles",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` for a Radarr address, `show` for a Sonarr address."
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AddressProfile"
+            },
+            "description": "The address's quality profiles in shown order."
+          },
+          "slug": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
           }
         }
       },
@@ -19390,8 +19923,11 @@
             "description": "Episode files sit in season folders. Default `true`."
           },
           "seriesType": {
-            "type": "string",
-            "description": "`standard`, `daily` or `anime`: how release names are matched to\nepisodes. Defaults to `standard`."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`standard`, `daily` or `anime`: how release names are matched to\nepisodes. Defaults to the type proposed from the show's metadata:\n`anime` for an animated show with Japanese as its original language\nor the TMDB keyword `anime`, else `standard`."
           },
           "tags": {
             "type": "array",
@@ -19415,6 +19951,18 @@
             ],
             "format": "int32",
             "description": "TVDB id of the show. Required unless `tmdb_id` is given."
+          }
+        }
+      },
+      "NewShowAlias": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The alternative title to store."
           }
         }
       },
@@ -21267,7 +21815,21 @@
             ],
             "format": "int64"
           },
+          "eventsRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "historyRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "ruleRunRetentionDays": {
             "type": [
               "integer",
               "null"
@@ -21278,11 +21840,13 @@
       },
       "RetentionSettings": {
         "type": "object",
-        "description": "The retention settings for audit log, history and AI chat rows.",
+        "description": "The retention settings for audit log, history, AI chat, event and AI rule\nrun rows.",
         "required": [
           "auditLogRetentionDays",
           "historyRetentionDays",
           "chatRetentionDays",
+          "eventsRetentionDays",
+          "ruleRunRetentionDays",
           "overridden"
         ],
         "properties": {
@@ -21296,6 +21860,11 @@
             "format": "int64",
             "description": "Days AI chat threads are kept. Zero keeps them all."
           },
+          "eventsRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days events are kept. Zero keeps them all."
+          },
           "historyRetentionDays": {
             "type": "integer",
             "format": "int64",
@@ -21307,6 +21876,11 @@
               "type": "string"
             },
             "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "ruleRunRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days finished AI rule runs are kept. Zero keeps them all."
           }
         }
       },
@@ -21927,7 +22501,7 @@
           "aliases": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/ShowAlias"
             }
           },
           "folderName": {
@@ -22134,6 +22708,34 @@
           }
         }
       },
+      "ShowAlias": {
+        "type": "object",
+        "required": [
+          "title",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`user` for an alias a user added, `metadata` for one the provider\nsupplied."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "ShowAliasTitle": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The alternative title to remove."
+          }
+        }
+      },
       "ShowBulkPatch": {
         "type": "object",
         "required": [
@@ -22245,7 +22847,8 @@
           "tmdbId",
           "title",
           "originalTitle",
-          "overview"
+          "overview",
+          "proposedSeriesType"
         ],
         "properties": {
           "firstAirDate": {
@@ -22274,6 +22877,10 @@
               "null"
             ],
             "description": "Path on TMDB's image host; the browser loads the image."
+          },
+          "proposedSeriesType": {
+            "type": "string",
+            "description": "`anime` for an animated show with Japanese as its original language\nor the TMDB keyword `anime`, else `standard`."
           },
           "status": {
             "type": [

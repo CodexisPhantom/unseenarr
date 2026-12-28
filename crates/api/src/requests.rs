@@ -1222,6 +1222,7 @@ async fn add_show(
             "tvdb"
         })
         .to_owned();
+    let series_type = metadata.proposed_series_type.clone();
     let created = {
         let _folder_guard = state
             .grabs
@@ -1236,9 +1237,9 @@ async fn add_show(
                 folder_name,
                 // The `POST /shows` default: episode files sit in season folders.
                 season_folder: true,
-                // The `POST /shows` default series type; a request carries
-                // no series type choice.
-                series_type: "standard".to_owned(),
+                // A request carries no series type choice, so the show gets
+                // the type proposed from its metadata.
+                series_type,
                 monitored: true,
                 monitor_new_items: "all".to_owned(),
                 monitor_option: "all".to_owned(),

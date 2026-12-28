@@ -23,7 +23,7 @@ fallback to the next provider. The rest of the code depends on the trait only.
 
 | | |
 |---|---|
-| Endpoints | `GET /3/search/movie`, `GET /3/search/tv`, `GET /3/movie/{id}?append_to_response=external_ids,release_dates`, `GET /3/tv/{id}?append_to_response=external_ids`, `GET /3/tv/{id}/season/{season_number}`, `GET /3/find/{external_id}` (`external_source=imdb_id` or `tvdb_id`), `GET /3/collection/{id}` |
+| Endpoints | `GET /3/search/movie`, `GET /3/search/tv`, `GET /3/movie/{id}?append_to_response=external_ids,release_dates`, `GET /3/tv/{id}?append_to_response=external_ids,alternative_titles`, `GET /3/tv/{id}/season/{season_number}`, `GET /3/find/{external_id}` (`external_source=imdb_id` or `tvdb_id`), `GET /3/collection/{id}` |
 | Auth | The Owner's own key (`tmdb.api_key`, stored encrypted, or the `UNSEENARR_SETTING_TMDB_API_KEY` override). A value starting `eyJ` is a v4 read access token and is sent as a Bearer token; any other value is a v3 key and is sent as the `api_key` query parameter |
 | Rate limits | About 40 requests per second per IP; back off on 429 with `Retry-After` (3 retries, waits capped at 10 s) |
 | Failure | Add fails with 502. A refresh asks the numbering provider only; on a provider error it keeps the stored metadata. Without a key for it the refresh leaves the show unchanged and reports a failure |
@@ -82,7 +82,10 @@ Implementation notes (`torznab.rs`):
 - Categories: `categories` goes in the comma-separated `cat` parameter
   when non-empty. An empty list sends no `cat`, which searches every
   category. TV search uses `tv_categories` when non-empty and falls back
-  to `categories` when it is empty. RSS fetches with the deduplicated union
+  to `categories` when it is empty. When a TV search falls back to a title
+  query, it queries the show title and up to three unambiguous alternative
+  titles, deduplicated by normalized title, and merges the results by GUID.
+  RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and
   are not filtered against the caps category list.
@@ -259,7 +262,8 @@ Implementation notes (`newznab.rs`):
   without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
   when the advertised `tv-search` mode supports them, and uses the same
-  title fallback as Torznab when no id or TV mode is available.
+  title fallback and alternative-title queries as Torznab when no id or TV
+  mode is available.
 - Picks the `application/x-nzb` `<enclosure>` (falling back to an untyped
   enclosure, then `<link>`) and ignores non-NZB attachments such as cover
   images. Items without an NZB address are skipped.

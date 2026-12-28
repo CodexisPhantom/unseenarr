@@ -30,6 +30,7 @@ use crate::AppState;
 use crate::access::{
     ApiKeyRejection, Caller, RequiredPermission, caller_from_api_key, presented_api_key,
 };
+use crate::error::Problem;
 
 /// Severity of a Radarr/FluentValidation failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -226,6 +227,41 @@ impl IntoResponse for CompatError {
     }
 }
 
+/// Maps a native [`Problem`] to a compatibility response, preserving its
+/// status and readable message.
+#[must_use]
+pub(crate) fn from_problem(problem: Problem) -> CompatError {
+    let message = problem
+        .detail
+        .clone()
+        .unwrap_or_else(|| problem.title.clone());
+    match problem.status {
+        400 => CompatError::bad_request(message),
+        401 => CompatError::unauthorized(),
+        403 => match problem
+            .required_permission
+            .as_deref()
+            .and_then(|raw| raw.parse::<Permission>().ok())
+        {
+            Some(permission) => CompatError::forbidden(permission),
+            None => CompatError::bad_request(message),
+        },
+        404 => CompatError::not_found_message(message),
+        409 => CompatError::conflict(message),
+        422 => match problem.errors.first() {
+            Some(error) => CompatError::validation(error.field.clone(), error.message.clone()),
+            None => CompatError::validation("", message),
+        },
+        _ => {
+            if problem.detail.is_some() {
+                CompatError::internal_message(message)
+            } else {
+                CompatError::internal()
+            }
+        }
+    }
+}
+
 /// Stable `errorCode` carried by every body-parse failure from [`CompatJson`].
 pub const JSON_PARSE_ERROR_CODE: &str = "JsonParseValidator";
 
@@ -400,7 +436,10 @@ impl<P: RequiredPermission> FromRequestParts<AppState> for RequireApiKey<P> {
 /// resulting [`Caller`] in request extensions so downstream extractors (such as
 /// [`crate::access::Require`]) reuse the single DB load without ever touching
 /// session cookies.
-async fn authenticate_api_key(parts: &mut Parts, state: &AppState) -> Result<Caller, CompatError> {
+pub(crate) async fn authenticate_api_key(
+    parts: &mut Parts,
+    state: &AppState,
+) -> Result<Caller, CompatError> {
     if let Some(caller) = parts.extensions.get::<Caller>()
         && caller.api_key().is_some()
     {

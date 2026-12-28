@@ -10,7 +10,14 @@
   "episode_run_time": [45],
   "networks": [{ "id": 1, "name": "Test Network" }],
   "genres": [{ "id": 18, "name": "Drama" }],
+  "keywords": { "results": [{ "id": 1, "name": "robot" }] },
   "external_ids": { "imdb_id": "tt1000001", "tvdb_id": 2001 },
+  "alternative_titles": {
+    "results": [
+      { "iso_3166_1": "US", "title": "Test Show (Original)", "type": "" },
+      { "iso_3166_1": "JP", "title": "Test Show Romaji", "type": "" }
+    ]
+  },
   "seasons": [
     {
       "season_number": 1,

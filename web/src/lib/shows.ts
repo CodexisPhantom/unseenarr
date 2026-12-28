@@ -8,6 +8,11 @@ export type EpisodeFile = components['schemas']['EpisodeFile'];
 export type ShowLookup = components['schemas']['ShowLookup'];
 export type ShowProfile = components['schemas']['ShowProfile'];
 
+/** One release search target on the show page. */
+export type TvSearchTarget =
+	| { kind: 'episode'; episodeId: number; label: string }
+	| { kind: 'season'; seasonNumber: number; label: string };
+
 /** The files that cover an episode. A multi-episode file appears for each. */
 export function filesForEpisode<T extends Pick<EpisodeFile, 'episodeIds'>>(
 	files: readonly T[],
@@ -54,6 +59,13 @@ export const monitorOptionNames: Record<string, string> = {
 export const monitorNewItemsNames: Record<string, string> = {
 	all: 'Monitor new items',
 	none: 'Do not monitor new items'
+};
+
+/** How a show's series type is named in the UI. */
+export const seriesTypeNames: Record<string, string> = {
+	standard: 'Standard',
+	daily: 'Daily',
+	anime: 'Anime'
 };
 
 export function matchesShow(show: Show, filters: ShowFilters): boolean {
@@ -129,6 +141,13 @@ export function showLookupYear(result: ShowLookup): number | null {
 	if (result.year != null) return result.year;
 	const year = Number(result.firstAirDate?.slice(0, 4));
 	return Number.isInteger(year) && year > 0 ? year : null;
+}
+
+/** The status line after an automatic search of a show. */
+export function searchSummaryText(summary: { searched: number; grabbed: number }): string {
+	const searches = summary.searched === 1 ? '1 search' : `${summary.searched} searches`;
+	const releases = summary.grabbed === 1 ? '1 release' : `${summary.grabbed} releases`;
+	return `Searched ${searches} and grabbed ${releases}.`;
 }
 
 /** A copy of the show with a new monitored state. Never changes `show`. */
