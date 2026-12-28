@@ -140,7 +140,7 @@ export function grabProblemMessage(problem: Problem | undefined, status: number)
 		case 404:
 			return 'This release is no longer available. Search again.';
 		case 409:
-			return 'A download is already active for this profile, or no download client serves this movie.';
+			return 'A download is already active for this profile, or no download client serves this release.';
 		case 422:
 			return 'The quality profile rejected this release.';
 		case 502:

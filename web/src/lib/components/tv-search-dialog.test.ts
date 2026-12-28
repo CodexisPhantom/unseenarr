@@ -268,6 +268,237 @@ describe('TvSearchDialog', () => {
 			{ wrapper: QueryWrapper }
 		);
 
-		expect(await screen.findByText('No such episode')).toBeTruthy();
+		expect((await screen.findByRole('alert')).textContent).toContain('No such episode');
+	});
+
+	async function pick(comboboxName: string, optionName: string) {
+		const picker = screen.getByRole('combobox', { name: comboboxName });
+		await fireEvent.pointerDown(picker, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: optionName });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+	}
+
+	it('switches profile and clears the grab state', async () => {
+		signIn(['release:grab']);
+		get.mockImplementation((async (_path: string, options: { params?: { query?: { profileId?: number } } }) => {
+			const profileId = options?.params?.query?.profileId ?? 11;
+			return {
+				data: tvReleases({
+					episodeId: 101,
+					qualityProfileId: profileId,
+					releases: [
+						tvRelease({
+							id: `release-${profileId}`,
+							title: `Pilot.S01E01.${profileId}`,
+							episodeIds: [101]
+						})
+					]
+				}),
+				error: undefined,
+				response: { status: 200 }
+			};
+		}) as never);
+		post.mockResolvedValue({
+			data: { downloadId: 1, downloadClientId: 2, clientDownloadId: 'abc' },
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Pilot.S01E01.11')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Grab Pilot.S01E01.11' }));
+		expect(await screen.findByRole('status')).toBeTruthy();
+		await pick('Profile', 'TV SD');
+		expect(await screen.findByText('Pilot.S01E01.10')).toBeTruthy();
+		expect(get).toHaveBeenCalledWith('/api/v1/episodes/{episode_id}/releases', {
+			params: { path: { episode_id: 101 }, query: { profileId: 10 } }
+		});
+		expect(screen.queryByRole('status')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Grab Pilot.S01E01.10' }).textContent?.trim()).toBe(
+			'Grab'
+		);
+	});
+
+	it('filters by quality', async () => {
+		signIn([]);
+		const hd = tvRelease({
+			id: 'hd',
+			title: 'Pilot.S01E01.1080p',
+			qualityId: 7,
+			qualityName: 'WEBDL-1080p'
+		});
+		const uhd = tvRelease({
+			id: 'uhd',
+			title: 'Pilot.S01E01.2160p',
+			qualityId: 19,
+			qualityName: 'WEBDL-2160p'
+		});
+		get.mockResolvedValue({
+			data: tvReleases({ episodeId: 101, releases: [hd, uhd] }),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Pilot.S01E01.1080p')).toBeTruthy();
+		await pick('Quality', 'WEBDL-1080p');
+		expect(await screen.findByText('Pilot.S01E01.1080p')).toBeTruthy();
+		expect(screen.queryByText('Pilot.S01E01.2160p')).toBeNull();
+	});
+
+	it('sorts releases from the column headers', async () => {
+		signIn([]);
+		const b = tvRelease({ id: 'b', title: 'B.S01E01' });
+		const a = tvRelease({ id: 'a', title: 'A.S01E01' });
+		get.mockResolvedValue({
+			data: tvReleases({ episodeId: 101, releases: [b, a] }),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		await screen.findByText('B.S01E01');
+		await fireEvent.click(screen.getByRole('button', { name: 'Title' }));
+		const rows = () => screen.getAllByRole('row').slice(1).map((row) => row.textContent ?? '');
+		await vi.waitFor(() => expect(rows()[0]).toContain('A.S01E01'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Title' }));
+		await vi.waitFor(() => expect(rows()[0]).toContain('B.S01E01'));
+	});
+
+	it('shows the failure of a grab inline', async () => {
+		signIn(['release:grab']);
+		get.mockResolvedValue({
+			data: tvReleases({ episodeId: 101, releases: [tvRelease({ id: 'ok' })] }),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		post.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict' },
+			response: { status: 409 }
+		} as never);
+		render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grab Pilot.S01E01.1080p' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('Conflict');
+	});
+
+	it('ignores a late grab result after the target changes and disables controls while grabbing', async () => {
+		signIn(['release:grab']);
+		get.mockResolvedValue({
+			data: tvReleases({ episodeId: 101, releases: [tvRelease({ id: 'ok' })] }),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		let resolveGrab!: (value: unknown) => void;
+		post.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveGrab = resolve;
+				}) as never
+		);
+		const rendered = render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grab Pilot.S01E01.1080p' }));
+		await vi.waitFor(() =>
+			expect(
+				screen.getByRole('combobox', { name: 'Profile' }).hasAttribute('disabled')
+			).toBe(true)
+		);
+		expect(
+			screen.getByRole('button', { name: 'Search again' }).hasAttribute('disabled')
+		).toBe(true);
+		await rendered.rerender({
+			open: true,
+			show,
+			target: { kind: 'episode', episodeId: 102, label: 'S01E02 Next' },
+			profileNames
+		});
+		resolveGrab({
+			data: { downloadId: 1, downloadClientId: 2, clientDownloadId: 'abc' },
+			error: undefined,
+			response: { status: 200 }
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(screen.queryByRole('status')).toBeNull();
+	});
+
+	it('does not render an empty rejection paragraph', async () => {
+		signIn([]);
+		get.mockResolvedValue({
+			data: tvReleases({
+				episodeId: 101,
+				releases: [tvRelease({ id: 'bad', accepted: false, rejections: [] })]
+			}),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		const badge = await screen.findByText('Rejected');
+		const cell = badge.closest('td');
+		expect(cell?.querySelector('p.text-destructive')).toBeNull();
 	});
 });

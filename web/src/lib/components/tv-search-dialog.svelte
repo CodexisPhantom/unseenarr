@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import ArrowDownIcon from '@lucide/svelte/icons/arrow-down';
 	import ArrowUpIcon from '@lucide/svelte/icons/arrow-up';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
@@ -67,22 +68,7 @@
 			null
 	);
 	const ready = $derived(profileId !== null || defaultProfileId === null);
-
-	// Start from the primary profile and the server's ranking each time the dialog opens.
-	$effect(() => {
-		if (!open) {
-			profileId = null;
-			return;
-		}
-		void target;
-		profileId = defaultProfileId;
-		qualityId = null;
-		sortKey = null;
-		direction = 'asc';
-		grabbedIds = [];
-		grabFailures = {};
-		grabbedTitle = '';
-	});
+	let searchGeneration = 0;
 
 	const search = createQuery(() => ({
 		queryKey: [
@@ -123,16 +109,54 @@
 			if (!data) throw new Error(grabProblemMessage(error, response.status));
 			return data;
 		},
-		onSuccess: async (_data, release) => {
+		onMutate: () => ({ generation: searchGeneration }),
+		onSuccess: async (_data, release, context) => {
+			if (!context || context.generation !== searchGeneration) return;
 			if (!grabbedIds.includes(release.id)) grabbedIds = [...grabbedIds, release.id];
 			grabFailures[release.id] = '';
 			grabbedTitle = release.title;
 			await queryClient.invalidateQueries({ queryKey: ['queue'] });
 		},
-		onError: (error, release) => {
+		onError: (error, release, context) => {
+			if (!context || context.generation !== searchGeneration) return;
 			grabFailures[release.id] = error.message;
 		}
 	}));
+
+	function resetGrabState() {
+		searchGeneration += 1;
+		grabbedIds = [];
+		grabFailures = {};
+		grabbedTitle = '';
+		grab.reset();
+	}
+
+	// Start from the primary profile and the server's ranking each time the
+	// dialog opens or its target changes. A background show refetch keeps the state.
+	$effect(() => {
+		if (!open) {
+			profileId = null;
+			return;
+		}
+		const targetKey =
+			target.kind === 'episode' ? `episode:${target.episodeId}` : `season:${target.seasonNumber}`;
+		void targetKey;
+		untrack(() => {
+			profileId = defaultProfileId;
+			qualityId = null;
+			sortKey = null;
+			direction = 'asc';
+			resetGrabState();
+		});
+	});
+
+	function chooseProfile(value: string) {
+		const next = Number(value);
+		if (next === profileId) return;
+		profileId = next;
+		qualityId = null;
+		resetGrabState();
+	}
 
 	const qualities = $derived(qualityChoices(search.data?.releases ?? []));
 	const rows = $derived(
@@ -175,18 +199,21 @@
 					<Select.Root
 						type="single"
 						value={profileId === null ? '' : String(profileId)}
-						onValueChange={(value) => {
-							profileId = Number(value);
-							qualityId = null;
-						}}
+						onValueChange={chooseProfile}
 					>
-						<Select.Trigger id="tv-search-profile" class="w-56">
+						<Select.Trigger
+							id="tv-search-profile"
+							class="w-56"
+							disabled={grab.isPending}
+						>
 							{profileNames.find((choice) => choice.id === profileId)?.name ?? ''}
 						</Select.Trigger>
 						<Select.Content>
-							{#each profileNames as choice (choice.id)}
-								<Select.Item value={String(choice.id)} label={choice.name} />
-							{/each}
+							<Select.Group>
+								{#each profileNames as choice (choice.id)}
+									<Select.Item value={String(choice.id)} label={choice.name} />
+								{/each}
+							</Select.Group>
 						</Select.Content>
 					</Select.Root>
 				</div>
@@ -202,14 +229,23 @@
 						{qualities.find((quality) => quality.id === qualityId)?.name ?? 'All qualities'}
 					</Select.Trigger>
 					<Select.Content>
-						<Select.Item value="all" label="All qualities" />
-						{#each qualities as quality (quality.id)}
-							<Select.Item value={String(quality.id)} label={quality.name} />
-						{/each}
+						<Select.Group>
+							<Select.Item value="all" label="All qualities" />
+							{#each qualities as quality (quality.id)}
+								<Select.Item value={String(quality.id)} label={quality.name} />
+							{/each}
+						</Select.Group>
 					</Select.Content>
 				</Select.Root>
 			</div>
-			<Button variant="outline" onclick={() => search.refetch()} disabled={search.isFetching}>
+			<Button
+				variant="outline"
+				onclick={() => {
+					resetGrabState();
+					search.refetch();
+				}}
+				disabled={search.isFetching || grab.isPending}
+			>
 				Search again
 			</Button>
 		</div>
@@ -266,9 +302,11 @@
 									<div class="mt-1 flex flex-wrap gap-1">
 										<Badge variant="destructive">Rejected</Badge>
 									</div>
-									<p class="mt-1 whitespace-pre-line text-xs text-destructive">
-										{rejectionText(release)}
-									</p>
+									{#if release.rejections.length > 0}
+										<p class="mt-1 whitespace-pre-line text-xs text-destructive">
+											{rejectionText(release)}
+										</p>
+									{/if}
 								{/if}
 								{#if grabFailures[release.id]}
 									<p role="alert" class="mt-1 text-xs text-destructive">

@@ -199,6 +199,7 @@ describe('grabProblemMessage', () => {
 			'This release is no longer available. Search again.'
 		);
 		expect(grabProblemMessage(undefined, 409)).toContain('already active');
+		expect(grabProblemMessage(undefined, 409)).not.toContain('movie');
 		expect(grabProblemMessage(undefined, 422)).toBe('The quality profile rejected this release.');
 		expect(grabProblemMessage(undefined, 502)).toBe(
 			'The download client did not accept this release.'
