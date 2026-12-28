@@ -74,13 +74,22 @@ const qualityProfiles = [
 	{ id: 13, name: 'TV HD', mediaKind: 'show' }
 ];
 
-function answerGets() {
+function answerGets(
+	overrides: {
+		movie?: Movie;
+		files?: MovieFile[];
+		profiles?: typeof qualityProfiles;
+	} = {}
+) {
+	const movieData = overrides.movie ?? movie;
+	const fileData = overrides.files ?? files;
+	const profileData = overrides.profiles ?? qualityProfiles;
 	get.mockImplementation((async (path: string) => {
 		if (path === '/api/v1/movies/{id}') {
-			return { data: movie, error: undefined, response: { status: 200 } };
+			return { data: movieData, error: undefined, response: { status: 200 } };
 		}
-		if (path === '/api/v1/movies/{id}/files') return { data: files, error: undefined };
-		if (path === '/api/v1/quality-profiles') return { data: qualityProfiles, error: undefined };
+		if (path === '/api/v1/movies/{id}/files') return { data: fileData, error: undefined };
+		if (path === '/api/v1/quality-profiles') return { data: profileData, error: undefined };
 		if (path === '/api/v1/tags') return { data: [], error: undefined };
 		if (path === '/api/v1/movies/{id}/subtitles') {
 			return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
@@ -253,6 +262,142 @@ describe('MoviePage', () => {
 			'Missing permission search:run.'
 		);
 	});
+
+	it('keeps the remove-profile dialog open with the error when removal fails', async () => {
+		session.me!.permissions = [...session.me!.permissions, 'library:delete'];
+		del.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The profile is still in use.' }
+		} as never);
+
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		const row = (await screen.findByText('Movies 4K')).closest('tr');
+		if (!row) throw new Error('The profile row did not render.');
+		await fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
+		const dialog = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert.textContent).toContain('The profile is still in use.');
+		expect(screen.getByRole('alertdialog')).toBe(dialog);
+	});
+
+	it('keeps the delete-file dialog open with the error when deletion fails', async () => {
+		session.me!.permissions = [...session.me!.permissions, 'library:delete'];
+		del.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The file is in use.' }
+		} as never);
+
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		const path = await screen.findByText(files[0]!.relativePath);
+		const row = path.closest('tr');
+		if (!row) throw new Error('The profile row did not render.');
+		await fireEvent.click(within(row).getByRole('button', { name: 'Delete file' }));
+		const dialog = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert.textContent).toContain('The file is in use.');
+		expect(screen.getByRole('alertdialog')).toBe(dialog);
+	});
+
+	it('reports an error when adding a profile fails', async () => {
+		session.me!.permissions = [...session.me!.permissions, 'library:add'];
+		post.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'The profile is already attached.' }
+		} as never);
+
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /The Matrix/ });
+		const trigger = await screen.findByRole('combobox', { name: 'Quality profile to add' });
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Movies HDR' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add profile' }));
+
+		expect((await screen.findByRole('alert')).textContent).toContain(
+			'The profile is already attached.'
+		);
+	});
+
+	it('disables Remove on the primary profile and when only one profile remains', async () => {
+		session.me!.permissions = [...session.me!.permissions, 'library:delete'];
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		const primaryRow = (await screen.findByText('Movies HD')).closest('tr');
+		if (!primaryRow) throw new Error('The primary profile row did not render.');
+		const primaryRemove = within(primaryRow).getByRole('button', { name: 'Remove' });
+		expect((primaryRemove as HTMLButtonElement).disabled).toBe(true);
+
+		const otherRow = (await screen.findByText('Movies 4K')).closest('tr');
+		if (!otherRow) throw new Error('The second profile row did not render.');
+		const otherRemove = within(otherRow).getByRole('button', { name: 'Remove' });
+		expect((otherRemove as HTMLButtonElement).disabled).toBe(false);
+
+		cleanup();
+		answerGets({
+			movie: { ...movie, profiles: [{ ...movie.profiles[0]!, isPrimary: false }] }
+		});
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		const lastRow = (await screen.findByText('Movies HD')).closest('tr');
+		if (!lastRow) throw new Error('The last profile row did not render.');
+		const lastRemove = within(lastRow).getByRole('button', { name: 'Remove' });
+		expect((lastRemove as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it('shows a profiles:read hint with library:add but without profiles:read', async () => {
+		session.me!.permissions = ['library:read', 'library:add'];
+
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /The Matrix/ });
+
+		expect(
+			screen.getByText('Adding a profile needs the profiles:read permission.')
+		).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'Add profile' })).toBeNull();
+	});
+
+	it.each([
+		['library:add', ['Add profile']],
+		['library:edit', ['Rename', 'Move', 'Edit', 'Make primary']],
+		['library:delete', ['Delete', 'Delete file', 'Remove']],
+		['search:run', ['Search', 'Search now']]
+	] as const)(
+		'shows only the %s actions when it is the only action permission',
+		async (permission, shown) => {
+			session.me!.permissions = ['library:read', 'profiles:read', permission];
+			const all = [
+				'Add profile',
+				'Rename',
+				'Move',
+				'Edit',
+				'Delete',
+				'Delete file',
+				'Remove',
+				'Make primary',
+				'Search',
+				'Search now'
+			];
+
+			render(MoviePage, {}, { wrapper: QueryWrapper });
+			await screen.findByRole('heading', { name: /The Matrix/ });
+			const shownNames: readonly string[] = shown;
+			for (const name of shownNames) {
+				await vi.waitFor(() =>
+					expect(screen.queryAllByRole('button', { name }).length).toBeGreaterThan(0)
+				);
+			}
+			for (const name of all) {
+				if (shownNames.includes(name)) {
+					expect(screen.queryAllByRole('button', { name }).length).toBeGreaterThan(0);
+				} else {
+					expect(screen.queryAllByRole('button', { name })).toHaveLength(0);
+				}
+			}
+		}
+	);
 
 	it('hides each action without its permission', async () => {
 		render(MoviePage, {}, { wrapper: QueryWrapper });

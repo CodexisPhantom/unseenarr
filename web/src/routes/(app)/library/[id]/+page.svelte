@@ -41,6 +41,7 @@
 	const remove = $derived(session.can('library:delete'));
 	const search = $derived(session.can('search:run'));
 	const canReadQueue = $derived(session.can('queue:read'));
+	const canReadProfiles = $derived(session.can('profiles:read'));
 
 	const movie = createQuery(() => ({
 		queryKey: ['movie', id],
@@ -80,7 +81,7 @@
 	}));
 	const profiles = createQuery(() => ({
 		queryKey: ['quality-profiles'],
-		enabled: session.can('profiles:read'),
+		enabled: canReadProfiles,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/quality-profiles');
 			if (!data) throw new Error(error?.detail ?? 'The profiles could not be loaded.');
@@ -147,13 +148,15 @@
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
-		onMutate: () => (failure = ''),
+		onMutate: () => (profileFailure = ''),
 		onSuccess: () => {
+			removingProfile = null;
+			profileFailure = '';
 			void queryClient.invalidateQueries({ queryKey: ['movie', id] });
 			void queryClient.invalidateQueries({ queryKey: ['movie', id, 'files'] });
 			void queryClient.invalidateQueries({ queryKey: ['movies'] });
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => (profileFailure = error.message)
 	}));
 
 	const deleteFile = createMutation(() => ({
@@ -200,11 +203,25 @@
 	let filesOpen = $state(false);
 	let filesMode = $state<'rename' | 'move'>('rename');
 	let failure = $state('');
+	let profileFailure = $state('');
 	let newProfileId = $state<number | null>(null);
 	let removingProfile = $state<{ id: number; name: string } | null>(null);
 	let removingFile = $state<MovieFile | null>(null);
 	let fileFailure = $state('');
 	let searchStatus = $state('');
+	let currentMovieId = $state<number | null>(null);
+
+	$effect(() => {
+		if (currentMovieId === id) return;
+		currentMovieId = id;
+		newProfileId = null;
+		searchStatus = '';
+		failure = '';
+		profileFailure = '';
+		fileFailure = '';
+		removingProfile = null;
+		removingFile = null;
+	});
 
 	function openFiles(mode: 'rename' | 'move') {
 		filesMode = mode;
@@ -212,7 +229,7 @@
 	}
 
 	function openRemoveProfile(profile: { id: number; qualityProfileId: number }) {
-		failure = '';
+		profileFailure = '';
 		removingProfile = { id: profile.id, name: profileName(profile.qualityProfileId) };
 	}
 
@@ -237,6 +254,9 @@
 
 	const tagLabels = $derived(
 		(movie.data?.tags ?? []).map((tagId) => tags.data?.find((tag) => tag.id === tagId)?.label ?? `#${tagId}`)
+	);
+	const offered = $derived(
+		movie.data ? unattachedMovieProfiles(profiles.data ?? [], movie.data) : []
 	);
 	const unmanaged = $derived((files.data ?? []).filter((file) => !file.managed));
 	const activeDownloads = $derived(downloadsForMovie(queue.data ?? [], id));
@@ -418,7 +438,7 @@
 										<Button
 											variant="outline"
 											size="sm"
-											disabled={removeProfile.isPending || m.profiles.length === 1}
+											disabled={removeProfile.isPending || profile.isPrimary || m.profiles.length === 1}
 											onclick={() => openRemoveProfile(profile)}
 										>
 											Remove
@@ -431,34 +451,49 @@
 				{/each}
 			</Table.Body>
 		</Table.Root>
-		{#if add && profiles.data && unattachedMovieProfiles(profiles.data, m).length > 0}
-			{@const offered = unattachedMovieProfiles(profiles.data, m)}
+		{#if add && profiles.data && offered.length > 0}
 			<div class="mt-3 flex flex-wrap items-end gap-2">
 				<div class="grid gap-2">
 					<Select.Root
 						type="single"
 						value={newProfileId === null ? '' : String(newProfileId)}
-						onValueChange={(value) => (newProfileId = Number(value))}
+						onValueChange={(value) => (newProfileId = value ? Number(value) : null)}
 					>
 						<Select.Trigger class="w-52" aria-label="Quality profile to add">
 							{offered.find((p) => p.id === newProfileId)?.name ?? 'Choose a profile'}
 						</Select.Trigger>
 						<Select.Content>
-							{#each offered as profile (profile.id)}
-								<Select.Item value={String(profile.id)} label={profile.name} />
-							{/each}
+							<Select.Group>
+								{#each offered as profile (profile.id)}
+									<Select.Item value={String(profile.id)} label={profile.name} />
+								{/each}
+							</Select.Group>
 						</Select.Content>
 					</Select.Root>
 				</div>
 				<Button
 					variant="outline"
 					size="sm"
-					disabled={newProfileId === null || addProfile.isPending}
-					onclick={() => newProfileId !== null && addProfile.mutate(newProfileId)}
+					disabled={newProfileId === null ||
+						!offered.some((profile) => profile.id === newProfileId) ||
+						addProfile.isPending}
+					onclick={() => {
+						if (
+							newProfileId !== null &&
+							offered.some((profile) => profile.id === newProfileId)
+						) {
+							addProfile.mutate(newProfileId);
+						}
+					}}
 				>
 					Add profile
 				</Button>
 			</div>
+		{/if}
+		{#if add && !canReadProfiles}
+			<p class="mt-3 text-sm text-muted-foreground">
+				Adding a profile needs the profiles:read permission.
+			</p>
 		{/if}
 
 		{#if files.isError}
@@ -468,7 +503,7 @@
 		{#if unmanaged.length > 0}
 			<h2 class="mt-8 text-lg font-semibold">Unmanaged files</h2>
 			<p class="text-sm text-muted-foreground">
-				These files belong to no profile. Unseenarr does not touch them.
+				These files belong to no profile. Unseenarr does not upgrade or move these files automatically.
 			</p>
 			<Table.Root class="mt-2">
 				<Table.Header>
@@ -541,9 +576,17 @@
 
 	<AlertDialog.Root
 		open={removingProfile !== null}
-		onOpenChange={(open) => !open && (removingProfile = null)}
+		onOpenChange={(open) => {
+			if (open || removeProfile.isPending) return;
+			removingProfile = null;
+			profileFailure = '';
+		}}
 	>
-		<AlertDialog.Content>
+		<AlertDialog.Content
+			onEscapeKeydown={(event) => {
+				if (removeProfile.isPending) event.preventDefault();
+			}}
+		>
 			<AlertDialog.Header>
 				<AlertDialog.Title>Remove {removingProfile?.name} from this movie?</AlertDialog.Title>
 				<AlertDialog.Description>
@@ -551,12 +594,19 @@
 					unmanaged file.
 				</AlertDialog.Description>
 			</AlertDialog.Header>
+			{#if profileFailure}
+				<p role="alert" class="text-sm text-destructive">{profileFailure}</p>
+			{/if}
 			<AlertDialog.Footer>
-				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Cancel disabled={removeProfile.isPending}>Cancel</AlertDialog.Cancel>
 				<AlertDialog.Action
-					onclick={() => {
-						if (removingProfile) removeProfile.mutate(removingProfile.id);
-						removingProfile = null;
+					disabled={removeProfile.isPending || !removingProfile}
+					onclick={(event) => {
+						// Stay open until the request answers, so a failure is visible.
+						event.preventDefault();
+						if (removingProfile && !removeProfile.isPending) {
+							removeProfile.mutate(removingProfile.id);
+						}
 					}}
 				>
 					Remove
@@ -577,9 +627,9 @@
 			<AlertDialog.Header>
 				<AlertDialog.Title>Delete this movie file?</AlertDialog.Title>
 				<AlertDialog.Description>
-					The file <code class="break-all">{removingFile?.relativePath ?? ''}</code> is discarded:
-					moved to the recycle bin when one is set, erased when one is not. Its subtitles
-					are deleted with it. This cannot be undone.
+					The file <code class="break-all">{removingFile?.relativePath ?? ''}</code> is discarded.
+					It moves to the recycle bin when one is set and is erased when one is not. Its
+					subtitles are deleted with it. This cannot be undone.
 				</AlertDialog.Description>
 			</AlertDialog.Header>
 			{#if fileFailure}
