@@ -21,7 +21,7 @@ use tokio::sync::{
 };
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::{QbClient, QbError};
-use unseenarr_core::quality::Quality;
+use unseenarr_core::quality::{Quality, SizeCheck};
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use utoipa::ToSchema;
 
@@ -374,6 +374,29 @@ pub(crate) async fn send_to_client(
         {
             return Err(Problem::validation("id", "the release is on the blocklist"));
         }
+        let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
+        let parsed = unseenarr_core::release::parse(&release.title);
+        if let (Some(limits), Some(size)) = (input.size_limits.get(&quality), release.size) {
+            let runtime = movie
+                .model
+                .runtime
+                .and_then(|minutes| u32::try_from(minutes).ok());
+            match limits.check(size, runtime) {
+                SizeCheck::Within => {}
+                SizeCheck::TooSmall => {
+                    return Err(Problem::validation(
+                        "id",
+                        "the release is below the profile's minimum size",
+                    ));
+                }
+                SizeCheck::TooLarge => {
+                    return Err(Problem::validation(
+                        "id",
+                        "the release is above the profile's maximum size",
+                    ));
+                }
+            }
+        }
         if let Some(existing) = input.existing {
             if !input.upgrade_allowed {
                 return Err(Problem::validation(
@@ -381,8 +404,6 @@ pub(crate) async fn send_to_client(
                     "the movie profile does not allow upgrades",
                 ));
             }
-            let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
-            let parsed = unseenarr_core::release::parse(&release.title);
             let version = parsed.version;
             let release_score = if existing.indexer_flags_known {
                 release.custom_format_score
@@ -794,6 +815,46 @@ async fn ensure_tv_release_is_wanted(
             "the show profile changed since the search",
         ));
     }
+    let parsed = unseenarr_core::tv_release::parse(&release.title);
+    let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
+    if let (Some(limits), Some(size)) = (input.size_limits.get(&quality), release.size) {
+        let episodes = db::shows::episodes_of(&state.db, show_id)
+            .await
+            .map_err(failed)?;
+        let mut total_runtime = 0u32;
+        let mut complete = !episode_ids.is_empty();
+        for id in episode_ids {
+            let minutes = episodes
+                .iter()
+                .find(|episode| episode.id == *id)
+                .and_then(|episode| episode.runtime.or(show.runtime))
+                .and_then(|minutes| u32::try_from(minutes).ok());
+            match minutes {
+                Some(minutes) => total_runtime += minutes,
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete && total_runtime > 0 {
+            match limits.check(size, Some(total_runtime)) {
+                SizeCheck::Within => {}
+                SizeCheck::TooSmall => {
+                    return Err(Problem::validation(
+                        "id",
+                        "the release is below the profile's minimum size",
+                    ));
+                }
+                SizeCheck::TooLarge => {
+                    return Err(Problem::validation(
+                        "id",
+                        "the release is above the profile's maximum size",
+                    ));
+                }
+            }
+        }
+    }
     let existing = crate::tv_releases::existing_episode_files(
         state,
         show,
@@ -801,8 +862,6 @@ async fn ensure_tv_release_is_wanted(
         &input.scored_formats,
     )
     .await?;
-    let parsed = unseenarr_core::tv_release::parse(&release.title);
-    let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
     let version = parsed.version;
     // A file with unknown flags compares with indexer flag conditions
     // ignored on both sides, so both release scores are computed when any

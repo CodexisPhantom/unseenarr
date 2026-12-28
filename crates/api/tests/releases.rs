@@ -3444,3 +3444,88 @@ async fn editing_a_newznab_indexer_url_or_key_reads_caps_again() {
         "editing a newznab URL must read caps again"
     );
 }
+
+#[tokio::test]
+async fn search_uses_profile_sizes_and_falls_back_to_the_shared_ones() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let server = MockServer::start().await;
+    mount_torznab(
+        &server,
+        "key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SIZED",
+            guid: "sized",
+            size: 6000 * MIB,
+            seeders: 20,
+            peers: 25,
+            download_url: Some("http://idx.test/sized"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        }]),
+    )
+    .await;
+    fx.add_indexer(json!({
+        "name": "Sized",
+        "url": server.uri(),
+        "apiKey": "key",
+    }))
+    .await;
+
+    // 6000 MiB over 136 minutes is 44.1 MiB/min, below this profile's 50.
+    let (status, patched) = fx
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/quality-profiles/{}", fx.hd_profile_id),
+            Some(json!({
+                "qualitySizes": [{
+                    "qualityId": 7,
+                    "minSize": 50.0,
+                    "preferredSize": null,
+                    "maxSize": null
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"][0]["accepted"], false, "{reply}");
+    assert_eq!(
+        reply["releases"][0]["rejections"][0]["code"], "size_too_small",
+        "{reply}"
+    );
+
+    // Clearing the profile sizes returns to the shared definition, whose
+    // minimum is 0 for Bluray-1080p.
+    let (status, cleared) = fx
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/quality-profiles/{}", fx.hd_profile_id),
+            Some(json!({ "qualitySizes": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"][0]["accepted"], true, "{reply}");
+}

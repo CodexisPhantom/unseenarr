@@ -373,6 +373,8 @@ pub(crate) async fn scoring_input(
         .ok_or_else(|| failed("movie profile references missing quality profile"))?;
     let quality_profile_id = quality_profile_model.id;
     let upgrade_allowed = quality_profile_model.upgrade_allowed;
+    let stored_sizes =
+        crate::profiles::stored_quality_sizes(quality_profile_model.quality_sizes.as_ref());
     let profile_items: Vec<Item> =
         serde_json::from_value(quality_profile_model.items).map_err(failed)?;
     let profile = Profile {
@@ -387,22 +389,10 @@ pub(crate) async fn scoring_input(
 
     let scored_formats = scored_formats_for_profile(state, quality_profile_id).await?;
 
-    let size_limits: HashMap<Quality, SizeLimits> = db::quality_definitions::list(&state.db)
+    let shared_sizes = db::quality_definitions::list(&state.db)
         .await
-        .map_err(failed)?
-        .into_iter()
-        .filter_map(|row| {
-            let quality = Quality::from_id(row.quality_id)?;
-            Some((
-                quality,
-                SizeLimits {
-                    min: row.min_size,
-                    preferred: row.preferred_size,
-                    max: row.max_size,
-                },
-            ))
-        })
-        .collect();
+        .map_err(failed)?;
+    let size_limits = crate::profiles::effective_size_limits(shared_sizes, &stored_sizes);
 
     let existing = match selected_profile.file_id {
         Some(file_id) => db::movies::find_file(&state.db, movie.model.id, file_id)

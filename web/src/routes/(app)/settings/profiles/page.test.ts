@@ -53,10 +53,23 @@ afterEach(() => {
 	vi.clearAllMocks();
 });
 
+const definitions = [
+	{
+		mediaKind: 'movie',
+		qualityId: 7,
+		name: 'Bluray-1080p',
+		title: 'Bluray-1080p',
+		minSize: 0,
+		preferredSize: 95,
+		maxSize: null
+	}
+];
+
 function mockGet(profiles: unknown[], formats: unknown[]) {
 	get.mockImplementation((async (path: string) => {
 		if (path === '/api/v1/quality-profiles') return { data: profiles, error: undefined };
 		if (path === '/api/v1/custom-formats') return { data: formats, error: undefined };
+		if (path === '/api/v1/quality-definitions') return { data: definitions, error: undefined };
 		throw new Error(`Unexpected GET ${path}`);
 	}) as never);
 }
@@ -97,6 +110,7 @@ describe('profiles page', () => {
 		get.mockImplementation((async (path: string) => {
 			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
 			if (path === '/api/v1/custom-formats') return await formats.promise;
+			if (path === '/api/v1/quality-definitions') return { data: definitions, error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		render(ProfilesPage, {}, { wrapper: QueryWrapper });
@@ -135,6 +149,7 @@ describe('profiles page', () => {
 		get.mockImplementation((async (path: string) => {
 			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
 			if (path === '/api/v1/custom-formats') return await formats.promise;
+			if (path === '/api/v1/quality-definitions') return { data: definitions, error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		render(ProfilesPage, {}, { wrapper: QueryWrapper });
@@ -154,6 +169,7 @@ describe('profiles page', () => {
 			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
 			if (path === '/api/v1/custom-formats')
 				return { data: undefined, error: { detail: 'Custom formats are unavailable.' } };
+			if (path === '/api/v1/quality-definitions') return { data: definitions, error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		await openNewProfile();

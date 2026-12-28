@@ -61,6 +61,9 @@ pub struct Values {
     /// Protocol preference of the profile, or `None` to inherit the global
     /// `scoring.protocol_preference` setting.
     pub protocol_preference: Option<String>,
+    /// Size limits this profile sets per quality, as JSON, or `None` to use
+    /// the shared quality definitions.
+    pub quality_sizes: Option<serde_json::Value>,
     pub format_scores: Vec<FormatScore>,
 }
 
@@ -306,6 +309,7 @@ pub async fn create(
         cutoff_format_score: Set(values.cutoff_format_score),
         min_upgrade_format_score: Set(values.min_upgrade_format_score),
         protocol_preference: Set(values.protocol_preference),
+        quality_sizes: Set(values.quality_sizes),
         created_at: Set(now.clone()),
         updated_at: Set(now),
         ..Default::default()
@@ -346,6 +350,7 @@ pub async fn create_in(
         cutoff_format_score: Set(values.cutoff_format_score),
         min_upgrade_format_score: Set(values.min_upgrade_format_score),
         protocol_preference: Set(values.protocol_preference),
+        quality_sizes: Set(values.quality_sizes),
         created_at: Set(now.clone()),
         updated_at: Set(now),
         ..Default::default()
@@ -377,6 +382,7 @@ pub async fn update_in(
     profile.cutoff_format_score = Set(values.cutoff_format_score);
     profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
     profile.protocol_preference = Set(values.protocol_preference);
+    profile.quality_sizes = Set(values.quality_sizes);
     profile.updated_at = Set(crate::now());
     let updated = profile.update(db).await?;
     replace_format_scores(db, id, &values.media_kind, &values.format_scores).await?;
@@ -463,6 +469,7 @@ pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> 
                     cutoff_format_score: 0,
                     min_upgrade_format_score: 1,
                     protocol_preference: None,
+                    quality_sizes: None,
                     format_scores: Vec::new(),
                 },
             )
@@ -494,6 +501,7 @@ pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> 
                 cutoff_format_score: 0,
                 min_upgrade_format_score: 1,
                 protocol_preference: None,
+                quality_sizes: None,
                 format_scores: Vec::new(),
             },
         )
@@ -529,6 +537,7 @@ mod tests {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         }
     }

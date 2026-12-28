@@ -71,6 +71,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0057AiRuleSchedules),
             Box::new(M0058IndexerSearchSwitches),
             Box::new(M0059ShowOriginalLanguage),
+            Box::new(M0060ProfileQualitySizes),
         ]
     }
 }
@@ -4148,5 +4149,36 @@ impl MigrationTrait for M0059ShowOriginalLanguage {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "shows", "original_language").await
+    }
+}
+
+struct M0060ProfileQualitySizes;
+
+impl MigrationName for M0060ProfileQualitySizes {
+    fn name(&self) -> &str {
+        "m0060_profile_quality_sizes"
+    }
+}
+
+/// Optional per-profile quality sizes (issue #698, docs/04-database.md,
+/// "Library tables"). A null column uses the shared quality definitions.
+#[async_trait::async_trait]
+impl MigrationTrait for M0060ProfileQualitySizes {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "quality_profiles",
+            "quality_sizes",
+            "ALTER TABLE quality_profiles ADD COLUMN quality_sizes json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "quality_profiles", "quality_sizes").await
     }
 }

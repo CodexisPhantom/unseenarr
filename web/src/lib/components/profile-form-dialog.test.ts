@@ -12,6 +12,7 @@ vi.mock('#lib/api/client.js', () => ({
 }));
 
 const post = vi.mocked(api.POST);
+const patch = vi.mocked(api.PATCH);
 
 const hdr = { id: 1, name: 'HDR', mediaKind: 'movie' } as CustomFormat;
 const dv = { id: 3, name: 'DV', mediaKind: 'movie' } as CustomFormat;
@@ -236,6 +237,101 @@ describe('profile form dialog formats', () => {
 
 		expect(((await screen.findByLabelText('Name')) as HTMLInputElement).value).toBe('');
 		expect(((await screen.findByLabelText('HDR')) as HTMLInputElement).value).toBe('0');
+	});
+
+	it('shows shared sizes and posts an override when one is edited', async () => {
+		post.mockResolvedValue({ data: { id: 9 }, error: undefined } as never);
+		const editable = {
+			...profile,
+			items: [{ type: 'quality', qualityId: 7, allowed: true }],
+			qualitySizes: []
+		} as QualityProfile;
+		render(
+			ProfileFormDialog,
+			{
+				props: {
+					open: true,
+					profile: editable,
+					formats: [hdr],
+					qualityDefinitions: {
+						movie: [
+							{
+								mediaKind: 'movie',
+								qualityId: 7,
+								name: 'Bluray-1080p',
+								title: 'Bluray-1080p',
+								minSize: 0,
+								preferredSize: 95,
+								maxSize: 130
+							}
+						],
+						show: []
+					}
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Shared')).toBeTruthy();
+		await fireEvent.input(screen.getByLabelText('Minimum size of Bluray-1080p'), {
+			target: { value: '5' }
+		});
+		await vi.waitFor(() => expect(screen.getByText('Profile')).toBeTruthy());
+
+		const form = document.querySelector('form');
+		if (!form) throw new Error('The profile form did not render.');
+		await fireEvent.submit(form);
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith('/api/v1/quality-profiles/{id}', {
+				params: { path: { id: profile.id } },
+				body: expect.objectContaining({
+					qualitySizes: [
+						{
+							qualityId: 7,
+							minSize: 5,
+							preferredSize: 95,
+							maxSize: 130
+						}
+					]
+				})
+			})
+		);
+	});
+
+	it('resets a profile size back to the shared one', async () => {
+		const editable = {
+			...profile,
+			items: [{ type: 'quality', qualityId: 7, allowed: true }],
+			qualitySizes: [{ qualityId: 7, minSize: 5, preferredSize: 95, maxSize: 130 }]
+		} as QualityProfile;
+		render(
+			ProfileFormDialog,
+			{
+				props: {
+					open: true,
+					profile: editable,
+					formats: [hdr],
+					qualityDefinitions: {
+						movie: [
+							{
+								mediaKind: 'movie',
+								qualityId: 7,
+								name: 'Bluray-1080p',
+								title: 'Bluray-1080p',
+								minSize: 0,
+								preferredSize: 95,
+								maxSize: 130
+							}
+						],
+						show: []
+					}
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Profile')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Use shared' }));
+		expect(await screen.findByText('Shared')).toBeTruthy();
 	});
 
 	it('posts the chosen kind and entered scores when creating a profile', async () => {

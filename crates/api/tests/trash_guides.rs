@@ -739,6 +739,7 @@ async fn applying_to_a_target_profile_keeps_its_name_and_links_the_guide() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -813,6 +814,7 @@ async fn a_target_profile_id_is_validated() {
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
+            quality_sizes: None,
             format_scores: Vec::new(),
         },
     )
@@ -879,6 +881,74 @@ async fn applying_a_sonarr_profile_creates_a_show_profile_with_sonarr_quality_na
     assert_eq!(scores.len(), 1);
     assert_eq!(scores[0].custom_format_id, format.id);
     assert_eq!(scores[0].score, 500);
+
+    // The guide profile names the `series` size set, so the profile carries
+    // those sizes while the shared show definitions keep their seed values.
+    let sizes: Value = profile
+        .quality_sizes
+        .clone()
+        .expect("profile quality sizes");
+    assert_eq!(
+        sizes,
+        json!([
+            { "qualityId": 1, "minSize": 2.0, "preferredSize": 95.0, "maxSize": 100.0 },
+            { "qualityId": 3, "minSize": 15.0, "preferredSize": 995.0, "maxSize": 1000.0 },
+            { "qualityId": 31, "minSize": 187.4, "preferredSize": 995.0, "maxSize": 1000.0 }
+        ])
+    );
+    let shared = db::quality_definitions::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.quality_id == 31)
+        .unwrap();
+    assert_eq!(shared.min_size, 35.0);
+}
+
+#[tokio::test]
+async fn a_guide_profile_without_a_size_set_keeps_the_profiles_own_sizes() {
+    let (app, _server) = synced_app().await;
+    let target_id = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            media_kind: "movie".to_owned(),
+            name: "Mine".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            quality_sizes: Some(json!([
+                { "qualityId": 7, "minSize": 5.0, "preferredSize": null, "maxSize": 20.0 }
+            ])),
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [{
+                "kind": "quality_profile",
+                "trashId": PROFILE,
+                "targetProfileId": target_id
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{target_id}")).await;
+    assert_eq!(
+        profile["qualitySizes"],
+        json!([
+            { "qualityId": 7, "minSize": 5.0, "preferredSize": null, "maxSize": 20.0 }
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1098,6 +1168,7 @@ async fn force_overwrites_a_locally_edited_profile_score() {
             cutoff_format_score: profile.cutoff_format_score,
             min_upgrade_format_score: profile.min_upgrade_format_score,
             protocol_preference: profile.protocol_preference.clone(),
+            quality_sizes: None,
             format_scores: scores,
         },
     )
