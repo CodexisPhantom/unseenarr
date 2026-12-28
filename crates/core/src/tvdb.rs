@@ -451,8 +451,7 @@ impl TvMetadataProvider for TvdbClient {
         let mut summary = summary_from(data);
         summary.tmdb_id = tmdb.unwrap_or(0);
         summary.tvdb_id = Some(tvdb_id);
-        let genres = genres_from(data);
-        summary.genres.clone_from(&genres);
+        let genres = summary.genres.clone();
         Ok(ShowDetails {
             summary,
             tvdb_id: Some(tvdb_id),

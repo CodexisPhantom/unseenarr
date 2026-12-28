@@ -411,6 +411,40 @@ async fn create_show_from_tvdb_stores_both_ids() {
 }
 
 #[tokio::test]
+async fn tvdb_japanese_animation_proposes_the_anime_series_type() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json(TVDB_LOGIN))
+        .mount(&server)
+        .await;
+    let mut extended: serde_json::Value = serde_json::from_str(TVDB_EXTENDED).unwrap();
+    extended["data"]["originalLanguage"] = serde_json::json!("jpn");
+    extended["data"]["genres"] = serde_json::json!([{ "name": "Animation" }]);
+    Mock::given(method("GET"))
+        .and(path("/series/9001/extended"))
+        .respond_with(json(&extended.to_string()))
+        .mount(&server)
+        .await;
+    for season in ["1", "2"] {
+        Mock::given(method("GET"))
+            .and(path("/series/9001/episodes/default"))
+            .and(query_param("season", season))
+            .respond_with(json(r#"{"status":"success","data":{"episodes":[]}}"#))
+            .mount(&server)
+            .await;
+    }
+    let client = unseenarr_core::tvdb::TvdbClient::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "test-key",
+    );
+    let metadata = Metadata::fetch_by_tvdb_id(&client, 9001).await.unwrap();
+    assert_eq!(metadata.original_language.as_deref(), Some("ja"));
+    assert_eq!(metadata.proposed_series_type, "anime");
+}
+
+#[tokio::test]
 async fn tvdb_episodes_without_absolute_numbers_stay_unnumbered() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

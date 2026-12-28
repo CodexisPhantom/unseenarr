@@ -198,6 +198,8 @@ struct RawDetails {
 
 #[derive(Deserialize)]
 struct RawNamed {
+    #[serde(default)]
+    id: Option<i32>,
     name: String,
 }
 
@@ -465,7 +467,16 @@ struct RawSeasonSummary {
 impl From<RawShowDetails> for ShowDetails {
     fn from(raw: RawShowDetails) -> Self {
         let ids = raw.external_ids;
-        let genre_names: Vec<String> = raw.genres.into_iter().map(|genre| genre.name).collect();
+        let genre_names: Vec<String> = raw
+            .genres
+            .into_iter()
+            .map(|genre| {
+                genre
+                    .id
+                    .and_then(tv_genre_name)
+                    .map_or(genre.name, str::to_owned)
+            })
+            .collect();
         let keywords = raw
             .keywords
             .map(|keywords| {
@@ -737,6 +748,28 @@ mod tests {
         assert_eq!(details.summary.genres, ["Animation"]);
         assert_eq!(details.genres, ["Animation"]);
         assert_eq!(details.keywords, ["anime"]);
+        assert_eq!(details.proposed_series_type(), "anime");
+    }
+
+    #[tokio::test]
+    async fn show_details_maps_localized_genre_names_by_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/tv/7"))
+            .respond_with(json(
+                r#"{
+                    "id": 7,
+                    "name": "Anime Show",
+                    "original_language": "ja",
+                    "genres": [{"id": 16, "name": "アニメーション"}]
+                }"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let details = client(&server).show_details(7).await.unwrap();
+        assert_eq!(details.summary.genres, ["Animation"]);
+        assert_eq!(details.genres, ["Animation"]);
         assert_eq!(details.proposed_series_type(), "anime");
     }
 
