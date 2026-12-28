@@ -1091,6 +1091,30 @@ fn alias_with_a_season_suffix_resolves_to_that_season() {
 }
 
 #[test]
+fn a_season_one_alias_title_remaps_to_the_alias_season() {
+    let parsed = parse("Show II S01E07 1080p WEBDL x264-GRP");
+    assert_eq!(parsed.title, "Show II");
+    assert_eq!(parsed.seasons, [1]);
+    assert_eq!(parsed.episodes, [7]);
+    let resolved = resolve_title_season(&parsed, "Show", None, &["Show II"])
+        .expect("season one remaps to the alias season");
+    assert_eq!(resolved.title, "Show");
+    assert_eq!(resolved.seasons, [2]);
+    assert_eq!(resolved.episodes, [7]);
+
+    let same = parse("Show II S02E07 1080p WEBDL x264-GRP");
+    let resolved = resolve_title_season(&same, "Show", None, &["Show II"])
+        .expect("the alias season itself is kept");
+    assert_eq!(resolved.seasons, [2]);
+    assert_eq!(resolved.episodes, [7]);
+
+    let conflict = parse("Show II S03E07 1080p WEBDL x264-GRP");
+    assert!(resolve_title_season(&conflict, "Show", None, &["Show II"]).is_none());
+    let multi = parse("Show II S01-S03 1080p WEBDL x264-GRP");
+    assert!(resolve_title_season(&multi, "Show", None, &["Show II"]).is_none());
+}
+
+#[test]
 fn random_tv_names_never_panic_and_always_yield_tv_quality() {
     const PARTS: &[&str] = &[
         "The",

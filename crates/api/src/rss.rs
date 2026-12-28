@@ -499,41 +499,15 @@ async fn grab_movie(
     Ok(grabbed)
 }
 
-/// The title and year a parsed TV release name says, against the show and
-/// its aliases.
-fn matches_show(
+fn matches_show_titles(
     show: &db::entities::shows::Model,
-    aliases: &[String],
+    normalized_titles: &HashSet<String>,
     parsed: &unseenarr_core::tv_release::ParsedTvRelease,
 ) -> bool {
     let parsed_title = normalize_title(&parsed.title);
     !parsed_title.is_empty()
-        && (parsed_title == normalize_title(&show.title)
-            || show
-                .original_title
-                .as_deref()
-                .is_some_and(|title| parsed_title == normalize_title(title))
-            || aliases
-                .iter()
-                .any(|title| parsed_title == normalize_title(title)))
+        && normalized_titles.contains(&parsed_title)
         && parsed.year.is_none_or(|year| i32::from(year) == show.year)
-}
-
-/// The aliases that belong to only one show in the library, by normalized
-/// title. An alias shared by two shows is ambiguous and matches neither.
-fn unambiguous_aliases(rows: &[db::entities::show_aliases::Model]) -> HashSet<String> {
-    let mut owners: HashMap<String, HashSet<i32>> = HashMap::new();
-    for row in rows {
-        let key = normalize_title(&row.title);
-        if !key.is_empty() {
-            owners.entry(key).or_default().insert(row.show_id);
-        }
-    }
-    owners
-        .into_iter()
-        .filter(|(_, show_ids)| show_ids.len() == 1)
-        .map(|(title, _)| title)
-        .collect()
 }
 
 /// Scores the candidates of one show season against each show profile and
@@ -544,11 +518,13 @@ fn unambiguous_aliases(rows: &[db::entities::show_aliases::Model]) -> HashSet<St
 /// feeds' markers for the next run. A release blocked by a client failure also
 /// blocks its episodes for that profile so a lower-ranked release does not
 /// replace it in the same run.
+#[allow(clippy::too_many_arguments)]
 async fn grab_show_season(
     state: &AppState,
     show: &db::entities::shows::Model,
     episodes: &[db::entities::episodes::Model],
     season: i32,
+    aliases: &[String],
     candidates: &[Candidate],
     now: DateTime<Utc>,
     clients: &mut RunClients,
@@ -564,9 +540,6 @@ async fn grab_show_season(
             .map(|profile| Some(profile.quality_profile_id))
             .collect()
     };
-    let aliases = db::shows::aliases_of(&state.db, show.id)
-        .await
-        .map_err(|error| error.to_string())?;
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let show_tags = db::shows::tag_ids_of(&state.db, show.id)
         .await
@@ -899,6 +872,11 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     // TV releases compete per show and season, so a pack can win over the
     // single episodes of the same season.
     if !monitored_shows.is_empty() {
+        let monitored_ids: HashSet<i32> = monitored_shows.iter().map(|show| show.id).collect();
+        let show_by_id: HashMap<i32, &db::entities::shows::Model> = monitored_shows
+            .iter()
+            .map(|show| (show.id, *show))
+            .collect();
         let mut episodes_by_show: HashMap<i32, Vec<db::entities::episodes::Model>> = HashMap::new();
         for show in &monitored_shows {
             let episodes = db::shows::episodes_of(&state.db, show.id)
@@ -910,33 +888,51 @@ pub async fn run(state: &AppState) -> Result<(), String> {
         let alias_rows = db::shows::aliases_of_shows(&state.db, &all_show_ids)
             .await
             .map_err(|error| error.to_string())?;
-        let unambiguous = unambiguous_aliases(&alias_rows);
-        let mut aliases_by_show: HashMap<i32, Vec<String>> = HashMap::new();
-        for row in alias_rows {
-            if monitored_shows.iter().any(|show| show.id == row.show_id)
-                && unambiguous.contains(&normalize_title(&row.title))
-            {
-                aliases_by_show
-                    .entry(row.show_id)
-                    .or_default()
-                    .push(row.title);
+        let mut aliases_by_show = db::shows::matching_aliases_by_show(&shows, &alias_rows);
+        aliases_by_show.retain(|show_id, _| monitored_ids.contains(show_id));
+        let alias_refs_by_show: HashMap<i32, Vec<&str>> = aliases_by_show
+            .iter()
+            .map(|(show_id, aliases)| (*show_id, aliases.iter().map(String::as_str).collect()))
+            .collect();
+        let mut normalized_by_show: HashMap<i32, HashSet<String>> = HashMap::new();
+        for show in &monitored_shows {
+            let mut titles: HashSet<String> = HashSet::new();
+            let mut add = |title: &str| {
+                let key = normalize_title(title);
+                if !key.is_empty() {
+                    titles.insert(key);
+                }
+            };
+            add(&show.title);
+            if let Some(original) = &show.original_title {
+                add(original);
             }
+            if let Some(aliases) = aliases_by_show.get(&show.id) {
+                for alias in aliases {
+                    add(alias);
+                }
+            }
+            normalized_by_show.insert(show.id, titles);
         }
         let mut by_season: HashMap<(i32, i32), Vec<Candidate>> = HashMap::new();
         for feed in &fetched {
             for payload in &feed.payloads {
                 let base_parsed = unseenarr_core::tv_release::parse(payload.title());
                 for show in &monitored_shows {
-                    let aliases = aliases_by_show.get(&show.id).map_or(&[][..], Vec::as_slice);
-                    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+                    let Some(normalized) = normalized_by_show.get(&show.id) else {
+                        continue;
+                    };
+                    let alias_refs = alias_refs_by_show
+                        .get(&show.id)
+                        .map_or(&[][..], Vec::as_slice);
                     let parsed = unseenarr_core::tv_release::resolve_title_season(
                         &base_parsed,
                         &show.title,
                         show.original_title.as_deref(),
-                        &alias_refs,
+                        alias_refs,
                     )
                     .unwrap_or_else(|| base_parsed.clone());
-                    if !matches_show(show, aliases, &parsed) {
+                    if !matches_show_titles(show, normalized, &parsed) {
                         continue;
                     }
                     let Some(episodes) = episodes_by_show.get(&show.id) else {
@@ -972,17 +968,19 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             if !clients.has_usable() {
                 break;
             }
-            let Some(show) = monitored_shows.iter().find(|show| show.id == show_id) else {
+            let Some(show) = show_by_id.get(&show_id).copied() else {
                 continue;
             };
             let Some(episodes) = episodes_by_show.get(&show_id) else {
                 continue;
             };
+            let aliases = aliases_by_show.get(&show_id).map_or(&[][..], Vec::as_slice);
             match grab_show_season(
                 state,
                 show,
                 episodes,
                 season,
+                aliases,
                 &candidates,
                 now,
                 &mut clients,
@@ -1160,14 +1158,32 @@ mod tests {
         ));
     }
 
+    fn matches_with(
+        show: &db::entities::shows::Model,
+        aliases: &[String],
+        parsed: &unseenarr_core::tv_release::ParsedTvRelease,
+    ) -> bool {
+        let mut titles = HashSet::new();
+        for title in std::iter::once(&show.title)
+            .chain(show.original_title.iter())
+            .chain(aliases.iter())
+        {
+            let key = normalize_title(title);
+            if !key.is_empty() {
+                titles.insert(key);
+            }
+        }
+        matches_show_titles(show, &titles, parsed)
+    }
+
     #[test]
     fn matches_show_ignores_a_leading_the_in_both_directions() {
         let mut show = show_model("The Example", 2020);
         let parsed = unseenarr_core::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
-        assert!(matches_show(&show, &[], &parsed));
+        assert!(matches_with(&show, &[], &parsed));
         show.title = "Example".into();
         let parsed = unseenarr_core::tv_release::parse("The.Example.S01E01.1080p.WEBDL.x264-GRP");
-        assert!(matches_show(&show, &[], &parsed));
+        assert!(matches_with(&show, &[], &parsed));
     }
 
     #[test]
@@ -1175,7 +1191,7 @@ mod tests {
         let mut show = show_model("Other Title", 2020);
         show.original_title = Some("The Example".into());
         let parsed = unseenarr_core::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
-        assert!(matches_show(&show, &[], &parsed));
+        assert!(matches_with(&show, &[], &parsed));
     }
 
     #[test]
@@ -1183,7 +1199,7 @@ mod tests {
         let show = show_model("Other Title", 2020);
         let aliases = vec!["The Example".to_owned()];
         let parsed = unseenarr_core::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
-        assert!(matches_show(&show, &aliases, &parsed));
+        assert!(matches_with(&show, &aliases, &parsed));
     }
 
     #[test]
@@ -1194,7 +1210,12 @@ mod tests {
     }
 
     #[test]
-    fn an_alias_shared_by_two_shows_is_not_used_to_match_either() {
+    fn an_alias_shared_by_two_shows_or_another_title_is_not_used() {
+        let mut first = show_model("First Show", 2020);
+        first.id = 1;
+        let mut second = show_model("Second Show", 2020);
+        second.id = 2;
+        second.original_title = Some("The Example".into());
         let rows = vec![
             db::entities::show_aliases::Model {
                 id: 1,
@@ -1204,27 +1225,40 @@ mod tests {
             },
             db::entities::show_aliases::Model {
                 id: 2,
-                show_id: 2,
-                title: "The Example".into(),
+                show_id: 1,
+                title: "Shared Alias".into(),
                 source: "metadata".into(),
             },
             db::entities::show_aliases::Model {
                 id: 3,
+                show_id: 2,
+                title: "Shared Alias".into(),
+                source: "metadata".into(),
+            },
+            db::entities::show_aliases::Model {
+                id: 4,
                 show_id: 1,
                 title: "Unique Alias".into(),
                 source: "metadata".into(),
             },
         ];
-        let names = unambiguous_aliases(&rows);
-        assert!(!names.contains("example"));
-        assert!(names.contains("uniquealias"));
+        let by_show = db::shows::matching_aliases_by_show(&[first, second.clone()], &rows);
+        let first_aliases = by_show.get(&1).cloned().unwrap_or_default();
+        assert!(!first_aliases.contains(&"The Example".to_owned()));
+        assert!(!first_aliases.contains(&"Shared Alias".to_owned()));
+        assert!(first_aliases.contains(&"Unique Alias".to_owned()));
+        assert!(
+            !by_show
+                .get(&2)
+                .is_some_and(|a| a.contains(&"Shared Alias".to_owned()))
+        );
     }
 
     #[test]
     fn matches_show_rejects_punctuation_only_titles() {
         let show = show_model("...", 2020);
         let parsed = unseenarr_core::tv_release::parse("...");
-        assert!(!matches_show(&show, &[], &parsed));
+        assert!(!matches_with(&show, &[], &parsed));
     }
 
     #[test]

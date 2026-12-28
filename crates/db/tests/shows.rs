@@ -212,6 +212,63 @@ async fn refresh_keeps_user_aliases_and_replaces_metadata_aliases() {
 }
 
 #[tokio::test]
+async fn refresh_drops_a_metadata_alias_and_keeps_a_promoted_one() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+
+    // Promoting a provider alias makes it a user alias. Adding it again with
+    // different case is refused instead of storing a second row.
+    db::shows::add_alias(&db, show.id, "test show romaji")
+        .await
+        .unwrap();
+    assert!(matches!(
+        db::shows::add_alias(&db, show.id, "TEST SHOW ROMAJI").await,
+        Err(db::shows::ShowError::AliasTaken)
+    ));
+
+    let mut changed: serde_json::Value = serde_json::from_str(SHOW).unwrap();
+    changed["alternative_titles"]["results"] =
+        serde_json::json!([{ "iso_3166_1": "US", "title": "Test Show New", "type": "" }]);
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .and(query_param(
+            "append_to_response",
+            "external_ids,keywords,alternative_titles",
+        ))
+        .respond_with(json(&changed.to_string()))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    db::shows::refresh(&db, &client, show.id).await.unwrap();
+    let rows = db::shows::aliases_of_shows(&db, &[show.id]).await.unwrap();
+    let mut aliases: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|row| (row.title, row.source))
+        .collect();
+    aliases.sort();
+    assert_eq!(
+        aliases,
+        [
+            ("Test Show New".to_owned(), "metadata".to_owned()),
+            ("Test Show Romaji".to_owned(), "user".to_owned()),
+        ]
+    );
+
+    // Removing a promoted alias matches without regard to case.
+    db::shows::remove_alias(&db, show.id, "TEST SHOW ROMAJI")
+        .await
+        .unwrap();
+    assert_eq!(
+        db::shows::aliases_of(&db, show.id).await.unwrap(),
+        ["Test Show New"]
+    );
+}
+
+#[tokio::test]
 async fn refresh_adds_a_newly_aired_episode() {
     let server = MockServer::start().await;
     mount_show(&server).await;

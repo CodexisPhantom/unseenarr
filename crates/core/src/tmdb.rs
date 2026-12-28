@@ -483,10 +483,10 @@ impl From<RawShowDetails> for ShowDetails {
             .unwrap_or_default()
         {
             let title = title.title.trim();
-            if !title.is_empty()
+            if crate::metadata::usable_alias(title)
                 && !alternative_titles
                     .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(title))
+                    .any(|existing: &String| existing.to_lowercase() == title.to_lowercase())
             {
                 alternative_titles.push(title.to_owned());
             }

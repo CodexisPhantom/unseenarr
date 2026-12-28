@@ -450,8 +450,9 @@ Matching a parsed name to the show's episodes:
 1. Find the show by its normalised title (lower case, no punctuation, no
    leading "the", no year) among its title, original title and its aliases.
    A year in the name must equal the show's year. This is the movie rule, with
-   aliases. An alias shared by two shows in the library is not used in RSS
-   matching, so the release matches neither show at random.
+   aliases. An alias shared with another show's title, original title or
+   alias is not used in RSS matching, manual search or import matching, so
+   the release matches neither show at random.
 2. Find the episodes by the series type: season and episode number for
    `standard` (and for any show when the name has them), air date for `daily`,
    absolute number for `anime`. A name that matches no episode is rejected

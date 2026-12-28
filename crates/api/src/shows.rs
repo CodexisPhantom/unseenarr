@@ -92,6 +92,15 @@ impl From<show_profiles::Model> for ShowProfile {
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct ShowAlias {
+    title: String,
+    /// `user` for an alias a user added, `metadata` for one the provider
+    /// supplied.
+    source: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Show {
     id: i32,
     tmdb_id: Option<i32>,
@@ -117,7 +126,7 @@ pub struct Show {
     tags: Vec<i32>,
     /// The primary profile first.
     profiles: Vec<ShowProfile>,
-    aliases: Vec<String>,
+    aliases: Vec<ShowAlias>,
     seasons: Vec<Season>,
     added_at: String,
     updated_at: String,
@@ -149,12 +158,15 @@ fn assemble(
             .or_default()
             .push(link.tag_id);
     }
-    let mut aliases_by_show: HashMap<i32, Vec<String>> = HashMap::new();
+    let mut aliases_by_show: HashMap<i32, Vec<ShowAlias>> = HashMap::new();
     for alias in aliases {
         aliases_by_show
             .entry(alias.show_id)
             .or_default()
-            .push(alias.title);
+            .push(ShowAlias {
+                title: alias.title,
+                source: alias.source,
+            });
     }
     let mut episodes_by_season: HashMap<(i32, i32), Vec<episodes::Model>> = HashMap::new();
     for episode in episodes {
@@ -291,6 +303,13 @@ pub struct NewShowAlias {
 pub struct ShowAliasTitle {
     /// The alternative title to remove.
     title: String,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ShowAliasParams {
+    /// The alternative title to remove.
+    title: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -1663,13 +1682,13 @@ async fn remove_alias_for(
 
 /// Removes an alternative title from a show (`library:edit`). The title can
 /// be given in the JSON body as `{ "title": "..." }` or as a `title` query
-/// parameter.
+/// parameter; the body is optional.
 #[utoipa::path(
     delete,
     path = "/api/v1/shows/{id}/aliases",
     tag = "shows",
-    params(("id" = i32, Path, description = "Show id")),
-    request_body = ShowAliasTitle,
+    params(("id" = i32, Path, description = "Show id"), ShowAliasParams),
+    request_body = Option<ShowAliasTitle>,
     responses(
         (status = 204, description = "Removed"),
         (status = 403, description = "Permission denied", body = Problem),
@@ -1682,13 +1701,12 @@ pub async fn remove_show_alias(
     State(state): State<AppState>,
     ip: ClientIp,
     Path(id): Path<i32>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<ShowAliasParams>,
     body: Option<Json<ShowAliasTitle>>,
 ) -> Result<StatusCode, Problem> {
     let title = body
         .map(|Json(body)| body.title)
-        .or_else(|| params.get("title").cloned())
-        .or_else(|| params.get("alias").cloned())
+        .or(params.title)
         .unwrap_or_default();
     remove_alias_for(&caller, &state, &ip, id, &title).await
 }

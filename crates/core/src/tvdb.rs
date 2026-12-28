@@ -324,9 +324,10 @@ fn aliases_from(v: &Value) -> Vec<String> {
             let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
                 continue;
             };
-            if !titles
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(text))
+            if crate::metadata::usable_alias(text)
+                && !titles
+                    .iter()
+                    .any(|existing| existing.to_lowercase() == text.to_lowercase())
             {
                 titles.push(text.to_owned());
             }

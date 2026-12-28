@@ -264,12 +264,20 @@ Rules:
   TMDB's find by external id.
 - The alternative titles that the provider knows (TMDB's alternative titles
   and TVDB's aliases) are stored as `show_aliases` rows with source
-  `metadata` on add and refresh. A user with `library:edit` adds and removes
+  `metadata` on add and refresh. Provider aliases with fewer than three
+  letters or digits after title normalization are dropped: they match too
+  many unrelated release names. A user with `library:edit` adds and removes
   aliases; those rows have source `user`. A refresh replaces only metadata
-  rows and keeps the user's aliases. Matching uses the title, original title
-  and aliases. An alias shared by two shows in the library is ignored in RSS
-  matching, so neither show is chosen at random. An alias that ends in a
-  season marker, such as `Mob Psycho 100 II`, resolves to that season.
+  rows and keeps the user's aliases. Alias duplicates are compared without
+  regard to case, and adding an alias with only a different case is refused
+  or promotes the provider row to a user alias. Matching uses the title,
+  original title and aliases. An alias that collides with another show's
+  title, original title or alias is ignored in RSS matching, manual search
+  and import matching, so neither show is chosen at random. An alias that
+  ends in a season marker, such as `Mob Psycho 100 II`, resolves to that
+  season. Manual and missing TV searches send the show title and up to three
+  unambiguous aliases as text queries when the indexer searches by title, not
+  by id.
 - Not for V1: changing the numbering provider of an existing show, TVDB's
   DVD and other orders, TMDB episode groups.
 

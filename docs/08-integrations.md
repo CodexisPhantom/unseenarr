@@ -82,7 +82,10 @@ Implementation notes (`torznab.rs`):
 - Categories: `categories` goes in the comma-separated `cat` parameter
   when non-empty. An empty list sends no `cat`, which searches every
   category. TV search uses `tv_categories` when non-empty and falls back
-  to `categories` when it is empty. RSS fetches with the deduplicated union
+  to `categories` when it is empty. When a TV search falls back to a title
+  query, it queries the show title and up to three unambiguous alternative
+  titles, deduplicated by normalized title, and merges the results by GUID.
+  RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and
   are not filtered against the caps category list.
@@ -259,7 +262,8 @@ Implementation notes (`newznab.rs`):
   without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
   when the advertised `tv-search` mode supports them, and uses the same
-  title fallback as Torznab when no id or TV mode is available.
+  title fallback and alternative-title queries as Torznab when no id or TV
+  mode is available.
 - Picks the `application/x-nzb` `<enclosure>` (falling back to an untyped
   enclosure, then `<link>`) and ignores non-NZB attachments such as cover
   images. Items without an NZB address are skipped.

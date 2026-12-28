@@ -8,7 +8,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, TransactionTrait,
 };
-use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
+use unseenarr_core::metadata::{MetadataError, TvMetadataProvider, usable_alias};
 use unseenarr_core::naming;
 use unseenarr_core::root_folder;
 
@@ -585,20 +585,88 @@ pub async fn aliases_of(db: &DatabaseConnection, show_id: i32) -> Result<Vec<Str
         .collect())
 }
 
+fn alias_key(title: &str) -> String {
+    title.trim().to_lowercase()
+}
+
 fn clean_aliases(titles: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for title in titles {
         let title = title.trim();
-        if title.is_empty()
-            || out
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(title))
-        {
+        if title.is_empty() || !usable_alias(title) || !seen.insert(alias_key(title)) {
             continue;
         }
         out.push(title.to_owned());
     }
     out
+}
+
+/// The aliases of every show that no other show claims by title, original
+/// title or alias. Compared by normalized title, so case, punctuation and
+/// diacritics do not hide a collision. Only shows with an alias appear.
+pub fn matching_aliases_by_show(
+    show_rows: &[shows::Model],
+    alias_rows: &[show_aliases::Model],
+) -> HashMap<i32, Vec<String>> {
+    let mut owners: HashMap<String, HashSet<i32>> = HashMap::new();
+    let mut claim = |title: &str, id: i32| {
+        let key = naming::normalize_title(title);
+        if !key.is_empty() {
+            owners.entry(key).or_default().insert(id);
+        }
+    };
+    for show in show_rows {
+        claim(&show.title, show.id);
+        if let Some(original) = &show.original_title {
+            claim(original, show.id);
+        }
+    }
+    for row in alias_rows {
+        claim(&row.title, row.show_id);
+    }
+    let mut seen: HashMap<i32, HashSet<String>> = HashMap::new();
+    let mut by_show: HashMap<i32, Vec<String>> = HashMap::new();
+    for row in alias_rows {
+        let key = naming::normalize_title(&row.title);
+        if key.is_empty() || !seen.entry(row.show_id).or_default().insert(key.clone()) {
+            continue;
+        }
+        if owners
+            .get(&key)
+            .is_some_and(|ids| ids.iter().all(|id| *id == row.show_id))
+        {
+            by_show
+                .entry(row.show_id)
+                .or_default()
+                .push(row.title.clone());
+        }
+    }
+    by_show
+}
+
+/// The aliases of `show_id` that no other show claims by title, original
+/// title or alias.
+pub fn matching_aliases(
+    show_id: i32,
+    show_rows: &[shows::Model],
+    alias_rows: &[show_aliases::Model],
+) -> Vec<String> {
+    matching_aliases_by_show(show_rows, alias_rows)
+        .remove(&show_id)
+        .unwrap_or_default()
+}
+
+/// The unambiguous aliases of one show, loaded with every show in the
+/// library so a collision with another show's titles or aliases is excluded.
+pub async fn unambiguous_aliases_of(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<String>, DbErr> {
+    let show_rows = list(db).await?;
+    let ids: Vec<i32> = show_rows.iter().map(|show| show.id).collect();
+    let alias_rows = aliases_of_shows(db, &ids).await?;
+    Ok(matching_aliases(show_id, &show_rows, &alias_rows))
 }
 
 async fn insert_alias_rows(
@@ -607,22 +675,19 @@ async fn insert_alias_rows(
     titles: &[String],
     source: &str,
 ) -> Result<(), DbErr> {
-    for title in titles {
-        let title = title.trim();
-        if title.is_empty() {
-            continue;
-        }
-        let existing = show_aliases::Entity::find()
-            .filter(show_aliases::Column::ShowId.eq(show_id))
-            .filter(show_aliases::Column::Title.eq(title))
-            .one(db)
-            .await?;
-        if existing.is_some() {
+    let existing = show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .all(db)
+        .await?;
+    let mut existing_keys: HashSet<String> =
+        existing.iter().map(|row| alias_key(&row.title)).collect();
+    for title in clean_aliases(titles.iter().cloned()) {
+        if !existing_keys.insert(alias_key(&title)) {
             continue;
         }
         show_aliases::ActiveModel {
             show_id: Set(show_id),
-            title: Set(title.to_owned()),
+            title: Set(title),
             source: Set(source.to_owned()),
             ..Default::default()
         }
@@ -651,12 +716,12 @@ pub async fn add_alias(
     {
         return Err(ShowError::NotFound);
     }
-    if let Some(existing) = show_aliases::Entity::find()
+    let key = alias_key(title);
+    let rows = show_aliases::Entity::find()
         .filter(show_aliases::Column::ShowId.eq(show_id))
-        .filter(show_aliases::Column::Title.eq(title))
-        .one(&txn)
-        .await?
-    {
+        .all(&txn)
+        .await?;
+    if let Some(existing) = rows.into_iter().find(|row| alias_key(&row.title) == key) {
         if existing.source == "user" {
             return Err(ShowError::AliasTaken);
         }
@@ -693,14 +758,22 @@ pub async fn remove_alias(
     {
         return Err(ShowError::NotFound);
     }
-    let deleted = show_aliases::Entity::delete_many()
+    let key = alias_key(title);
+    let ids: Vec<i32> = show_aliases::Entity::find()
         .filter(show_aliases::Column::ShowId.eq(show_id))
-        .filter(show_aliases::Column::Title.eq(title))
-        .exec(&txn)
-        .await?;
-    if deleted.rows_affected == 0 {
+        .all(&txn)
+        .await?
+        .into_iter()
+        .filter(|row| alias_key(&row.title) == key)
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
         return Err(ShowError::NotFound);
     }
+    show_aliases::Entity::delete_many()
+        .filter(show_aliases::Column::Id.is_in(ids))
+        .exec(&txn)
+        .await?;
     let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
     txn.commit().await?;
     Ok(show)
@@ -2112,7 +2185,7 @@ async fn insert_show<C: ConnectionTrait>(
     let tag_ids = new.tag_ids.clone();
     let mut meta = new.metadata;
     let seasons = std::mem::take(&mut meta.seasons);
-    let aliases = std::mem::take(&mut meta.alternative_titles);
+    let aliases = clean_aliases(std::mem::take(&mut meta.alternative_titles));
     let mut episode_ids: HashMap<(i32, i32), i32> = HashMap::new();
     let show = shows::ActiveModel {
         tvdb_id: Set(meta.tvdb_id),
@@ -2659,7 +2732,7 @@ pub async fn refresh(
         _ => return Err(ShowError::NoNumberingId),
     };
 
-    let aliases = std::mem::take(&mut meta.alternative_titles);
+    let aliases = clean_aliases(std::mem::take(&mut meta.alternative_titles));
     let txn = crate::begin_immediate(db).await?;
     let current = shows::Entity::find_by_id(id)
         .one(&txn)

@@ -515,7 +515,10 @@ async fn adding_a_show_fetches_metadata_and_names_the_folder() {
     assert_eq!(show["network"], "Test Network");
     assert_eq!(show["monitored"], true);
     assert_eq!(show["monitorNewItems"], "all");
-    assert_eq!(show["aliases"], json!(["Test Show 1001 Romaji"]));
+    assert_eq!(
+        show["aliases"],
+        json!([{ "title": "Test Show 1001 Romaji", "source": "metadata" }])
+    );
     assert_eq!(show["seasons"].as_array().unwrap().len(), 3);
     // Adding creates nothing on disk.
     assert_eq!(std::fs::read_dir(lib.dir.path()).unwrap().count(), 0);
@@ -1821,7 +1824,7 @@ async fn show_aliases_can_be_added_and_removed() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|alias| alias == "Sousou no Frieren")
+            .any(|alias| alias["title"] == "Sousou no Frieren" && alias["source"] == "user")
     );
 
     // A duplicate is refused.
@@ -1900,6 +1903,28 @@ async fn show_aliases_can_be_added_and_removed() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The undocumented `alias` query key is not a fallback any more.
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::POST,
+            &format!("{SHOWS}/{id}/aliases"),
+            Some(&editor),
+            Some(json!({ "title": "By Alias" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/aliases?alias=By%20Alias"),
+            Some(&editor),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
 
     // Empty titles are rejected.
     let (status, _, reply) = lib

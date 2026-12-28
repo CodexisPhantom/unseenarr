@@ -109,7 +109,7 @@ The movie and show lists are the exceptions. They are not paged.
 `GET /movies` returns every movie visible to the caller, by sort title, with
 its tags and profiles inline. `GET /shows` returns every show visible to the
 caller, by sort title, with its seasons, episodes, tags, profiles and aliases
-inline.
+inline. Each alias is `{ "title": "...", "source": "user" | "metadata" }`.
 Neither takes query parameters. The library page filters and sorts the movie
 list on the client, by text, monitored state, profile and tag, and by title,
 year or date added. A library of 2,000 movies is one request and one
@@ -131,12 +131,13 @@ and keep their rows as history.
 
 `POST /shows/{id}/aliases` (`library:edit`) adds an alternative title from
 `{ "title": "..." }` and returns the changed show. An alias the show already
-has answers 409 (`alias_taken`); an empty title answers 422 on `title`.
-`DELETE /shows/{id}/aliases/{title}` and `DELETE /shows/{id}/aliases` with a
-`{ "title": "..." }` body or a `title` query parameter (`library:edit`) remove
-one alias and answer 204; a missing alias is 404. Both routes check the
-caller's access to the show's root folder. A metadata refresh replaces the
-provider aliases and keeps aliases added by a user.
+has, ignoring case, answers 409 (`alias_taken`); an empty title answers 422 on
+`title`. `DELETE /shows/{id}/aliases/{title}` and
+`DELETE /shows/{id}/aliases` with an optional `{ "title": "..." }` body or a
+`title` query parameter (`library:edit`) remove one alias, ignoring case, and
+answer 204; a missing alias is 404. Both routes check the caller's access to
+the show's root folder. A metadata refresh replaces the provider aliases and
+keeps aliases added by a user.
 
 `DELETE /shows/{id}/profiles/{pid}` (`library:delete`) applies the same
 profile rules: the primary profile answers 409 (`primary_profile`) while

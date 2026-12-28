@@ -258,6 +258,13 @@ impl ShowDetails {
     }
 }
 
+/// Whether a provider alias is specific enough to match a release title.
+/// Aliases with fewer than three letters or digits after normalization are
+/// skipped: they match too many unrelated names.
+pub fn usable_alias(title: &str) -> bool {
+    crate::naming::normalize_title(title).chars().count() >= 3
+}
+
 fn is_animated(genres: &[String]) -> bool {
     genres
         .iter()
@@ -688,6 +695,16 @@ mod tests {
 
         let unknown = show_details(None, &[], &[]);
         assert_eq!(unknown.proposed_series_type(), "standard");
+    }
+
+    #[test]
+    fn provider_aliases_need_three_normalized_characters() {
+        assert!(!usable_alias(""));
+        assert!(!usable_alias("A"));
+        assert!(!usable_alias("TV"));
+        assert!(!usable_alias("..."));
+        assert!(usable_alias("Mob"));
+        assert!(usable_alias("The"));
     }
 
     #[test]

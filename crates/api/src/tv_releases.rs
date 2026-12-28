@@ -7,7 +7,7 @@
 //! reference them by id. The missing search and RSS sync reuse the same path
 //! with automatic rules.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -19,7 +19,8 @@ use unseenarr_core::custom_format::{
     ScoredFormat, code_language_ids, release_info_from_parsed_tv, release_language_ids,
     score_release,
 };
-use unseenarr_core::indexer::{IndexerError, IndexerRelease, TvQuery};
+use unseenarr_core::indexer::{Caps, IndexerError, IndexerRelease, TvQuery};
+use unseenarr_core::naming::normalize_title;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{Item, Profile, default_tv_profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
@@ -116,6 +117,49 @@ pub struct TvReleases {
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "tv releases");
     Problem::internal()
+}
+
+/// How many titles one TV search sends as text to an indexer: the show title
+/// and a few alternative titles. More titles would spend the indexer's rate
+/// limit without adding useful results.
+const MAX_TITLE_QUERIES: usize = 4;
+
+fn search_titles(show: &db::entities::shows::Model, aliases: &[String]) -> Vec<String> {
+    let mut titles = Vec::new();
+    let mut seen = HashSet::new();
+    for title in std::iter::once(show.title.as_str()).chain(aliases.iter().map(String::as_str)) {
+        let trimmed = title.trim();
+        let key = normalize_title(trimmed);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        titles.push(trimmed.to_owned());
+        if titles.len() == MAX_TITLE_QUERIES {
+            break;
+        }
+    }
+    titles
+}
+
+/// Whether the indexer's TV search sends the query title as text instead of
+/// an id. Only then do alternative titles need their own queries.
+fn tv_query_uses_title(caps: &Caps, query: &TvQuery) -> bool {
+    if let Some(mode) = &caps.tv_search {
+        let by_id = (query.tvdb_id.is_some() && mode.supports("tvdbid"))
+            || query
+                .imdb_id
+                .as_deref()
+                .map(|id| id.trim().trim_start_matches("tt"))
+                .is_some_and(|id| !id.is_empty() && mode.supports("imdbid"))
+            || (query.tmdb_id.is_some() && mode.supports("tmdbid"));
+        if by_id {
+            return false;
+        }
+        if mode.supports("q") {
+            return true;
+        }
+    }
+    caps.search.as_ref().is_some_and(|mode| mode.supports("q"))
 }
 
 fn release_type_name(kind: TvReleaseType) -> &'static str {
@@ -567,6 +611,10 @@ pub(crate) async fn search_tv(
     };
 
     let manual_override = matches!(search_kind, db::indexers::SearchKind::Interactive);
+    let aliases = db::shows::unambiguous_aliases_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
+    let query_titles = search_titles(&show, &aliases);
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
         .map_err(failed)?
@@ -649,14 +697,15 @@ pub(crate) async fn search_tv(
         let tvdb_id = show.tvdb_id;
         let tmdb_id = show.tmdb_id;
         let imdb_id = show.imdb_id.clone();
-        let title = show.title.clone();
+        let query_titles = query_titles.clone();
         let caps_cache = state.indexer_caps.clone();
         join_set.spawn(async move {
+            let mut titles = query_titles.into_iter();
             let query = TvQuery {
                 tvdb_id,
                 tmdb_id,
                 imdb_id,
-                title,
+                title: titles.next().unwrap_or_default(),
                 season: season_param,
                 episode: episode_param,
                 categories,
@@ -672,7 +721,24 @@ pub(crate) async fn search_tv(
                     )
                     .await?;
                 let retention_days = caps.retention_days;
-                let items = client.search_tv(&caps, &query).await?;
+                let mut items: Vec<IndexerRelease> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for release in client.search_tv(&caps, &query).await? {
+                    if seen.insert(release.guid.clone()) {
+                        items.push(release);
+                    }
+                }
+                if tv_query_uses_title(&caps, &query) {
+                    let mut alias_query = query.clone();
+                    for title in titles {
+                        alias_query.title = title;
+                        for release in client.search_tv(&caps, &alias_query).await? {
+                            if seen.insert(release.guid.clone()) {
+                                items.push(release);
+                            }
+                        }
+                    }
+                }
                 Ok::<_, IndexerError>((items, retention_days))
             }
             .await
@@ -741,9 +807,6 @@ pub(crate) async fn search_tv(
     let indexer_errors: Vec<IndexerSearchError> =
         ordered_errors.into_iter().map(|(_, error)| error).collect();
 
-    let aliases = db::shows::aliases_of(&state.db, show.id)
-        .await
-        .map_err(failed)?;
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let show_tags = db::shows::tag_ids_of(&state.db, show.id)
         .await

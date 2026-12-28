@@ -2580,6 +2580,10 @@ async fn import_tv_plan_locked(
     let all_episodes = db::shows::episodes_of(context.db, show_id)
         .await
         .map_err(failed)?;
+    let show_aliases = db::shows::unambiguous_aliases_of(context.db, show_id)
+        .await
+        .map_err(failed)?;
+    let alias_refs: Vec<&str> = show_aliases.iter().map(String::as_str).collect();
     let tv_episodes: Vec<unseenarr_core::scoring::TvEpisode<'_>> = all_episodes
         .iter()
         .map(|episode| unseenarr_core::scoring::TvEpisode {
@@ -2679,6 +2683,13 @@ async fn import_tv_plan_locked(
             season_folder,
             Some(&show.title),
         );
+        let parsed = unseenarr_core::tv_release::resolve_title_season(
+            &parsed,
+            &show.title,
+            show.original_title.as_deref(),
+            &alias_refs,
+        )
+        .unwrap_or(parsed);
         let ids = if manual_mappings.is_empty() {
             let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
             if ids.is_empty()

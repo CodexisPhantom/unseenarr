@@ -667,17 +667,21 @@ pub fn split_title_season_suffix(title: &str) -> Option<(&str, u16)> {
 /// Resolves a release title that matches a show or alias with a season suffix
 /// (`Mob Psycho 100 II`) to that season's episode instead of its absolute
 /// number. The suffix applies only when its base matches the show title,
-/// original title or an alias.
+/// original title or an alias. A release that names season 1 with the same
+/// title, such as `Show II S01E07`, maps to the alias season. Any other
+/// conflicting season is refused.
 pub fn resolve_title_season(
     parsed: &ParsedTvRelease,
     show_title: &str,
     original_title: Option<&str>,
     aliases: &[&str],
 ) -> Option<ParsedTvRelease> {
-    if !parsed.seasons.is_empty()
-        || !parsed.episodes.is_empty()
-        || parsed.air_date.is_some()
-        || (parsed.absolute_episodes.is_empty() && parsed.release_type != TvReleaseType::SeasonPack)
+    if parsed.air_date.is_some() {
+        return None;
+    }
+    if parsed.seasons.is_empty()
+        && parsed.episodes.is_empty()
+        && parsed.absolute_episodes.is_empty()
     {
         return None;
     }
@@ -709,8 +713,24 @@ pub fn resolve_title_season(
         }
         let mut resolved = parsed.clone();
         resolved.title = base.trim().to_owned();
+        if parsed.seasons.is_empty() && parsed.episodes.is_empty() {
+            resolved.seasons = vec![season];
+            resolved.episodes = parsed.absolute_episodes.clone();
+            resolved.absolute_episodes.clear();
+            resolved.release_type = if resolved.episodes.len() == 1 {
+                TvReleaseType::Episode
+            } else {
+                TvReleaseType::MultiEpisode
+            };
+            return Some(resolved);
+        }
+        match parsed.seasons.as_slice() {
+            [1] => {}
+            [only] if *only == season => {}
+            _ => return None,
+        }
         resolved.seasons = vec![season];
-        if !parsed.absolute_episodes.is_empty() {
+        if resolved.episodes.is_empty() && !parsed.absolute_episodes.is_empty() {
             resolved.episodes = parsed.absolute_episodes.clone();
             resolved.absolute_episodes.clear();
             resolved.release_type = if resolved.episodes.len() == 1 {

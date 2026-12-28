@@ -12263,7 +12263,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Removes an alternative title from a show (`library:edit`). The title can\nbe given in the JSON body as `{ \"title\": \"...\" }` or as a `title` query\nparameter.",
+        "summary": "Removes an alternative title from a show (`library:edit`). The title can\nbe given in the JSON body as `{ \"title\": \"...\" }` or as a `title` query\nparameter; the body is optional.",
         "operationId": "remove_show_alias",
         "parameters": [
           {
@@ -12275,17 +12275,32 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          {
+            "name": "title",
+            "in": "query",
+            "description": "The alternative title to remove.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ShowAliasTitle"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ShowAliasTitle"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "204": {
@@ -22486,7 +22501,7 @@
           "aliases": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/ShowAlias"
             }
           },
           "folderName": {
@@ -22690,6 +22705,22 @@
               "$ref": "#/components/schemas/AdoptFailure"
             },
             "description": "Folders that were not adopted. The others are adopted anyway."
+          }
+        }
+      },
+      "ShowAlias": {
+        "type": "object",
+        "required": [
+          "title",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`user` for an alias a user added, `metadata` for one the provider\nsupplied."
+          },
+          "title": {
+            "type": "string"
           }
         }
       },

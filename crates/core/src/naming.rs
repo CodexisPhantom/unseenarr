@@ -1405,8 +1405,9 @@ fn title_first_character(title: &str) -> String {
 /// an accent matches the unaccented scene name (`Amélie` matches `Amelie`).
 #[must_use]
 pub fn remove_diacritics(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let composed: String = text.nfc().collect();
+    let mut out = String::with_capacity(composed.len());
+    for c in composed.chars() {
         if c.is_ascii() {
             out.push(c);
             continue;
@@ -1452,7 +1453,7 @@ pub fn normalize_title(title: &str) -> String {
     let folded = remove_diacritics(title);
     let parts = || {
         folded
-            .split(|character: char| !character.is_alphanumeric())
+            .split(|character: char| !(character.is_alphanumeric() || is_combining_mark(character)))
             .filter(|part| !part.is_empty())
     };
     let only_the = parts().all(is_the);

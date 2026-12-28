@@ -2914,7 +2914,7 @@ export interface paths {
         /**
          * Removes an alternative title from a show (`library:edit`). The title can
          *     be given in the JSON body as `{ "title": "..." }` or as a `title` query
-         *     parameter.
+         *     parameter; the body is optional.
          */
         delete: operations["remove_show_alias"];
         options?: never;
@@ -6452,7 +6452,7 @@ export interface components {
         };
         Show: {
             addedAt: string;
-            aliases: string[];
+            aliases: components["schemas"]["ShowAlias"][];
             folderName: string;
             /** Format: int32 */
             id: number;
@@ -6525,6 +6525,14 @@ export interface components {
             adopted: components["schemas"]["AdoptedShow"][];
             /** @description Folders that were not adopted. The others are adopted anyway. */
             failed: components["schemas"]["AdoptFailure"][];
+        };
+        ShowAlias: {
+            /**
+             * @description `user` for an alias a user added, `metadata` for one the provider
+             *     supplied.
+             */
+            source: string;
+            title: string;
         };
         ShowAliasTitle: {
             /** @description The alternative title to remove. */
@@ -16941,7 +16949,10 @@ export interface operations {
     };
     remove_show_alias: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The alternative title to remove. */
+                title?: string;
+            };
             header?: never;
             path: {
                 /** @description Show id */
@@ -16949,9 +16960,9 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["ShowAliasTitle"];
+                "application/json": components["schemas"]["ShowAliasTitle"] | null;
             };
         };
         responses: {
