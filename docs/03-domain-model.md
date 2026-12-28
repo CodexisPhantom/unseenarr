@@ -273,10 +273,10 @@ Rules:
 | `daily` | Air date | `Show.2024.05.17.720p.HDTV-GRP` |
 | `anime` | Absolute number, or season and episode number when the name has them. A season named in the show title sets the season. | `[Group] Show - 12 [1080p]`, `[Group] Show S2 - 07 [1080p]` |
 
-- Matching uses the numbering of the show's provider, then a scene mapping
-  when the show has one and `use_scene_numbering` is on (see
-  [Scene numbering](#scene-numbering)). A release that matches no episode by
-  either numbering is rejected.
+- Matching tries a scene mapping first when the show has one and
+  `use_scene_numbering` is on (see [Scene numbering](#scene-numbering)), then
+  uses the numbering of the show's provider. A release that matches no
+  episode by either numbering is rejected.
 - An anime release that has only an absolute number matches the episode with
   that `absolute_number`, for TVDB and TMDB shows alike, because TMDB shows
   store a derived count. An absolute number no episode carries, for example
@@ -293,20 +293,32 @@ title names the season:
 |---|---|
 | `S2`, `S04` | the number after `S` |
 | `Season 2`, `Season 02` | the number after `Season` |
-| `2nd Season`, `3rd Season`, up to `9th Season` | the ordinal |
+| `1st Season` to `10th Season` | the ordinal |
 | `First Season` to `Tenth Season` | the word ordinal |
 | `II` to `X` | uppercase Roman numeral, `II` is 2 and `X` is 10 |
 
+A single `I` and lowercase Roman numerals are not season markers.
+
 The suffix applies to an anime single-episode name with no season token, such
 as `[Group] Show S2 - 07`, `[Group] Show 2nd Season - 07` or
-`[Group] Show II - 07`, and to a season pack such as `[Group] Show S2
-[Batch]`. The parser removes the suffix from `title`, sets `seasons` to the
-suffix number and, for a single episode, `episodes` to the episode number.
-`absolute_episodes` stays empty.
+`[Group] Show II - 07`. Season packs keep the current `match_single_season`
+rules, including `S2 [Batch]`. #793 does not change `match_single_season` and
+does not add `2nd Season [Batch]` or `II [Batch]`.
+
+`tv_release::parse()` stays stateless. It knows no show, so it leaves a
+title-season suffix in `title` and keeps the episode number in
+`absolute_episodes`. Show-matched title-season resolution lives in
+`crates/core/src/tv_release.rs` and takes the parsed release with the show's
+title, original title and aliases. When the base title matches one of those
+names, it returns a copy with `title` set to the base title, `seasons` set to
+the suffix number, `episodes` set to the episode number and
+`absolute_episodes` empty. The resolver strips the suffix before year
+extraction, or runs `clean_tv_title` again on the base title, so
+`Ranma 1-2 (2024) 2nd Season - 04` gets title `Ranma 1-2` and year 2024.
 
 - The suffix applies only when the base title matches a show title, original
   title or alias. An alias that ends with a season suffix supplies that
-  season (#693): the alias `Mob Psycho 100 II` makes episode 7 season 2
+  season (#693). The alias `Mob Psycho 100 II` makes episode 7 season 2
   episode 7, not season 1 episode 7. A title that matches only with the suffix
   keeps the suffix and gets no title season.
 - A bare number (`Show 2 - 07`), `Part 2`, `Cour 2`, `Final Season` and the
@@ -316,9 +328,16 @@ suffix number and, for a single episode, `episodes` to the episode number.
   season and episode, with the scene mapping first when it is on. If the show
   has no episode there, the release matches nothing. It does not fall back to
   the absolute number.
-- The parser details and the real release names are in
+- `scoring::evaluate_tv` in `crates/core/src/scoring.rs` resolves the parsed
+  release against `TvContext::show` before `same_show` and
+  `matched_episode_ids`. `matches_show` in `crates/api/src/rss.rs` resolves
+  it against the show and aliases before comparing the title and year, and
+  RSS uses the resolved release for `matched_episode_ids`. Both callers use
+  the resolved release for title matching and episode coverage.
+- The parser details, the stateless parse expectations and the real release
+  names with show-matched expectations are in
   [07-release-scoring.md](07-release-scoring.md#anime-season-and-scene-numbering).
-  The parser follows the title season in #793.
+  The title-season resolution follows #793.
 
 ### Scene numbering
 
@@ -332,17 +351,17 @@ and applies the result in
 A row carries `scene` and `tvdb` objects, each with `season`, `episode` and
 `absolute`. The site and Sonarr source were checked on 2026-12-27.
 
-May we use it: yes for live per-show lookups, with limits.
+May we use it? Yes, for live per-show lookups, with limits.
 
 - The site documents the API without an API key. The older upstream repository
   README says the hosted service is completely free to use
   (https://github.com/NMe84/xem). The current site source repository carries
   GPLv2 (https://github.com/thezoggy/xem).
 - No terms of service or licence for the mapping data itself were found on
-  the site, in `/doc` or in `/faq`. This design uses live lookups only: no
-  bulk download, no bundled snapshot and no redistribution of the data. Store
-  only the mappings of shows in the user's library. Link to the show on
-  TheXEM and credit TheXEM in the UI. If the terms later forbid this use,
+  the site, in `/doc` or in `/faq`. This design uses live lookups only. It has
+  no bulk download, bundled snapshot or redistribution of the data. Store only
+  the mappings of shows in the user's library. Link to the show on TheXEM and
+  credit TheXEM in the UI. If the terms later forbid this use,
   `scene.thexem_enabled` turns the calls off and matching ignores `xem` rows
   while manual rows stay.
 - The site warns that it is under development and can break, and its FAQ says
@@ -355,24 +374,28 @@ Storage:
 - Table `scene_mappings` holds one row per scene key of a show: `id`,
   `show_id` (FK cascade), `episode_id` (FK cascade, nullable),
   `scene_season`, `scene_episode`, `scene_absolute` (nullable), `source`
-  (`xem` or `manual`) and `updated_at`.
-  `unique(show_id, scene_season, scene_episode)` and an index on
-  `(show_id, scene_absolute)` support lookup. A null `episode_id` marks a
-  manual row that disables a scene key. Deleting a show or an episode
-  deletes its rows.
+  (`xem` or `manual`, an enum in Rust) and `updated_at`.
+  `CHECK (source = 'manual' OR episode_id IS NOT NULL)` keeps the null
+  `episode_id` marker to manual rows. `unique(show_id, scene_season,
+  scene_episode)` and an index on `(show_id, scene_absolute)` support lookup.
+  A null `episode_id` marks a manual row that disables a scene key. Deleting a
+  show or an episode deletes its rows.
 - A show has `use_scene_numbering` bool, default true. If it is off, matching
   ignores every mapping of the show and provider numbering applies. Refresh
-  still stores mappings while it is off.
+  still stores mappings while it is off. The Sonarr-compatible series
+  resource exposes this as `useSceneNumbering`; #794 maps the column to that
+  field.
 - A manual row with the same scene key as an XEM row overrides it.
 
 Refresh:
 
-- The scheduled metadata refresh of each continuing show, and the show refresh
-  endpoint, also refreshes scene mappings when the show has
-  `metadata_provider = tvdb`, a `tvdb_id`, `series_type` `anime` or
-  `standard` and `scene.thexem_enabled` true. Daily shows are skipped
-  because they match on air date. The setting `scene.thexem_enabled` defaults
-  to true.
+- The scheduled metadata refresh of each continuing show also refreshes scene
+  mappings when the show has `metadata_provider = tvdb`, a `tvdb_id`,
+  `series_type` `anime` or `standard` and `scene.thexem_enabled` true. Daily
+  shows are skipped because they match on air date. The setting
+  `scene.thexem_enabled` defaults to true. A per-show refresh endpoint does
+  not exist yet; #794 adds it, and #796 adds a scene mapping refresh for one
+  show. The per-show endpoint follows the same rules.
 - One refresh run fetches `/map/havemap?origin=tvdb` once and keeps the list in
   memory for at most three hours. A show whose TVDB id is not in the list has
   its `xem` rows deleted and gets no `/map/all` call. For a listed show the
@@ -476,11 +499,13 @@ Decided in #699. The details are above under "Metadata provider and
 numbering", "Season in the show title" and "Scene numbering".
 
 - A season named in the show title is parsed without a service: `S2`,
-  `Season 2`, `2nd Season` and `II` to `X` set the season when the base title
-  matches.
+  `Season 2`, `1st Season` to `10th Season`, `First Season` to `Tenth Season`
+  and `II` to `X` set the season when the base title matches. `parse()` stays
+  stateless; a show-matched resolver in `tv_release` strips the suffix.
 - TheXEM supplies scene mappings through live per-show lookups. Unseenarr
-  stores them in `scene_mappings`, refreshes them with the show refresh and
-  lets `library:edit` override them by hand. No bulk mirror or redistribution.
+  stores them in `scene_mappings`, refreshes them on the scheduled refresh and
+  through the per-show refresh endpoint added in #794, and lets
+  `library:edit` override them by hand. No bulk mirror or redistribution.
 - A new anime show defaults to TVDB numbering when TVDB has a key and knows
   the show, then TMDB.
 

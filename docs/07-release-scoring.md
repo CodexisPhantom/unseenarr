@@ -733,32 +733,51 @@ Expected values verified against Sonarr's parsing rules (`Parser.cs`,
 Decided in #699. Follow-up issues: #793 for the title season, #794 for TheXEM
 storage and refresh, #795 for scene matching, #796 for manual corrections and
 #797 for the anime numbering provider default. The domain design is in
-[03-domain-model.md](03-domain-model.md#scene-numbering). The TV test table
-above still asserts the parser before #793; the table at the end of this
-section gives the target values and uses real release names.
+[03-domain-model.md](03-domain-model.md#scene-numbering).
+
+The TV test table above asserts the stateless `tv_release::parse()`. It stays
+as it is because `parse()` does not know the show and leaves title-season
+suffixes in the title. The show-matched and scene-matching tables below give
+the target values for #793 and #795. The Rust doc test reads only the TV test
+table and stops at the next `##` heading, so it does not read these tables.
 
 ### Season in the show title
 
 A season suffix at the end of the show title sets the season without a
-mapping service. The forms are `S<n>`, `Season <n>`, `<n>st|nd|rd|th Season`,
-the words `First Season` to `Tenth Season` and uppercase Roman numerals `II`
-to `X`, where `II` is 2 and `X` is 10. A single `I` and lowercase Roman
-letters are not season markers.
+mapping service. The forms are `S<n>`, `Season <n>`, `1st Season` to
+`10th Season`, the words `First Season` to `Tenth Season` and uppercase Roman
+numerals `II` to `X`, where `II` is 2 and `X` is 10. A single `I` and
+lowercase Roman letters are not season markers.
 
-- The suffix applies to an anime name with one episode number and no season
-  token, such as `[Group] Show S2 - 07`, `[Group] Show 2nd Season - 07` or
-  `[Group] Show II - 07`, and to a season pack such as `[Group] Show S2
-  [Batch]`.
-- The parser strips the suffix from `title`, sets `seasons` to the suffix
-  number and `episodes` to the episode number. `absolute_episodes` stays
-  empty, so `[Group] Show S2 - 07` is season 2 episode 7, not absolute 7.
+- The suffix applies to an anime single-episode name with one episode number
+  and no season token, such as `[Group] Show S2 - 07`, `[Group] Show 2nd
+  Season - 07` or `[Group] Show II - 07`. Season packs keep the current
+  `match_single_season` rules, which #793 does not change. The forms
+  `2nd Season [Batch]` and `II [Batch]` are not handled by #793.
+- `tv_release::parse()` stays stateless. It does not strip the suffix because
+  it cannot know which show the release is for. The show-matched resolver in
+  `crates/core/src/tv_release.rs` takes the parsed release with the show's
+  title, original title and aliases. When the base title matches one of them,
+  it strips the suffix, sets `title` to the base title, sets `seasons` to the
+  suffix number, moves the episode number from `absolute_episodes` to
+  `episodes` and leaves `absolute_episodes` empty.
+- The resolver strips the suffix before year extraction, or runs
+  `clean_tv_title` again on the base title, so `Ranma 1-2 (2024) 2nd Season -
+  04` gets title `Ranma 1-2` and year 2024.
 - The suffix applies only when the base title matches a show title, original
   title or alias. An alias that ends in a season marker supplies that season
-  (#693): `Mob Psycho 100 II` maps episode 7 to season 2 episode 7, not season
-  1 episode 7. A name that matches only with the suffix stays as it is.
+  (#693). The alias `Mob Psycho 100 II` maps episode 7 to season 2 episode 7,
+  not season 1 episode 7. A name that matches only with the suffix stays as
+  it is.
 - A bare number (`Show 2 - 07`), `Part 2`, `Cour 2`, `Final Season` and
   `(Season 2) - 33` keep their current parser rules. In particular
   `(Season 2) - 33` stays season 2 with absolute 33, as in Sonarr.
+- `scoring::evaluate_tv` in `crates/core/src/scoring.rs` resolves the parsed
+  release against `TvContext::show` before `same_show` and
+  `matched_episode_ids`. `matches_show` in `crates/api/src/rss.rs` resolves
+  it against the show and aliases before comparing the title and year, and
+  RSS uses the resolved release for `matched_episode_ids`. Both use the
+  resolved release for title matching and episode coverage.
 - Matching tries the scene mapping first when `use_scene_numbering` is on,
   then the provider's season and episode. If neither has the episode the
   release is rejected by rule 2. A title-season release never falls back to
@@ -782,15 +801,16 @@ Matching a release to episodes does this in order:
 4. For an absolute-only name, match rows with that `scene_absolute`. Use the
    result only when every matching row points to the same episode. Zero rows
    or rows for more than one episode fall through to provider numbering.
-5. If no scene mapping matched, use provider numbering: season and episode,
-   air date for `daily`, or absolute number for `anime`. A title season from
-   the parser is season and episode, so it uses the provider season and
-   episode.
+5. If no scene mapping matched, use provider numbering. That is season and
+   episode for a parsed season and episode, air date for `daily`, or absolute
+   number for `anime`. A title season from the resolver is season and episode,
+   so it uses the provider season and episode.
 
 The resulting episode set feeds the rejection rules, season-search coverage,
 upgrade checks and scoring unchanged. Rule 2 names whether scene numbering or
-provider numbering found no episode. The same matching runs in manual search,
-missing search, RSS sync, import match and grab recheck. With
+provider numbering found no episode. The `WrongEpisode` reason is static
+today, and #795 changes it to name the numbering. The same matching runs in
+manual search, missing search, RSS sync, import match and grab recheck. With
 `use_scene_numbering` off, matching ignores every mapping of the show, while a
 refresh still stores them.
 
@@ -807,11 +827,21 @@ The Mob Psycho 100 and Ranma rows show scene absolute numbers that repeat in
 later seasons. The absolute-only rule skips such a conflict and falls through
 to provider numbering.
 
-### Design test table
+#### Scene matching table
 
-Target values for #793 and #795. Every row uses a real release name. The
-follow-up moves these rows into the TV test table and updates the old
-`Mob Psycho 100 S2` row there.
+Target values for #795. The release names were checked on Nyaa on 2026-12-28
+and the provider episodes come from the TheXEM rows above.
+
+| Release name | Show | Parsed numbering | Provider episode | Notes |
+|---|---|---|---|---|
+| `[HorribleSubs] Fairy Tail S2 - 49 [1080p].mkv` | Fairy Tail | S02E49 | S05E49 | `S2` in the title; TheXEM maps scene S02E49 to TVDB S05E49 |
+| `[HorribleSubs] Fairy Tail - 49 [720p].mkv` | Fairy Tail | absolute 49 | S02E01 | absolute-only; scene absolute 49 repeats in S01E49, S02E49 and S03E49, so it falls through to provider absolute 49 (TVDB S02E01); TheXEM maps scene S01E49 to TVDB S02E01 |
+| `[HorribleSubs] Mob Psycho 100 - 07 [720p].mkv` | Mob Psycho 100 | absolute 7 | S01E07 | absolute-only; scene absolute 7 repeats in S01E07, S02E07 and S03E07, so it falls through to provider absolute 7 (TVDB S01E07) |
+
+#### Show-matched test table
+
+Target values for #793 after show-matched title-season resolution. Every row
+uses a real release name. The Rust doc test does not read this table.
 
 | Release name | Title | Year | Numbering | Quality | Group | Notes |
 |---|---|---|---|---|---|---|
@@ -821,6 +851,10 @@ follow-up moves these rows into the TV test table and updates the old
 | `[Erai-raws] Ranma 1-2 (2024) 2nd Season - 04 [1080p][Multiple Subtitle].mkv` | Ranma 1-2 | 2024 | S02E04 | HDTV-1080p | Erai-raws | `2nd Season` in the title, year 2024 |
 | `[Erai-raws] Tate no Yuusha no Nariagari Season 2 - 13 END [480p][Multiple Subtitle][88FBE91D].mkv` | Tate no Yuusha no Nariagari |  | S02E13 | SDTV | Erai-raws | `Season 2` in the title, `END` ignored, hash 88FBE91D |
 | `[LowPower-Raws] Mob Psycho 100 II - 07 (BD 1080P x264 FLACx2)` | Mob Psycho 100 |  | S02E07 | Bluray-1080p | LowPower-Raws | Roman `II` in the title |
+| `[Erai-raws] Diamond no Ace: Act II Second Season - 07 [1080p CR WEB-DL AVC AAC][MultiSub][907620A3]` | Diamond no Ace: Act II |  | S02E07 | WEBDL-1080p | Erai-raws | word ordinal `Second Season`, hash 907620A3 |
+| `[FFA] One Room Third Season - 01 [1080p][HEVC][Multiple Subtitle].mkv` | One Room |  | S03E01 | HDTV-1080p | FFA | word ordinal `Third Season` |
+| `[绿茶字幕组] 青之箱 第二季 / Ao no Hako S2 [05][WebRip][1080p][简繁日内封]` | 青之箱 第二季 / Ao no Hako |  | S02E05 | WEBRip-1080p | 绿茶字幕组 | bilingual alias, `S2` in the title, `[05]` form |
+| `[E-HARO Raws] Monogatari Series 2nd Season ep.07 [BD1080 x264 FLAC]` | Monogatari Series |  | S02E07 | Bluray-1080p | E-HARO Raws | `2nd Season` in the title, `ep.07` form |
 | `[Lilith-Raws] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S04 - 12 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4].mp4` | Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka |  | S04E12 | WEBDL-1080p | Lilith-Raws | `S04` in the title |
 
 ## Decisions (2026-11-15)
