@@ -83,6 +83,18 @@ export function visibleMovies(
     );
 }
 
+/** The movie-kind profiles in `profiles` that the movie does not have yet. */
+export function unattachedMovieProfiles<
+  T extends { id: number; mediaKind?: string },
+>(profiles: readonly T[], movie: Pick<Movie, "profiles">): T[] {
+  const attached = new Set(
+    movie.profiles.map((profile) => profile.qualityProfileId),
+  );
+  return profiles.filter(
+    (profile) => profile.mediaKind === "movie" && !attached.has(profile.id),
+  );
+}
+
 /** What a movie profile shows on the detail page. */
 export function profileState(
   profile: MovieProfile,
