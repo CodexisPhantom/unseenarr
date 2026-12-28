@@ -151,6 +151,7 @@ impl App {
                 cutoff_format_score: 0,
                 min_upgrade_format_score: 1,
                 protocol_preference: None,
+                quality_sizes: None,
                 format_scores: Vec::new(),
             },
         )

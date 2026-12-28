@@ -24,6 +24,7 @@ const profile = (id: number, name: string, mediaKind: string): QualityProfile =>
 		minUpgradeFormatScore: 1,
 		items: [],
 		protocolPreference: null,
+		qualitySizes: [],
 		formatScores: []
 	}) as QualityProfile;
 
