@@ -69,7 +69,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const INTERRUPTED_BY_SHUTDOWN: &str = "Interrupted by shutdown.";
 /// Retention prunes run once a day. The window they prune by is a setting
 /// (`logs.retention_days`, `audit_log.retention_days`,
-/// `history.retention_days`); the interval itself is fixed so a prune
+/// `history.retention_days`, `ai.chat_retention_days`, `events.retention_days`,
+/// `ai.rule_run_retention_days`); the interval itself is fixed so a prune
 /// setting never needs its own interval setting.
 const RETENTION_PRUNE_SECONDS: u64 = 86_400;
 
@@ -183,7 +184,7 @@ impl Scheduler {
     /// Registers the built-in work: download polling, metadata refresh, RSS
     /// sync, subtitle search, backups, notification delivery, disk scan and
     /// request expiry and the daily retention prunes for log files, audit
-    /// log and history rows.
+    /// log, history, AI chat, event and AI rule run rows.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let recovered_runs = db::ai_rules::recover_stale_runs(&state.db, &db::now()).await?;
         if recovered_runs > 0 {
@@ -422,6 +423,24 @@ impl Scheduler {
             })
         });
 
+        let events_prune_state = state.clone();
+        let events_prune: TaskHandler = Arc::new(move || {
+            let state = events_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_events(&state).await?;
+                Ok(None)
+            })
+        });
+
+        let rule_run_prune_state = state.clone();
+        let rule_run_prune: TaskHandler = Arc::new(move || {
+            let state = rule_run_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_rule_runs(&state).await?;
+                Ok(None)
+            })
+        });
+
         let missing_state = state.clone();
         let missing: TaskHandler = Arc::new(move || {
             let state = missing_state.clone();
@@ -583,6 +602,16 @@ impl Scheduler {
                     crate::retention::CHAT_PRUNE_TASK,
                     Interval::Fixed(RETENTION_PRUNE_SECONDS),
                     chat_prune,
+                ),
+                Task::new(
+                    crate::retention::EVENTS_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    events_prune,
+                ),
+                Task::new(
+                    crate::retention::RULE_RUN_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    rule_run_prune,
                 ),
             ],
         )

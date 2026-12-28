@@ -116,6 +116,17 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<events::Model>, DbErr> 
         .await
 }
 
+/// Deletes events created before `cutoff`, in the stored timestamp format
+/// (`crate::now`). Their runs keep their dedupe key and have `event_id` set
+/// null. Returns the number of rows deleted.
+pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    let result = events::Entity::delete_many()
+        .filter(events::Column::CreatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

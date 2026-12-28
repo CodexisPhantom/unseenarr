@@ -364,20 +364,24 @@ async fn the_built_in_tasks_are_registered() {
             "logs.prune",
             "audit_log.prune",
             "history.prune",
-            "ai.chats.prune"
+            "ai.chats.prune",
+            "events.prune",
+            "ai.rule_runs.prune"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 16);
+    assert_eq!(rows.len(), 18);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(
         names,
         vec![
             "ai.chats.prune",
+            "ai.rule_runs.prune",
             "ai.rules",
             "audit_log.prune",
             "backups.create",
             "downloads.poll",
+            "events.prune",
             "history.prune",
             "library.disk_scan",
             "logs.prune",
@@ -403,6 +407,8 @@ async fn the_built_in_tasks_are_registered() {
     assert_eq!(interval_of("audit_log.prune"), 86400);
     assert_eq!(interval_of("history.prune"), 86400);
     assert_eq!(interval_of("ai.chats.prune"), 86400);
+    assert_eq!(interval_of("events.prune"), 86400);
+    assert_eq!(interval_of("ai.rule_runs.prune"), 86400);
     assert!(interval_of("metadata.refresh") >= 3600);
     assert!(interval_of("movies.missing_search") >= 3600);
     assert_eq!(interval_of("ai.rules"), 5);

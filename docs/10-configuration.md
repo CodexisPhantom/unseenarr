@@ -77,6 +77,7 @@ Settings. A missing row means the default below.
 | `logs.retention_days` | `14`; daily files older than this are pruned at startup, once a day after that, and when the setting changes | `settings:manage` |
 | `audit_log.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
+| `events.retention_days` | `0`; `0` keeps every event. Above zero, events older than this many days are deleted once a day in `events.prune` and when the setting changes, from 0 to 3650. Deleting an event sets `ai_rule_runs.event_id` null and leaves the run's dedupe key | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
 | `search.missing_run_limit` | `10`; wanted items per missing-search run, TV searches of a show's search on add, listed movie ids per compat `MoviesSearch`, and TV searches per compat `MissingEpisodeSearch` | `settings:manage` |
@@ -99,6 +100,7 @@ Settings. A missing row means the default below.
 | `ai.max_tool_calls_per_turn` | `16`; tool calls in one AI turn, from 1 to 64 | `settings:manage` |
 | `ai.max_tokens_per_turn` | `100000`; tokens in one AI turn, from 1 to 10000000. The turn stops before its next provider call after this many tokens | `settings:manage` |
 | `ai.chat_retention_days` | `90`; AI chat threads whose `updated_at` is older are deleted at startup, daily in `ai.chats.prune`, and when the setting changes, from 0 to 3650. Zero keeps every chat. The 90-day default deletes existing threads older than 90 days on the first startup after an upgrade. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` before starting the new version, or store 0, to keep them | `settings:manage` |
+| `ai.rule_run_retention_days` | `0`; `0` keeps every rule run. Above zero, finished (`ok`, `failed`, `skipped`) AI rule runs whose `created_at` is older are deleted once a day in `ai.rule_runs.prune` and when the setting changes, from 0 to 3650. Pending and running runs are never deleted | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `subtitles:manage` |
 | `subtitles.exclude_machine_translated` | `true` | `subtitles:manage` |

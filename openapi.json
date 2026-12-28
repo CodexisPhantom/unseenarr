@@ -10818,7 +10818,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "The retention settings for audit log rows, history rows and AI chats.",
+        "summary": "The retention settings for audit log rows, history rows, AI chats, events\nand AI rule runs.",
         "operationId": "get_retention_settings",
         "responses": {
           "200": {
@@ -10848,7 +10848,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the retention settings for audit log rows, history rows and AI\nchats, then prunes with the new windows right away.",
+        "summary": "Changes the retention settings for audit log rows, history rows, AI chats,\nevents and AI rule runs, then prunes with the new windows right away.",
         "operationId": "update_retention_settings",
         "requestBody": {
           "content": {
@@ -21267,7 +21267,21 @@
             ],
             "format": "int64"
           },
+          "eventsRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "historyRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "ruleRunRetentionDays": {
             "type": [
               "integer",
               "null"
@@ -21278,11 +21292,13 @@
       },
       "RetentionSettings": {
         "type": "object",
-        "description": "The retention settings for audit log, history and AI chat rows.",
+        "description": "The retention settings for audit log, history, AI chat, event and AI rule\nrun rows.",
         "required": [
           "auditLogRetentionDays",
           "historyRetentionDays",
           "chatRetentionDays",
+          "eventsRetentionDays",
+          "ruleRunRetentionDays",
           "overridden"
         ],
         "properties": {
@@ -21296,6 +21312,11 @@
             "format": "int64",
             "description": "Days AI chat threads are kept. Zero keeps them all."
           },
+          "eventsRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days events are kept. Zero keeps them all."
+          },
           "historyRetentionDays": {
             "type": "integer",
             "format": "int64",
@@ -21307,6 +21328,11 @@
               "type": "string"
             },
             "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "ruleRunRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days finished AI rule runs are kept. Zero keeps them all."
           }
         }
       },

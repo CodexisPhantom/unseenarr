@@ -469,6 +469,18 @@ pub async fn cancel_running_runs(db: &DatabaseConnection, now: &str) -> Result<u
     Ok(result.rows_affected)
 }
 
+/// Deletes finished runs created before `cutoff`, in the stored timestamp
+/// format (`crate::now`). Pending and running runs are never removed.
+/// Returns the number of rows deleted.
+pub async fn prune_runs_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    let result = ai_rule_runs::Entity::delete_many()
+        .filter(ai_rule_runs::Column::CreatedAt.lt(cutoff))
+        .filter(ai_rule_runs::Column::Status.is_in([STATUS_OK, STATUS_FAILED, STATUS_SKIPPED]))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
 /// Marks runs a killed process left at `running` as failed. Returns how
 /// many rows changed.
 pub async fn recover_stale_runs(db: &DatabaseConnection, now: &str) -> Result<u64, DbErr> {
