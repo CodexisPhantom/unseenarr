@@ -504,9 +504,11 @@
 									{seriesTypeNames[s.seriesType] ?? s.seriesType}
 								</Select.Trigger>
 								<Select.Content>
-									{#each Object.entries(seriesTypeNames) as [value, label] (value)}
-										<Select.Item {value} {label} />
-									{/each}
+									<Select.Group>
+										{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+											<Select.Item {value} {label} />
+										{/each}
+									</Select.Group>
 								</Select.Content>
 							</Select.Root>
 						{:else}

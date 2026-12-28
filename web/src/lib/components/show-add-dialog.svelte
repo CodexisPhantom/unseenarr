@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
 	import { effectiveSearchOnAdd, loadChoices, pickId, saveChoices } from '#lib/add.js';
@@ -46,7 +46,7 @@
 	let monitored = $state(true);
 	let searchOnAdd = $state(false);
 	let seasonFolder = $state(true);
-	let seriesType = $state('standard');
+	let seriesTypeChoice = $state<string | null>(null);
 	let monitorOption = $state('all');
 	let monitorNewItems = $state('all');
 	let failure = $state('');
@@ -67,12 +67,33 @@
 		monitored = true;
 		searchOnAdd = false;
 		seasonFolder = true;
-		seriesType = result.proposedSeriesType ?? 'standard';
+		seriesTypeChoice = null;
 		monitorOption = 'all';
 		monitorNewItems = 'all';
 		failure = '';
 		fieldErrors = {};
 	});
+
+	// A `tmdb:` lookup already carries the details used for series type
+	// detection. Other lookups only carry a summary, so fetch the details.
+	const fromTmdbLookup = $derived(result.status !== null && result.status !== undefined);
+	const details = createQuery(() => ({
+		queryKey: ['show-details', result.tmdbId],
+		enabled: open && !fromTmdbLookup,
+		retry: false,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/shows/lookup', {
+				params: { query: { term: `tmdb:${result.tmdbId}` } }
+			});
+			if (!data)
+				throw new Error(error?.detail ?? error?.title ?? 'The show details could not be loaded.');
+			return data[0] ?? null;
+		}
+	}));
+	const knownDetails = $derived(fromTmdbLookup ? result : (details.data ?? null));
+	const seriesType = $derived(
+		seriesTypeChoice ?? knownDetails?.proposedSeriesType ?? 'standard'
+	);
 
 	// Searching at once needs `search:run` in the selected folder's library;
 	// without it the switch is hidden and nothing is sent.
@@ -88,6 +109,7 @@
 			if (rootFolderId === null) {
 				throw new Error('Choose a root folder.');
 			}
+			const seriesTypeForBody = seriesTypeChoice ?? knownDetails?.proposedSeriesType ?? null;
 			const { data, error } = await api.POST('/api/v1/shows', {
 				body: {
 					tmdbId: result.tmdbId,
@@ -97,9 +119,9 @@
 					monitored,
 					searchOnAdd: effectiveSearchOnAdd(monitored, searchOnAdd, canSearch),
 					seasonFolder,
-					seriesType,
 					monitorOption,
-					monitorNewItems
+					monitorNewItems,
+					...(seriesTypeForBody === null ? {} : { seriesType: seriesTypeForBody })
 				}
 			});
 			if (!data) throw problemError(error, 'The show could not be added.');
@@ -231,14 +253,20 @@
 			</div>
 			<div class="grid gap-2">
 				<Label for="add-show-series-type">Series type</Label>
-				<Select.Root type="single" bind:value={seriesType}>
+				<Select.Root
+					type="single"
+					value={seriesType}
+					onValueChange={(value) => (seriesTypeChoice = value)}
+				>
 					<Select.Trigger id="add-show-series-type" class="w-full">
 						{seriesTypeNames[seriesType] ?? seriesType}
 					</Select.Trigger>
 					<Select.Content>
-						{#each Object.entries(seriesTypeNames) as [value, label] (value)}
-							<Select.Item {value} {label} />
-						{/each}
+						<Select.Group>
+							{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+								<Select.Item {value} {label} />
+							{/each}
+						</Select.Group>
 					</Select.Content>
 				</Select.Root>
 				<FieldError message={fieldErrors.seriesType} />

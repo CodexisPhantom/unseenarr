@@ -169,10 +169,12 @@
 							: (seriesTypeNames[seriesType] ?? seriesType)}
 					</Select.Trigger>
 					<Select.Content>
-						<Select.Item value="" label="Leave unchanged" />
-						{#each Object.entries(seriesTypeNames) as [value, label] (value)}
-							<Select.Item {value} {label} />
-						{/each}
+						<Select.Group>
+							<Select.Item value="" label="Leave unchanged" />
+							{#each Object.entries(seriesTypeNames) as [value, label] (value)}
+								<Select.Item {value} {label} />
+							{/each}
+						</Select.Group>
 					</Select.Content>
 				</Select.Root>
 				<FieldError message={fieldErrors.seriesType} />
