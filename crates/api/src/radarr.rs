@@ -26,6 +26,7 @@ use unseenarr_core::profile::Item;
 use crate::AppState;
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
+use crate::compat_addresses::{CompatAddress, movie_in_address, profiles_for_address};
 use crate::queue::QueueItem;
 use crate::radarr_movies::{allowed_folders_for_read, load_movie_views, query_param};
 use crate::tags::{LabelError, validate_label};
@@ -153,7 +154,10 @@ fn failed(error: impl std::fmt::Display) -> CompatError {
     CompatError::internal()
 }
 
-async fn system_status(State(state): State<AppState>) -> Json<SystemResource> {
+async fn system_status(
+    State(state): State<AppState>,
+    address: CompatAddress,
+) -> Json<SystemResource> {
     let startup_path = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().into_owned()))
@@ -170,7 +174,14 @@ async fn system_status(State(state): State<AppState>) -> Json<SystemResource> {
         os_name: std::env::consts::OS.to_owned(),
         os_version: String::new(),
     });
-    if !state.base_path.is_empty() {
+    if address.named() {
+        resource.url_base = format!(
+            "{}{}/{}",
+            state.base_path,
+            arr_compat::radarr::URL_BASE,
+            address.slug
+        );
+    } else if !state.base_path.is_empty() {
         resource.url_base = format!("{}{}", state.base_path, arr_compat::radarr::URL_BASE);
     }
     Json(resource)
@@ -182,8 +193,11 @@ async fn list_languages() -> Json<Vec<LanguageResource>> {
 
 async fn list_quality_profiles(
     State(state): State<AppState>,
+    address: CompatAddress,
 ) -> Result<Json<Vec<QualityProfileResource>>, CompatError> {
-    let profiles = db::profiles::list(&state.db).await.map_err(failed)?;
+    let profiles = profiles_for_address(&state, &address, db::profiles::MOVIE)
+        .await
+        .map_err(failed)?;
     let ids: Vec<i32> = profiles.iter().map(|profile| profile.id).collect();
     let mut scores = db::profiles::format_scores_for_profiles(&state.db, &ids)
         .await
@@ -346,6 +360,7 @@ async fn update_tag(
 async fn run_command(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     body: Result<CompatJson<CommandRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<CommandResource>), CompatError> {
     let CompatJson(request) = body?;
@@ -365,6 +380,7 @@ async fn run_command(
             }
             let state = state.clone();
             let caller = caller.clone();
+            let address = address.clone();
             tokio::spawn(async move {
                 if crate::automation::paused(&state).await {
                     tracing::warn!(
@@ -387,6 +403,13 @@ async fn run_command(
                             continue;
                         }
                     };
+                    if !movie_in_address(&movie, &address) {
+                        tracing::warn!(
+                            movie_id,
+                            "radarr compat MoviesSearch: movie is not on this server address"
+                        );
+                        continue;
+                    }
                     // Fail closed: only search when the movie's library is
                     // known and the key may search in it. A lookup error or
                     // an unknown root folder skips the movie, exactly like a
@@ -422,7 +445,13 @@ async fn run_command(
                         missing_search::sleep_delay(delay).await;
                     }
                     searched += 1;
-                    if let Err(problem) = missing_search::search_movie(&state, &movie, &actor).await
+                    if let Err(problem) = missing_search::search_movie_for_profiles(
+                        &state,
+                        &movie,
+                        &actor,
+                        address.profile_filter(),
+                    )
+                    .await
                     {
                         tracing::warn!(
                             movie_id,
@@ -620,6 +649,7 @@ fn paging_param(
 async fn load_queue_views(
     caller: &ApiKeyCaller,
     state: &AppState,
+    address: &CompatAddress,
 ) -> Result<Vec<QueueView>, CompatError> {
     let allowed = allowed_folders_for_read(state, caller, Permission::QueueRead).await?;
     let rows = db::downloads::list_active(&state.db)
@@ -653,11 +683,31 @@ async fn load_queue_views(
             stored.push(movie);
         }
     }
-    let movies: HashMap<i32, arr_compat::radarr::map::MovieView> = load_movie_views(state, &stored)
-        .await?
-        .into_iter()
-        .map(|view| (view.id, view))
+    let allowed_links: HashSet<i32> = stored
+        .iter()
+        .flat_map(|movie| movie.profiles.iter())
+        .filter(|profile| address.contains(profile.quality_profile_id))
+        .map(|profile| profile.id)
         .collect();
+    let items: Vec<_> = if address.named() {
+        items
+            .into_iter()
+            .filter(|item| {
+                rows_by_id
+                    .get(&item.id)
+                    .and_then(|row| row.download.movie_profile_id)
+                    .is_some_and(|link| allowed_links.contains(&link))
+            })
+            .collect()
+    } else {
+        items
+    };
+    let movies: HashMap<i32, arr_compat::radarr::map::MovieView> =
+        load_movie_views(state, &stored, address)
+            .await?
+            .into_iter()
+            .map(|view| (view.id, view))
+            .collect();
 
     let views: Vec<QueueView> = items
         .iter()
@@ -680,6 +730,7 @@ async fn load_queue_views(
 async fn list_queue(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<QueueResourcePagingResource>, CompatError> {
     let page = paging_param(&params, "page", 1)?;
@@ -707,7 +758,7 @@ async fn list_queue(
             ));
         }
     };
-    let mut views = load_queue_views(&caller, &state).await?;
+    let mut views = load_queue_views(&caller, &state, &address).await?;
     // Radarr treats the default direction as ascending for a named sort key.
     sort_queue(
         &mut views,
@@ -738,8 +789,9 @@ async fn list_queue(
 async fn queue_details(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
 ) -> Result<Json<Vec<QueueResource>>, CompatError> {
-    let views = load_queue_views(&caller, &state).await?;
+    let views = load_queue_views(&caller, &state, &address).await?;
     let now = db::now();
     Ok(Json(
         views
@@ -754,8 +806,9 @@ async fn queue_details(
 async fn queue_status(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
 ) -> Result<Json<QueueStatusResource>, CompatError> {
-    let views = load_queue_views(&caller, &state).await?;
+    let views = load_queue_views(&caller, &state, &address).await?;
     let known = |view: &QueueView| view.movie.is_some();
     let is_error = |view: &QueueView| view.tracked_status == TrackedDownloadStatus::Error;
     let is_warning = |view: &QueueView| view.tracked_status == TrackedDownloadStatus::Warning;

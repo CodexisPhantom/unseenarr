@@ -698,6 +698,22 @@ that matches, by TMDB id for movies and by TMDB or TVDB id for shows.
 `trash_guide_items` is a local copy of the published TRaSH guide data; it
 can be rebuilt at any time.
 
+## Compatibility address tables
+
+| Table | Columns | Keys |
+|---|---|---|
+| `compat_addresses` | `id` int PK, `media_kind` text (`movie`, `show`), `slug` text, `created_at`, `updated_at` | unique(`media_kind`, `slug`) |
+| `compat_address_profiles` | `id` int PK, `address_id` int FK cascade, `quality_profile_id` int unique FK cascade, `position` int check >= 0 | unique(`address_id`, `quality_profile_id`); index(`address_id`, `position`) |
+
+Migration `m0059_compat_addresses` adds both tables. A named Radarr or Sonarr
+compatibility address (`/radarr/<slug>/api/v3`, `/sonarr/<slug>/api/v3`) holds
+one or more ordered quality profiles of its own media kind. The unique
+`quality_profile_id` makes a profile belong to at most one address. Removing a
+profile from an address, or deleting an address, deletes only its link rows:
+titles, their profile links and files are unchanged. Titles, files and
+downloads keep referencing the quality profiles directly, so the same title
+can have files under several addresses' profiles.
+
 ## ER diagram
 
 ```mermaid
@@ -751,6 +767,8 @@ erDiagram
   tags ||--o{ import_list_tags : ""
   movies ||--o{ import_list_items : "added by"
   shows ||--o{ import_list_items : "added by"
+  compat_addresses ||--|{ compat_address_profiles : ""
+  quality_profiles ||--o| compat_address_profiles : ""
   user ||--o{ ai_threads : ""
   ai_providers ||--o{ ai_threads : ""
   ai_threads ||--o{ ai_messages : ""

@@ -14,7 +14,7 @@
 //! compat command work (#79): the add still succeeds and the search is
 //! skipped with a `warn` log line.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use arr_compat::sonarr::dto::SeriesResource;
 use arr_compat::sonarr::map::{
@@ -37,6 +37,7 @@ use unseenarr_core::permission::Permission;
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure};
+use crate::compat_addresses::{CompatAddress, selected_series_link, series_in_address};
 use crate::radarr_movies::{allowed_folders_for_read, query_param};
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -44,7 +45,11 @@ fn db_failed(error: impl std::fmt::Display) -> CompatError {
     CompatError::internal()
 }
 
-async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
+async fn check_profile_compat(
+    state: &AppState,
+    address: &CompatAddress,
+    id: i32,
+) -> Result<(), CompatError> {
     let found = db::profiles::find(&state.db, id).await.map_err(db_failed)?;
     if !found.is_some_and(|profile| profile.media_kind == db::profiles::SHOW) {
         return Err(CompatError::validation(
@@ -52,7 +57,28 @@ async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatErr
             "must be the id of an existing show quality profile",
         ));
     }
+    if address.named() && !address.contains(id) {
+        return Err(CompatError::validation(
+            "qualityProfileId",
+            "must be a profile offered by this server address",
+        ));
+    }
     Ok(())
+}
+
+/// Whether a stored show has at least one profile of this address.
+pub(crate) async fn show_in_address(
+    state: &AppState,
+    show_id: i32,
+    address: &CompatAddress,
+) -> Result<bool, CompatError> {
+    if !address.named() {
+        return Ok(true);
+    }
+    let links = db::shows::profiles_of(&state.db, show_id)
+        .await
+        .map_err(db_failed)?;
+    Ok(series_in_address(&links, address))
 }
 
 /// The first 19 characters of a timestamp (`2026-11-24T10:00:00`), enough to
@@ -225,6 +251,7 @@ fn group_by_show<T>(items: Vec<T>, show_id: impl Fn(&T) -> i32) -> HashMap<i32, 
 pub(crate) async fn load_series_views(
     state: &AppState,
     shows: &[StoredShow],
+    address: &CompatAddress,
 ) -> Result<Vec<SeriesView>, CompatError> {
     if shows.is_empty() {
         return Ok(Vec::new());
@@ -274,19 +301,36 @@ pub(crate) async fn load_series_views(
             .into_iter()
             .map(|row| row.tag_id)
             .collect();
-        let quality_profile_id = profiles_by_show
-            .remove(&show.id)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|link| link.is_primary)
-            .map_or(0, |link| link.quality_profile_id);
+        let profile_links = profiles_by_show.remove(&show.id).unwrap_or_default();
+        let all_files = files_by_show.remove(&show.id).unwrap_or_default();
+        let selected = selected_series_link(&profile_links, &all_files, show.id, address);
+        let quality_profile_id = selected.map_or(0, |link| link.quality_profile_id);
+        let (show_files, show_links) = if address.named() {
+            let scoped_files: Vec<episode_files::Model> = all_files
+                .into_iter()
+                .filter(|file| selected.is_some_and(|link| file.show_profile_id == Some(link.id)))
+                .collect();
+            let scoped_ids: HashSet<i32> = scoped_files.iter().map(|file| file.id).collect();
+            let scoped_links = links_by_show
+                .remove(&show.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|link| scoped_ids.contains(&link.episode_file_id))
+                .collect();
+            (scoped_files, scoped_links)
+        } else {
+            (
+                all_files,
+                links_by_show.remove(&show.id).unwrap_or_default(),
+            )
+        };
         views.push(build_series_view(
             show,
             paths.get(&show.root_folder_id).cloned().unwrap_or_default(),
             seasons_by_show.remove(&show.id).unwrap_or_default(),
             episodes_by_show.remove(&show.id).unwrap_or_default(),
-            files_by_show.remove(&show.id).unwrap_or_default(),
-            links_by_show.remove(&show.id).unwrap_or_default(),
+            show_files,
+            show_links,
             aliases,
             tags,
             quality_profile_id,
@@ -301,6 +345,7 @@ pub(crate) async fn load_series_views(
 pub async fn list_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<SeriesResource>>, CompatError> {
     let allowed = allowed_folders_for_read(&state, &caller, Permission::LibraryRead).await?;
@@ -320,14 +365,27 @@ pub async fn list_series(
         }
         _ => db::shows::list(&state.db).await.map_err(db_failed)?,
     };
-    let models: Vec<_> = match allowed {
-        None => models,
-        Some(allowed) => models
+    let mut models: Vec<_> = models
+        .into_iter()
+        .filter(|show| {
+            allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&show.root_folder_id))
+        })
+        .collect();
+    if address.named() {
+        let ids: Vec<i32> = models.iter().map(|show| show.id).collect();
+        let links = db::shows::profiles_of_shows(&state.db, &ids)
+            .await
+            .map_err(db_failed)?;
+        let in_address: HashSet<i32> = links
             .into_iter()
-            .filter(|show| allowed.contains(&show.root_folder_id))
-            .collect(),
-    };
-    let views = load_series_views(&state, &models).await?;
+            .filter(|link| address.contains(link.quality_profile_id))
+            .map(|link| link.show_id)
+            .collect();
+        models.retain(|show| in_address.contains(&show.id));
+    }
+    let views = load_series_views(&state, &models, &address).await?;
     Ok(Json(views.iter().map(series_resource).collect()))
 }
 
@@ -335,6 +393,7 @@ pub async fn list_series(
 pub async fn get_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Path(raw_id): Path<String>,
 ) -> Result<Json<SeriesResource>, CompatError> {
     let id = raw_id
@@ -347,6 +406,9 @@ pub async fn get_series(
         .await
         .map_err(db_failed)?
         .ok_or_else(CompatError::not_found)?;
+    if !show_in_address(&state, show.id, &address).await? {
+        return Err(CompatError::not_found());
+    }
     if !caller.has_all_libraries(Permission::LibraryRead) {
         let library_id = db::libraries::library_of_root_folder(&state.db, show.root_folder_id)
             .await
@@ -356,7 +418,7 @@ pub async fn get_series(
             return Err(CompatError::not_found());
         }
     }
-    let views = load_series_views(&state, std::slice::from_ref(&show)).await?;
+    let views = load_series_views(&state, std::slice::from_ref(&show), &address).await?;
     let view = views.first().ok_or_else(CompatError::not_found)?;
     Ok(Json(series_resource(view)))
 }
@@ -450,8 +512,9 @@ async fn resolve_root_folder(
 async fn series_resource_of(
     state: &AppState,
     show: &StoredShow,
+    address: &CompatAddress,
 ) -> Result<SeriesResource, CompatError> {
-    let views = load_series_views(state, std::slice::from_ref(show)).await?;
+    let views = load_series_views(state, std::slice::from_ref(show), address).await?;
     let view = views.into_iter().next().ok_or_else(|| {
         tracing::error!("sonarr compat series: stored show vanished from view");
         CompatError::internal()
@@ -564,6 +627,7 @@ async fn summary_resources(
     caller: &ApiKeyCaller,
     summaries: &[ShowSummary],
     imdb_id: Option<&str>,
+    address: &CompatAddress,
 ) -> Result<Vec<SeriesResource>, CompatError> {
     let mut out = Vec::with_capacity(summaries.len());
     for summary in summaries {
@@ -581,8 +645,11 @@ async fn summary_resources(
             None => None,
         };
         match stored {
-            Some(show) if series_visible(state, caller, &show).await? => {
-                out.push(series_resource_of(state, &show).await?);
+            Some(show)
+                if series_visible(state, caller, &show).await?
+                    && (!address.named() || show_in_address(state, show.id, address).await?) =>
+            {
+                out.push(series_resource_of(state, &show, address).await?);
             }
             _ => {
                 let mut view = summary_view(summary);
@@ -606,6 +673,7 @@ async fn summary_resources(
 pub async fn lookup_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<SeriesResource>>, CompatError> {
     let raw_term = query_param(&params, "term").unwrap_or_default();
@@ -617,8 +685,11 @@ pub async fn lookup_series(
                 .await
                 .map_err(db_failed)?
                 && series_visible(&state, &caller, &show).await?
+                && show_in_address(&state, show.id, &address).await?
             {
-                return Ok(Json(vec![series_resource_of(&state, &show).await?]));
+                return Ok(Json(vec![
+                    series_resource_of(&state, &show, &address).await?,
+                ]));
             }
             let provider = tv_provider(&state).await?;
             let now = db::now();
@@ -636,8 +707,11 @@ pub async fn lookup_series(
                 .await
                 .map_err(db_failed)?
                 && series_visible(&state, &caller, &show).await?
+                && show_in_address(&state, show.id, &address).await?
             {
-                return Ok(Json(vec![series_resource_of(&state, &show).await?]));
+                return Ok(Json(vec![
+                    series_resource_of(&state, &show, &address).await?,
+                ]));
             }
             let provider = tv_provider(&state).await?;
             let now = db::now();
@@ -654,7 +728,7 @@ pub async fn lookup_series(
             let provider = tv_provider(&state).await?;
             match provider.search_shows(&text).await {
                 Ok(summaries) => Ok(Json(
-                    summary_resources(&state, &caller, &summaries, None).await?,
+                    summary_resources(&state, &caller, &summaries, None, &address).await?,
                 )),
                 Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
                 Err(error) => {
@@ -667,7 +741,8 @@ pub async fn lookup_series(
             let provider = tv_provider(&state).await?;
             match provider.find_shows_by_imdb_id(&imdb_id).await {
                 Ok(summaries) => Ok(Json(
-                    summary_resources(&state, &caller, &summaries, Some(&imdb_id)).await?,
+                    summary_resources(&state, &caller, &summaries, Some(&imdb_id), &address)
+                        .await?,
                 )),
                 Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
                 Err(error) => {
@@ -690,6 +765,7 @@ pub async fn lookup_series(
 pub async fn create_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<SeriesRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<SeriesResource>), CompatError> {
@@ -703,21 +779,137 @@ pub async fn create_series(
         db::profiles::SHOW,
     )
     .await?;
-    check_profile_compat(&state, add.quality_profile_id).await?;
-    if db::shows::find_by_tvdb_id(&state.db, add.tvdb_id)
+    check_profile_compat(&state, &address, add.quality_profile_id).await?;
+    let existing_tvdb = db::shows::find_by_tvdb_id(&state.db, add.tvdb_id)
         .await
-        .map_err(db_failed)?
-        .is_some()
-    {
-        return Err(duplicate_tvdb(add.tvdb_id));
-    }
-    if let Some(tmdb_id) = add.tmdb_id
-        && db::shows::find_by_tmdb_id(&state.db, tmdb_id)
+        .map_err(db_failed)?;
+    let existing_tmdb = if existing_tvdb.is_none() {
+        match add.tmdb_id {
+            Some(tmdb_id) => db::shows::find_by_tmdb_id(&state.db, tmdb_id)
+                .await
+                .map_err(db_failed)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some(existing) = existing_tvdb.as_ref().or(existing_tmdb.as_ref()) {
+        let duplicate = if existing_tvdb.is_some() {
+            duplicate_tvdb(add.tvdb_id)
+        } else {
+            duplicate_tmdb(add.tmdb_id.unwrap_or(add.tvdb_id))
+        };
+        if !address.named() || show_in_address(&state, existing.id, &address).await? {
+            return Err(duplicate);
+        }
+        // A named address sees the show as missing when it has none of the
+        // address's profiles: attach the requested profile instead of
+        // refusing the add as a duplicate.
+        let existing_library = library_of_folder(
+            &state,
+            &caller,
+            Permission::LibraryAdd,
+            existing.root_folder_id,
+        )
+        .await?;
+        let season_flags: Vec<(i32, bool)> = if add.monitor.is_none() && !add.seasons.is_empty() {
+            let stored_seasons = db::shows::seasons_of(&state.db, existing.id)
+                .await
+                .map_err(db_failed)?;
+            let known: BTreeSet<i32> = stored_seasons
+                .iter()
+                .map(|season| season.season_number)
+                .collect();
+            if add
+                .seasons
+                .iter()
+                .any(|season| !known.contains(&season.season_number))
+            {
+                return Err(CompatError::validation(
+                    "seasons",
+                    "must be season numbers of the series",
+                ));
+            }
+            add.seasons
+                .iter()
+                .map(|season| (season.season_number, season.monitored))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        db::shows::add_profile(&state.db, existing.id, add.quality_profile_id)
             .await
-            .map_err(db_failed)?
-            .is_some()
-    {
-        return Err(duplicate_tmdb(tmdb_id));
+            .map_err(|error| match error {
+                db::shows::ShowError::NotFound => CompatError::not_found(),
+                db::shows::ShowError::ProfileTaken => {
+                    CompatError::validation("qualityProfileId", "is already attached to the series")
+                }
+                db::shows::ShowError::UnknownReference => {
+                    CompatError::validation("qualityProfileId", "must be an existing show profile")
+                }
+                db::shows::ShowError::Db(error) => db_failed(error),
+                other => {
+                    tracing::error!(?other, "sonarr compat series add: attach failed");
+                    CompatError::internal()
+                }
+            })?;
+        let mut merged_tags = db::shows::tag_ids_of(&state.db, existing.id)
+            .await
+            .map_err(db_failed)?;
+        for tag_id in &add.tags {
+            if !merged_tags.contains(tag_id) {
+                merged_tags.push(*tag_id);
+            }
+        }
+        let updated = db::shows::update_with_seasons(
+            &state.db,
+            existing.id,
+            db::shows::Patch {
+                monitored: Some(add.monitored),
+                series_type: Some(add.series_type.wire().to_owned()),
+                season_folder: Some(add.season_folder),
+                monitor_new_items: Some(add.monitor_new_items.wire().to_owned()),
+                tags: Some(merged_tags),
+                primary_profile_id: None,
+            },
+            &season_flags,
+        )
+        .await
+        .map_err(|error| match error {
+            db::shows::ShowError::NotFound if !season_flags.is_empty() => {
+                CompatError::validation("seasons", "must be season numbers of the series")
+            }
+            db::shows::ShowError::NotFound => CompatError::not_found(),
+            db::shows::ShowError::UnknownReference => {
+                CompatError::validation("tags", "must be ids of existing tags")
+            }
+            db::shows::ShowError::Db(error) => db_failed(error),
+            other => {
+                tracing::error!(?other, "sonarr compat series add: update failed");
+                CompatError::internal()
+            }
+        })?;
+        let actor = Actor::of(&state, &caller).await;
+        let event = Event::new("show.profile_added")
+            .target("show", existing.id)
+            .data(json!({ "qualityProfileId": add.quality_profile_id }));
+        record(&state, &actor, &ip, event).await;
+        state.publish_show_changed_in_library(existing.id, existing_library);
+        if (add.search_for_missing_episodes || add.search_for_cutoff_unmet_episodes)
+            && updated.monitored
+        {
+            spawn_show_search_on_add(
+                &state,
+                &caller,
+                &updated,
+                existing_library,
+                address.named().then(|| address.profile_ids.clone()),
+            );
+        }
+        return Ok((
+            StatusCode::CREATED,
+            Json(series_resource_of(&state, &updated, &address).await?),
+        ));
     }
     if db::import_exclusions::is_show_excluded(&state.db, add.tmdb_id, Some(add.tvdb_id))
         .await
@@ -862,59 +1054,78 @@ pub async fn create_series(
     if (add.search_for_missing_episodes || add.search_for_cutoff_unmet_episodes)
         && created.monitored
     {
-        if caller.allows_in_library(Permission::SearchRun, library_id) {
-            let state = state.clone();
-            let created = created.clone();
-            let search_actor = crate::events::actor_of(&caller);
-            let shutdown = state.shutdown.clone();
-            tokio::spawn(async move {
-                if shutdown.is_cancelled() {
-                    tracing::info!(
-                        show_id = created.id,
-                        "sonarr compat search on add skipped because shutdown has begun"
-                    );
-                    return;
-                }
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => {
-                        tracing::info!(
-                            show_id = created.id,
-                            "sonarr compat search on add interrupted by shutdown"
-                        );
-                    }
-                    () = async {
-                        if crate::automation::paused(&state).await {
-                            tracing::info!(
-                                show_id = created.id,
-                                "sonarr compat search on add skipped because automation is paused"
-                            );
-                            return;
-                        }
-                        crate::missing_search::search_show_missing(
-                            &state,
-                            &created,
-                            usize::MAX,
-                            0,
-                            false,
-                            &search_actor,
-                        )
-                        .await;
-                    } => {}
-                }
-            });
-        } else {
-            tracing::warn!(
-                show_id = created.id,
-                "sonarr compat series add: search skipped, key lacks `search:run` in the show's library"
-            );
-        }
+        spawn_show_search_on_add(
+            &state,
+            &caller,
+            &created,
+            library_id,
+            address.named().then(|| address.profile_ids.clone()),
+        );
     }
 
     Ok((
         StatusCode::CREATED,
-        Json(series_resource_of(&state, &created).await?),
+        Json(series_resource_of(&state, &created, &address).await?),
     ))
+}
+
+/// Starts the search-on-add task for a newly added or newly attached show
+/// profile, limited to the named address's profiles when there is one.
+fn spawn_show_search_on_add(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    show: &StoredShow,
+    library_id: i32,
+    allowed_quality_profiles: Option<Vec<i32>>,
+) {
+    if !caller.allows_in_library(Permission::SearchRun, library_id) {
+        tracing::warn!(
+            show_id = show.id,
+            "sonarr compat series add: search skipped, key lacks `search:run` in the show's library"
+        );
+        return;
+    }
+    let state = state.clone();
+    let show = show.clone();
+    let search_actor = crate::events::actor_of(caller);
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        if shutdown.is_cancelled() {
+            tracing::info!(
+                show_id = show.id,
+                "sonarr compat search on add skipped because shutdown has begun"
+            );
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                tracing::info!(
+                    show_id = show.id,
+                    "sonarr compat search on add interrupted by shutdown"
+                );
+            }
+            () = async {
+                if crate::automation::paused(&state).await {
+                    tracing::info!(
+                        show_id = show.id,
+                        "sonarr compat search on add skipped because automation is paused"
+                    );
+                    return;
+                }
+                crate::missing_search::search_show_missing_for_profiles(
+                    &state,
+                    &show,
+                    usize::MAX,
+                    0,
+                    false,
+                    &search_actor,
+                    allowed_quality_profiles.as_deref(),
+                )
+                .await;
+            } => {}
+        }
+    });
 }
 
 /// `PUT /sonarr/api/v3/series` (`library:edit`).
@@ -926,6 +1137,7 @@ pub async fn create_series(
 pub async fn update_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<SeriesRequest>, CompatError>,
 ) -> Result<Json<SeriesResource>, CompatError> {
@@ -935,6 +1147,9 @@ pub async fn update_series(
         .await
         .map_err(db_failed)?
         .ok_or_else(CompatError::not_found)?;
+    if !show_in_address(&state, show.id, &address).await? {
+        return Err(CompatError::not_found());
+    }
     let library_id = library_of_folder(
         &state,
         &caller,
@@ -1022,7 +1237,7 @@ pub async fn update_series(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(update.id, library_id);
 
-    Ok(Json(series_resource_of(&state, &updated).await?))
+    Ok(Json(series_resource_of(&state, &updated, &address).await?))
 }
 
 /// `PUT /sonarr/api/v3/series/editor` (`library:edit`): the bulk form of
@@ -1041,6 +1256,7 @@ pub async fn update_series(
 pub async fn bulk_update_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<SeriesEditorRequest>, CompatError>,
 ) -> Result<Json<Vec<SeriesResource>>, CompatError> {
@@ -1068,7 +1284,7 @@ pub async fn bulk_update_series(
         }
     }
     if let Some(profile_id) = update.quality_profile_id {
-        check_profile_compat(&state, profile_id).await?;
+        check_profile_compat(&state, &address, profile_id).await?;
     }
     let mut shows: Vec<StoredShow> = Vec::with_capacity(ids.len());
     for &id in &ids {
@@ -1100,6 +1316,9 @@ pub async fn bulk_update_series(
         let links = db::shows::profiles_of(&state.db, show.id)
             .await
             .map_err(db_failed)?;
+        if !series_in_address(&links, &address) {
+            return Err(CompatError::not_found());
+        }
         if let Some(profile_id) = update.quality_profile_id
             && !links
                 .iter()
@@ -1192,7 +1411,7 @@ pub async fn bulk_update_series(
     }
     let mut resources = Vec::with_capacity(updated.len());
     for show in &updated {
-        resources.push(series_resource_of(&state, show).await?);
+        resources.push(series_resource_of(&state, show, &address).await?);
     }
     Ok(Json(resources))
 }
@@ -1207,6 +1426,7 @@ pub async fn bulk_update_series(
 pub async fn season_pass(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<SeasonPassRequest>, CompatError>,
 ) -> Result<Json<Vec<SeriesResource>>, CompatError> {
@@ -1227,6 +1447,9 @@ pub async fn season_pass(
             .await
             .map_err(db_failed)?
             .ok_or_else(CompatError::not_found)?;
+        if !show_in_address(&state, show.id, &address).await? {
+            return Err(CompatError::not_found());
+        }
         library_ids.push(
             library_of_folder(
                 &state,
@@ -1308,7 +1531,7 @@ pub async fn season_pass(
             .data(serde_json::Value::Object(data));
         record(&state, &actor, &ip, event).await;
         state.publish_show_changed_in_library(entry.id, library_ids[index]);
-        resources.push(series_resource_of(&state, updated).await?);
+        resources.push(series_resource_of(&state, updated, &address).await?);
     }
     Ok(Json(resources))
 }
@@ -1382,6 +1605,7 @@ async fn discard_series_folder(
 pub async fn delete_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     Path(raw_id): Path<String>,
     Query(params): Query<DeleteSeriesQuery>,
@@ -1396,6 +1620,12 @@ pub async fn delete_series(
         .await
         .map_err(db_failed)?
         .ok_or_else(CompatError::not_found)?;
+    let links = db::shows::profiles_of(&state.db, id)
+        .await
+        .map_err(db_failed)?;
+    if address.named() && !series_in_address(&links, &address) {
+        return Err(CompatError::not_found());
+    }
     let library_id = library_of_folder(
         &state,
         &caller,
@@ -1407,6 +1637,81 @@ pub async fn delete_series(
         .grabs
         .acquire(&crate::grab::show_title_lock_key(id))
         .await;
+    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
+    let delete_files = params.delete_files.unwrap_or(false);
+    let address_links: Vec<_> = links
+        .iter()
+        .filter(|link| address.contains(link.quality_profile_id))
+        .collect();
+    if address.named() && address_links.len() < links.len() {
+        let mut active = Vec::new();
+        for link in &address_links {
+            active.extend(
+                db::downloads::list_active_for_show_profile(&state.db, link.id)
+                    .await
+                    .map_err(db_failed)?,
+            );
+        }
+        if !active.is_empty() {
+            return Err(CompatError::conflict(
+                crate::downloads::active_downloads_detail("show", &active),
+            ));
+        }
+        if delete_files {
+            let files = db::shows::files_of(&state.db, id)
+                .await
+                .map_err(db_failed)?;
+            let profiles_by_link: HashMap<i32, i32> = address_links
+                .iter()
+                .map(|link| (link.id, link.quality_profile_id))
+                .collect();
+            for file in &files {
+                let Some(link_id) = file.show_profile_id else {
+                    continue;
+                };
+                let Some(quality_profile_id) = profiles_by_link.get(&link_id).copied() else {
+                    continue;
+                };
+                crate::shows::delete_episode_file_now(
+                    &state,
+                    &caller,
+                    &show,
+                    file,
+                    Some(quality_profile_id),
+                )
+                .await
+                .map_err(|problem| {
+                    tracing::error!(
+                        show_id = id,
+                        code = %problem.code,
+                        detail = ?problem.detail,
+                        "sonarr compat series delete: could not delete a profile file"
+                    );
+                    CompatError::internal()
+                })?;
+            }
+        }
+        let link_ids: Vec<i32> = address_links.iter().map(|link| link.id).collect();
+        db::shows::detach_profiles(&state.db, id, &link_ids, &[])
+            .await
+            .map_err(|error| match error {
+                db::shows::ShowError::NotFound => CompatError::not_found(),
+                db::shows::ShowError::Db(error) => db_failed(error),
+                other => {
+                    tracing::error!(?other, "sonarr compat series delete: detach failed");
+                    CompatError::internal()
+                }
+            })?;
+        let actor = Actor::of(&state, &caller).await;
+        for link in &address_links {
+            let event = Event::new("show.profile_removed")
+                .target("show", id)
+                .data(json!({ "showProfileId": link.id }));
+            record(&state, &actor, &ip, event).await;
+        }
+        state.publish_show_changed_in_library(id, library_id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let active = db::downloads::list_active_for_show(&state.db, id)
         .await
         .map_err(db_failed)?;
@@ -1415,8 +1720,6 @@ pub async fn delete_series(
             crate::downloads::active_downloads_detail("show", &active),
         ));
     }
-    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
-    let delete_files = params.delete_files.unwrap_or(false);
     let shared = if delete_files {
         db::shows::folder_holds_other(&state.db, show.root_folder_id, &show.folder_name, Some(id))
             .await

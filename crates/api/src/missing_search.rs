@@ -669,6 +669,31 @@ pub(crate) async fn search_show_missing(
     delay_first: bool,
     actor: &str,
 ) -> SearchSummary {
+    search_show_missing_for_profiles(
+        state,
+        show,
+        max_searches,
+        delay_ms,
+        delay_first,
+        actor,
+        None,
+    )
+    .await
+}
+
+/// [`search_show_missing`] limited to the given show quality profile ids
+/// when `allowed` is set (a named compatibility address). `Some(&[])`
+/// searches nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_show_missing_for_profiles(
+    state: &AppState,
+    show: &db::entities::shows::Model,
+    max_searches: usize,
+    delay_ms: u64,
+    delay_first: bool,
+    actor: &str,
+    allowed: Option<&[i32]>,
+) -> SearchSummary {
     let mut summary = SearchSummary::default();
     if max_searches == 0 {
         return summary;
@@ -687,8 +712,19 @@ pub(crate) async fn search_show_missing(
             return summary;
         }
     };
+    let links: Vec<_> = match allowed {
+        Some(ids) => links
+            .into_iter()
+            .filter(|link| ids.contains(&link.quality_profile_id))
+            .collect(),
+        None => links,
+    };
     let choices: Vec<Option<i32>> = if links.is_empty() {
-        vec![None]
+        if allowed.is_some() {
+            Vec::new()
+        } else {
+            vec![None]
+        }
     } else {
         links
             .iter()
@@ -1168,6 +1204,18 @@ pub(crate) async fn search_movie(
     movie: &db::movies::Movie,
     actor: &str,
 ) -> Result<SearchSummary, Problem> {
+    search_movie_for_profiles(state, movie, actor, None).await
+}
+
+/// [`search_movie`] limited to the given movie quality profile ids when
+/// `allowed` is set (a named compatibility address). `Some(&[])` searches
+/// nothing.
+pub(crate) async fn search_movie_for_profiles(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    actor: &str,
+    allowed: Option<&[i32]>,
+) -> Result<SearchSummary, Problem> {
     let today = today();
     if !is_available(
         &movie.model.minimum_availability,
@@ -1180,6 +1228,9 @@ pub(crate) async fn search_movie(
     }
     let mut summary = SearchSummary::default();
     for profile in &movie.profiles {
+        if allowed.is_some_and(|ids| !ids.contains(&profile.quality_profile_id)) {
+            continue;
+        }
         if !profile_wanted(state, movie, profile).await? {
             continue;
         }

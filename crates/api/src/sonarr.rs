@@ -35,6 +35,7 @@ use crate::AppState;
 use crate::access::{Caller, LibraryEdit, LibraryRead, ProfilesRead, SettingsRead};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, RequireApiKey};
+use crate::compat_addresses::{CompatAddress, profiles_for_address};
 
 /// Mount prefix for the Sonarr v3 compatibility router.
 pub const API_BASE: &str = "/sonarr/api/v3";
@@ -201,6 +202,7 @@ fn tag_error(error: TagError) -> CompatError {
 async fn system_status(
     _: RequireApiKey<SettingsRead>,
     State(state): State<AppState>,
+    address: CompatAddress,
 ) -> Result<Json<SystemResource>, CompatError> {
     let sqlite_version = db::sqlite_version(&state.db)
         .await
@@ -222,7 +224,14 @@ async fn system_status(
         os_version: String::new(),
         sqlite_version,
     });
-    if !state.base_path.is_empty() {
+    if address.named() {
+        resource.url_base = format!(
+            "{}{}/{}",
+            state.base_path,
+            arr_compat::sonarr::URL_BASE,
+            address.slug
+        );
+    } else if !state.base_path.is_empty() {
         resource.url_base = format!("{}{}", state.base_path, arr_compat::sonarr::URL_BASE);
     }
     Ok(Json(resource))
@@ -232,8 +241,9 @@ async fn system_status(
 async fn list_quality_profiles(
     _: RequireApiKey<ProfilesRead>,
     State(state): State<AppState>,
+    address: CompatAddress,
 ) -> Result<Json<Vec<QualityProfileResource>>, CompatError> {
-    let models = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
+    let models = profiles_for_address(&state, &address, db::profiles::SHOW)
         .await
         .map_err(|err| failed("quality_profiles", err))?;
     let ids: Vec<i32> = models.iter().map(|model| model.id).collect();
@@ -425,6 +435,7 @@ async fn update_tag(
 async fn run_command(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     body: Result<CompatJson<CommandRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<CommandResource>), CompatError> {
     let CompatJson(request) = body?;
@@ -436,6 +447,7 @@ async fn run_command(
             let limit = crate::missing_search::run_limit(&state).await;
             let state = state.clone();
             let caller = caller.clone();
+            let address = address.clone();
             tokio::spawn(async move {
                 if crate::automation::paused(&state).await {
                     tracing::warn!(
@@ -507,13 +519,14 @@ async fn run_command(
                         continue;
                     }
                     let remaining = limit.saturating_sub(searched as usize);
-                    let part = crate::missing_search::search_show_missing(
+                    let part = crate::missing_search::search_show_missing_for_profiles(
                         &state,
                         &show,
                         remaining,
                         delay,
                         searched > 0,
                         &actor,
+                        address.profile_filter(),
                     )
                     .await;
                     searched += part.searched;

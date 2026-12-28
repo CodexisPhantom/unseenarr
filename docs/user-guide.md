@@ -417,9 +417,10 @@ source imports the indexers group only. See
 ## Seerr setup
 
 Seerr manages movies in Unseenarr through the Radarr compatibility API at
-`/radarr/api/v3`. Shows go through `/sonarr/api/v3`. The endpoint list,
-the known differences, and a manual verification checklist are in
-[14-compatibility.md](14-compatibility.md) and
+`/radarr/api/v3`. Shows go through `/sonarr/api/v3`. A named address such as
+`/radarr/4k/api/v3` or `/sonarr/hd/api/v3` serves one chosen set of quality
+profiles. The endpoint list, the known differences, and a manual verification
+checklist are in [14-compatibility.md](14-compatibility.md) and
 [seerr-manual-test.md](seerr-manual-test.md).
 
 1. Create a dedicated API key for Seerr. Sign in, open API keys from the
@@ -448,33 +449,56 @@ the known differences, and a manual verification checklist are in
    An add needs one of each. On a fresh data volume the folder must exist
    on disk first. See [Root folders](#root-folders).
 
-3. In Seerr, under Settings, Services, Radarr, add a server:
+3. For one server entry per app, use the unnamed mounts: `/radarr` and
+   `/sonarr`. They offer every quality profile of their kind. For separate
+   HD, 4K and anime server entries with their own quality profiles and
+   status, create named addresses first: open Unseenarr, Settings, Server
+   addresses, and choose New address. Pick Movies (Radarr) or TV shows
+   (Sonarr), enter a slug such as `hd`, `4k` or `anime`, and select and order
+   the quality profiles for that address. A quality profile belongs to only
+   one address of its app. Save, then use Copy for Seerr to copy the URL base
+   (`/radarr/<slug>` or `/sonarr/<slug>`) and the profile names. Removing a
+   profile from an address or deleting the address changes no title and no
+   file. The page needs `settings:manage`.
+
+   In Seerr, under Settings, Services, Radarr, add a server:
 
    | Field | Value |
    |---|---|
    | Hostname | Where Seerr can reach Unseenarr. Use the `unseenarr` service name when both run in one compose network. Otherwise use the host name or LAN address of the Docker host |
    | Port | `7979` inside the compose network. Use the published host port from another host |
-   | URL base | `/radarr` |
+   | URL base | `/radarr` for the unnamed server, or `/radarr/<slug>` for a named address from Settings, Server addresses |
    | API key | The key from step 1 |
-   | Default server (movies) | On, unless this entry is the second entry for the same Unseenarr. Mark only one entry per kind as default |
+   | Default server (movies) | On for one Radarr entry. Mark only one entry per kind as default |
 
    Leave SSL off for a plain compose network address. Turn it on only
    when the address is an https endpoint, for example behind the reverse
    proxy below. Press Test. Seerr reads the status, quality profiles,
-   root folders, and tags, and lists what it found. Then save.
+   root folders, and tags, and lists what it found. A named address offers
+   only its own profiles, in their order. Choose one of them for the entry.
+   Then save. To use separate HD and 4K entries, add one server per named
+   address with the same host, port and API key and that address's URL base.
+   Each entry reports and updates its own profile's status.
 
    For shows, under Settings, Services, Sonarr, add a server with the same
-   host, port, API key and permission list, and URL base `/sonarr`. Mark one
-   entry as the default TV server. Click Test: Seerr reads the status,
-   quality profiles, language profiles, root folders, and tags. The language
-   profile list is empty because Sonarr v4 has no language profiles, and the
-   call answers `200` with `[]`, not `501`. Save after the test passes. The
-   TV lookup uses the TMDB key by TVDB id; a TVDB key is an optional fallback.
+   host, port, API key and permission list, and URL base `/sonarr` or
+   `/sonarr/<slug>` for a named address. Mark one entry as the default TV
+   server. Click Test: Seerr reads the status, quality profiles, language
+   profiles, root folders, and tags. The language profile list is empty
+   because Sonarr v4 has no language profiles, and the call answers `200`
+   with `[]`, not `501`. Save after the test passes. The TV lookup uses the
+   TMDB key by TVDB id; a TVDB key is an optional fallback. A named address
+   can hold a normal profile and an anime profile, such as HD and Anime HD.
 
 4. Give both apps a TMDB key. Seerr needs its own to search and resolve
    titles. Unseenarr needs its own for the lookup Seerr performs before
    every add, unless the title is already in the library. There is no
    shared key.
+
+   With named addresses, adding a title that already exists in Unseenarr
+   but not yet under that address attaches the requested profile to the
+   existing title. Removing the title through that address detaches only
+   that address's profiles and removes only their files.
 
 The `?apikey=` warning. Seerr sends the API key as an `apikey` query
 parameter on every Radarr and Sonarr request. Unseenarr accepts it for that

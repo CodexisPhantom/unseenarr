@@ -208,6 +208,61 @@ needs `search:run` in the show root folder's library for any search, and
   After import, Seerr's availability sync through `GET /series/{id}` shows
   the episode available.
 
+## Named addresses checklist (#691)
+
+This checklist covers the named Radarr and Sonarr addresses. Repeat it after
+a change to `/radarr/<slug>`, `/sonarr/<slug>`, the settings page, or the
+profile scoping of library, queue, history and search reads.
+
+Setup: in Unseenarr, under Settings, Server addresses, create four addresses.
+For movies, one holds the HD profile and the Anime HD profile, and one holds
+the 4K profile. For shows, do the same with the show profiles. In Seerr add
+one Radarr server per movie address and one Sonarr server per show address,
+with the URL bases `/radarr/<slug>` and `/sonarr/<slug>` from Copy for Seerr,
+the same host, port and Seerr API key. Mark one movie entry and one show entry
+as default.
+
+- [ ] **D1 Connection profiles are scoped.** Test each Seerr entry. Each
+  Radarr entry offers only its address's movie profiles, in the order set on
+  the settings page; each Sonarr entry offers only its address's show
+  profiles in that order. A profile used by one address is not offered on
+  another address.
+- [ ] **D2 HD and 4K movie requests.** Request an HD movie through the HD
+  entry and the same movie through the 4K entry, or request a title already
+  in the library through the 4K entry. Unseenarr holds both movie profiles;
+  `GET /movie` on each address reports the title with its own profile, file
+  and `hasFile`. Seerr shows each entry's own status after a scan and
+  availability sync. Deleting the title through one address detaches only
+  that address's profile and removes only its file; the other address keeps
+  its title, profile and file.
+- [ ] **D3 HD and 4K show requests.** Request an HD show through the HD entry
+  and the same show through the 4K entry, or request an existing show through
+  the 4K entry. Each Sonarr address reports the show with its own
+  `qualityProfileId`, seasons and episode files. Each entry's status updates
+  after a scan and sync. Deleting through one address keeps the other
+  address's profile and episode files.
+- [ ] **D4 Anime request gets the anime profile.** Request an anime movie or
+  show through an address whose profile list holds both the normal and the
+  anime profile, choosing the anime profile in Seerr. Unseenarr attaches the
+  anime profile, and the address shows that profile and its file; the normal
+  profile is not used for that request.
+- [ ] **D5 Add on an address without its profile attaches instead of
+  duplicating.** With a title that exists only under the HD profile, request
+  it through the 4K address. Seerr receives `201` and the title gains the 4K
+  profile; it does not fail as a duplicate. A second add on the same address
+  reports the duplicate.
+- [ ] **D6 Queue, history and search stay within the address.** With an HD and
+  a 4K download for the same title, `GET /queue`, `GET /history` and a
+  `MoviesSearch` or `MissingEpisodeSearch` on the 4K address cover only the
+  4K profile, and the HD address covers only the HD profile. A search on one
+  address does not grab a file for the other address's profile.
+
+The automated replay tests for this checklist are in
+`crates/api/tests/compat_addresses.rs`: address CRUD and profile ownership,
+one-profile and two-profile listing, lookup, add attach, partial and full
+delete, and movie/show queue and history scoping. The live Seerr run is still
+pending; add its row to "Run record" below once it has been done.
+
 ## 501 decisions
 
 Unimplemented compat endpoints answer 501 and log one `warn` with the

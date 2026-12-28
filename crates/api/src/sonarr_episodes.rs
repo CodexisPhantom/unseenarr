@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use db::entities::shows::Model as StoredShow;
-use db::entities::{episode_file_episodes, episode_files, episodes};
+use db::entities::{episode_file_episodes, episode_files, episodes, show_profiles};
 use unseenarr_core::custom_format::{
     self, CustomFormat, MediaKind, ScoredFormat, Specification, code_language_ids,
     release_info_from_parsed_tv, release_language_ids,
@@ -31,6 +31,7 @@ use crate::AppState;
 use crate::access::{Caller, LibraryEdit, LibraryRead};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{CompatError, CompatJson, RequireApiKey};
+use crate::compat_addresses::{CompatAddress, selected_series_link};
 use crate::dashboard::int_list;
 use crate::radarr_movies::query_param;
 
@@ -146,6 +147,7 @@ fn parse_profile(model: &db::entities::quality_profiles::Model) -> Result<Profil
 async fn load_show_formats(
     state: &AppState,
     show_ids: &[i32],
+    address: &CompatAddress,
 ) -> Result<HashMap<i32, ShowFormats>, CompatError> {
     if show_ids.is_empty() {
         return Ok(HashMap::new());
@@ -161,21 +163,44 @@ async fn load_show_formats(
         .await
         .map_err(db_failed)?;
     let mut chosen: HashMap<i32, i32> = HashMap::new();
-    for link in &links {
-        if link.is_primary || !chosen.contains_key(&link.show_id) {
-            chosen.insert(link.show_id, link.quality_profile_id);
+    if address.named() {
+        let files = db::shows::files_of_shows(&state.db, show_ids)
+            .await
+            .map_err(db_failed)?;
+        let mut links_by_show: HashMap<i32, Vec<show_profiles::Model>> = HashMap::new();
+        for link in links {
+            links_by_show.entry(link.show_id).or_default().push(link);
         }
-    }
-    let fallback = profile_models
-        .iter()
-        .find(|model| model.name == "Any")
-        .or_else(|| profile_models.iter().min_by_key(|model| model.id))
-        .map(|model| model.id);
-    for show_id in show_ids {
-        if !chosen.contains_key(show_id)
-            && let Some(fallback) = fallback
-        {
-            chosen.insert(*show_id, fallback);
+        let mut files_by_show: HashMap<i32, Vec<episode_files::Model>> = HashMap::new();
+        for file in files {
+            files_by_show.entry(file.show_id).or_default().push(file);
+        }
+        for show_id in show_ids {
+            let Some(show_links) = links_by_show.get(show_id) else {
+                continue;
+            };
+            let show_files = files_by_show.get(show_id).map_or(&[][..], Vec::as_slice);
+            if let Some(link) = selected_series_link(show_links, show_files, *show_id, address) {
+                chosen.insert(*show_id, link.quality_profile_id);
+            }
+        }
+    } else {
+        for link in &links {
+            if link.is_primary || !chosen.contains_key(&link.show_id) {
+                chosen.insert(link.show_id, link.quality_profile_id);
+            }
+        }
+        let fallback = profile_models
+            .iter()
+            .find(|model| model.name == "Any")
+            .or_else(|| profile_models.iter().min_by_key(|model| model.id))
+            .map(|model| model.id);
+        for show_id in show_ids {
+            if !chosen.contains_key(show_id)
+                && let Some(fallback) = fallback
+            {
+                chosen.insert(*show_id, fallback);
+            }
         }
     }
     let profile_ids: BTreeSet<i32> = chosen.values().copied().collect();
@@ -269,13 +294,14 @@ pub(crate) async fn load_file_details(
     state: &AppState,
     files: &[episode_files::Model],
     links: &[episode_file_episodes::Model],
+    address: &CompatAddress,
 ) -> Result<HashMap<i32, EpisodeFileDetails>, CompatError> {
     if files.is_empty() {
         return Ok(HashMap::new());
     }
     let show_ids: BTreeSet<i32> = files.iter().map(|file| file.show_id).collect();
     let show_ids: Vec<i32> = show_ids.into_iter().collect();
-    let contexts = load_show_formats(state, &show_ids).await?;
+    let contexts = load_show_formats(state, &show_ids, address).await?;
     let mut episode_counts: HashMap<i32, usize> = HashMap::new();
     for link in links {
         *episode_counts.entry(link.episode_file_id).or_default() += 1;
@@ -345,6 +371,101 @@ pub(crate) async fn load_file_details(
     Ok(details)
 }
 
+/// The chosen show profile link of a show under a named address, if any.
+async fn chosen_series_link(
+    state: &AppState,
+    show_id: i32,
+    address: &CompatAddress,
+) -> Result<Option<show_profiles::Model>, CompatError> {
+    if !address.named() {
+        return Ok(None);
+    }
+    let links = db::shows::profiles_of(&state.db, show_id)
+        .await
+        .map_err(db_failed)?;
+    let files = db::shows::files_of(&state.db, show_id)
+        .await
+        .map_err(db_failed)?;
+    Ok(selected_series_link(&links, &files, show_id, address).cloned())
+}
+
+/// Narrows a batch of show files and links to each show's chosen profile on
+/// a named address. The default mount keeps every file as it did.
+pub(crate) async fn scope_show_files(
+    state: &AppState,
+    show_ids: &[i32],
+    files: Vec<episode_files::Model>,
+    links: Vec<episode_file_episodes::Model>,
+    address: &CompatAddress,
+) -> Result<(Vec<episode_files::Model>, Vec<episode_file_episodes::Model>), CompatError> {
+    if !address.named() {
+        return Ok((files, links));
+    }
+    if show_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let profiles = db::shows::profiles_of_shows(&state.db, show_ids)
+        .await
+        .map_err(db_failed)?;
+    let mut profiles_by_show: HashMap<i32, Vec<show_profiles::Model>> = HashMap::new();
+    for link in profiles {
+        profiles_by_show.entry(link.show_id).or_default().push(link);
+    }
+    let mut allowed: BTreeSet<i32> = BTreeSet::new();
+    for show_id in show_ids {
+        let Some(show_links) = profiles_by_show.get(show_id) else {
+            continue;
+        };
+        let show_files: Vec<episode_files::Model> = files
+            .iter()
+            .filter(|file| file.show_id == *show_id)
+            .cloned()
+            .collect();
+        if let Some(chosen) = selected_series_link(show_links, &show_files, *show_id, address) {
+            for file in show_files {
+                if file.show_profile_id == Some(chosen.id) {
+                    allowed.insert(file.id);
+                }
+            }
+        }
+    }
+    let files = files
+        .into_iter()
+        .filter(|file| allowed.contains(&file.id))
+        .collect();
+    let links = links
+        .into_iter()
+        .filter(|link| allowed.contains(&link.episode_file_id))
+        .collect();
+    Ok((files, links))
+}
+
+/// Narrows files and their episode links to the chosen show profile on a
+/// named address. The default mount keeps every file as it did.
+fn scope_series_files(
+    files: Vec<episode_files::Model>,
+    links: Vec<episode_file_episodes::Model>,
+    chosen: Option<&show_profiles::Model>,
+    address: &CompatAddress,
+) -> (Vec<episode_files::Model>, Vec<episode_file_episodes::Model>) {
+    if !address.named() {
+        return (files, links);
+    }
+    let Some(chosen) = chosen else {
+        return (Vec::new(), Vec::new());
+    };
+    let files: Vec<episode_files::Model> = files
+        .into_iter()
+        .filter(|file| file.show_profile_id == Some(chosen.id))
+        .collect();
+    let ids: BTreeSet<i32> = files.iter().map(|file| file.id).collect();
+    let links = links
+        .into_iter()
+        .filter(|link| ids.contains(&link.episode_file_id))
+        .collect();
+    (files, links)
+}
+
 pub(crate) fn episode_view(
     episode: &episodes::Model,
     files: &HashMap<i32, episode_files::Model>,
@@ -407,6 +528,7 @@ pub(crate) fn episode_view(
 pub async fn list_episodes(
     caller: RequireApiKey<LibraryRead>,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<EpisodeResource>>, CompatError> {
     let show_id = required_series_id(&params)?;
@@ -419,6 +541,9 @@ pub async fn list_episodes(
         .await
         .map_err(db_failed)?
         .ok_or_else(CompatError::not_found)?;
+    if !crate::sonarr_series::show_in_address(&state, show.id, &address).await? {
+        return Err(CompatError::not_found());
+    }
     ensure_library_access(
         &state,
         &caller,
@@ -447,8 +572,10 @@ pub async fn list_episodes(
         },
     )
     .map_err(db_failed)?;
+    let chosen = chosen_series_link(&state, show_id, &address).await?;
+    let (files, links) = scope_series_files(files, links, chosen.as_ref(), &address);
     let series = if include_series {
-        crate::sonarr_series::load_series_views(&state, std::slice::from_ref(&show))
+        crate::sonarr_series::load_series_views(&state, std::slice::from_ref(&show), &address)
             .await?
             .into_iter()
             .next()
@@ -456,7 +583,7 @@ pub async fn list_episodes(
     } else {
         None
     };
-    let file_details = load_file_details(&state, &files, &links).await?;
+    let file_details = load_file_details(&state, &files, &links, &address).await?;
     let files: HashMap<i32, episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
     let file_of_episode: HashMap<i32, i32> = links
@@ -492,6 +619,7 @@ pub async fn list_episodes(
 pub async fn get_episode(
     caller: RequireApiKey<LibraryRead>,
     State(state): State<AppState>,
+    address: CompatAddress,
     Path(raw_id): Path<String>,
 ) -> Result<Json<EpisodeResource>, CompatError> {
     let id = raw_id
@@ -510,6 +638,9 @@ pub async fn get_episode(
         .await
         .map_err(db_failed)?
         .ok_or_else(CompatError::not_found)?;
+    if !crate::sonarr_series::show_in_address(&state, show.id, &address).await? {
+        return Err(CompatError::not_found());
+    }
     ensure_library_access(
         &state,
         &caller,
@@ -528,7 +659,9 @@ pub async fn get_episode(
         db::shows::file_links_of(&state.db, &show_ids),
     )
     .map_err(db_failed)?;
-    let file_details = load_file_details(&state, &files, &links).await?;
+    let chosen = chosen_series_link(&state, show.id, &address).await?;
+    let (files, links) = scope_series_files(files, links, chosen.as_ref(), &address);
+    let file_details = load_file_details(&state, &files, &links, &address).await?;
     let files: HashMap<i32, episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
     let file_of_episode: HashMap<i32, i32> = links
@@ -544,6 +677,7 @@ pub async fn get_episode(
 pub async fn monitor_episodes(
     caller: RequireApiKey<LibraryEdit>,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     body: Result<CompatJson<EpisodeMonitorRequest>, CompatError>,
 ) -> Result<StatusCode, CompatError> {
@@ -564,6 +698,9 @@ pub async fn monitor_episodes(
             .await
             .map_err(db_failed)?
             .ok_or_else(CompatError::not_found)?;
+        if !crate::sonarr_series::show_in_address(&state, show.id, &address).await? {
+            return Err(CompatError::not_found());
+        }
         ensure_library_access(
             &state,
             &caller,

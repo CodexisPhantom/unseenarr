@@ -19,6 +19,7 @@ use unseenarr_core::permission::Permission;
 
 use crate::AppState;
 use crate::compat::{ApiKeyCaller, CompatError, CompatRouter};
+use crate::compat_addresses::{CompatAddress, movie_in_address, selected_movie_profile};
 use crate::dashboard::{
     Direction, IcsDate, IcsEvent, bool_param_or_default, date_of, feed_window, flag, int_list,
     page_slice, paging, parse_instant, tag_ids, window,
@@ -156,6 +157,7 @@ fn in_window(text: &Option<String>, start: DateTime<Utc>, end: DateTime<Utc>) ->
 async fn calendar_movies(
     state: &AppState,
     caller: &ApiKeyCaller,
+    address: &CompatAddress,
     include_unmonitored: bool,
     tag_ids: &[i32],
     contains: impl Fn(&db::movies::Movie) -> bool,
@@ -164,6 +166,7 @@ async fn calendar_movies(
     let movies = db::movies::list(&state.db).await.map_err(failed)?;
     Ok(movies
         .into_iter()
+        .filter(|movie| movie_in_address(movie, address))
         .filter(|movie| {
             allowed
                 .as_ref()
@@ -181,6 +184,7 @@ async fn calendar_movies(
 async fn calendar(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<MovieResource>>, CompatError> {
     let window = window(&params)?;
@@ -193,6 +197,7 @@ async fn calendar(
     let movies = calendar_movies(
         &state,
         &caller,
+        &address,
         flag(&params, "unmonitored"),
         &tags,
         |movie| {
@@ -217,7 +222,7 @@ async fn calendar(
             ))
     });
     let now = db::now();
-    let views = load_movie_views(&state, &movies).await?;
+    let views = load_movie_views(&state, &movies, &address).await?;
     Ok(Json(
         views
             .iter()
@@ -269,17 +274,14 @@ fn wanted_sort(movies: &mut [db::movies::Movie], sort_key: &str, descending: boo
 async fn wanted_missing(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<arr_compat::radarr::dto::MovieResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
     let monitored = bool_param_or_default(&params, "monitored", true)?;
-    let mut movies = calendar_movies(&state, &caller, true, &[], |movie| {
+    let mut movies = calendar_movies(&state, &caller, &address, true, &[], |movie| {
         movie.model.monitored == monitored
-            && !movie
-                .profiles
-                .iter()
-                .find(|profile| profile.is_primary)
-                .or_else(|| movie.profiles.first())
+            && !selected_movie_profile(movie, &address)
                 .is_some_and(|profile| profile.file_id.is_some())
     })
     .await?;
@@ -291,7 +293,7 @@ async fn wanted_missing(
     let total = i32::try_from(movies.len()).unwrap_or(i32::MAX);
     let page = page_slice(&movies, paging.page, paging.page_size);
     let now = db::now();
-    let views = load_movie_views(&state, page).await?;
+    let views = load_movie_views(&state, page, &address).await?;
     let records = views
         .iter()
         .map(|view| map::movie_resource(view, &now))
@@ -347,6 +349,7 @@ async fn client_download_ids(
 async fn history(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<HistoryResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
@@ -379,6 +382,11 @@ async fn history(
         kind: db::history::Kind::Movies,
         ascending: paging.direction == Direction::Ascending,
         client_download_id: download_id,
+        quality_profile_ids: if address.named() {
+            address.profile_ids.clone()
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     };
     let (rows, db_total) = db::history::list_page(
@@ -433,7 +441,7 @@ async fn history(
             .await
             .map_err(failed)?;
         let movies: HashMap<i32, arr_compat::radarr::map::MovieView> =
-            load_movie_views(&state, &stored)
+            load_movie_views(&state, &stored, &address)
                 .await?
                 .into_iter()
                 .map(|view| (view.id, view))
@@ -485,6 +493,7 @@ fn ics_date(text: &str) -> Option<IcsDate> {
 async fn feed_calendar(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, CompatError> {
     let mut release_types: HashSet<&str> = HashSet::new();
@@ -528,6 +537,7 @@ async fn feed_calendar(
     let movies = calendar_movies(
         &state,
         &caller,
+        &address,
         flag(&params, "unmonitored"),
         &tags,
         |movie| {

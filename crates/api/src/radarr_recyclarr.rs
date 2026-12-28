@@ -23,6 +23,7 @@ use unseenarr_core::quality::{Quality, SizeLimits};
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
+use crate::compat_addresses::CompatAddress;
 use crate::custom_formats::{CustomFormatSpecification, validate_and_prepare};
 use crate::error::Problem;
 use crate::profiles::{NewQualityProfile, checked};
@@ -212,6 +213,7 @@ async fn get_custom_format(
 
 async fn get_quality_profile(
     State(state): State<AppState>,
+    address: CompatAddress,
     path: Result<Path<i32>, PathRejection>,
 ) -> Result<Json<QualityProfileResource>, CompatError> {
     let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
@@ -219,6 +221,7 @@ async fn get_quality_profile(
         .await
         .map_err(failed)?
         .filter(|profile| profile.media_kind == db::profiles::MOVIE)
+        .filter(|_| !address.named() || address.contains(id))
         .ok_or_else(CompatError::not_found)?;
     Ok(Json(profile_response(&state, model).await?))
 }
@@ -428,6 +431,7 @@ async fn create_quality_profile(
 async fn update_quality_profile(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
+    address: CompatAddress,
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
     body: Result<CompatJson<QualityProfileResource>, CompatError>,
@@ -438,6 +442,7 @@ async fn update_quality_profile(
         .await
         .map_err(failed)?
         .filter(|profile| profile.media_kind == db::profiles::MOVIE)
+        .filter(|_| !address.named() || address.contains(id))
         .ok_or_else(CompatError::not_found)?;
     let quality_sizes = existing.quality_sizes.clone();
     let before = profile_response(&state, existing).await?;
