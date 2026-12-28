@@ -581,16 +581,18 @@ call, and writes `ai.budget_exceeded` with `limit` `rule` or `global`.
 `chatRetentionDays` (`ai.chat_retention_days`, default 90),
 `eventsRetentionDays` (`events.retention_days`, default 0) and
 `ruleRunRetentionDays` (`ai.rule_run_retention_days`, default 0). Zero keeps
-every row. All accept 0 to 3650. The daily prune tasks delete rows or threads
-older than the stored window, and a `PUT` prunes with the new windows at once.
-Deleting an event sets `ai_rule_runs.event_id` null and leaves the run's
-dedupe key. The rule run prune deletes only `ok`, `failed` and `skipped`
-runs, never pending or running runs. Deleting old chat threads deletes their
-messages and
-approvals, closes open streams and prunes `ai_token_usage` rows older than the
-current UTC day. Because the chat default is 90 days, the first startup after
-an upgrade deletes existing chat threads older than 90 days. Set
-`UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` or store
+every row. All accept 0 to 3650. The daily prune tasks delete rows or
+threads older than the stored window, and a `PUT` prunes with the new windows
+at once. Events that a pending or running rule run points to stay. Deleting
+an event sets `ai_rule_runs.event_id` null and leaves the run's dedupe key;
+it also resets notification dedupe. The rule run prune judges a finished run
+by its finish time, or its creation time when it has none, and deletes only
+`ok`, `failed` and `skipped` runs, never pending or running runs; deleting a
+finished run resets its rule dedupe. Deleting old chat threads deletes their
+messages and approvals, closes open streams and prunes `ai_token_usage` rows
+older than the current UTC day. Because the chat default is 90 days, the
+first startup after an upgrade deletes existing chat threads older than 90
+days. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` or store
 `ai.chat_retention_days` as 0 before starting the new version to keep them.
 
 ## AI providers (#521)

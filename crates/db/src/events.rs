@@ -1,8 +1,8 @@
 //! Persisted domain events (ADR 0015, docs/04-database.md, "Events").
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, Statement,
 };
 use serde_json::Value;
 
@@ -117,14 +117,36 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<events::Model>, DbErr> 
 }
 
 /// Deletes events created before `cutoff`, in the stored timestamp format
-/// (`crate::now`). Their runs keep their dedupe key and have `event_id` set
-/// null. Returns the number of rows deleted.
+/// (`crate::now`), in bounded batches. Events that a pending or running AI rule
+/// run still points to are skipped. Finished runs keep their dedupe key and
+/// have `event_id` set null. Returns the number of rows deleted.
 pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
-    let result = events::Entity::delete_many()
-        .filter(events::Column::CreatedAt.lt(cutoff))
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected)
+    const PRUNE_BATCH: i64 = 500;
+    let mut removed = 0u64;
+    loop {
+        let result = db
+            .execute_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "DELETE FROM events WHERE id IN (\
+                    SELECT e.id FROM events e \
+                    WHERE e.created_at < ? \
+                      AND NOT EXISTS (\
+                          SELECT 1 FROM ai_rule_runs r \
+                          WHERE r.event_id = e.id \
+                            AND r.status IN ('pending', 'running') \
+                      ) \
+                    ORDER BY e.id LIMIT ?\
+                )",
+                [cutoff.to_owned().into(), PRUNE_BATCH.into()],
+            ))
+            .await?;
+        let batch = result.rows_affected();
+        removed += batch;
+        if batch < PRUNE_BATCH.unsigned_abs() {
+            break;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -132,7 +154,47 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testing::temp_db;
+    use crate::testing::{insert_user, temp_db};
+
+    async fn event_at(db: &DatabaseConnection, dedupe_key: &str, created_at: &str) -> i32 {
+        events::ActiveModel {
+            kind: Set("movie.added".to_owned()),
+            payload: Set(json!({ "movieId": 1 })),
+            actor: Set("system".to_owned()),
+            dedupe_key: Set(Some(dedupe_key.to_owned())),
+            created_at: Set(created_at.to_owned()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn run_at(
+        db: &DatabaseConnection,
+        rule_id: i32,
+        event_id: Option<i32>,
+        dedupe_key: &str,
+        status: &str,
+        finished_at: Option<&str>,
+        created_at: &str,
+    ) -> i32 {
+        crate::entities::ai_rule_runs::ActiveModel {
+            rule_id: Set(rule_id),
+            event_id: Set(event_id),
+            dedupe_key: Set(dedupe_key.to_owned()),
+            status: Set(status.to_owned()),
+            due_at: Set(created_at.to_owned()),
+            finished_at: Set(finished_at.map(str::to_owned)),
+            created_at: Set(created_at.to_owned()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
 
     #[tokio::test]
     async fn stores_kind_payload_actor_and_dedupe_key_once() {
@@ -214,5 +276,63 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored.actor, "agent:assistant");
+    }
+
+    #[tokio::test]
+    async fn prune_skips_active_runs_and_keeps_the_cutoff_boundary() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let rule = crate::ai_rules::create(
+            &db,
+            "u1",
+            crate::ai_rules::Values {
+                name: "Prune rule".into(),
+                enabled: true,
+                event_kind: "movie.added".into(),
+                schedule: None,
+                next_run_at: None,
+                filters: json!({}),
+                prompt_template: "Added".into(),
+                provider_id: None,
+                tools: vec![],
+                auto_approve: vec![],
+                debounce_seconds: 0,
+                cooldown_seconds: 0,
+                max_runs_per_hour: 10,
+                max_tokens_per_day: 1000,
+            },
+        )
+        .await
+        .unwrap();
+        let cutoff = "2026-12-01T00:00:00.000Z";
+        let before = event_at(&db, "before", "2026-11-30T23:59:59.999Z").await;
+        let at = event_at(&db, "at", cutoff).await;
+        let pending = event_at(&db, "pending", "2026-11-30T23:59:59.999Z").await;
+        let running = event_at(&db, "running", "2026-11-30T23:59:59.999Z").await;
+        let finished = event_at(&db, "finished", "2026-11-30T23:59:59.999Z").await;
+        run_at(&db, rule.id, Some(pending), "p", "pending", None, cutoff).await;
+        run_at(&db, rule.id, Some(running), "r", "running", None, cutoff).await;
+        let finished_run = run_at(
+            &db,
+            rule.id,
+            Some(finished),
+            "f",
+            "ok",
+            Some("2026-11-30T23:59:59.999Z"),
+            cutoff,
+        )
+        .await;
+
+        assert_eq!(prune_older_than(&db, cutoff).await.unwrap(), 2);
+        assert!(find(&db, before).await.unwrap().is_none());
+        assert!(find(&db, finished).await.unwrap().is_none());
+        for kept in [at, pending, running] {
+            assert!(find(&db, kept).await.unwrap().is_some(), "missing {kept}");
+        }
+        let run = crate::ai_rules::find_run(&db, finished_run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.event_id, None);
     }
 }

@@ -604,14 +604,14 @@ impl Scheduler {
                     chat_prune,
                 ),
                 Task::new(
-                    crate::retention::EVENTS_PRUNE_TASK,
-                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
-                    events_prune,
-                ),
-                Task::new(
                     crate::retention::RULE_RUN_PRUNE_TASK,
                     Interval::Fixed(RETENTION_PRUNE_SECONDS),
                     rule_run_prune,
+                ),
+                Task::new(
+                    crate::retention::EVENTS_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    events_prune,
                 ),
             ],
         )

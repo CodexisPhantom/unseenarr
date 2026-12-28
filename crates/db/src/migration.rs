@@ -74,6 +74,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0060ProfileQualitySizes),
             Box::new(M0061ShowAliasSource),
             Box::new(M0062CompatAddresses),
+            Box::new(M0063RetentionIndexes),
         ]
     }
 }
@@ -4267,6 +4268,45 @@ CREATE INDEX IF NOT EXISTS compat_address_profiles_address_idx
         execute_sql(
             manager,
             "DROP TABLE IF EXISTS compat_address_profiles; DROP TABLE IF EXISTS compat_addresses",
+        )
+        .await
+    }
+}
+
+struct M0063RetentionIndexes;
+
+impl MigrationName for M0063RetentionIndexes {
+    fn name(&self) -> &str {
+        "m0063_retention_indexes"
+    }
+}
+
+/// Indexes for event and AI rule run retention pruning (issue #674,
+/// docs/04-database.md, "Events" and "AI rules").
+#[async_trait::async_trait]
+impl MigrationTrait for M0063RetentionIndexes {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE INDEX IF NOT EXISTS events_created_at_idx ON events (created_at);
+CREATE INDEX IF NOT EXISTS ai_rule_runs_event_id_idx ON ai_rule_runs (event_id);
+CREATE INDEX IF NOT EXISTS ai_rule_runs_status_created_at_idx ON ai_rule_runs (status, created_at);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS ai_rule_runs_status_created_at_idx; \
+             DROP INDEX IF EXISTS ai_rule_runs_event_id_idx; \
+             DROP INDEX IF EXISTS events_created_at_idx",
         )
         .await
     }

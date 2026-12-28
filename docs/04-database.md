@@ -366,7 +366,7 @@ Created by migration `m0055_ai_rules` (#526, ADR 0015). Migration
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `ai_rules` | `id` int PK, `name` text, `enabled` bool default true, `event_kind` text (`schedule` for a cron rule), `schedule` text null, `next_run_at` text null, `filters` json, `prompt_template` text, `provider_id` int null FK `ai_providers` set null, `tools` json, `auto_approve` json, `debounce_seconds` int default 0, `cooldown_seconds` int default 0, `max_runs_per_hour` int default 60, `max_tokens_per_day` int default 100000 (migration `m0056_ai_budgets`, zero turns the cap off), `created_by` text FK `user` cascade, `created_at`, `updated_at` | unique(`name`); index(`event_kind`, `enabled`); partial index(`next_run_at`) where `event_kind = 'schedule'` and `enabled = 1`; checks: `debounce_seconds >= 0`, `cooldown_seconds >= 0`, `max_runs_per_hour >= 1`, `max_tokens_per_day >= 0` |
-| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `thread_id` int null FK `ai_threads` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`); index(`thread_id`) |
+| `ai_rule_runs` | `id` int PK, `rule_id` int FK `ai_rules` cascade, `event_id` int null FK `events` set null, `thread_id` int null FK `ai_threads` set null, `dedupe_key` text, `status` text (`pending`, `running`, `ok`, `failed`, `skipped`), `due_at`, `started_at` text null, `finished_at` text null, `output` text null, `error` text null, `reason` text null, `created_at` | unique(`rule_id`, `dedupe_key`); index(`status`, `due_at`, `id`); index(`rule_id`, `started_at`); index(`thread_id`); index(`event_id`); index(`status`, `created_at`) |
 
 `filters` is a JSON object of event field paths to conditions. A condition is
 a literal for equality or an object of declarative operators: `eq`, `ne`,
@@ -431,8 +431,12 @@ request and tool call. A run left `running` by a killed process is marked
 `cancelled`. Deleting a rule or its creator removes the rule's runs.
 
 The daily `ai.rule_runs.prune` task deletes `ok`, `failed` and `skipped` runs
-whose `created_at` is older than `ai.rule_run_retention_days` (default 0,
-zero keeps all). Pending and running runs are never removed.
+whose `COALESCE(finished_at, created_at)` is older than
+`ai.rule_run_retention_days` (default 0, zero keeps all), in bounded batches.
+Pending and running runs are never removed. Deleting a finished run also
+deletes its `(rule_id, dedupe_key)` entry, so a later event with the same kind
+and dedupe key can create a new run for that rule. The daily tasks prune rule
+runs before events.
 
 ## AI token usage
 
@@ -475,7 +479,7 @@ Created by migration `m0042_domain_events` (ADR 0015).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`) |
+| `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`); index(`created_at`) |
 
 Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
 `download.completed`, `download.failed`, `import.completed`, `import.failed`
@@ -489,9 +493,14 @@ maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
 by an AI agent starts with `agent:`; such events never trigger rules.
 
 The daily `events.prune` task deletes events whose `created_at` is older than
-`events.retention_days` (default 0, zero keeps all). Deleting an event sets
-`ai_rule_runs.event_id` null and leaves the run, so the run keeps its dedupe
-key and a re-emitted event with the same key cannot trigger the rule twice.
+`events.retention_days` (default 0, zero keeps all), in bounded batches. It
+skips an event that a pending or running AI rule run still points to. Deleting
+an event sets `ai_rule_runs.event_id` null and leaves the run, so a finished
+run keeps its dedupe key and a re-emitted event with the same key cannot
+trigger the rule twice while that run exists. Deleting an event also removes
+its `(kind, dedupe_key)` entry, so an event with the same kind and dedupe key
+emitted after the prune is stored as a new event and queues its notifications
+again. The daily tasks prune rule runs before events.
 
 ## Request tables (M11)
 

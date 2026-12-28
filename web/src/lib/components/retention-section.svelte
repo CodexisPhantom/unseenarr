@@ -92,7 +92,7 @@
 	<p class="mt-1 text-sm text-muted-foreground">
 		How long audit log rows, history rows, AI chats, events and AI rule runs are kept. Zero keeps
 		every row or chat. A value above zero deletes older rows or chats once a day and when this
-		setting changes.
+		setting changes. Pending and running AI rule runs are never deleted.
 	</p>
 
 	{#if settings.isPending}

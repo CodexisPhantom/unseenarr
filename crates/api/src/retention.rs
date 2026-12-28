@@ -167,8 +167,9 @@ pub async fn prune_history(state: &AppState) -> Result<u64, String> {
 }
 
 /// Deletes events older than `events.retention_days` and returns how many
-/// were removed. A zero setting deletes nothing. Runs keep their dedupe key
-/// and have `event_id` set null.
+/// were removed. A zero setting deletes nothing. Events that a pending or
+/// running run still points to stay. Finished runs keep their dedupe key and
+/// have `event_id` set null.
 pub async fn prune_events(state: &AppState) -> Result<u64, String> {
     let retention_days = events_retention_days(state).await;
     let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
@@ -183,9 +184,10 @@ pub async fn prune_events(state: &AppState) -> Result<u64, String> {
     Ok(removed)
 }
 
-/// Deletes finished AI rule runs older than `ai.rule_run_retention_days` and
-/// returns how many were removed. A zero setting deletes nothing. Pending and
-/// running runs are never removed.
+/// Deletes finished AI rule runs that finished before
+/// `ai.rule_run_retention_days` and returns how many were removed. A zero
+/// setting deletes nothing. A run without `finished_at` uses its `created_at`.
+/// Pending and running runs are never removed.
 pub async fn prune_rule_runs(state: &AppState) -> Result<u64, String> {
     let retention_days = rule_run_retention_days(state).await;
     let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
@@ -338,11 +340,11 @@ pub async fn update_settings(
     if let Err(error) = prune_chats(&state).await {
         tracing::warn!(%error, "prune AI chat threads after a settings change failed");
     }
-    if let Err(error) = prune_events(&state).await {
-        tracing::warn!(%error, "prune events after a settings change failed");
-    }
     if let Err(error) = prune_rule_runs(&state).await {
         tracing::warn!(%error, "prune AI rule runs after a settings change failed");
+    }
+    if let Err(error) = prune_events(&state).await {
+        tracing::warn!(%error, "prune events after a settings change failed");
     }
     let after = current(&state).await;
 

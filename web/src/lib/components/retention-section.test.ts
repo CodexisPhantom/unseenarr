@@ -70,6 +70,9 @@ describe('RetentionSection', () => {
 				/How long audit log rows, history rows, AI chats, events and AI rule runs are kept/
 			)
 		).toBeTruthy();
+		expect(
+			screen.getByText(/Pending and running AI rule runs are never deleted/)
+		).toBeTruthy();
 	});
 
 	it('sends only the changed fields', async () => {
@@ -80,11 +83,18 @@ describe('RetentionSection', () => {
 		await fireEvent.input(screen.getByLabelText('Events kept for, in days'), {
 			target: { value: '14' }
 		});
+		await fireEvent.input(screen.getByLabelText('AI rule runs kept for, in days'), {
+			target: { value: '45' }
+		});
 		await fireEvent.submit(formOf());
 
 		await vi.waitFor(() =>
 			expect(put).toHaveBeenCalledWith('/api/v1/settings/retention', {
-				body: { chatRetentionDays: 30, eventsRetentionDays: 14 }
+				body: {
+					chatRetentionDays: 30,
+					eventsRetentionDays: 14,
+					ruleRunRetentionDays: 45
+				}
 			})
 		);
 	});

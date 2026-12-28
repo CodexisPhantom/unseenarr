@@ -365,8 +365,8 @@ async fn the_built_in_tasks_are_registered() {
             "audit_log.prune",
             "history.prune",
             "ai.chats.prune",
-            "events.prune",
-            "ai.rule_runs.prune"
+            "ai.rule_runs.prune",
+            "events.prune"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
