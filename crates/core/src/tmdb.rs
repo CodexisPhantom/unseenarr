@@ -585,7 +585,10 @@ impl TvMetadataProvider for TmdbClient {
         let raw: RawShowDetails = self
             .get(
                 &format!("/3/tv/{tmdb_id}"),
-                &[("append_to_response", "external_ids,keywords,alternative_titles")],
+                &[(
+                    "append_to_response",
+                    "external_ids,keywords,alternative_titles",
+                )],
             )
             .await?;
         Ok(raw.into())
