@@ -1075,6 +1075,26 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/compat-addresses",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/compat-addresses",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/compat-addresses/{id}",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/compat-addresses/{id}",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/root-folders/move-targets",
                 Permission::LibraryEdit
             ),
