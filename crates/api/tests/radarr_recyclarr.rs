@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{quality_profiles, role_permissions, roles, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -1015,6 +1015,65 @@ async fn customformat_flags_survive_get_and_noop_put_and_bad_input_is_400() {
         )
         .await;
     assert_eq!(bad_id.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn qualityprofile_put_keeps_the_profiles_quality_sizes() {
+    let app = App::new().await;
+    let cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let key = app
+        .create_key(&cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let format = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&key),
+            Some(recyclarr_format("x265", 1080)),
+        )
+        .await;
+    assert_eq!(format.status, StatusCode::CREATED, "{}", format.body);
+    let format_id = format.body["id"].as_i64().unwrap();
+    let created = app
+        .call(
+            Method::POST,
+            PROFILES,
+            Some(&key),
+            Some(recyclarr_profile("Sized", 10000, format_id)),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let sizes = json!([
+        { "qualityId": 3, "minSize": 2.0, "preferredSize": 20.0, "maxSize": 50.0 }
+    ]);
+    let model = db::profiles::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .expect("the created profile");
+    let mut active: quality_profiles::ActiveModel = model.into();
+    active.quality_sizes = Set(Some(sizes.clone()));
+    active.update(&app.state.db).await.unwrap();
+
+    let mut changed = recyclarr_profile("Sized", 0, format_id);
+    changed["id"] = json!(id);
+    let updated = app
+        .call(
+            Method::PUT,
+            &format!("{PROFILES}/{id}"),
+            Some(&key),
+            Some(changed),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::ACCEPTED, "{}", updated.body);
+
+    let stored = db::profiles::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .expect("the profile still exists");
+    assert_eq!(stored.quality_sizes, Some(sizes));
 }
 
 #[tokio::test]
