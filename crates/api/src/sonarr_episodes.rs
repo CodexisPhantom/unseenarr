@@ -239,15 +239,12 @@ async fn load_show_formats(
             }),
         );
     }
-    let mut languages: HashMap<i32, Option<String>> = HashMap::with_capacity(show_ids.len());
-    for show_id in show_ids {
-        if let Some(show) = db::shows::find(&state.db, *show_id)
-            .await
-            .map_err(db_failed)?
-        {
-            languages.insert(*show_id, show.original_language);
-        }
-    }
+    let mut languages: HashMap<i32, Option<String>> = db::shows::find_by_ids(&state.db, show_ids)
+        .await
+        .map_err(db_failed)?
+        .into_iter()
+        .map(|show| (show.id, show.original_language))
+        .collect();
     let mut by_show = HashMap::with_capacity(show_ids.len());
     for show_id in show_ids {
         if let Some(profile_id) = chosen.get(show_id)
@@ -257,7 +254,7 @@ async fn load_show_formats(
                 *show_id,
                 ShowFormats {
                     context: Arc::clone(context),
-                    original_language: languages.get(show_id).cloned().flatten(),
+                    original_language: languages.remove(show_id).flatten(),
                 },
             );
         }

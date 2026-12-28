@@ -7011,6 +7011,119 @@ async fn a_grab_recheck_ignores_flags_when_the_episode_file_flags_are_unknown() 
 }
 
 #[tokio::test]
+async fn a_grab_recheck_ignores_flags_with_the_shows_original_language() {
+    let torznab = MockServer::start().await;
+    let release_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(release_title, "guid-ep2-original-language", 5_000_000_000),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-original-language").await;
+    let stored = db::shows::find(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut show: shows::ActiveModel = stored.into();
+    show.original_language = Set(Some("ja".into()));
+    show.update(&app.state.db).await.unwrap();
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let profile_id = create_show_profile(&app.state, "Original Language TV", true, 200).await;
+    let format = custom_formats::ActiveModel {
+        name: Set("Japanese Language".into()),
+        media_kind: Set("show".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "Japanese",
+            "implementation": "LanguageSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 8 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    quality_profile_custom_formats::ActiveModel {
+        quality_profile_id: Set(profile_id),
+        custom_format_id: Set(format.id),
+        score: Set(100),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::shows::add_profile(&app.state.db, show_id, profile_id)
+        .await
+        .unwrap();
+    let link_id = db::shows::profiles_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.quality_profile_id == profile_id)
+        .unwrap()
+        .id;
+    let episode_id = episode_ids[1];
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(link_id),
+            relative_path: "Season 1/Example.Show.S01E02.1080p.WEBDL.x264-OLD.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 3,
+            release_group: Some("OLD".into()),
+            scene_name: Some("Example.Show.S01E02.1080p.WEBDL.x264-OLD".into()),
+            indexer_flags: None,
+            episode_ids: vec![episode_id],
+        },
+    )
+    .await
+    .unwrap();
+    let file = db::shows::files_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut file: episode_files::ActiveModel = file.into();
+    file.languages = Set(Some(json!(["en"])));
+    file.update(&app.state.db).await.unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], true, "{reply}");
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    let release_id = release["id"].as_str().unwrap().to_owned();
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn a_pack_grab_recheck_uses_the_score_that_matches_each_existing_file() {
     let torznab = MockServer::start().await;
     let release_title = "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP";

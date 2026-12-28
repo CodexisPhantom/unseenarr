@@ -3013,6 +3013,125 @@ async fn episode_files_report_custom_formats_cutoff_and_release_type() {
 }
 
 #[tokio::test]
+async fn episode_file_details_use_the_shows_original_language() {
+    let app = App::new().await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let stored = db::shows::find(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut show: shows::ActiveModel = stored.into();
+    show.original_language = Set(Some("ja".into()));
+    show.update(&app.state.db).await.unwrap();
+    let format = db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            name: "Original Language".to_owned(),
+            media_kind: "show".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([{
+                "name": "Japanese",
+                "implementation": "LanguageSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": 8 }]
+            }]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+    let profile = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            name: "Original Language TV".to_owned(),
+            media_kind: "show".to_owned(),
+            upgrade_allowed: true,
+            cutoff_quality_id: CoreQuality::WebDl1080p.id(),
+            items: json!([
+                { "type": "quality", "qualityId": CoreQuality::WebDl1080p.id(), "allowed": true }
+            ]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 10,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            quality_sizes: None,
+            format_scores: vec![db::profiles::FormatScore {
+                custom_format_id: format.id,
+                score: 50,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    show_profiles::ActiveModel {
+        show_id: Set(show_id),
+        quality_profile_id: Set(profile.id),
+        is_primary: Set(true),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    add_season(&app, show_id, 1).await;
+    let episode_id = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
+    let file = episode_files::ActiveModel {
+        show_id: Set(show_id),
+        relative_path: Set("Season 01/Episode 01.mkv".into()),
+        size: Set(2_000),
+        quality_id: Set(CoreQuality::WebDl1080p.id()),
+        scene_name: Set(Some("Breaking.Bad.S01E01.1080p.WEB-DL-GROUP".into())),
+        release_group: Set(Some("GROUP".into())),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    episode_file_episodes::ActiveModel {
+        episode_file_id: Set(file.id),
+        episode_id: Set(episode_id),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let reply = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode?seriesId={show_id}&includeEpisodeFile=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let episodes: Vec<EpisodeResource> = serde_json::from_value(reply.body).unwrap();
+    let episode = episodes
+        .iter()
+        .find(|episode| episode.id == episode_id)
+        .unwrap();
+    let file = episode
+        .episode_file
+        .as_ref()
+        .expect("episode file embedded");
+    assert_eq!(file.custom_format_score, 50);
+    assert_eq!(file.custom_formats.len(), 1);
+    assert_eq!(file.custom_formats[0].name, "Original Language");
+}
+
+#[tokio::test]
 async fn episode_files_score_stored_indexer_flags_and_ignore_unknown_flags() {
     let app = App::new().await;
     let key = app.create_key(&app.owner, &["library:read"]).await;
