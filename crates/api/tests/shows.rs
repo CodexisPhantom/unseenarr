@@ -1137,6 +1137,61 @@ async fn patching_a_show_changes_monitored_series_type_and_season_folder() {
 }
 
 #[tokio::test]
+async fn changing_series_type_keeps_episode_file_path_and_bytes() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let episode_id = season_one_episode(&show, 0);
+    let relative = "Season 1/Test.Show.S01E01.mkv";
+    let (fid, folder) = with_episode_file(&lib, &show, relative, &[episode_id], 3, true).await;
+    let path = folder.join(relative);
+    let bytes = std::fs::read(&path).unwrap();
+
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{show_id}"),
+            Some(json!({ "seriesType": "anime" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["seriesType"], "anime");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, fid as i32)
+            .await
+            .unwrap()
+            .unwrap()
+            .relative_path,
+        relative
+    );
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/shows/bulk-edit",
+            Some(json!({ "ids": [show_id], "seriesType": "daily" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["seriesType"], "daily");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        db::shows::find_file(&lib.app.state.db, show_id as i32, fid as i32)
+            .await
+            .unwrap()
+            .unwrap()
+            .relative_path,
+        relative
+    );
+    assert!(path.exists());
+}
+
+#[tokio::test]
 async fn deleting_a_show_removes_it() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;
