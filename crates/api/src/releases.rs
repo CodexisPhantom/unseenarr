@@ -392,7 +392,7 @@ pub(crate) async fn scoring_input(
     let shared_sizes = db::quality_definitions::list(&state.db)
         .await
         .map_err(failed)?;
-    let size_limits = crate::profiles::effective_size_limits(shared_sizes, &stored_sizes);
+    let size_limits = crate::profiles::effective_size_limits(&shared_sizes, &stored_sizes);
 
     let existing = match selected_profile.file_id {
         Some(file_id) => db::movies::find_file(&state.db, movie.model.id, file_id)

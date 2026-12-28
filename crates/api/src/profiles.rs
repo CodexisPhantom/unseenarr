@@ -395,11 +395,11 @@ pub(crate) fn stored_quality_sizes(value: Option<&serde_json::Value>) -> Vec<Pro
 
 /// The shared limits with the profile's own sizes laid over them.
 pub(crate) fn effective_size_limits(
-    shared: Vec<db::entities::quality_definitions::Model>,
+    shared: &[db::entities::quality_definitions::Model],
     overrides: &[ProfileQualitySize],
 ) -> HashMap<Quality, SizeLimits> {
     let mut limits: HashMap<Quality, SizeLimits> = shared
-        .into_iter()
+        .iter()
         .filter_map(|row| {
             let quality = Quality::from_id(row.quality_id)?;
             Some((

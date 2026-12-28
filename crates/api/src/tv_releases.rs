@@ -174,14 +174,14 @@ impl TvScoringGlobals {
             db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
                 .await
                 .map_err(failed)?;
-        let shared_size_limits = crate::profiles::effective_size_limits(shared_rows.clone(), &[]);
+        let shared_size_limits = crate::profiles::effective_size_limits(&shared_rows, &[]);
         let profile_size_limits = models
             .iter()
             .map(|model| {
                 let overrides = crate::profiles::stored_quality_sizes(model.quality_sizes.as_ref());
                 (
                     model.id,
-                    crate::profiles::effective_size_limits(shared_rows.clone(), &overrides),
+                    crate::profiles::effective_size_limits(&shared_rows, &overrides),
                 )
             })
             .collect();
@@ -266,7 +266,10 @@ impl TvScoringGlobals {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the input needs the profile, its formats, its sizes and the caller preference"
+    )]
     fn build_input(
         &self,
         quality_profile_id: i32,

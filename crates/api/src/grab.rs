@@ -375,7 +375,6 @@ pub(crate) async fn send_to_client(
             return Err(Problem::validation("id", "the release is on the blocklist"));
         }
         let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
-        let parsed = unseenarr_core::release::parse(&release.title);
         if let (Some(limits), Some(size)) = (input.size_limits.get(&quality), release.size) {
             let runtime = movie
                 .model
@@ -404,6 +403,7 @@ pub(crate) async fn send_to_client(
                     "the movie profile does not allow upgrades",
                 ));
             }
+            let parsed = unseenarr_core::release::parse(&release.title);
             let version = parsed.version;
             let release_score = if existing.indexer_flags_known {
                 release.custom_format_score
