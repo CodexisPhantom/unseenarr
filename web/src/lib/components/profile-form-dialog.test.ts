@@ -239,8 +239,8 @@ describe('profile form dialog formats', () => {
 		expect(((await screen.findByLabelText('HDR')) as HTMLInputElement).value).toBe('0');
 	});
 
-	it('shows shared sizes and posts an override when one is edited', async () => {
-		post.mockResolvedValue({ data: { id: 9 }, error: undefined } as never);
+	it('shows shared sizes and saves an override when one is edited', async () => {
+		patch.mockResolvedValue({ data: { id: profile.id }, error: undefined } as never);
 		const editable = {
 			...profile,
 			items: [{ type: 'quality', qualityId: 7, allowed: true }],
@@ -296,9 +296,11 @@ describe('profile form dialog formats', () => {
 				})
 			})
 		);
+		await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull());
 	});
 
 	it('resets a profile size back to the shared one', async () => {
+		patch.mockResolvedValue({ data: { id: profile.id }, error: undefined } as never);
 		const editable = {
 			...profile,
 			items: [{ type: 'quality', qualityId: 7, allowed: true }],
@@ -332,6 +334,17 @@ describe('profile form dialog formats', () => {
 		expect(await screen.findByText('Profile')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Use shared' }));
 		expect(await screen.findByText('Shared')).toBeTruthy();
+
+		const form = document.querySelector('form');
+		if (!form) throw new Error('The profile form did not render.');
+		await fireEvent.submit(form);
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith('/api/v1/quality-profiles/{id}', {
+				params: { path: { id: profile.id } },
+				body: expect.objectContaining({ qualitySizes: [] })
+			})
+		);
+		await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull());
 	});
 
 	it('posts the chosen kind and entered scores when creating a profile', async () => {
