@@ -235,8 +235,8 @@ const RESOLVED_CLIENT_DOWNLOAD_SQL: &str = "COALESCE(\
 
 /// SQL for a history row's quality profile id: the `qualityProfileId`
 /// recorded in the payload, else the profile behind the payload's profile
-/// link id or internal download id. Named compatibility addresses filter
-/// with it so an address sees only the events of its own profiles.
+/// link id or internal download id. Rows that carry none of those cannot be
+/// attributed for sure and match no named compatibility address.
 const RESOLVED_QUALITY_PROFILE_SQL: &str = "COALESCE(\
     json_extract(data, '$.qualityProfileId'), \
     (SELECT movie_profiles.quality_profile_id FROM movie_profiles \
@@ -248,11 +248,7 @@ const RESOLVED_QUALITY_PROFILE_SQL: &str = "COALESCE(\
     WHERE downloads.id = json_extract(data, '$.downloadId')), \
     (SELECT show_profiles.quality_profile_id FROM downloads \
     JOIN show_profiles ON show_profiles.id = downloads.show_profile_id \
-    WHERE downloads.id = json_extract(data, '$.downloadId')), \
-    (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(quality_profile_id) END \
-    FROM movie_profiles WHERE movie_id = history.movie_id), \
-    (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(quality_profile_id) END \
-    FROM show_profiles WHERE show_id = COALESCE(history.show_id, json_extract(data, '$.showId'))))";
+    WHERE downloads.id = json_extract(data, '$.downloadId')))";
 
 impl Filter {
     fn apply(&self, mut query: Select<history::Entity>) -> Select<history::Entity> {
@@ -479,7 +475,7 @@ async fn record_target(
     event: &str,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    let data = enrich_profile_id(db, data, movie_id, show_id).await;
+    let data = enrich_profile_id(db, data).await;
     history::ActiveModel {
         movie_id: Set(movie_id),
         show_id: Set(show_id),
@@ -497,12 +493,7 @@ async fn record_target(
 /// Records the quality profile id in the history payload when the event
 /// names a download or profile link but the caller did not include it. The
 /// named compatibility addresses need it to filter history by profile.
-async fn enrich_profile_id(
-    db: &impl ConnectionTrait,
-    data: String,
-    movie_id: Option<i32>,
-    show_id: Option<i32>,
-) -> String {
+async fn enrich_profile_id(db: &impl ConnectionTrait, data: String) -> String {
     let Ok(serde_json::Value::Object(mut payload)) =
         serde_json::from_str::<serde_json::Value>(&data)
     else {
@@ -564,22 +555,6 @@ async fn enrich_profile_id(
             }
             None => None,
         }
-    } else if let Some(movie_id) = movie_id {
-        let links = movie_profiles::Entity::find()
-            .filter(movie_profiles::Column::MovieId.eq(movie_id))
-            .all(db)
-            .await
-            .ok()
-            .unwrap_or_default();
-        (links.len() == 1).then(|| links[0].quality_profile_id)
-    } else if let Some(show_id) = show_id {
-        let links = show_profiles::Entity::find()
-            .filter(show_profiles::Column::ShowId.eq(show_id))
-            .all(db)
-            .await
-            .ok()
-            .unwrap_or_default();
-        (links.len() == 1).then(|| links[0].quality_profile_id)
     } else {
         None
     };

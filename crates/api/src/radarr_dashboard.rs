@@ -437,9 +437,12 @@ async fn history(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let stored = db::movies::find_by_ids(&state.db, &movie_ids)
+        let stored: Vec<db::movies::Movie> = db::movies::find_by_ids(&state.db, &movie_ids)
             .await
-            .map_err(failed)?;
+            .map_err(failed)?
+            .into_iter()
+            .filter(|movie| movie_in_address(movie, &address))
+            .collect();
         let movies: HashMap<i32, arr_compat::radarr::map::MovieView> =
             load_movie_views(&state, &stored, &address)
                 .await?
