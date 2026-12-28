@@ -123,6 +123,11 @@ struct ShowFormatContext {
     scored_formats: Vec<ScoredFormat>,
 }
 
+struct ShowFormats {
+    context: Arc<ShowFormatContext>,
+    original_language: Option<String>,
+}
+
 fn parse_profile(model: &db::entities::quality_profiles::Model) -> Result<Profile, CompatError> {
     let items: Vec<Item> = serde_json::from_value(model.items.clone()).map_err(db_failed)?;
     Ok(Profile {
@@ -141,7 +146,7 @@ fn parse_profile(model: &db::entities::quality_profiles::Model) -> Result<Profil
 async fn load_show_formats(
     state: &AppState,
     show_ids: &[i32],
-) -> Result<HashMap<i32, Arc<ShowFormatContext>>, CompatError> {
+) -> Result<HashMap<i32, ShowFormats>, CompatError> {
     if show_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -234,12 +239,27 @@ async fn load_show_formats(
             }),
         );
     }
+    let mut languages: HashMap<i32, Option<String>> = HashMap::with_capacity(show_ids.len());
+    for show_id in show_ids {
+        if let Some(show) = db::shows::find(&state.db, *show_id)
+            .await
+            .map_err(db_failed)?
+        {
+            languages.insert(*show_id, show.original_language);
+        }
+    }
     let mut by_show = HashMap::with_capacity(show_ids.len());
     for show_id in show_ids {
         if let Some(profile_id) = chosen.get(show_id)
             && let Some(context) = contexts_by_profile.get(profile_id)
         {
-            by_show.insert(*show_id, Arc::clone(context));
+            by_show.insert(
+                *show_id,
+                ShowFormats {
+                    context: Arc::clone(context),
+                    original_language: languages.get(show_id).cloned().flatten(),
+                },
+            );
         }
     }
     Ok(by_show)
@@ -274,7 +294,8 @@ pub(crate) async fn load_file_details(
             release_type,
             ..EpisodeFileDetails::default()
         };
-        if let Some(context) = contexts.get(&file.show_id) {
+        if let Some(formats) = contexts.get(&file.show_id) {
+            let context = &formats.context;
             let name = file
                 .scene_name
                 .as_deref()
@@ -292,10 +313,11 @@ pub(crate) async fn load_file_details(
                 .as_ref()
                 .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
                 .unwrap_or_default();
+            let original_language = formats.original_language.as_deref();
             let language_ids = if stored_languages.is_empty() {
-                release_language_ids(&parsed.languages, None)
+                release_language_ids(&parsed.languages, original_language)
             } else {
-                code_language_ids(&stored_languages, None)
+                code_language_ids(&stored_languages, original_language)
             };
             let stored_flags = crate::releases::stored_indexer_flags(file.indexer_flags.as_ref());
             let mut info =

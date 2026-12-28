@@ -1306,6 +1306,8 @@ pub struct Metadata {
     pub imdb_id: Option<String>,
     pub title: String,
     pub original_title: Option<String>,
+    /// ISO 639-1 code of the original language, such as `en`.
+    pub original_language: Option<String>,
     pub sort_title: String,
     pub year: i32,
     pub overview: Option<String>,
@@ -1490,6 +1492,7 @@ impl Metadata {
             imdb_id: details.imdb_id.clone(),
             title: summary.title.clone(),
             original_title: some(&summary.original_title),
+            original_language: summary.original_language.clone(),
             sort_title: naming::sort_title(&summary.title),
             year,
             overview: some(&summary.overview),
@@ -1908,6 +1911,7 @@ async fn insert_show<C: ConnectionTrait>(
         metadata_provider: Set(new.metadata_provider.clone()),
         title: Set(meta.title),
         original_title: Set(meta.original_title),
+        original_language: Set(meta.original_language),
         sort_title: Set(meta.sort_title),
         year: Set(meta.year),
         overview: Set(meta.overview),
@@ -2617,6 +2621,7 @@ pub async fn refresh(
     let mut show: shows::ActiveModel = current.into();
     show.title = Set(meta.title);
     show.original_title = Set(meta.original_title);
+    show.original_language = Set(meta.original_language);
     show.sort_title = Set(meta.sort_title);
     show.year = Set(meta.year);
     show.overview = Set(meta.overview);
@@ -2716,6 +2721,7 @@ mod tests {
                     tvdb_id: None,
                     title: "alpha".into(),
                     original_title: "alpha".into(),
+                    original_language: None,
                     overview: String::new(),
                     first_air_date: Some("2020-01-01".into()),
                     poster_path: None,
@@ -2760,6 +2766,7 @@ mod tests {
                     tvdb_id: None,
                     title: "alpha".into(),
                     original_title: "alpha".into(),
+                    original_language: None,
                     overview: String::new(),
                     first_air_date: Some("2020-01-01".into()),
                     poster_path: None,
@@ -3918,6 +3925,7 @@ mod tests {
                 imdb_id: None,
                 title: format!("Show {tmdb_id}"),
                 original_title: None,
+                original_language: None,
                 sort_title: format!("show {tmdb_id}"),
                 year: 2020,
                 overview: None,

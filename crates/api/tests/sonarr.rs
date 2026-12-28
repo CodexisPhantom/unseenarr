@@ -2053,6 +2053,7 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
                     imdb_id: None,
                     title: title.into(),
                     original_title: None,
+                    original_language: None,
                     sort_title: title.to_ascii_lowercase(),
                     year: 2020,
                     overview: None,
@@ -3422,6 +3423,7 @@ async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
     assert_eq!(found[0].tvdb_id, 2001);
     assert_eq!(found[0].tmdb_id, 1001);
     assert_eq!(found[0].title, "Test Show");
+    assert_eq!(found[0].original_language.id, 8);
     assert_eq!(found[0].year, 2020);
     assert!(!found[0].monitored);
     assert_eq!(found[0].path, "");
@@ -3637,6 +3639,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(show.tvdb_id, 2001);
     assert_eq!(show.tmdb_id, 1001);
     assert_eq!(show.title, "Test Show");
+    assert_eq!(show.original_language.id, 8);
     assert!(show.monitored);
     assert_eq!(show.root_folder_path, root_path);
     assert_eq!(show.folder, "Test Show");

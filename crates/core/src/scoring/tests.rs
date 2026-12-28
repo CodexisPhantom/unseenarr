@@ -277,6 +277,7 @@ fn tv_title_matching_folds_diacritics_too() {
     let show = TvShow {
         title: "Amélie Show",
         original_title: None,
+        original_language: None,
         aliases: &[],
         year: Some(2026),
         runtime_minutes: None,
@@ -291,6 +292,7 @@ fn tv_title_matching_ignores_a_leading_the_in_both_directions() {
     let show = TvShow {
         title: "The Example",
         original_title: None,
+        original_language: None,
         aliases: &[],
         year: Some(2020),
         runtime_minutes: None,
@@ -312,6 +314,7 @@ fn tv_title_matching_does_not_drop_the_inside_theodosia() {
     let show = TvShow {
         title: "Theodosia",
         original_title: None,
+        original_language: None,
         aliases: &[],
         year: Some(2020),
         runtime_minutes: None,
@@ -333,6 +336,7 @@ fn punctuation_only_titles_do_not_match() {
     let show = TvShow {
         title: "...",
         original_title: None,
+        original_language: None,
         aliases: &[],
         year: None,
         runtime_minutes: None,
@@ -346,6 +350,7 @@ fn tv_title_matching_accepts_a_show_alias() {
     let show = TvShow {
         title: "Example Show",
         original_title: None,
+        original_language: None,
         aliases: &["Example Show Alias"],
         year: Some(2026),
         runtime_minutes: None,
@@ -360,6 +365,7 @@ fn tv_title_matching_rejects_an_alias_release_with_the_wrong_year() {
     let show = TvShow {
         title: "Example Show",
         original_title: None,
+        original_language: None,
         aliases: &["Example Show Alias"],
         year: Some(2026),
         runtime_minutes: None,
@@ -1991,6 +1997,7 @@ struct TvFixture {
     min_upgrade_format_score: i32,
     limits: HashMap<Quality, SizeLimits>,
     show_runtime_minutes: Option<u32>,
+    show_original_language: Option<&'static str>,
     show_tags: Vec<i32>,
     indexer_tags: Vec<i32>,
 }
@@ -2014,6 +2021,7 @@ impl TvFixture {
             min_upgrade_format_score: 1,
             limits: limits(),
             show_runtime_minutes: Some(60),
+            show_original_language: Some("en"),
             show_tags: vec![1],
             indexer_tags: Vec::new(),
         }
@@ -2063,6 +2071,7 @@ impl TvFixture {
             show: TvShow {
                 title: "Example Show",
                 original_title: None,
+                original_language: self.show_original_language,
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: self.show_runtime_minutes,
@@ -2385,6 +2394,34 @@ fn an_anime_absolute_release_matches_by_number() {
 }
 
 #[test]
+fn anime_dual_audio_matches_an_untagged_release_of_a_japanese_show() {
+    let mut fixture = TvFixture::new();
+    fixture.show_original_language = Some("ja");
+    let mut format = crate::custom_format::CustomFormat::from_json(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/custom_formats/anime-dual-audio.json"
+    )))
+    .expect("fixture parses")
+    .remove(0);
+    format.kind = MediaKind::Show;
+    assert_eq!(format.name, "Anime Dual Audio");
+    fixture.custom_formats = vec![ScoredFormat { format, score: 25 }];
+
+    let decision = fixture.decide(
+        "[Group] Example Show - 102 [Dual Audio] 1080p.WEB-DL.x264",
+        3000,
+    );
+
+    assert!(decision.accepted(), "{:?}", decision.rejections);
+    assert_eq!(decision.covered_episode_ids, [2]);
+    assert_eq!(
+        decision.matched_formats(),
+        [("Anime Dual Audio".to_owned(), 25)]
+    );
+    assert_eq!(decision.custom_format_score(), 25);
+}
+
+#[test]
 fn tv_protocol_preference_and_retention_reject_and_order() {
     use ProtocolPreference as P;
     // A torrent of S01E02 under OnlyUsenet is rejected for its protocol.
@@ -2416,6 +2453,7 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
             show: TvShow {
                 title: "Example Show",
                 original_title: None,
+                original_language: None,
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
@@ -2541,6 +2579,7 @@ fn tv_protocol_preference_orders_before_indexer_priority() {
             show: TvShow {
                 title: "Example Show",
                 original_title: None,
+                original_language: None,
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
@@ -2591,6 +2630,7 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
         show: TvShow {
             title: "Example Show",
             original_title: None,
+            original_language: None,
             aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),
@@ -2940,6 +2980,7 @@ fn a_higher_format_score_wins_a_tv_comparison_at_equal_quality() {
         show: TvShow {
             title: "Example Show",
             original_title: None,
+            original_language: None,
             aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),

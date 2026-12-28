@@ -159,6 +159,7 @@ fn wanted_show_from(
         links_by_file,
         input.show_profile_id,
         &input.scored_formats,
+        show.original_language.as_deref(),
     );
     let wanted_ids = wanted_episode_ids(episodes, &existing, input, today);
     if wanted_ids.is_empty() {
@@ -711,25 +712,21 @@ pub(crate) async fn search_show_missing(
                 continue;
             }
         };
-        let existing = match existing_episode_files(
-            state,
-            show.id,
-            input.show_profile_id,
-            &input.scored_formats,
-        )
-        .await
-        {
-            Ok(existing) => existing,
-            Err(problem) => {
-                tracing::warn!(
-                    show_id = show.id,
-                    profile_id = ?profile_choice,
-                    detail = %problem.title,
-                    "missing episode search could not read episode files"
-                );
-                continue;
-            }
-        };
+        let existing =
+            match existing_episode_files(state, show, input.show_profile_id, &input.scored_formats)
+                .await
+            {
+                Ok(existing) => existing,
+                Err(problem) => {
+                    tracing::warn!(
+                        show_id = show.id,
+                        profile_id = ?profile_choice,
+                        detail = %problem.title,
+                        "missing episode search could not read episode files"
+                    );
+                    continue;
+                }
+            };
         let wanted_ids = wanted_episode_ids(&episodes, &existing, &input, &today);
         let mut by_season: BTreeMap<i32, Vec<db::entities::episodes::Model>> = BTreeMap::new();
         for episode in episodes
@@ -932,7 +929,7 @@ pub(crate) async fn search_tv_episodes(
             Ok(input) => {
                 match existing_episode_files(
                     state,
-                    show.id,
+                    &show,
                     input.show_profile_id,
                     &input.scored_formats,
                 )

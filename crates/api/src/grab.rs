@@ -429,7 +429,7 @@ pub(crate) async fn send_to_client(
         quality_profile_id,
         show_profile_id,
     } = &release.target
-        && let Resolved::Tv(_) = &resolved
+        && let Resolved::Tv(show) = &resolved
     {
         let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, *show_id)
             .await
@@ -443,7 +443,7 @@ pub(crate) async fn send_to_client(
         }
         ensure_tv_release_is_wanted(
             state,
-            *show_id,
+            show,
             episode_ids,
             *quality_profile_id,
             *show_profile_id,
@@ -732,12 +732,13 @@ pub(crate) async fn send_to_client(
 /// the grab body carries only the cached release id.
 async fn ensure_tv_release_is_wanted(
     state: &AppState,
-    show_id: i32,
+    show: &db::entities::shows::Model,
     episode_ids: &[i32],
     quality_profile_id: i32,
     show_profile_id: Option<i32>,
     release: &CachedRelease,
 ) -> Result<(), Problem> {
+    let show_id = show.id;
     if quality_profile_id != 0 {
         let model = db::profiles::find(&state.db, quality_profile_id)
             .await
@@ -795,7 +796,7 @@ async fn ensure_tv_release_is_wanted(
     }
     let existing = crate::tv_releases::existing_episode_files(
         state,
-        show_id,
+        show,
         input.show_profile_id,
         &input.scored_formats,
     )
@@ -812,8 +813,10 @@ async fn ensure_tv_release_is_wanted(
             .is_some_and(|file| !file.existing.indexer_flags_known)
     });
     let (ignored_score, flagged_score) = if ignore_flags {
-        let language_ids =
-            unseenarr_core::custom_format::release_language_ids(&parsed.languages, None);
+        let language_ids = unseenarr_core::custom_format::release_language_ids(
+            &parsed.languages,
+            show.original_language.as_deref(),
+        );
         let size_bytes = release
             .size
             .and_then(|size| i64::try_from(size).ok())

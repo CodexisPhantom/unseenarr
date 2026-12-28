@@ -329,6 +329,7 @@ async fn seed_show(lib: &Library, tmdb_id: i32, title: &str, seasons: &[i32]) ->
                 imdb_id: None,
                 title: title.into(),
                 original_title: None,
+                original_language: None,
                 sort_title: title.to_lowercase(),
                 year: 2020,
                 overview: None,
