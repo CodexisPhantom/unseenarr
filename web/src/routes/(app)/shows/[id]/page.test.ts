@@ -21,6 +21,7 @@ vi.mock('#lib/api/client.js', () => ({
 }));
 
 const get = vi.mocked(api.GET);
+const post = vi.mocked(api.POST);
 const patch = vi.mocked(api.PATCH);
 const del = vi.mocked(api.DELETE);
 
@@ -488,5 +489,137 @@ describe('ShowPage', () => {
 		await screen.findByRole('heading', { name: /Pilot Show/ });
 		expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Move' })).toBeNull();
+	});
+
+	const tvSearchResponse = {
+		showId: 7,
+		episodeId: 101,
+		seasonNumber: null,
+		qualityProfileId: 11,
+		showProfileId: 8,
+		indexerErrors: [],
+		releases: [
+			{
+				id: 'rel-1',
+				guid: 'rel-1',
+				title: 'Pilot.S01E01.1080p',
+				indexerId: 1,
+				indexerName: 'Indexer',
+				qualityId: 7,
+				qualityName: 'WEBDL-1080p',
+				size: 1000,
+				seeders: 10,
+				leechers: 0,
+				publishedAt: null,
+				ageHours: 5,
+				protocol: 'torrent',
+				languages: ['en'],
+				releaseGroup: null,
+				proper: false,
+				repack: false,
+				accepted: true,
+				rejections: [],
+				score: {
+					rank: 1,
+					qualityRank: 1,
+					customFormatScore: 0,
+					revision: 1,
+					indexerPriority: 25,
+					seederScore: 1,
+					preferredSizeDistance: null
+				},
+				episodeIds: [101],
+				releaseType: 'episode'
+			}
+		]
+	};
+
+	function answerEpisodeGetsWithReleases() {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows/{id}') {
+				return { data: episodeShow, error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/shows/{id}/files') {
+				return { data: [episodeFile], error: undefined };
+			}
+			if (path === '/api/v1/quality-profiles') {
+				return {
+					data: [
+						{ id: 10, name: 'TV SD', mediaKind: 'show' },
+						{ id: 11, name: 'TV HD', mediaKind: 'show' }
+					],
+					error: undefined
+				};
+			}
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (
+				path === '/api/v1/episodes/{episode_id}/releases' ||
+				path === '/api/v1/shows/{id}/seasons/{season_number}/releases'
+			) {
+				return { data: tvSearchResponse, error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+	}
+
+	it('hides the search buttons without search:run', async () => {
+		answerEpisodeGetsWithReleases();
+		session.me!.permissions = ['library:read', 'profiles:read'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: /Pilot Show/ });
+
+		expect(screen.queryByRole('button', { name: 'Search missing' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Search Season 1 releases' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Search S01E01 releases' })).toBeNull();
+	});
+
+	it('starts an automatic search for the whole show with search:run', async () => {
+		answerGets();
+		session.me!.permissions = ['library:read', 'search:run'];
+		post.mockResolvedValue({
+			data: { searched: 3, grabbed: 1 },
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search missing' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/search', {
+				params: { path: { id: 7 } }
+			})
+		);
+		const status = await screen.findByRole('status');
+		expect(status.textContent).toBe('Searched 3 episodes and grabbed 1 release.');
+	});
+
+	it('opens the release search dialog for a season', async () => {
+		answerEpisodeGetsWithReleases();
+		session.me!.permissions = ['library:read', 'search:run', 'profiles:read', 'release:grab'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search Season 1 releases' }));
+		expect(await screen.findByText('Search releases for Season 1')).toBeTruthy();
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/shows/{id}/seasons/{season_number}/releases', {
+				params: { path: { id: 7, season_number: 1 }, query: { profileId: 11 } }
+			})
+		);
+		expect(await screen.findByText('Pilot.S01E01.1080p')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Grab Pilot.S01E01.1080p' })).toBeTruthy();
+	});
+
+	it('opens the release search dialog for an episode', async () => {
+		answerEpisodeGetsWithReleases();
+		session.me!.permissions = ['library:read', 'search:run', 'profiles:read'];
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Search S01E01 releases' }));
+		expect(await screen.findByText('Search releases for S01E01 Pilot')).toBeTruthy();
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/episodes/{episode_id}/releases', {
+				params: { path: { episode_id: 101 }, query: { profileId: 11 } }
+			})
+		);
 	});
 });
