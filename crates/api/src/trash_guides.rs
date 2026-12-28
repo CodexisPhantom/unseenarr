@@ -280,11 +280,15 @@ fn guide_quality_sizes(
     };
     let size = serde_json::from_value::<QualitySize>(row.data.clone())
         .map_err(|_| "invalid quality size guide item".to_owned())?;
+    let mut seen = HashSet::new();
     let mut sizes = Vec::new();
     for entry in &size.qualities {
         let Some(quality) = quality_by_name(&entry.quality, media_kind) else {
             continue;
         };
+        if !seen.insert(quality) {
+            return Err(format!("duplicate quality size for {}", quality.name()));
+        }
         let limits = SizeLimits {
             min: entry.min,
             preferred: entry.preferred,
@@ -605,6 +609,15 @@ fn guide_snapshot(
             {
                 snapshot.name = name.to_owned();
             }
+            if snapshot.quality_sizes.is_none()
+                && let Some(sizes) = row
+                    .applied_local
+                    .as_ref()
+                    .and_then(|value| value.get("qualitySizes"))
+                && let Ok(sizes) = serde_json::from_value::<Vec<ProfileQualitySize>>(sizes.clone())
+            {
+                snapshot.quality_sizes = Some(sizes);
+            }
             Some(json!(snapshot))
         }
         Kind::QualitySize => {
@@ -832,7 +845,10 @@ fn cf_values(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the planner needs the guide item, caller options, reference maps and the shared plan list"
+)]
 async fn plan_profile(
     state: &AppState,
     row: &trash_guide_items::Model,
