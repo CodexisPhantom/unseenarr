@@ -174,9 +174,9 @@ trash id:
 
 | Folder | Kind | Fields used |
 |---|---|---|
-| `cf/` | `custom_format` | `trash_id`, `name`, `trash_scores` (quality profile trash id or `default` to an integer score), `includeCustomFormatWhenRenaming`, `specifications` (each with `name`, `implementation`, `negate`, `required` and `fields` as a map of field name to value) |
+| `cf/` | `custom_format` | `trash_id`, `name`, `trash_scores` (score set name or `default` to an integer score), `includeCustomFormatWhenRenaming`, `specifications` (each with `name`, `implementation`, `negate`, `required` and `fields` as a map of field name to value) |
 | `cf-groups/` | `cf_group` | `trash_id`, `name`, `trash_description`, `custom_formats` (`name`, `trash_id`, `required`), `quality_profiles.include` (profile name to profile trash id) |
-| `quality-profiles/` | `quality_profile` | `trash_id`, `name`, `trash_description`, `upgradeAllowed`, `cutoff` (quality or group name), `minFormatScore`, `cutoffFormatScore`, `minUpgradeFormatScore`, `language`, `items` (quality name, `allowed`, optional nested `items` for a group), `formatItems` (format name to custom format trash id), `trash_quality_definition` (optional map of size set type to quality size trash id) |
+| `quality-profiles/` | `quality_profile` | `trash_id`, `name`, `trash_description`, `trash_score_set` (optional score set name; absent uses `default` scores), `upgradeAllowed`, `cutoff` (quality or group name), `minFormatScore`, `cutoffFormatScore`, `minUpgradeFormatScore`, `language`, `items` (quality name, `allowed`, optional nested `items` for a group), `formatItems` (format name to custom format trash id), `trash_quality_definition` (optional map of size set type to quality size trash id) |
 | `quality-size/` | `quality_size` | `trash_id`, `type`, `qualities` (quality name, `min`, `preferred`, `max` in megabytes per minute). The file has no `name`; the file stem is the stored name |
 
 Groups are browse-only in both trees: applying one would write scores into
@@ -198,7 +198,9 @@ custom formats it references when they are missing, sets their scores, and
 sets the profile's own quality sizes when the guide profile's
 `trash_quality_definition` names a synced quality size set;
 applying a quality size overwrites the listed quality definitions. The custom formats a profile apply creates inherit the
-profile's keep-in-sync flag. Quality names resolve in the naming of the
+profile's keep-in-sync flag. Each referenced format's score is read from the
+profile's `trash_score_set` entry in `trash_scores`, then `default`, then 0.
+Quality names resolve in the naming of the
 item's own tree: a Sonarr item names `Bluray-2160p Remux` where a Radarr
 item names `Remux-2160p`, and both resolve to the stored quality id. The
 Sonarr compat layer maps that id back to Sonarr's on output. An unknown

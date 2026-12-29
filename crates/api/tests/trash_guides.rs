@@ -25,6 +25,9 @@ const HDR_SHOW: &str = "505d871304820ba7106b693be6fe4a9e";
 const PROFILE_SHOW: &str = "76a5053bdb2d1e4a8f16a69a37d46c12";
 const SIZE_SHOW: &str = "bef99584217af744e404ed44a33af589";
 const GROUP_SHOW: &str = "7e1724c5da59e7474803ad25be98f6a3";
+const ANIME_PROFILE: &str = "20e0fc959f1f1704bed501f23bdae76f";
+const FRENCH_PROFILE: &str = "58e8dc75731040612dd6f4ac0676bfd7";
+const NOT_FRENCH: &str = "322fca6f8f3694acc1401ddb530fd33d";
 
 struct App {
     router: Router,
@@ -274,6 +277,17 @@ fn guide_item<'a>(items: &'a Value, trash_id: &str) -> &'a Value {
         .unwrap()
 }
 
+fn score_of(profile: &Value, name: &str) -> i64 {
+    profile["formatScores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("no score for {name}: {profile}"))["score"]
+        .as_i64()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
     let server = MockServer::start().await;
@@ -288,7 +302,7 @@ async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
 
     let first = sync(&app).await;
     assert_eq!(first["changed"], true);
-    assert_eq!(first["added"], 10);
+    assert_eq!(first["added"], 16);
 
     let items = get(&app, "/api/v1/trash-guides").await;
     // The profile fixture carries a trash_url; the sync that just ran stamps
@@ -302,11 +316,11 @@ async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
     assert!(!items["lastSyncAt"].is_null(), "{items}");
     let items = items["items"].clone();
     let items = items.as_array().unwrap();
-    assert_eq!(items.len(), 10);
+    assert_eq!(items.len(), 16);
     let count = |kind: &str| items.iter().filter(|item| item["kind"] == kind).count();
-    assert_eq!(count("custom_format"), 4);
+    assert_eq!(count("custom_format"), 8);
     assert_eq!(count("cf_group"), 2);
-    assert_eq!(count("quality_profile"), 2);
+    assert_eq!(count("quality_profile"), 4);
     assert_eq!(count("quality_size"), 2);
     // The Radarr tree loads as `movie`, the Sonarr tree as `show` (#364).
     let media_count = |media_kind: &str| {
@@ -316,7 +330,7 @@ async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
             .count()
     };
     assert_eq!(media_count("movie"), 6);
-    assert_eq!(media_count("show"), 4);
+    assert_eq!(media_count("show"), 10);
     let show_profile = items
         .iter()
         .find(|item| item["trashId"] == PROFILE_SHOW)
@@ -643,6 +657,169 @@ async fn applying_a_quality_size_updates_the_definitions() {
     assert_eq!(web["preferredSize"], 1999.0);
     assert_eq!(web["maxSize"], 2000.0);
     assert_eq!(find("Bluray-1080p")["minSize"], 50.8);
+}
+
+#[tokio::test]
+async fn applying_the_anime_profile_uses_its_score_set() {
+    let (app, _server) = synced_app().await;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [{ "kind": "quality_profile", "trashId": ANIME_PROFILE, "mediaKind": "show" }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", ANIME_PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{}", profile.id)).await;
+    assert_eq!(profile["name"], "[Anime] Remux-1080p");
+    assert_eq!(score_of(&profile, "Remux Tier 01"), 975);
+    assert_eq!(score_of(&profile, "NF"), 4);
+    assert_eq!(score_of(&profile, "Anime BD Tier 01"), 1400);
+}
+
+#[tokio::test]
+async fn applying_the_french_profile_scores_without_a_default() {
+    let (app, _server) = synced_app().await;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [{ "kind": "quality_profile", "trashId": FRENCH_PROFILE, "mediaKind": "show" }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", FRENCH_PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{}", profile.id)).await;
+    assert_eq!(score_of(&profile, "Language: Not French"), -10000);
+}
+
+#[tokio::test]
+async fn the_next_sync_corrects_an_applied_profile_and_reports_the_others() {
+    let server = MockServer::start().await;
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let without_score_set = |path: &str| -> Vec<u8> {
+        let text = std::fs::read_to_string(fixtures_dir().join(path)).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("trash_score_set");
+        serde_json::to_vec(&value).unwrap()
+    };
+    let anime_profile =
+        without_score_set("docs/json/sonarr/quality-profiles/anime-remux-1080p.json");
+    let french_profile = without_score_set(
+        "docs/json/sonarr/quality-profiles/french-multi-vf-bluray-web-1080p.json",
+    );
+    let archive = zip_fixture(&[
+        (
+            "docs/json/sonarr/quality-profiles/anime-remux-1080p.json",
+            anime_profile.as_slice(),
+        ),
+        (
+            "docs/json/sonarr/quality-profiles/french-multi-vf-bluray-web-1080p.json",
+            french_profile.as_slice(),
+        ),
+    ]);
+    mount_guide(&server, commit, "\"v1\"", archive).await;
+    let app = App::new(source(&server)).await;
+    sync(&app).await;
+
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [
+                {
+                    "kind": "quality_profile",
+                    "trashId": ANIME_PROFILE,
+                    "mediaKind": "show",
+                    "keepInSync": true
+                },
+                {
+                    "kind": "quality_profile",
+                    "trashId": FRENCH_PROFILE,
+                    "mediaKind": "show"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let anime = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", ANIME_PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let french = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", FRENCH_PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = get(&app, &format!("/api/v1/quality-profiles/{}", anime.id)).await;
+    assert_eq!(score_of(&before, "Remux Tier 01"), 1900);
+    assert_eq!(score_of(&before, "NF"), 75);
+    let before = get(&app, &format!("/api/v1/quality-profiles/{}", french.id)).await;
+    assert_eq!(score_of(&before, "Language: Not French"), 0);
+
+    // The stored guide rows now carry the score sets of the current guide
+    // files, while the applied snapshots keep the scores of the earlier
+    // lookup, as on a server that synced before this fix.
+    let items = unseenarr_core::trash::parse_archive(&zip_fixture(&[])).unwrap();
+    let values = items
+        .into_iter()
+        .map(|item| db::trash_guides::Values {
+            kind: item.kind,
+            media_kind: item.media_kind.as_str().to_owned(),
+            trash_id: item.trash_id,
+            name: item.name,
+            description: item.description,
+            trash_url: item.trash_url,
+            data: item.data,
+            guide_commit: commit.to_owned(),
+        })
+        .collect();
+    db::trash_guides::sync(&app.state.db, values).await.unwrap();
+
+    let result = sync(&app).await;
+    assert_eq!(result["changed"], true, "{result}");
+    let applied = result["applied"].as_array().unwrap();
+    assert!(
+        applied
+            .iter()
+            .all(|change| change["trashId"] != FRENCH_PROFILE),
+        "{result}"
+    );
+    let profile_change = applied
+        .iter()
+        .find(|change| change["trashId"] == ANIME_PROFILE)
+        .unwrap_or_else(|| panic!("no profile update in {result}"));
+    assert_eq!(profile_change["action"], "update", "{result}");
+    let score_changes = profile_change["scoreChanges"].as_array().unwrap();
+    let score_change = |name: &str| {
+        score_changes
+            .iter()
+            .find(|change| change["name"] == name)
+            .unwrap_or_else(|| panic!("no score change for {name}: {result}"))
+    };
+    assert_eq!(score_change("Remux Tier 01")["oldScore"], 1900);
+    assert_eq!(score_change("Remux Tier 01")["newScore"], 975);
+    assert_eq!(score_change("NF")["oldScore"], 75);
+    assert_eq!(score_change("NF")["newScore"], 4);
+
+    let after = get(&app, &format!("/api/v1/quality-profiles/{}", anime.id)).await;
+    assert_eq!(score_of(&after, "Remux Tier 01"), 975);
+    assert_eq!(score_of(&after, "NF"), 4);
+    assert_eq!(score_of(&after, "Anime BD Tier 01"), 1400);
+    let after = get(&app, &format!("/api/v1/quality-profiles/{}", french.id)).await;
+    assert_eq!(score_of(&after, "Language: Not French"), 0);
+
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, ANIME_PROFILE), "synced");
+    assert_eq!(state_of(&items, FRENCH_PROFILE), "update_available");
+    let french_item = guide_item(&items, FRENCH_PROFILE);
+    assert_eq!(french_item["guideData"]["formatScores"][NOT_FRENCH], -10000);
 }
 
 #[tokio::test]
