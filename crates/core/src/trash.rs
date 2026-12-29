@@ -146,6 +146,7 @@ impl Default for Source {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GuideCustomFormat {
     pub trash_id: String,
+    /// Scores keyed by score set name (`trash_score_set`) or `default`.
     #[serde(default)]
     pub trash_scores: BTreeMap<String, i32>,
     #[serde(flatten)]
@@ -195,6 +196,10 @@ pub struct GuideProfile {
     pub min_upgrade_format_score: i32,
     #[serde(default)]
     pub language: String,
+    /// The score set this profile reads from each custom format's
+    /// `trash_scores`; absent when it uses `default`.
+    #[serde(default)]
+    pub trash_score_set: Option<String>,
     #[serde(default)]
     pub items: Vec<GuideProfileItem>,
     #[serde(default, rename = "formatItems")]
@@ -203,6 +208,20 @@ pub struct GuideProfile {
     /// Sonarr tree), with each set's quality size trash id.
     #[serde(default, rename = "trash_quality_definition")]
     pub trash_quality_definition: BTreeMap<String, String>,
+}
+
+impl GuideCustomFormat {
+    /// The score this format gives a profile: its `trash_score_set` entry,
+    /// then `default`, then 0.
+    pub fn score_for(&self, profile: &GuideProfile) -> i32 {
+        profile
+            .trash_score_set
+            .as_deref()
+            .and_then(|set| self.trash_scores.get(set))
+            .or_else(|| self.trash_scores.get("default"))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 fn default_min_upgrade() -> i32 {
@@ -423,15 +442,10 @@ mod tests {
     #[test]
     fn parses_fixture_dir() {
         let items = parse_dir(Path::new(FIXTURES)).unwrap();
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 16);
         for media_kind in MediaKind::ALL {
             assert_eq!(
                 count(&items, media_kind, Kind::CfGroup),
-                1,
-                "{media_kind:?}"
-            );
-            assert_eq!(
-                count(&items, media_kind, Kind::QualityProfile),
                 1,
                 "{media_kind:?}"
             );
@@ -441,8 +455,10 @@ mod tests {
                 "{media_kind:?}"
             );
         }
+        assert_eq!(count(&items, MediaKind::Movie, Kind::QualityProfile), 1);
+        assert_eq!(count(&items, MediaKind::Show, Kind::QualityProfile), 3);
         assert_eq!(count(&items, MediaKind::Movie, Kind::CustomFormat), 3);
-        assert_eq!(count(&items, MediaKind::Show, Kind::CustomFormat), 1);
+        assert_eq!(count(&items, MediaKind::Show, Kind::CustomFormat), 5);
         assert!(items.iter().all(|i| !i.trash_id.is_empty()));
         let find = |media_kind: MediaKind, name: &str| {
             items
@@ -599,5 +615,54 @@ mod tests {
         let profile: GuideProfile = serde_json::from_str(&text).unwrap();
         assert_eq!(profile.format_items.len(), 3);
         assert_eq!(profile.min_upgrade_format_score, 1);
+        assert_eq!(profile.trash_score_set, None);
+        let text = std::fs::read_to_string(format!(
+            "{FIXTURES}/docs/json/sonarr/quality-profiles/anime-remux-1080p.json"
+        ))
+        .unwrap();
+        let profile: GuideProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(profile.trash_score_set.as_deref(), Some("anime-sonarr"));
+    }
+
+    #[test]
+    fn profile_score_uses_the_score_set_then_default() {
+        let profile = |score_set: Option<&str>| -> GuideProfile {
+            let mut value = serde_json::json!({
+                "trash_id": "p",
+                "name": "P",
+                "cutoff": "Bluray-1080p"
+            });
+            if let Some(score_set) = score_set {
+                value["trash_score_set"] = serde_json::json!(score_set);
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let format = |scores: serde_json::Value| -> GuideCustomFormat {
+            serde_json::from_value(serde_json::json!({
+                "trash_id": "f",
+                "name": "F",
+                "trash_scores": scores
+            }))
+            .unwrap()
+        };
+        let anime = format(serde_json::json!({
+            "default": 1900,
+            "anime-sonarr": 975,
+            "french-multi-vf": 0
+        }));
+        assert_eq!(anime.score_for(&profile(Some("anime-sonarr"))), 975);
+        // A zero in the named set wins over the default.
+        assert_eq!(anime.score_for(&profile(Some("french-multi-vf"))), 0);
+        assert_eq!(anime.score_for(&profile(None)), 1900);
+        assert_eq!(anime.score_for(&profile(Some("german-anime"))), 1900);
+        let not_french = format(serde_json::json!({
+            "french-multi-vf": -10000,
+            "french-vostfr": 0
+        }));
+        assert_eq!(
+            not_french.score_for(&profile(Some("french-multi-vf"))),
+            -10000
+        );
+        assert_eq!(not_french.score_for(&profile(None)), 0);
     }
 }

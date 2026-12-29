@@ -362,13 +362,7 @@ fn guide_profile(
     let mut format_scores = BTreeMap::new();
     for trash_id in guide.format_items.values() {
         if let Some(format) = formats.get(trash_id) {
-            let score = format
-                .trash_scores
-                .get(&guide.trash_id)
-                .or_else(|| format.trash_scores.get("default"))
-                .copied()
-                .unwrap_or(0);
-            format_scores.insert(trash_id.clone(), score);
+            format_scores.insert(trash_id.clone(), format.score_for(guide));
         }
     }
     Ok(ProfileSnapshot {
@@ -1800,14 +1794,6 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
     let stored_commit = db::settings::get_string(&state.db, COMMIT_KEY)
         .await
         .map_err(failed)?;
-    let unchanged = |commit: Option<String>| SyncResult {
-        commit: commit.unwrap_or_default(),
-        changed: false,
-        added: 0,
-        updated: 0,
-        removed: 0,
-        applied: Vec::new(),
-    };
 
     let mut request = state
         .http
@@ -1821,7 +1807,14 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
     let response = request.send().await.map_err(unavailable)?;
     if response.status().as_u16() == 304 {
         mark_synced(state).await?;
-        return Ok(unchanged(stored_commit));
+        let applied = reapply_kept_in_sync(state).await?;
+        return Ok(sync_result(
+            stored_commit.unwrap_or_default(),
+            0,
+            0,
+            0,
+            applied,
+        ));
     }
     if !response.status().is_success() {
         return Err(unavailable(format!("commits: {}", response.status())));
@@ -1853,7 +1846,8 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
                 .map_err(failed)?;
         }
         mark_synced(state).await?;
-        return Ok(unchanged(Some(commit)));
+        let applied = reapply_kept_in_sync(state).await?;
+        return Ok(sync_result(commit, 0, 0, 0, applied));
     }
 
     let url = format!(
@@ -1914,7 +1908,37 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
         .map_err(failed)?;
     mark_synced(state).await?;
 
-    // Re-apply the items kept in sync whose guide data changed.
+    let applied = reapply_kept_in_sync(state).await?;
+    Ok(sync_result(
+        commit,
+        counts.added,
+        counts.updated,
+        counts.removed,
+        applied,
+    ))
+}
+
+fn sync_result(
+    commit: String,
+    added: usize,
+    updated: usize,
+    removed: usize,
+    applied: Vec<AppliedChange>,
+) -> SyncResult {
+    SyncResult {
+        commit,
+        changed: added + updated + removed > 0 || !applied.is_empty(),
+        added,
+        updated,
+        removed,
+        applied,
+    }
+}
+
+/// Re-applies the items kept in sync whose guide data changed since their last
+/// apply. It also runs when the guide commit did not change, so a corrected
+/// guide hash reaches profiles applied before the correction.
+async fn reapply_kept_in_sync(state: &AppState) -> Result<Vec<AppliedChange>, Problem> {
     let mut applied = Vec::new();
     let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
     for row in rows {
@@ -1942,12 +1966,5 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
                 .filter(|change| change.action != "skip"),
         );
     }
-    Ok(SyncResult {
-        commit,
-        changed: counts.changed() || !applied.is_empty(),
-        added: counts.added,
-        updated: counts.updated,
-        removed: counts.removed,
-        applied,
-    })
+    Ok(applied)
 }
