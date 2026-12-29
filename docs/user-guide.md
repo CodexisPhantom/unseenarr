@@ -306,6 +306,9 @@ add root folders that Unseenarr does not have yet.
 A source keeps a map of what it already imported. Running it again
 creates nothing twice, so a failed run is safe to repeat after you fix
 the cause. Import is read-only against Radarr. Radarr is not modified.
+Use Edit on a saved source to change its name, URL, API key, resource
+groups, target quality profile, path mapping or quality size setting
+without adding it again.
 
 Radarr masks secret fields in its indexer and download client lists.
 Imported indexers arrive disabled. Enter their keys again under Settings,
@@ -395,23 +398,26 @@ folders.
 
 ## Import indexers from Prowlarr
 
-The API accepts a Prowlarr import source. The web interface has no
-Prowlarr import page yet. Only the Radarr and Sonarr import pages exist.
+The page is `/import/prowlarr`. It needs `import:run`.
 
-The practical path in the web interface is manual. For each indexer in
-Prowlarr, add one indexer under Settings, Indexers. A torrent indexer
-becomes a Torznab indexer. A usenet indexer becomes a Newznab indexer.
-Both point at Prowlarr's per-indexer feed,
-`<prowlarr>/<indexerId>/api`, for example `http://prowlarr:9696/1/api`.
-Use Prowlarr's API key as the indexer key. Save, then Test each one.
+1. Keep Prowlarr running. In Prowlarr, copy the API key from Settings,
+   General.
+2. On the import page, enter a name, the Prowlarr URL such as
+   `http://prowlarr:9696`, and the API key. Press Test connection. The page
+   shows the app name, instance name, and version Prowlarr reports.
+3. Press Save source, then press Preview on the source row. A preview counts
+   everything a run would do without writing. Read the report, fix problems,
+   then press Run import.
 
-An API import source with kind `prowlarr` does the same mapping for you.
 Every Prowlarr indexer becomes one enabled indexer here, at the
 per-indexer feed, carrying the Prowlarr API key. The original Cardigann
 definition is not rebuilt, because Prowlarr masks each indexer's own key
 and a Cardigann definition signs in with a username and password that
 Unseenarr does not model. Prowlarr tags are not imported. A Prowlarr
-source imports the indexers group only. See
+source imports the indexers group only. Use Edit on the source row to
+change its name, URL or API key. To add one indexer by hand instead, use
+Settings, Indexers: a torrent indexer becomes Torznab and a usenet indexer
+becomes Newznab, both at `<prowlarr>/<indexerId>/api`. See
 [08-integrations.md](08-integrations.md).
 
 ## Seerr setup

@@ -362,9 +362,9 @@ import; an empty list or absent field imports every group of that kind.
 (Radarr movie, Sonarr show) and is rejected for Prowlarr. `remotePath` and
 `localPath` are both set or both null. A duplicate URL answers 409.
 
-`POST /api/v1/import-sources/test` takes `kind` (`radarr`, the default, or
-`sonarr`; `prowlarr` is rejected with 422), `url` and `apiKey`, stores nothing
-and answers the source's `appName`, `instanceName` and `version`.
+`POST /api/v1/import-sources/test` takes `kind` (`radarr`, the default,
+`prowlarr` or `sonarr`), `url` and `apiKey`, stores nothing and answers the
+source's `appName`, `instanceName` and `version`.
 `PATCH /api/v1/import-sources/{id}` changes an import source. A field that is
 absent keeps its stored value, and `null` clears `targetQualityProfileId`,
 `remotePath` and `localPath`; the other fields reject `null`. `apiKey` absent

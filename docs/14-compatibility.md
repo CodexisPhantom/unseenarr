@@ -61,7 +61,9 @@ Prowlarr reports one category list; ids 5000 to 5999 become the indexer's
 TV categories and the rest become its movie categories. Imported entries
 arrive enabled and are safe to re-run.
 A Prowlarr source has no quality definitions and imports the `indexers`
-group only; it is ordered and listed with the Radarr sources.
+group only; it is ordered with all other sources. The page is
+`/import/prowlarr`, with preview and run, the ↑/↓ order, Edit and the
+report; `POST /import-sources/test` accepts a `kind` of `prowlarr`.
 
 Sonarr (`kind` `sonarr`, #97) reads the same way, with shows in place of
 movies:

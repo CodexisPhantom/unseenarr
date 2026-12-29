@@ -608,7 +608,7 @@ values. The page is `/import/sonarr`; the mapping is in
 
 | | |
 |---|---|
-| Endpoints (v1, read-only) | `GET /api/v1/indexer` |
+| Endpoints (v1, read-only) | `GET /api/v1/indexer`, `GET /api/v1/system/status` |
 | Auth | `X-Api-Key` header |
 | Rate limits | None |
 | Failure | The run stops with `502 import_source_failed` and is safe to re-run |
@@ -626,6 +626,11 @@ key, and a Cardigann definition signs in with a user name and password
 that Unseenarr does not model. The feed also keeps Prowlarr's category
 mapping. Prowlarr tags are not imported; they are Prowlarr ids and need
 endpoints outside this issue.
+
+The page is `/import/prowlarr`: saved sources with preview and run, the
+↑/↓ order, Edit for every setting the source kind accepts and the report.
+`POST /import-sources/test` accepts a `kind` of `prowlarr` for these
+sources.
 
 ## Notifications (M11)
 
