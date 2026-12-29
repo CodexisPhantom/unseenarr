@@ -185,7 +185,9 @@ Applying a group returns a `skip` change with reason `browse_only`.
 
 Sync sends one conditional request to
 `https://api.github.com/repos/TRaSH-Guides/Guides/commits/master` with the
-stored ETag; `304 Not Modified` ends the sync. A new commit downloads
+stored ETag. `304 Not Modified` skips the archive download and re-applies
+kept-in-sync items whose computed guide hash changed; the same re-apply runs
+when the latest commit matches the stored commit. A new commit downloads
 `https://codeload.github.com/TRaSH-Guides/Guides/zip/{sha}` once. The codeload
 archive does not answer `If-None-Match`, so the conditional request is on the
 commits endpoint. Every item is stored in `trash_guide_items` with its media

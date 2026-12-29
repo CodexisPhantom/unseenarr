@@ -28,6 +28,7 @@ const GROUP_SHOW: &str = "7e1724c5da59e7474803ad25be98f6a3";
 const ANIME_PROFILE: &str = "20e0fc959f1f1704bed501f23bdae76f";
 const FRENCH_PROFILE: &str = "58e8dc75731040612dd6f4ac0676bfd7";
 const NOT_FRENCH: &str = "322fca6f8f3694acc1401ddb530fd33d";
+const WEB_TIER_01: &str = "c20f169ef63c5f40c2def54abaf4438e";
 
 struct App {
     router: Router,
@@ -820,6 +821,353 @@ async fn the_next_sync_corrects_an_applied_profile_and_reports_the_others() {
     assert_eq!(state_of(&items, FRENCH_PROFILE), "update_available");
     let french_item = guide_item(&items, FRENCH_PROFILE);
     assert_eq!(french_item["guideData"]["formatScores"][NOT_FRENCH], -10000);
+}
+
+#[tokio::test]
+async fn a_targeted_kept_in_sync_profile_keeps_its_name_on_sync() {
+    let server = MockServer::start().await;
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let anime_profile = {
+        let text = std::fs::read_to_string(
+            fixtures_dir().join("docs/json/sonarr/quality-profiles/anime-remux-1080p.json"),
+        )
+        .unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("trash_score_set");
+        serde_json::to_vec(&value).unwrap()
+    };
+    let archive = zip_fixture(&[(
+        "docs/json/sonarr/quality-profiles/anime-remux-1080p.json",
+        anime_profile.as_slice(),
+    )]);
+    mount_guide(&server, commit, "\"v1\"", archive).await;
+    let app = App::new(source(&server)).await;
+    sync(&app).await;
+
+    let target_id = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            media_kind: "show".to_owned(),
+            name: "Mine".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            quality_sizes: None,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            media_kind: "show".to_owned(),
+            name: "[Anime] Remux-1080p".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            quality_sizes: None,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [{
+                "kind": "quality_profile",
+                "trashId": ANIME_PROFILE,
+                "mediaKind": "show",
+                "keepInSync": true,
+                "targetProfileId": target_id
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let before = get(&app, &format!("/api/v1/quality-profiles/{target_id}")).await;
+    assert_eq!(score_of(&before, "Remux Tier 01"), 1900);
+
+    // The stored guide rows now carry the score set while the applied snapshot
+    // keeps the scores of the earlier lookup.
+    let items = unseenarr_core::trash::parse_archive(&zip_fixture(&[])).unwrap();
+    let values = items
+        .into_iter()
+        .map(|item| db::trash_guides::Values {
+            kind: item.kind,
+            media_kind: item.media_kind.as_str().to_owned(),
+            trash_id: item.trash_id,
+            name: item.name,
+            description: item.description,
+            trash_url: item.trash_url,
+            data: item.data,
+            guide_commit: commit.to_owned(),
+        })
+        .collect();
+    db::trash_guides::sync(&app.state.db, values).await.unwrap();
+
+    let result = sync(&app).await;
+    assert_eq!(result["changed"], true, "{result}");
+    assert!(
+        result["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["trashId"] == ANIME_PROFILE && change["action"] == "update"),
+        "{result}"
+    );
+    let after = get(&app, &format!("/api/v1/quality-profiles/{target_id}")).await;
+    assert_eq!(after["name"], "Mine");
+    assert_eq!(score_of(&after, "Remux Tier 01"), 975);
+    assert_eq!(score_of(&after, "NF"), 4);
+    let profiles = get(&app, "/api/v1/quality-profiles").await;
+    let names: Vec<&str> = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Mine"), "{names:?}");
+    assert!(names.contains(&"[Anime] Remux-1080p"), "{names:?}");
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, ANIME_PROFILE), "synced");
+}
+
+#[tokio::test]
+async fn a_not_modified_sync_reapplies_kept_profiles_and_keeps_local_edits() {
+    let server = MockServer::start().await;
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let without_score_set = |path: &str| -> Vec<u8> {
+        let text = std::fs::read_to_string(fixtures_dir().join(path)).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("trash_score_set");
+        serde_json::to_vec(&value).unwrap()
+    };
+    let anime_profile =
+        without_score_set("docs/json/sonarr/quality-profiles/anime-remux-1080p.json");
+    let french_profile = without_score_set(
+        "docs/json/sonarr/quality-profiles/french-multi-vf-bluray-web-1080p.json",
+    );
+    let archive = zip_fixture(&[
+        (
+            "docs/json/sonarr/quality-profiles/anime-remux-1080p.json",
+            anime_profile.as_slice(),
+        ),
+        (
+            "docs/json/sonarr/quality-profiles/french-multi-vf-bluray-web-1080p.json",
+            french_profile.as_slice(),
+        ),
+    ]);
+    mount_guide(&server, commit, "\"v1\"", archive).await;
+    let app = App::new(source(&server)).await;
+    sync(&app).await;
+
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [
+                {
+                    "kind": "quality_profile",
+                    "trashId": ANIME_PROFILE,
+                    "mediaKind": "show",
+                    "keepInSync": true
+                },
+                {
+                    "kind": "quality_profile",
+                    "trashId": FRENCH_PROFILE,
+                    "mediaKind": "show",
+                    "keepInSync": true
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let anime = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", ANIME_PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let french = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", FRENCH_PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let french_path = format!("/api/v1/quality-profiles/{}", french.id);
+    let (status, edited) = app
+        .owner(
+            Method::PATCH,
+            &french_path,
+            Some(json!({
+                "qualitySizes": [
+                    { "qualityId": 1, "minSize": 9.0, "preferredSize": 95.0, "maxSize": 100.0 }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+
+    let items = unseenarr_core::trash::parse_archive(&zip_fixture(&[])).unwrap();
+    let values = items
+        .into_iter()
+        .map(|item| db::trash_guides::Values {
+            kind: item.kind,
+            media_kind: item.media_kind.as_str().to_owned(),
+            trash_id: item.trash_id,
+            name: item.name,
+            description: item.description,
+            trash_url: item.trash_url,
+            data: item.data,
+            guide_commit: commit.to_owned(),
+        })
+        .collect();
+    db::trash_guides::sync(&app.state.db, values).await.unwrap();
+
+    server.reset().await;
+    mount_not_modified(&server, "\"v1\"").await;
+    let result = sync(&app).await;
+    assert_eq!(result["commit"], commit, "{result}");
+    assert_eq!(result["changed"], true, "{result}");
+    assert_eq!(result["added"], 0, "{result}");
+    assert_eq!(result["updated"], 0, "{result}");
+    assert_eq!(result["removed"], 0, "{result}");
+    let applied = result["applied"].as_array().unwrap();
+    assert!(
+        applied
+            .iter()
+            .any(|change| { change["trashId"] == ANIME_PROFILE && change["action"] == "update" }),
+        "{result}"
+    );
+    assert!(
+        applied
+            .iter()
+            .all(|change| change["trashId"] != FRENCH_PROFILE),
+        "{result}"
+    );
+    let after = get(&app, &format!("/api/v1/quality-profiles/{}", anime.id)).await;
+    assert_eq!(score_of(&after, "Remux Tier 01"), 975);
+    assert_eq!(score_of(&after, "NF"), 4);
+    let french_after = get(&app, &french_path).await;
+    assert_eq!(french_after["qualitySizes"][0]["minSize"], 9.0);
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, ANIME_PROFILE), "synced");
+    assert_eq!(state_of(&items, FRENCH_PROFILE), "changed_locally");
+}
+
+#[tokio::test]
+async fn a_failed_kept_in_sync_item_does_not_stop_the_others() {
+    let (app, server) = synced_app().await;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [
+                { "kind": "custom_format", "trashId": HDR, "keepInSync": true },
+                { "kind": "custom_format", "trashId": WEB_TIER_01, "keepInSync": true }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            name: "AAA Conflict".to_owned(),
+            media_kind: "movie".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    server.reset().await;
+    let conflict = json!({
+        "trash_id": HDR,
+        "trash_scores": { "default": 500 },
+        "name": "AAA Conflict",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [{
+            "name": "HDR10",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": { "value": "\\b(HDR10)\\b" }
+        }]
+    })
+    .to_string();
+    let renamed = json!({
+        "trash_id": WEB_TIER_01,
+        "trash_scores": { "default": 1700 },
+        "name": "ZZZ Renamed",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [{
+            "name": "Renamed",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": { "value": "\\b(RENAMED)\\b" }
+        }]
+    })
+    .to_string();
+    let archive = zip_fixture(&[
+        ("docs/json/radarr/cf/hdr.json", conflict.as_bytes()),
+        ("docs/json/radarr/cf/web-tier-01.json", renamed.as_bytes()),
+    ]);
+    mount_guide(
+        &server,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "\"v2\"",
+        archive,
+    )
+    .await;
+    let result = sync(&app).await;
+    assert_eq!(result["changed"], true, "{result}");
+    let applied = result["applied"].as_array().unwrap();
+    assert!(
+        applied.iter().all(|change| change["trashId"] != HDR),
+        "{result}"
+    );
+    let web = applied
+        .iter()
+        .find(|change| change["trashId"] == WEB_TIER_01)
+        .unwrap_or_else(|| panic!("the second kept-in-sync format did not apply: {result}"));
+    assert_eq!(web["action"], "update", "{result}");
+
+    let formats = get(&app, "/api/v1/custom-formats").await;
+    let by_trash = |trash_id: &str| {
+        formats
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|format| format["trashId"] == trash_id)
+            .unwrap_or_else(|| panic!("no format {trash_id}: {formats}"))
+            .clone()
+    };
+    let hdr = by_trash(HDR);
+    assert_eq!(hdr["name"], "HDR", "{hdr}");
+    assert_eq!(hdr["specifications"][0]["name"], "DV With HDR10 fallback");
+    let web = by_trash(WEB_TIER_01);
+    assert_eq!(web["name"], "ZZZ Renamed", "{web}");
+    assert_eq!(web["specifications"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        web["specifications"][0]["fields"][0]["value"],
+        "\\b(RENAMED)\\b"
+    );
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, HDR), "update_available");
+    assert_eq!(state_of(&items, WEB_TIER_01), "synced");
 }
 
 #[tokio::test]

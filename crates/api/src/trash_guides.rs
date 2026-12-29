@@ -549,27 +549,23 @@ fn format_map(
 /// The hash that tells whether the guide changed for this item. A profile
 /// hashes its full snapshot, so a score change in a referenced custom format
 /// counts as a change of the profile.
-async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<String, Problem> {
+fn guide_hash(
+    row: &trash_guide_items::Model,
+    cf_rows: &CfRows<'_>,
+    size_rows: &SizeRows<'_>,
+) -> String {
     if row.kind == trash::QUALITY_PROFILE
         && let Ok(guide) = serde_json::from_value::<GuideProfile>(row.data.clone())
-    {
-        let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
-        let cf_rows: CfRows<'_> = rows
-            .iter()
-            .filter(|item| item.kind == trash::CUSTOM_FORMAT)
-            .map(|item| ((item.media_kind.clone(), item.trash_id.clone()), item))
-            .collect();
-        let size_rows = size_rows(&rows);
-        if let Ok(snapshot) = guide_profile(
+        && let Ok(snapshot) = guide_profile(
             &guide,
-            &format_map(&guide, &cf_rows, &row.media_kind),
+            &format_map(&guide, cf_rows, &row.media_kind),
             &row.media_kind,
-            &size_rows,
-        ) {
-            return Ok(trash::hash(&json!(snapshot)));
-        }
+            size_rows,
+        )
+    {
+        return trash::hash(&json!(snapshot));
     }
-    Ok(trash::hash(&row.data))
+    trash::hash(&row.data)
 }
 
 /// The guide content of an item in the same JSON shape [`current_local`]
@@ -638,6 +634,8 @@ fn guide_snapshot(
 async fn state_of(
     state: &AppState,
     row: &trash_guide_items::Model,
+    cf_rows: &CfRows<'_>,
+    size_rows: &SizeRows<'_>,
 ) -> Result<&'static str, Problem> {
     if row.applied_at.is_none() || row.kind == trash::CF_GROUP {
         return Ok("not_applied");
@@ -646,7 +644,8 @@ async fn state_of(
         Some(current) if row.applied_local.as_ref() == Some(&current) => {}
         _ => return Ok("changed_locally"),
     }
-    if row.applied_data_hash.as_deref() != Some(guide_hash(state, row).await?.as_str()) {
+    let hash = guide_hash(row, cf_rows, size_rows);
+    if row.applied_data_hash.as_deref() != Some(hash.as_str()) {
         Ok("update_available")
     } else if row.keep_in_sync {
         Ok("synced")
@@ -882,8 +881,8 @@ async fn plan_profile(
             .await
             .map_err(failed)?;
     // The profile this apply writes to: the chosen target when one is given,
-    // else the profile already linked to this guide item. A target keeps its
-    // own name; only its settings and scores come from the guide.
+    // else the profile already linked to this guide item. A linked profile
+    // keeps its own name; only its settings and scores come from the guide.
     let mut existing = by_trash_id;
     if let Some(target_id) = target_profile_id {
         let target = db::profiles::find(&state.db, target_id)
@@ -903,8 +902,13 @@ async fn plan_profile(
             planned.push(skip(row, keep, "target_taken"));
             return Ok(());
         }
-        snapshot.name = target.name.clone();
         existing = Some(target);
+    }
+    // A targeted profile was applied under its own name, and the sync
+    // re-apply passes no target. Keeping the linked profile's name also stops
+    // the update from colliding with another profile that uses the guide name.
+    if let Some(local) = &existing {
+        snapshot.name = local.name.clone();
     }
     if existing.is_none() {
         let taken = db::profiles::list_for_kind(&state.db, &row.media_kind)
@@ -1183,6 +1187,16 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
         .map(|row| ((row.media_kind.clone(), row.trash_id.clone()), row))
         .collect();
     let size_rows = size_rows(&rows);
+    plan_items_from_rows(state, &rows, &cf_rows, &size_rows, items).await
+}
+
+async fn plan_items_from_rows(
+    state: &AppState,
+    rows: &[trash_guide_items::Model],
+    cf_rows: &CfRows<'_>,
+    size_rows: &SizeRows<'_>,
+    items: &[ApplyItem],
+) -> Result<Vec<Planned>, Problem> {
     let mut requested = Vec::new();
     for item in items {
         let kind = Kind::parse(&item.kind)
@@ -1242,8 +1256,8 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                     keep,
                     force,
                     target_profile_id,
-                    &cf_rows,
-                    &size_rows,
+                    cf_rows,
+                    size_rows,
                     &mut planned,
                 )
                 .await?
@@ -1671,7 +1685,7 @@ pub async fn list(
     let size_rows = size_rows(&rows);
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        let item_state = state_of(&state, row).await?;
+        let item_state = state_of(&state, row, &cf_rows, &size_rows).await?;
         // Diff payloads are only worth their size for items the user must
         // choose about: locally edited or superseded by a guide update.
         let diffable = matches!(item_state, "changed_locally" | "update_available");
@@ -1938,14 +1952,38 @@ fn sync_result(
 /// Re-applies the items kept in sync whose guide data changed since their last
 /// apply. It also runs when the guide commit did not change, so a corrected
 /// guide hash reaches profiles applied before the correction.
+fn warn_reapply_failed(row: &trash_guide_items::Model, problem: &Problem) {
+    tracing::warn!(
+        kind = %row.kind,
+        media_kind = %row.media_kind,
+        trash_id = %row.trash_id,
+        code = %problem.code,
+        title = %problem.title,
+        "trash guide re-apply failed"
+    );
+}
+
 async fn reapply_kept_in_sync(state: &AppState) -> Result<Vec<AppliedChange>, Problem> {
     let mut applied = Vec::new();
     let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
-    for row in rows {
-        if !row.keep_in_sync
-            || row.applied_at.is_none()
-            || state_of(state, &row).await? != "update_available"
-        {
+    let cf_rows: CfRows<'_> = rows
+        .iter()
+        .filter(|row| row.kind == trash::CUSTOM_FORMAT)
+        .map(|row| ((row.media_kind.clone(), row.trash_id.clone()), row))
+        .collect();
+    let size_rows = size_rows(&rows);
+    for row in &rows {
+        if !row.keep_in_sync || row.applied_at.is_none() {
+            continue;
+        }
+        let item_state = match state_of(state, row, &cf_rows, &size_rows).await {
+            Ok(item_state) => item_state,
+            Err(problem) => {
+                warn_reapply_failed(row, &problem);
+                continue;
+            }
+        };
+        if item_state != "update_available" {
             continue;
         }
         let item = ApplyItem {
@@ -1958,13 +1996,27 @@ async fn reapply_kept_in_sync(state: &AppState) -> Result<Vec<AppliedChange>, Pr
             // resolve a `changed_locally` item with `force`.
             force: false,
         };
-        let planned = plan_items(state, std::slice::from_ref(&item)).await?;
-        applied.extend(
-            execute(state, planned)
-                .await?
-                .into_iter()
-                .filter(|change| change.action != "skip"),
-        );
+        let planned = match plan_items_from_rows(
+            state,
+            &rows,
+            &cf_rows,
+            &size_rows,
+            std::slice::from_ref(&item),
+        )
+        .await
+        {
+            Ok(planned) => planned,
+            Err(problem) => {
+                warn_reapply_failed(row, &problem);
+                continue;
+            }
+        };
+        match execute(state, planned).await {
+            Ok(changes) => {
+                applied.extend(changes.into_iter().filter(|change| change.action != "skip"))
+            }
+            Err(problem) => warn_reapply_failed(row, &problem),
+        }
     }
     Ok(applied)
 }
