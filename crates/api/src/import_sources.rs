@@ -138,7 +138,6 @@ fn prowlarr_failed(error: ProwlarrError) -> Problem {
         "The source did not answer",
     );
     problem.detail = Some(error.to_string());
-    tracing::error!(?error, "prowlarr import");
     problem
 }
 

@@ -1,16 +1,6 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use crate::{default_true, null_as_true};
-
-/// Deserializes `null` as `T::default()`, so nullable upstream fields that
-/// Prowlarr emits as `null` parse into the same defaults as omitted keys.
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
+use crate::{default_true, null_as_default, null_as_true};
 
 /// The parts of `GET /api/v1/system/status` a connection test reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,5 +144,34 @@ mod tests {
         }))
         .unwrap();
         assert!(!off.enable_rss && !off.enable_automatic_search && !off.enable_interactive_search);
+    }
+
+    #[test]
+    fn system_status_defaults_null_and_missing_fields() {
+        let null: SystemResource = serde_json::from_value(json!({
+            "appName": null,
+            "instanceName": null,
+            "version": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            null,
+            SystemResource {
+                app_name: String::new(),
+                instance_name: String::new(),
+                version: String::new(),
+            }
+        );
+        let missing: SystemResource = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(missing, SystemResource::default());
+        let present: SystemResource = serde_json::from_value(json!({
+            "appName": "Prowlarr",
+            "instanceName": "Docker",
+            "version": "2.3.0.5236",
+        }))
+        .unwrap();
+        assert_eq!(present.app_name, "Prowlarr");
+        assert_eq!(present.instance_name, "Docker");
+        assert_eq!(present.version, "2.3.0.5236");
     }
 }

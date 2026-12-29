@@ -202,17 +202,25 @@ fn allowed_addresses(found: impl Iterator<Item = SocketAddr>) -> Result<Vec<Sock
     }
 }
 
-/// Follows a redirect only to the same host and at most [`MAX_REDIRECTS`]
-/// times.
+/// True when a redirect keeps the scheme, host and port, so credentials for
+/// the original origin stay same-origin.
+fn same_origin(from: &Url, to: &Url) -> bool {
+    from.scheme() == to.scheme()
+        && from.host() == to.host()
+        && from.port_or_known_default() == to.port_or_known_default()
+}
+
+/// Follows a redirect only to the same scheme, host and port and at most
+/// [`MAX_REDIRECTS`] times.
 fn redirect_policy() -> Policy {
     Policy::custom(|attempt| {
-        let same_host = attempt
+        let stays_same_origin = attempt
             .previous()
             .last()
-            .is_some_and(|from| from.host() == attempt.url().host());
+            .is_some_and(|from| same_origin(from, attempt.url()));
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
-        } else if !same_host || check_url(attempt.url()).is_err() {
+        } else if !stays_same_origin || check_url(attempt.url()).is_err() {
             attempt.stop()
         } else {
             attempt.follow()
@@ -1109,5 +1117,82 @@ mod tests {
             .send()
             .await;
         assert!(result.unwrap_err().is_redirect());
+    }
+
+    #[test]
+    fn a_redirect_must_keep_scheme_host_and_port() {
+        for (from, to, allowed) in [
+            (
+                "https://indexer.example/api",
+                "https://indexer.example/v1",
+                true,
+            ),
+            (
+                "https://indexer.example:443/api",
+                "https://indexer.example/v1",
+                true,
+            ),
+            (
+                "https://indexer.example/api",
+                "http://indexer.example/api",
+                false,
+            ),
+            (
+                "http://indexer.example/api",
+                "https://indexer.example/api",
+                false,
+            ),
+            (
+                "https://indexer.example/api",
+                "https://indexer.example:8443/api",
+                false,
+            ),
+            (
+                "https://indexer.example/api",
+                "https://other.example/api",
+                false,
+            ),
+        ] {
+            assert_eq!(same_origin(&url(from), &url(to)), allowed, "{from} -> {to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_port_is_not_followed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let target_hits = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = target.accept().await.unwrap();
+                target_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        let redirect = serve(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/target\r\nContent-Length: 0\r\n\r\n",
+            target_addr.port()
+        ))
+        .await;
+        let client = OutboundClient::new().unwrap();
+        let response = client
+            .request(
+                Method::GET,
+                &format!("http://127.0.0.1:{}/", redirect.port()),
+            )
+            .unwrap()
+            .header("X-Api-Key", "secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }
