@@ -1643,6 +1643,71 @@ async fn a_connection_is_tested_without_being_saved() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
+#[tokio::test]
+async fn a_prowlarr_connection_is_tested_without_being_saved() {
+    let (app, _tmdb) = app().await;
+    let prowlarr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .and(wiremock::matchers::header("X-Api-Key", KEY))
+        .respond_with(json_body(
+            r#"{"appName":"Prowlarr","instanceName":"Docker","version":"2.3.0.5236"}"#,
+            200,
+        ))
+        .expect(1)
+        .mount(&prowlarr)
+        .await;
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("{SOURCES}/test"),
+            Some(json!({
+                "kind": "prowlarr",
+                "url": prowlarr.uri(),
+                "apiKey": KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appName"], json!("Prowlarr"));
+    assert_eq!(body["instanceName"], json!("Docker"));
+    assert_eq!(body["version"], json!("2.3.0.5236"));
+    assert!(store::list(&app.state.db).await.unwrap().is_empty());
+
+    let rejecting = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&rejecting)
+        .await;
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("{SOURCES}/test"),
+            Some(json!({
+                "kind": "prowlarr",
+                "url": rejecting.uri(),
+                "apiKey": KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("{SOURCES}/test"),
+            Some(json!({
+                "kind": "lidarr",
+                "url": prowlarr.uri(),
+                "apiKey": KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
 // -- Sonarr import (issue #97) ---------------------------------------------
 
 const SONARR_SERIES: &str = include_str!("../../../fixtures/sonarr/series.json");

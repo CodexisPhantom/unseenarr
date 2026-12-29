@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use unseenarr_core::http::{OutboundClient, UrlError, check_url};
 use url::Url;
 
-use super::dto::IndexerResource;
+use super::dto::{IndexerResource, SystemResource};
 
 const AGENT: &str = concat!("Unseenarr/", env!("CARGO_PKG_VERSION"));
 const API_KEY_HEADER: &str = "X-Api-Key";
@@ -198,6 +198,11 @@ impl ProwlarrClient {
     pub async fn indexers(&self) -> Result<Vec<IndexerResource>, ProwlarrError> {
         self.get("indexer").await
     }
+
+    /// `GET /api/v1/system/status`
+    pub async fn system_status(&self) -> Result<SystemResource, ProwlarrError> {
+        self.get("system/status").await
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +214,7 @@ mod tests {
     use crate::prowlarr::dto::IndexerResource;
 
     const INDEXERS: &str = include_str!("../../../../fixtures/prowlarr/indexer.json");
+    const SYSTEM_STATUS: &str = include_str!("../../../../fixtures/prowlarr/system_status.json");
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -243,6 +249,23 @@ mod tests {
             api_key.value.as_ref().and_then(serde_json::Value::as_str),
             Some("********")
         );
+    }
+
+    #[tokio::test]
+    async fn system_status_parses_the_v1_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/system/status"))
+            .and(header("X-Api-Key", KEY))
+            .respond_with(json_ok(SYSTEM_STATUS))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let status = client(&server.uri()).system_status().await.unwrap();
+        assert_eq!(status.app_name, "Prowlarr");
+        assert_eq!(status.instance_name, "Docker");
+        assert_eq!(status.version, "2.3.0.5236");
     }
 
     #[tokio::test]

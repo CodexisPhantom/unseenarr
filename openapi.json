@@ -16009,7 +16009,7 @@
         "properties": {
           "appName": {
             "type": "string",
-            "description": "`Radarr` for a Radarr, `Sonarr` for a Sonarr."
+            "description": "`Radarr` for a Radarr, `Prowlarr` for a Prowlarr, `Sonarr` for a Sonarr."
           },
           "instanceName": {
             "type": "string",
@@ -23825,7 +23825,7 @@
               "string",
               "null"
             ],
-            "description": "The kind of source: `radarr` (the default) or `sonarr`."
+            "description": "The kind of source: `radarr` (the default), `prowlarr` or `sonarr`."
           },
           "url": {
             "type": "string"

@@ -236,6 +236,12 @@
 		Preview first: a preview counts everything a run would do without writing. <a
 			class="underline underline-offset-4"
 			href={resolve('import')}>Adopt a library instead</a
+		>, <a
+			class="underline underline-offset-4"
+			href={resolve('import/radarr')}>import from Radarr</a
+		>, or <a
+			class="underline underline-offset-4"
+			href={resolve('import/prowlarr')}>import from Prowlarr</a
 		>.
 	</p>
 
