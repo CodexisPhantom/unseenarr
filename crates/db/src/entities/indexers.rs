@@ -19,7 +19,8 @@ pub struct Model {
     /// these when set and falls back to `categories` when empty.
     pub tv_categories: Json,
     pub priority: i32,
-    pub use_proxy: bool,
+    /// The proxy for this indexer's traffic, or `None` to connect directly.
+    pub proxy_id: Option<i32>,
     pub enabled: bool,
     /// Use this indexer for the RSS sync (issue #722).
     pub enable_rss: bool,
@@ -58,7 +59,7 @@ impl fmt::Debug for Model {
             .field("categories", &self.categories)
             .field("tv_categories", &self.tv_categories)
             .field("priority", &self.priority)
-            .field("use_proxy", &self.use_proxy)
+            .field("proxy_id", &self.proxy_id)
             .field("enabled", &self.enabled)
             .field("enable_rss", &self.enable_rss)
             .field("enable_automatic_search", &self.enable_automatic_search)

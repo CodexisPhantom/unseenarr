@@ -7669,8 +7669,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -7706,6 +7706,354 @@
           }
         },
         "x-permission": "authenticated"
+      }
+    },
+    "/api/v1/proxies": {
+      "get": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Every proxy, ordered by name, without credentials.",
+        "operationId": "list_proxies",
+        "responses": {
+          "200": {
+            "description": "The proxies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Proxy"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "post": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Adds a named proxy. Its URL is stored encrypted.",
+        "operationId": "create_proxy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewProxy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proxy"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/proxies/{id}": {
+      "delete": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Deletes a proxy. A proxy that indexers use needs a replacement in the JSON\nbody, either another proxy id or `null` to clear the assignment; without a\nbody the delete is refused with 409 `proxy_in_use`.",
+        "operationId": "delete_proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proxy id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyDelete"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The proxy is in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "patch": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Changes a proxy. An absent URL keeps the stored one.",
+        "operationId": "update_proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proxy id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proxy"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/proxies/{id}/test": {
+      "post": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Sends one request through the saved proxy, to check that it works.",
+        "operationId": "test_proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proxy id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The proxy carried the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyTestResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The proxy cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The request through the proxy failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
       }
     },
     "/api/v1/quality-definitions": {
@@ -10743,170 +11091,6 @@
           },
           "404": {
             "description": "No such target",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-permission": "settings:manage"
-      }
-    },
-    "/api/v1/settings/proxy": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "The proxy settings, without the credentials.",
-        "operationId": "get_settings",
-        "responses": {
-          "200": {
-            "description": "The settings",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxySettings"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-permission": "settings:read"
-      },
-      "put": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Changes the proxy. The URL is stored encrypted.",
-        "operationId": "update_settings",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProxySettingsPatch"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "The settings after the change",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxySettings"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The environment sets this setting",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-permission": "settings:manage"
-      }
-    },
-    "/api/v1/settings/proxy/test": {
-      "post": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Sends one request through the saved proxy, to check that it works.",
-        "operationId": "test_proxy",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProxyTest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "The proxy carried the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxyTestResult"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "No proxy is set, or it cannot be used",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "The request through the proxy failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -17560,7 +17744,6 @@
           "categories",
           "tvCategories",
           "priority",
-          "useProxy",
           "minimumDelaySeconds",
           "consecutiveFailures",
           "enabled",
@@ -17638,6 +17821,14 @@
             "format": "int32",
             "description": "1 to 50. The lower number wins when two releases tie."
           },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The proxy for this indexer's traffic. Null connects directly."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -17656,10 +17847,6 @@
           },
           "url": {
             "type": "string"
-          },
-          "useProxy": {
-            "type": "boolean",
-            "description": "Send the traffic through the configured proxy."
           }
         }
       },
@@ -17727,6 +17914,14 @@
             ],
             "format": "int32"
           },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored choice; `null` clears the proxy."
+          },
           "tags": {
             "type": [
               "array",
@@ -17751,12 +17946,6 @@
           "url": {
             "type": [
               "string",
-              "null"
-            ]
-          },
-          "useProxy": {
-            "type": [
-              "boolean",
               "null"
             ]
           }
@@ -19890,6 +20079,14 @@
             "type": "integer",
             "format": "int32"
           },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The proxy for this indexer's traffic. Absent or null connects directly."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -19906,9 +20103,6 @@
           },
           "url": {
             "type": "string"
-          },
-          "useProxy": {
-            "type": "boolean"
           }
         }
       },
@@ -20079,6 +20273,26 @@
           "url": {
             "type": "string",
             "description": "Stored encrypted and never returned."
+          }
+        }
+      },
+      "NewProxy": {
+        "type": "object",
+        "required": [
+          "name",
+          "url"
+        ],
+        "properties": {
+          "bypassLocal": {
+            "type": "boolean",
+            "description": "Requests to local addresses skip the proxy. Defaults to true."
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "`http://`, `https://`, `socks4://`, `socks5://` or `socks5h://`, with\noptional `user:password@`."
           }
         }
       },
@@ -20896,14 +21110,15 @@
           }
         }
       },
-      "ProxySettings": {
+      "Proxy": {
         "type": "object",
         "required": [
-          "hasUrl",
+          "id",
+          "name",
           "hasCredentials",
           "urlMustBeReentered",
           "bypassLocal",
-          "overridden"
+          "indexerCount"
         ],
         "properties": {
           "address": {
@@ -20911,7 +21126,7 @@
               "string",
               "null"
             ],
-            "description": "The proxy address without credentials, for example\n`socks5h://proxy.example:1080`."
+            "description": "The proxy address without credentials, for example\n`socks5h://proxy.example:1080`. Null when the stored URL cannot be read\nor is not valid."
           },
           "bypassLocal": {
             "type": "boolean",
@@ -20921,16 +21136,17 @@
             "type": "boolean",
             "description": "The address carries a user name or a password. They are never returned."
           },
-          "hasUrl": {
-            "type": "boolean",
-            "description": "A proxy is set."
+          "id": {
+            "type": "integer",
+            "format": "int32"
           },
-          "overridden": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`)."
+          "indexerCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Indexers assigned to this proxy."
+          },
+          "name": {
+            "type": "string"
           },
           "urlMustBeReentered": {
             "type": "boolean",
@@ -20938,7 +21154,20 @@
           }
         }
       },
-      "ProxySettingsPatch": {
+      "ProxyDelete": {
+        "type": "object",
+        "properties": {
+          "replacementProxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The proxy to assign to the indexers that use the deleted proxy, or\n`null` to clear their proxy."
+          }
+        }
+      },
+      "ProxyPatch": {
         "type": "object",
         "properties": {
           "bypassLocal": {
@@ -20948,12 +21177,19 @@
             ],
             "description": "Absent keeps the stored value."
           },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent keeps the stored name."
+          },
           "url": {
             "type": [
               "string",
               "null"
             ],
-            "description": "`http://`, `https://`, `socks5://` or `socks5h://`, with optional\n`user:password@`. Absent keeps the stored URL; an empty string removes\nthe proxy."
+            "description": "Absent keeps the stored URL."
           }
         }
       },

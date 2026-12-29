@@ -3,13 +3,15 @@
 //! This module applies the proxy, the per-indexer minimum delay and the kind
 //! factory in one place. Routes and RSS sync never match on the stored kind.
 
+use std::collections::HashMap;
+
 use unseenarr_core::http::OutboundClient;
 use unseenarr_core::indexer::{self, Indexer};
 
 use crate::AppState;
 use crate::error::Problem;
 use crate::indexer_backoff::pace;
-use crate::proxy::indexer_client;
+use crate::proxy::client_for;
 
 pub(crate) enum BuildError {
     Unsupported(String),
@@ -35,33 +37,34 @@ impl BuildError {
 
 /// The proxy clients shared by the indexers of one search or sync run.
 pub(crate) struct IndexerFactory {
-    proxied: Option<Result<OutboundClient, Problem>>,
-    direct: Option<Result<OutboundClient, Problem>>,
+    clients: HashMap<i32, Result<OutboundClient, Problem>>,
 }
 
 impl IndexerFactory {
     /// Builds only the clients the run needs.
-    pub(crate) async fn new(state: &AppState, use_proxy: impl IntoIterator<Item = bool>) -> Self {
-        let mut needs_proxied = false;
-        let mut needs_direct = false;
-        for proxy in use_proxy {
-            if proxy {
-                needs_proxied = true;
-            } else {
-                needs_direct = true;
+    pub(crate) async fn new(
+        state: &AppState,
+        proxy_ids: impl IntoIterator<Item = Option<i32>>,
+    ) -> Self {
+        let mut clients = HashMap::new();
+        for proxy_id in proxy_ids.into_iter().flatten() {
+            if clients.contains_key(&proxy_id) {
+                continue;
             }
+            let client = match db::proxies::find(&state.db, proxy_id).await {
+                Ok(Some(proxy)) => client_for(state, &proxy),
+                Ok(None) => Err(Problem::conflict(
+                    "proxy_not_found",
+                    "The proxy assigned to this indexer no longer exists",
+                )),
+                Err(error) => {
+                    tracing::error!(%error, "indexer proxy lookup");
+                    Err(Problem::internal())
+                }
+            };
+            clients.insert(proxy_id, client);
         }
-        let proxied = if needs_proxied {
-            Some(indexer_client(state, true).await)
-        } else {
-            None
-        };
-        let direct = if needs_direct {
-            Some(indexer_client(state, false).await)
-        } else {
-            None
-        };
-        Self { proxied, direct }
+        Self { clients }
     }
 
     pub(crate) fn check_kind(kind: &str) -> Result<(), BuildError> {
@@ -80,14 +83,15 @@ impl IndexerFactory {
         model: &db::entities::indexers::Model,
         api_key: &str,
     ) -> Result<Box<dyn Indexer>, BuildError> {
-        let client = match model.use_proxy {
-            true => self.proxied.as_ref(),
-            false => self.direct.as_ref(),
-        }
-        .ok_or(BuildError::NotPrepared)?;
-        let http = match client {
-            Ok(http) => http.clone(),
-            Err(problem) => return Err(BuildError::Proxy(problem.clone())),
+        // No proxy assigned means a direct connection. With one assigned, a
+        // proxy that cannot be used is an error and never falls back.
+        let http = match model.proxy_id {
+            None => state.http.clone(),
+            Some(proxy_id) => match self.clients.get(&proxy_id) {
+                Some(Ok(client)) => client.clone(),
+                Some(Err(problem)) => return Err(BuildError::Proxy(problem.clone())),
+                None => return Err(BuildError::NotPrepared),
+            },
         };
         let (min_delay, pacer) = pace(state, model.id, model.minimum_delay_seconds);
         indexer::build(&model.kind, http, &model.url, api_key, min_delay, pacer).ok_or_else(|| {

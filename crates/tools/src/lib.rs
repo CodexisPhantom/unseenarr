@@ -1151,8 +1151,13 @@ pub struct UpdateIndexerInput {
     pub tv_categories: Option<Vec<i32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub use_proxy: Option<bool>,
+    /// The proxy for this indexer's traffic. `null` connects directly.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable"
+    )]
+    pub proxy_id: Option<Option<i32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_delay_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

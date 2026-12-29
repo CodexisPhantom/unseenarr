@@ -643,8 +643,8 @@ pub(crate) async fn search_movie_profile(
         .filter(|indexer| search_kind.allowed(&indexer.model))
         .collect();
 
-    let factory =
-        IndexerFactory::new(&state, enabled_indexers.iter().map(|i| i.model.use_proxy)).await;
+    let proxy_ids: Vec<_> = enabled_indexers.iter().map(|i| i.model.proxy_id).collect();
+    let factory = IndexerFactory::new(&state, proxy_ids).await;
 
     let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
     let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();

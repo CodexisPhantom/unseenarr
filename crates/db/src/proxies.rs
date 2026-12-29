@@ -1,0 +1,363 @@
+//! Named proxies for indexer traffic (issue #719, docs/04-database.md). The
+//! proxy URL can carry credentials, so it arrives encrypted and leaves the
+//! repository only as ciphertext; the API decrypts it where it is needed.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait, sea_query::Expr,
+};
+
+use crate::entities::{indexers, proxies};
+
+/// A proxy with the number of indexers assigned to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proxy {
+    pub model: proxies::Model,
+    pub indexer_count: i64,
+}
+
+/// What a caller sets on a proxy.
+#[derive(Clone, PartialEq)]
+pub struct Values {
+    pub name: String,
+    /// The encrypted URL, as `secret::encrypt` returns it.
+    pub url: String,
+    pub bypass_local: bool,
+}
+
+// Manual `Debug`: the stored URL is a secret.
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values")
+            .field("name", &self.name)
+            .field("url", &crate::secret::REDACTED)
+            .field("bypass_local", &self.bypass_local)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum ProxyError {
+    NotFound,
+    NameTaken,
+    /// Indexers use the proxy and the delete chose no replacement.
+    InUse {
+        indexer_count: i64,
+    },
+    ReplacementIsSelf,
+    ReplacementNotFound,
+    Db(DbErr),
+}
+
+impl From<DbErr> for ProxyError {
+    fn from(error: DbErr) -> Self {
+        match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => Self::NameTaken,
+            _ => Self::Db(error),
+        }
+    }
+}
+
+fn check_url(url: &str) -> Result<(), DbErr> {
+    if crate::secret::is_ciphertext(url) {
+        Ok(())
+    } else {
+        Err(DbErr::Custom("proxy url is not encrypted".into()))
+    }
+}
+
+/// Every proxy, by name, with how many indexers use it.
+pub async fn list(db: &DatabaseConnection) -> Result<Vec<Proxy>, DbErr> {
+    let models = proxies::Entity::find()
+        .order_by_asc(proxies::Column::Name)
+        .all(db)
+        .await?;
+    let mut counts: HashMap<i32, i64> = HashMap::new();
+    for indexer in indexers::Entity::find().all(db).await? {
+        if let Some(id) = indexer.proxy_id {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    Ok(models
+        .into_iter()
+        .map(|model| Proxy {
+            indexer_count: counts.remove(&model.id).unwrap_or(0),
+            model,
+        })
+        .collect())
+}
+
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<proxies::Model>, DbErr> {
+    proxies::Entity::find_by_id(id).one(db).await
+}
+
+/// How many indexers are assigned to `id`.
+pub async fn usage_count(db: &impl ConnectionTrait, id: i32) -> Result<i64, DbErr> {
+    Ok(indexers::Entity::find()
+        .filter(indexers::Column::ProxyId.eq(id))
+        .all(db)
+        .await?
+        .len() as i64)
+}
+
+pub async fn create(db: &DatabaseConnection, values: Values) -> Result<proxies::Model, ProxyError> {
+    check_url(&values.url)?;
+    Ok(proxies::ActiveModel {
+        name: Set(values.name),
+        url: Set(values.url),
+        bypass_local: Set(values.bypass_local),
+        created_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?)
+}
+
+/// Replaces every editable field in one transaction.
+pub async fn update(
+    db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+) -> Result<proxies::Model, ProxyError> {
+    check_url(&values.url)?;
+    let txn = db.begin().await?;
+    let result = update_in(&txn, id, values).await;
+    match result {
+        Ok(model) => {
+            txn.commit().await?;
+            Ok(model)
+        }
+        Err(error) => {
+            let _ = txn.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
+    id: i32,
+    values: Values,
+) -> Result<proxies::Model, ProxyError> {
+    check_url(&values.url)?;
+    let mut proxy: proxies::ActiveModel = find(db, id).await?.ok_or(ProxyError::NotFound)?.into();
+    proxy.name = Set(values.name);
+    proxy.url = Set(values.url);
+    proxy.bypass_local = Set(values.bypass_local);
+    Ok(proxy.update(db).await?)
+}
+
+/// Deletes a proxy. `replacement` is `None` when the delete did not choose a
+/// replacement, `Some(None)` to clear the proxy of every indexer using it and
+/// `Some(Some(id))` to move them to another proxy first. A proxy in use is
+/// never deleted without one.
+pub async fn delete(
+    db: &DatabaseConnection,
+    id: i32,
+    replacement: Option<Option<i32>>,
+) -> Result<(), ProxyError> {
+    let txn = crate::begin_immediate(db).await?;
+    let result: Result<(), ProxyError> = async {
+        if proxies::Entity::find_by_id(id).one(&txn).await?.is_none() {
+            return Err(ProxyError::NotFound);
+        }
+        if let Some(Some(target)) = replacement {
+            if target == id {
+                return Err(ProxyError::ReplacementIsSelf);
+            }
+            if proxies::Entity::find_by_id(target)
+                .one(&txn)
+                .await?
+                .is_none()
+            {
+                return Err(ProxyError::ReplacementNotFound);
+            }
+        }
+        let using = indexers::Entity::find()
+            .filter(indexers::Column::ProxyId.eq(id))
+            .all(&txn)
+            .await?
+            .len() as i64;
+        if using > 0 {
+            match replacement {
+                None => {
+                    return Err(ProxyError::InUse {
+                        indexer_count: using,
+                    });
+                }
+                Some(None) => {
+                    indexers::Entity::update_many()
+                        .col_expr(indexers::Column::ProxyId, Expr::value(Option::<i32>::None))
+                        .filter(indexers::Column::ProxyId.eq(id))
+                        .exec(&txn)
+                        .await?;
+                }
+                Some(Some(target)) => {
+                    indexers::Entity::update_many()
+                        .col_expr(indexers::Column::ProxyId, Expr::value(Some(target)))
+                        .filter(indexers::Column::ProxyId.eq(id))
+                        .exec(&txn)
+                        .await?;
+                }
+            }
+        }
+        let deleted = proxies::Entity::delete_by_id(id).exec(&txn).await?;
+        if deleted.rows_affected == 0 {
+            return Err(ProxyError::NotFound);
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            txn.commit().await?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = txn.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::testing::temp_db;
+
+    fn values(name: &str) -> Values {
+        Values {
+            name: name.into(),
+            url: "v1:needle-1234:y".into(),
+            bypass_local: true,
+        }
+    }
+
+    async fn indexer(db: &DatabaseConnection, name: &str, proxy_id: Option<i32>) -> i32 {
+        crate::indexers::create(
+            db,
+            crate::indexers::Values {
+                name: name.into(),
+                kind: "torznab".into(),
+                url: "http://indexer.test/api".into(),
+                api_key: String::new(),
+                categories: json!([]),
+                tv_categories: json!([]),
+                priority: 25,
+                proxy_id,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                minimum_delay_seconds: 0,
+                tags: vec![],
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+
+    #[tokio::test]
+    async fn create_update_list_and_delete() {
+        let (db, _dir) = temp_db().await;
+        let beta = create(&db, values("Beta")).await.unwrap();
+        create(&db, values("Alpha")).await.unwrap();
+        assert!(matches!(
+            create(&db, values("Alpha")).await,
+            Err(ProxyError::NameTaken)
+        ));
+        let names: Vec<_> = list(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|proxy| proxy.model.name)
+            .collect();
+        assert_eq!(names, ["Alpha", "Beta"]);
+
+        let mut changed = values("Beta");
+        changed.url = "v1:changed:y".into();
+        changed.bypass_local = false;
+        let updated = update(&db, beta.id, changed).await.unwrap();
+        assert_eq!(updated.url, "v1:changed:y");
+        assert!(!updated.bypass_local);
+        assert!(matches!(
+            update(&db, 999, values("Missing")).await,
+            Err(ProxyError::NotFound)
+        ));
+        delete(&db, beta.id, None).await.unwrap();
+        assert!(matches!(
+            delete(&db, beta.id, None).await,
+            Err(ProxyError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn plain_text_url_is_refused_and_debug_redacts_it() {
+        let (db, _dir) = temp_db().await;
+        let mut plain = values("Plain");
+        plain.url = "http://user:needle-1234@proxy.example:8080".into();
+        assert!(!format!("{plain:?}").contains("needle-1234"));
+        assert!(create(&db, plain).await.is_err());
+        assert!(list(&db).await.unwrap().is_empty());
+        let created = create(&db, values("Encrypted")).await.unwrap();
+        assert!(!format!("{created:?}").contains("needle-1234"));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_in_use_is_only_deleted_after_a_replacement_is_chosen() {
+        let (db, _dir) = temp_db().await;
+        let first = create(&db, values("First")).await.unwrap();
+        let second = create(&db, values("Second")).await.unwrap();
+        let indexer_id = indexer(&db, "Indexer", Some(first.id)).await;
+        let listed = list(&db).await.unwrap();
+        let first_listed = listed.iter().find(|p| p.model.id == first.id).unwrap();
+        assert_eq!(first_listed.indexer_count, 1);
+        let second_listed = listed.iter().find(|p| p.model.id == second.id).unwrap();
+        assert_eq!(second_listed.indexer_count, 0);
+
+        assert!(matches!(
+            delete(&db, first.id, None).await,
+            Err(ProxyError::InUse { indexer_count: 1 })
+        ));
+        assert!(matches!(
+            delete(&db, first.id, Some(Some(first.id))).await,
+            Err(ProxyError::ReplacementIsSelf)
+        ));
+        assert!(matches!(
+            delete(&db, first.id, Some(Some(999))).await,
+            Err(ProxyError::ReplacementNotFound)
+        ));
+        assert!(find(&db, first.id).await.unwrap().is_some());
+
+        delete(&db, first.id, Some(Some(second.id))).await.unwrap();
+        assert!(find(&db, first.id).await.unwrap().is_none());
+        assert_eq!(
+            crate::indexers::find(&db, indexer_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            Some(second.id)
+        );
+
+        delete(&db, second.id, Some(None)).await.unwrap();
+        assert_eq!(
+            crate::indexers::find(&db, indexer_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            None
+        );
+    }
+}

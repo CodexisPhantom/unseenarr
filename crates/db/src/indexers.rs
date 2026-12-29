@@ -34,7 +34,8 @@ pub struct Values {
     /// Torznab categories for shows. Empty means not searched for shows.
     pub tv_categories: serde_json::Value,
     pub priority: i32,
-    pub use_proxy: bool,
+    /// The proxy for this indexer's traffic, or `None` to connect directly.
+    pub proxy_id: Option<i32>,
     pub enabled: bool,
     /// Use this indexer for RSS sync (issue #722).
     pub enable_rss: bool,
@@ -60,7 +61,7 @@ impl fmt::Debug for Values {
             .field("categories", &self.categories)
             .field("tv_categories", &self.tv_categories)
             .field("priority", &self.priority)
-            .field("use_proxy", &self.use_proxy)
+            .field("proxy_id", &self.proxy_id)
             .field("enabled", &self.enabled)
             .field("enable_rss", &self.enable_rss)
             .field("enable_automatic_search", &self.enable_automatic_search)
@@ -99,6 +100,8 @@ pub enum IndexerError {
     NameTaken,
     /// A tag id does not exist.
     UnknownTag,
+    /// A proxy id does not exist.
+    UnknownProxy,
     Db(DbErr),
 }
 
@@ -109,6 +112,14 @@ impl From<DbErr> for IndexerError {
             Some(SqlErr::ForeignKeyConstraintViolation(_)) => Self::UnknownTag,
             _ => Self::Db(error),
         }
+    }
+}
+
+fn write_error(error: DbErr) -> IndexerError {
+    match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => IndexerError::NameTaken,
+        Some(SqlErr::ForeignKeyConstraintViolation(_)) => IndexerError::UnknownProxy,
+        _ => IndexerError::Db(error),
     }
 }
 
@@ -195,7 +206,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         categories: Set(values.categories),
         tv_categories: Set(values.tv_categories),
         priority: Set(values.priority),
-        use_proxy: Set(values.use_proxy),
+        proxy_id: Set(values.proxy_id),
         enabled: Set(values.enabled),
         enable_rss: Set(values.enable_rss),
         enable_automatic_search: Set(values.enable_automatic_search),
@@ -205,7 +216,8 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         ..Default::default()
     }
     .insert(&txn)
-    .await?;
+    .await
+    .map_err(write_error)?;
     set_tags(&txn, model.id, &values.tags).await?;
     txn.commit().await?;
     find(db, model.id).await?.ok_or(IndexerError::NotFound)
@@ -247,7 +259,7 @@ pub async fn update_in(
     indexer.categories = Set(values.categories);
     indexer.tv_categories = Set(values.tv_categories);
     indexer.priority = Set(values.priority);
-    indexer.use_proxy = Set(values.use_proxy);
+    indexer.proxy_id = Set(values.proxy_id);
     indexer.enabled = Set(values.enabled);
     indexer.enable_rss = Set(values.enable_rss);
     indexer.enable_automatic_search = Set(values.enable_automatic_search);
@@ -257,7 +269,7 @@ pub async fn update_in(
         indexer.consecutive_failures = Set(0);
         indexer.backoff_until = Set(None);
     }
-    indexer.update(db).await?;
+    indexer.update(db).await.map_err(write_error)?;
     set_tags(db, id, &values.tags).await?;
     find(db, id).await?.ok_or(IndexerError::NotFound)
 }
@@ -464,7 +476,7 @@ mod tests {
             categories: json!([2000]),
             tv_categories: json!([5000]),
             priority: 25,
-            use_proxy: true,
+            proxy_id: None,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -624,7 +636,7 @@ mod tests {
             categories: values.categories,
             tv_categories: values.tv_categories,
             priority: values.priority,
-            use_proxy: values.use_proxy,
+            proxy_id: values.proxy_id,
             enabled: values.enabled,
             enable_rss: values.enable_rss,
             enable_automatic_search: values.enable_automatic_search,

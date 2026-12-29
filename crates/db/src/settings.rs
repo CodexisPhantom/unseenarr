@@ -14,7 +14,6 @@ use crate::secret::{self, Secret, SecretKey};
 pub const SECRET_KEYS: &[&str] = &[
     "tmdb.api_key",
     "tvdb.api_key",
-    "proxy.url",
     "subtitles.opensubtitles.api_key",
     "subtitles.opensubtitles.username",
     "subtitles.opensubtitles.password",
@@ -249,7 +248,7 @@ mod tests {
         set_secret(
             &db,
             &key,
-            "proxy.url",
+            "tmdb.api_key",
             &Secret::new("http://user:needle-9f3a@proxy"),
         )
         .await
@@ -295,16 +294,16 @@ mod tests {
     #[tokio::test]
     async fn bool_round_trip_and_remove() {
         let (db, _dir) = temp_db().await;
-        assert_eq!(get_bool(&db, "proxy.bypass_local").await.unwrap(), None);
-        set_bool(&db, "proxy.bypass_local", false).await.unwrap();
+        assert_eq!(get_bool(&db, "naming.rename_movies").await.unwrap(), None);
+        set_bool(&db, "naming.rename_movies", false).await.unwrap();
         assert_eq!(
-            get_bool(&db, "proxy.bypass_local").await.unwrap(),
+            get_bool(&db, "naming.rename_movies").await.unwrap(),
             Some(false)
         );
-        remove(&db, "proxy.bypass_local").await.unwrap();
-        assert_eq!(get_bool(&db, "proxy.bypass_local").await.unwrap(), None);
+        remove(&db, "naming.rename_movies").await.unwrap();
+        assert_eq!(get_bool(&db, "naming.rename_movies").await.unwrap(), None);
         // Removing a row that is not there is not an error.
-        remove(&db, "proxy.bypass_local").await.unwrap();
+        remove(&db, "naming.rename_movies").await.unwrap();
     }
 
     #[tokio::test]

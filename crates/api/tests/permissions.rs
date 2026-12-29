@@ -1045,19 +1045,21 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/settings/auth",
                 Permission::SettingsManage
             ),
+            profiles(Method::GET, "/api/v1/proxies", Permission::SettingsRead),
+            profiles(Method::POST, "/api/v1/proxies", Permission::SettingsManage),
             profiles(
-                Method::GET,
-                "/api/v1/settings/proxy",
-                Permission::SettingsRead
+                Method::DELETE,
+                "/api/v1/proxies/{id}",
+                Permission::SettingsManage
             ),
             profiles(
-                Method::PUT,
-                "/api/v1/settings/proxy",
+                Method::PATCH,
+                "/api/v1/proxies/{id}",
                 Permission::SettingsManage
             ),
             profiles(
                 Method::POST,
-                "/api/v1/settings/proxy/test",
+                "/api/v1/proxies/{id}/test",
                 Permission::SettingsManage
             ),
             profiles(Method::GET, "/api/v1/libraries", Permission::SettingsRead),

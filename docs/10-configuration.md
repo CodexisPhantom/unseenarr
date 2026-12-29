@@ -71,8 +71,6 @@ Settings. A missing row means the default below.
 | `recycle_bin.path` | none (off); an absolute folder; empty turns the bin off | `settings:manage` |
 | `recycle_bin.retention_days` | `7`; expired files are permanently deleted | `settings:manage` |
 | `tasks.recycle_bin_cleanup_interval_hours` | `24` | `settings:manage` |
-| `proxy.url` | none (secret when it holds credentials) | `settings:manage` |
-| `proxy.bypass_local` | `true` | `settings:manage` |
 | `trash.sync_interval_hours` | `24` | `settings:manage` |
 | `logs.retention_days` | `14`; daily files older than this are pruned at startup, once a day after that, and when the setting changes | `settings:manage` |
 | `audit_log.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
@@ -144,7 +142,7 @@ Radarr `GET /movie` and Sonarr `GET /series` answers are streamed one item at a
 time, so memory does not grow with the source library size.
 
 Stored in their own tables, not in `settings`: root folders, quality
-profiles, quality definitions, custom formats, indexers, download clients
+profiles, quality definitions, custom formats, indexers, proxies, download clients
 (including "remove completed downloads"), import sources, import lists
 (design, ADR 0014), users, roles, API keys. One indexer field belongs here
 in spirit: `minimumDelaySeconds` on the indexer (0 to 86400, default 0)
@@ -178,6 +176,9 @@ startup; an empty value does not override.
   can show them as read-only.
 - Only settings, not tables: indexers, clients, profiles and the rest cannot
   be declared in the environment.
+- The former `proxy.url` and `proxy.bypass_local` keys are gone. Proxies live
+  in the `proxies` table (docs/04-database.md, issue #719), and the migration
+  moved a stored proxy into the list.
 - An invalid or out-of-range `UNSEENARR_SETTING_AI_*` override falls back to
   the default and logs a warning.
 

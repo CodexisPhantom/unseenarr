@@ -210,11 +210,15 @@ use. Save, then Test. The test reads the indexer's capabilities and one
 result feed. A failed test means the URL, the key, or the feed kind is
 wrong.
 
-Indexer traffic can go through one proxy. Set it under Settings, Proxy
-for indexers. The proxy applies to indexer traffic only, never to TMDB,
-download clients, or import sources. Each indexer has a Use proxy
-switch, on by default, in the indexer form. The API field is `useProxy`.
-See [08-integrations.md](08-integrations.md).
+Indexer traffic can go through a named proxy. Add proxies under Settings,
+Proxies, or with `/api/v1/proxies`. A proxy takes an HTTP, HTTPS, SOCKS4,
+SOCKS5 or SOCKS5h URL with optional credentials and a switch to skip local
+addresses. Each indexer picks one proxy, or No proxy, in the indexer form;
+the API field is `proxyId`. The proxy applies to indexer traffic only, never
+to TMDB, download clients or import sources. A proxy that cannot be used
+fails its indexers and never falls back to a direct connection. Removing a
+proxy that indexers use asks where their requests should go; the API delete
+takes `replacementProxyId`. See [08-integrations.md](08-integrations.md).
 
 ## Add your first movie
 
@@ -738,7 +742,7 @@ are treated as untrusted and cannot widen the offered tools or approve a call.
 The assistant can read and change selected settings sections, quality
 profiles, custom formats, quality sizes, language profiles, tags, TRaSH
 guides, indexers, download clients, notification targets, tasks and subtitle
-settings. Users, roles, API keys, ownership, backups, proxy settings, AI
+settings. Users, roles, API keys, ownership, backups, proxies, AI
 providers, AI rules, libraries and root folder writes stay out. No tool asks
 for or returns a secret, connection URL, username or host path; enter those
 in the web interface. Root folders show only the id, media kind, library id

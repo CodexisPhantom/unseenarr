@@ -1011,11 +1011,13 @@ pub fn routes() -> ApiRouter {
             Permission::SettingsManage,
             routes!(auth_settings::update_auth),
         )
-        .require(Permission::SettingsRead, routes!(proxy::get_settings))
+        .require(Permission::SettingsRead, routes!(proxy::list_proxies))
+        .require(Permission::SettingsManage, routes!(proxy::create_proxy))
         .require(
             Permission::SettingsManage,
-            routes!(proxy::update_settings, proxy::test_proxy),
+            routes!(proxy::update_proxy, proxy::delete_proxy),
         )
+        .require(Permission::SettingsManage, routes!(proxy::test_proxy))
         .require(Permission::SettingsRead, routes!(libraries::list_libraries))
         .require(
             Permission::SettingsManage,

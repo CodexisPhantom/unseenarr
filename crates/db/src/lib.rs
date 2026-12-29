@@ -39,6 +39,7 @@ mod migration;
 pub mod movies;
 pub mod notifications;
 pub mod profiles;
+pub mod proxies;
 pub mod quality_definitions;
 pub mod requests;
 pub mod roles;
@@ -548,6 +549,7 @@ mod tests {
             "movie_tags",
             "movies",
             "passkey",
+            "proxies",
             "quality_profiles",
             "quality_profile_custom_formats",
             "request_limits",
@@ -3129,5 +3131,172 @@ mod tests {
             .try_get("", "count")
             .unwrap();
         assert_eq!(count, 2, "down keeps every alias row");
+    }
+
+    #[tokio::test]
+    async fn m0064_moves_the_global_proxy_into_the_list_and_keeps_indexer_behaviour() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0064_proxies")
+            .expect("the proxies migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        let key = crate::secret::SecretKey::derive("test secret");
+        let encrypted = crate::secret::encrypt(
+            &key,
+            &crate::secret::Secret::new("http://user:secret@proxy.example:8080"),
+        );
+        db.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO settings (key, value, updated_at) \
+             VALUES ('proxy.url', json_quote(?), '2026-01-01T00:00:00.000Z')",
+            [encrypted.clone().into()],
+        ))
+        .await
+        .unwrap();
+        crate::settings::set_bool(&db, "proxy.bypass_local", false)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, use_proxy, enabled, created_at) \
+             VALUES (1, 'Proxied', 'torznab', 'http://one.test/api', '', '[]', 1, 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, use_proxy, enabled, created_at) \
+             VALUES (2, 'Direct', 'torznab', 'http://two.test/api', '', '[]', 0, 1, '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let proxies = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(proxies.len(), 1);
+        let proxy = &proxies[0];
+        assert_eq!(proxy.model.name, "Default");
+        assert!(!proxy.model.bypass_local);
+        assert_eq!(proxy.indexer_count, 1);
+        assert_eq!(
+            crate::secret::decrypt(&key, &proxy.model.url)
+                .unwrap()
+                .expose(),
+            "http://user:secret@proxy.example:8080"
+        );
+        assert_eq!(
+            crate::indexers::find(&db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            Some(proxy.model.id)
+        );
+        assert_eq!(
+            crate::indexers::find(&db, 2)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            None
+        );
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"proxy_id".to_owned()));
+        assert!(!columns.contains(&"use_proxy".to_owned()));
+        let left: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM settings WHERE key LIKE 'proxy.%'".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "count")
+            .unwrap();
+        assert_eq!(left, 0, "the old settings keys are removed");
+
+        // Rolling the migration back restores the legacy shape and the one
+        // global proxy.
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(!tables(&db).await.iter().any(|table| table == "proxies"));
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"use_proxy".to_owned()));
+        assert!(!columns.contains(&"proxy_id".to_owned()));
+        let stored: String = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT json_extract(value, '$') AS value FROM settings WHERE key = 'proxy.url'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "value")
+            .unwrap();
+        assert_eq!(stored, encrypted);
+        assert_eq!(
+            crate::secret::decrypt(&key, &stored).unwrap().expose(),
+            "http://user:secret@proxy.example:8080"
+        );
+        assert_eq!(
+            crate::settings::get_bool(&db, "proxy.bypass_local")
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        let proxied: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT use_proxy AS value FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "value")
+            .unwrap();
+        assert_eq!(proxied, 1);
+        let direct: i64 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT use_proxy AS value FROM indexers WHERE id = 2".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "value")
+            .unwrap();
+        assert_eq!(direct, 0);
+    }
+
+    #[tokio::test]
+    async fn m0064_creates_no_proxy_when_none_would_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0064_proxies")
+            .expect("the proxies migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, use_proxy, enabled, created_at) \
+             VALUES (1, 'Indexer', 'torznab', 'http://indexer.test/api', '', '[]', 1, 1, '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(crate::proxies::list(&db).await.unwrap().is_empty());
+        assert_eq!(
+            crate::indexers::find(&db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            None
+        );
     }
 }

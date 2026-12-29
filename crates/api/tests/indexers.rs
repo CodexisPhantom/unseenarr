@@ -157,7 +157,7 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["kind"], "torznab");
     assert_eq!(reply["priority"], 25);
-    assert_eq!(reply["useProxy"], true);
+    assert!(reply["proxyId"].is_null(), "{reply}");
     assert_eq!(reply["minimumDelaySeconds"], 0);
     assert_eq!(reply["consecutiveFailures"], 0);
     assert!(reply["backoffUntil"].is_null(), "{reply}");
@@ -737,4 +737,62 @@ async fn newznab_test_reports_caps_and_maps_error_responses() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(reply["code"], "indexer_unavailable");
     assert!(!reply.to_string().contains("apikey"));
+}
+
+#[tokio::test]
+async fn assigning_a_proxy_checks_it_exists_and_can_be_cleared() {
+    let app = App::new().await;
+    let id = create(&app, "Proxied").await;
+    let path = format!("{PATH}/{id}");
+
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "proxyId": 999 })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "proxyId");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Unknown proxy",
+                "url": "http://indexer.test/api",
+                "apiKey": KEY,
+                "proxyId": 999,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "proxyId");
+
+    let (status, proxy) = app
+        .owner(
+            Method::POST,
+            "/api/v1/proxies",
+            Some(json!({ "name": "Work", "url": "http://proxy.example:3128" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{proxy}");
+    let proxy_id = proxy["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "proxyId": proxy_id })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["proxyId"], proxy_id);
+
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": "Renamed" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["proxyId"], proxy_id,
+        "an absent field keeps the proxy"
+    );
+
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "proxyId": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["proxyId"].is_null());
 }
