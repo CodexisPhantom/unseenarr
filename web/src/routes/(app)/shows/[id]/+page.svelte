@@ -22,6 +22,7 @@
 	import { qualityName, tvQualityIds } from '#lib/profiles.js';
 	import { formatBytes } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
+	import { languageProfilesQueryOptions, subtitlesQueryOptions } from '#lib/subtitle-queries.js';
 	import { itemLabel, missingSubtitles } from '#lib/subtitles.js';
 	import {
 		defaultOpenSeason,
@@ -106,27 +107,13 @@
 	}));
 
 	const subtitles = createQuery(() => ({
-		queryKey: ['show', id, 'subtitles'],
-		enabled: read && validId && show.isSuccess,
-		retry: false,
-		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/shows/{id}/subtitles', {
-				params: { path: { id } }
-			});
-			if (!data) throw new Error(error?.detail ?? 'The subtitles could not be loaded.');
-			return data;
-		}
+		...subtitlesQueryOptions('show', id),
+		enabled: read && validId && show.isSuccess
 	}));
 
 	const languageProfiles = createQuery(() => ({
-		queryKey: ['language-profiles'],
-		enabled: read && validId && show.isSuccess,
-		retry: false,
-		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/language-profiles');
-			if (!data) throw new Error(error?.detail ?? 'The language profiles could not be loaded.');
-			return data;
-		}
+		...languageProfilesQueryOptions(),
+		enabled: read && validId && show.isSuccess
 	}));
 
 	let failure = $state('');
@@ -920,7 +907,9 @@
 				{/each}
 			</div>
 		{/if}
-		<TitleSubtitles kind="show" id={id} files={files.data ?? []} />
+		{#key id}
+			<TitleSubtitles kind="show" id={id} files={files.data ?? []} />
+		{/key}
 		{#if edit}
 			<TitleFilesDialog
 				bind:open={filesOpen}

@@ -703,6 +703,39 @@ describe('ShowPage', () => {
 		await vi.waitFor(() => expect(screen.queryByText('The search failed.')).toBeNull());
 	});
 
+	it('closes subtitle dialogs and reloads subtitles when navigating to another show', async () => {
+		session.me!.permissions = ['library:read', 'subtitles:manage'];
+		answerEpisodeGets({
+			languageProfileId: null,
+			subtitles: [
+				{
+					id: 11,
+					movieFileId: null,
+					episodeFileId: 55,
+					language: 'en',
+					kind: 'normal',
+					relativePath: 'Season 1/Pilot.en.srt',
+					provider: 'opensubtitles',
+					score: 88,
+					addedAt: '2026-01-01T00:00:00.000Z'
+				}
+			]
+		});
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(
+			await screen.findByRole('button', { name: 'Delete subtitle Season 1/Pilot.en.srt' })
+		);
+		expect(await screen.findByRole('alertdialog')).toBeTruthy();
+		pageState.params.id = '8';
+		await vi.waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/shows/{id}/subtitles', {
+				params: { path: { id: 8 } }
+			})
+		);
+	});
+
 	it('shows missing subtitle languages on each episode', async () => {
 		const profile: LanguageProfile = {
 			id: 3,
