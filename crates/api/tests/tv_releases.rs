@@ -909,22 +909,24 @@ async fn manual_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
     let tagged = MockServer::start().await;
     mount_torznab_tvsearch(
         &tagged,
-        feed(
+        feed_many(&[(
             "Example.Show.S01E02.1080p.BluRay.x264-TAG",
             "guid-tagged",
             5_000_000_000,
-        ),
+            HASH,
+        )]),
         2,
     )
     .await;
     let open = MockServer::start().await;
     mount_torznab_tvsearch(
         &open,
-        feed(
+        feed_many(&[(
             "Example.Show.S01E02.1080p.WEBDL.x264-OPEN",
             "guid-open",
             5_000_000_000,
-        ),
+            HASH2,
+        )]),
         2,
     )
     .await;
@@ -980,6 +982,91 @@ async fn manual_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
         .find(|release| release["guid"] == "guid-tagged")
         .expect("tagged release");
     assert_eq!(tagged_release["accepted"], true, "{tagged_release}");
+}
+
+#[tokio::test]
+async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
+    let alpha = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &alpha,
+        feed_many(&[(
+            "Example.Show.S01E02.1080p.WEBDL.x264-SAME",
+            "guid-alpha",
+            5_000_000_000,
+            HASH,
+        )]),
+        1,
+    )
+    .await;
+    let beta = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &beta,
+        feed_many(&[(
+            "Example.Show.S01E02.1080p.WEBDL.x264-SAME",
+            "guid-beta",
+            5_000_000_000,
+            HASH,
+        )]),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &alpha).await;
+    let beta_id = db::indexers::create(
+        &app.state.db,
+        db::indexers::Values {
+            name: "Beta Torznab".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", beta.uri()),
+            api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 10,
+            use_proxy: false,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
+
+    let path = format!("/api/v1/episodes/{}/releases", episode_ids[1]);
+    let (status, reply) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    let release = &releases[0];
+    assert_eq!(release["guid"], "guid-beta");
+    assert_eq!(release["indexerName"], "Beta Torznab");
+    let sources = release["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{release}");
+    assert_eq!(sources[0]["id"], release["id"]);
+    assert_eq!(sources[0]["guid"], "guid-beta");
+    assert_eq!(sources[0]["indexerId"], beta_id);
+    assert_eq!(sources[1]["guid"], "guid-alpha");
+    assert_eq!(sources[1]["indexerName"], "Alpha torznab");
+
+    let selected = app
+        .state
+        .search_cache
+        .get(release["id"].as_str().unwrap())
+        .expect("selected source cached");
+    assert_eq!(selected.guid, "guid-beta");
+    assert_eq!(selected.indexer_id, beta_id);
+    let other = app
+        .state
+        .search_cache
+        .get(sources[1]["id"].as_str().unwrap())
+        .expect("other source cached");
+    assert_eq!(other.guid, "guid-alpha");
 }
 
 #[tokio::test]

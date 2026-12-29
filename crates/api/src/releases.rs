@@ -19,7 +19,8 @@ use unseenarr_core::custom_format::{
     self, CustomFormat, MediaKind, ScoredFormat, Specification, code_language_ids,
     release_info_from_parsed, release_language_ids,
 };
-use unseenarr_core::indexer::{IndexerError, IndexerRelease, MovieQuery};
+use unseenarr_core::grouping::{self, SourceFacts};
+use unseenarr_core::indexer::{INDEXER_FLAG_FREELEECH, IndexerError, IndexerRelease, MovieQuery};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{Item, Profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
@@ -112,6 +113,23 @@ pub struct MatchedFormat {
     pub score: i32,
 }
 
+/// One indexer source of a grouped release.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseSource {
+    /// Short-lived cache reference id to grab this source.
+    pub id: String,
+    pub guid: String,
+    pub indexer_id: i32,
+    pub indexer_name: String,
+    /// Size in bytes, if reported by the indexer.
+    pub size: Option<u64>,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    /// Whether the indexer marks this source freeleech.
+    pub freeleech: bool,
+}
+
 /// One parsed and scored release returned from a manual search.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +166,8 @@ pub struct Release {
     /// The custom formats of the profile that match the release.
     pub custom_formats: Vec<MatchedFormat>,
     pub score: ReleaseScore,
+    /// Every indexer source of the release, the chosen source first.
+    pub sources: Vec<ReleaseSource>,
 }
 
 /// A failure from one indexer during a manual search.
@@ -184,6 +204,24 @@ impl IndexerSearchError {
             backoff_until: model.backoff_until.clone(),
             ..Self::plain(model.id, model.name.clone(), message)
         }
+    }
+}
+
+pub(crate) fn release_source(
+    id: String,
+    payload: &IndexerRelease,
+    indexer_id: i32,
+    indexer_name: &str,
+) -> ReleaseSource {
+    ReleaseSource {
+        id,
+        guid: payload.guid.clone(),
+        indexer_id,
+        indexer_name: indexer_name.to_owned(),
+        size: payload.size,
+        seeders: payload.seeders,
+        leechers: payload.leechers(),
+        freeleech: payload.indexer_flags.contains(&INDEXER_FLAG_FREELEECH),
     }
 }
 
@@ -846,21 +884,69 @@ pub(crate) async fn search_movie_profile(
     );
 
     let now_secs = now.timestamp();
-    let mut releases = Vec::with_capacity(ranked.len());
+    let facts: Vec<SourceFacts<'_>> = ranked
+        .iter()
+        .map(|(item, decision)| SourceFacts {
+            accepted: decision.accepted(),
+            indexer_id: item.indexer_id,
+            indexer_priority: item.indexer_priority,
+            protocol: item.payload.protocol,
+            title: &item.payload.title,
+            size: item.payload.size,
+            info_hash: item.payload.info_hash.as_deref(),
+            version: decision.parsed.version,
+            seeders: item.payload.seeders,
+            indexer_flags: &item.payload.indexer_flags,
+        })
+        .collect();
+    let mut groups = grouping::group_sources(&facts);
+    drop(facts);
+    groups.sort_by(|left, right| scoring::compare(&ranked[left[0]].1, &ranked[right[0]].1));
+
+    let mut releases = Vec::with_capacity(groups.len());
     let mut cache_entries = Vec::with_capacity(ranked.len());
 
-    for (index, (fetched_item, decision)) in ranked.into_iter().enumerate() {
-        let release_id = hex(&rand::random::<[u8; 16]>());
+    for (group_index, group) in groups.into_iter().enumerate() {
+        let mut sources = Vec::with_capacity(group.len());
+        for member in &group {
+            let release_id = hex(&rand::random::<[u8; 16]>());
+            let (fetched_item, decision) = &ranked[*member];
+            let release = &fetched_item.payload;
+            cache_entries.push((
+                release_id.clone(),
+                CachedRelease {
+                    target: CachedTarget::Movie {
+                        movie_id: movie.model.id,
+                        movie_profile_id: scoring_input.movie_profile_id,
+                    },
+                    indexer_id: fetched_item.indexer_id,
+                    indexer_name: fetched_item.indexer_name.clone(),
+                    guid: release.guid.clone(),
+                    title: release.title.clone(),
+                    indexer_flags: release.indexer_flags.clone(),
+                    download_url: release.download_url.clone(),
+                    magnet_url: release.magnet_url.clone(),
+                    info_hash: release.info_hash.clone(),
+                    size: release.size,
+                    quality_id: decision.quality.id(),
+                    custom_format_score: decision.custom_format_score(),
+                    protocol: decision.protocol().as_str().to_owned(),
+                    accepted: decision.accepted(),
+                },
+            ));
+            sources.push(release_source(
+                release_id,
+                release,
+                fetched_item.indexer_id,
+                fetched_item.indexer_name.as_str(),
+            ));
+        }
+
+        let (fetched_item, decision) = &ranked[group[0]];
         let release = &fetched_item.payload;
         let accepted = decision.accepted();
         let protocol = decision.protocol().as_str().to_owned();
-        let (download_url, magnet_url, info_hash, seeders, leechers) = (
-            release.download_url.clone(),
-            release.magnet_url.clone(),
-            release.info_hash.clone(),
-            release.seeders,
-            release.leechers(),
-        );
+        let (seeders, leechers) = (release.seeders, release.leechers());
         let published = release.posted_at();
         let published_at = published.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         let age_hours = published.map(|dt| {
@@ -891,7 +977,7 @@ pub(crate) async fn search_movie_profile(
             .collect();
         let custom_format_score = decision.custom_format_score();
         let score = ReleaseScore {
-            rank: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            rank: u32::try_from(group_index + 1).unwrap_or(u32::MAX),
             quality_rank: decision
                 .quality_rank()
                 .and_then(|rank| u32::try_from(rank).ok()),
@@ -902,29 +988,7 @@ pub(crate) async fn search_movie_profile(
             preferred_size_distance: decision.preferred_distance(),
         };
 
-        cache_entries.push((
-            release_id.clone(),
-            CachedRelease {
-                target: CachedTarget::Movie {
-                    movie_id: movie.model.id,
-                    movie_profile_id: scoring_input.movie_profile_id,
-                },
-                indexer_id: fetched_item.indexer_id,
-                indexer_name: fetched_item.indexer_name.clone(),
-                guid: release.guid.clone(),
-                title: release.title.clone(),
-                indexer_flags: release.indexer_flags.clone(),
-                download_url,
-                magnet_url,
-                info_hash,
-                size: release.size,
-                quality_id: decision.quality.id(),
-                custom_format_score,
-                protocol: protocol.clone(),
-                accepted,
-            },
-        ));
-
+        let release_id = sources[0].id.clone();
         releases.push(Release {
             id: release_id,
             guid: release.guid.clone(),
@@ -940,14 +1004,15 @@ pub(crate) async fn search_movie_profile(
             age_hours,
             protocol,
             languages,
-            release_group: decision.parsed.release_group,
-            edition: decision.parsed.edition,
+            release_group: decision.parsed.release_group.clone(),
+            edition: decision.parsed.edition.clone(),
             proper: decision.parsed.proper,
             repack: decision.parsed.repack,
             accepted,
             rejections,
             custom_formats,
             score,
+            sources,
         });
     }
 

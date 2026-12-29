@@ -6087,6 +6087,8 @@ export interface components {
              * @description Size in bytes, if reported by the indexer.
              */
             size?: number | null;
+            /** @description Every indexer source of the release, the chosen source first. */
+            sources: components["schemas"]["ReleaseSource"][];
             title: string;
         };
         /** @description Why a release was rejected by the profile or movie rules. */
@@ -6136,6 +6138,26 @@ export interface components {
              * @description Seeders on a log10 scale (`round(log10(seeders + 1))`).
              */
             seederScore: number;
+        };
+        /** @description One indexer source of a grouped release. */
+        ReleaseSource: {
+            /** @description Whether the indexer marks this source freeleech. */
+            freeleech: boolean;
+            guid: string;
+            /** @description Short-lived cache reference id to grab this source. */
+            id: string;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /** Format: int32 */
+            leechers?: number | null;
+            /** Format: int32 */
+            seeders?: number | null;
+            /**
+             * Format: int64
+             * @description Size in bytes, if reported by the indexer.
+             */
+            size?: number | null;
         };
         /**
          * @description Renames the title and its files to the stored naming templates when
@@ -7204,6 +7226,8 @@ export interface components {
              * @description Size in bytes, if reported by the indexer.
              */
             size?: number | null;
+            /** @description Every indexer source of the release, the chosen source first. */
+            sources: components["schemas"]["ReleaseSource"][];
             title: string;
         };
         /** @description Result of a manual TV release search. */
