@@ -193,7 +193,7 @@
 					aria-pressed={selecting}
 					onclick={() => setSelecting(!selecting)}
 				>
-					Select
+					Bulk edit
 				</Button>
 			{/if}
 			<div class="flex gap-1" role="group" aria-label="View">

@@ -101,7 +101,7 @@ describe('Library bulk delete', () => {
 		render(LibraryPage, {}, { wrapper: QueryWrapper });
 		expect((await screen.findAllByText('Alpha')).length).toBeGreaterThan(0);
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
 		expect(screen.queryByRole('button', { name: 'Edit selected' })).toBeNull();
 		await fireEvent.click(screen.getByLabelText('Select all filtered'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected' }));
@@ -138,7 +138,7 @@ describe('Library bulk delete', () => {
 		render(LibraryPage, {}, { wrapper: QueryWrapper });
 		expect((await screen.findAllByText('Alpha')).length).toBeGreaterThan(0);
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
 		expect(screen.getByRole('button', { name: 'Edit selected' })).toBeTruthy();
 		expect(screen.queryByRole('button', { name: 'Delete selected' })).toBeNull();
 	});

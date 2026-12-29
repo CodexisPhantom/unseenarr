@@ -157,7 +157,7 @@
 					aria-pressed={selecting}
 					onclick={() => setSelecting(!selecting)}
 				>
-					Select
+					Bulk edit
 				</Button>
 			{/if}
 			{#if session.can('library:add')}

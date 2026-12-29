@@ -74,7 +74,7 @@ describe('Shows bulk delete', () => {
 		render(ShowsPage, {}, { wrapper: QueryWrapper });
 		expect((await screen.findAllByText('Example Show')).length).toBeGreaterThan(0);
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
 		expect(screen.queryByRole('button', { name: 'Edit selected' })).toBeNull();
 		await fireEvent.click(screen.getByLabelText('Select Example Show'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected' }));
