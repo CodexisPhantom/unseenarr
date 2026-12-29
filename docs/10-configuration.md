@@ -81,7 +81,7 @@ Settings. A missing row means the default below.
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
 | `search.missing_run_limit` | `10`; wanted items per missing-search run, TV searches of a show's search on add, listed movie ids per compat `MoviesSearch`, and TV searches per compat `MissingEpisodeSearch` | `settings:manage` |
-| `search.missing_search_delay_ms` | `1000`; pause between two searches of a missing-search run, between a show's search-on-add searches, and between searches of a compat command | `settings:manage` |
+| `search.missing_search_delay_ms` | `1000`; pause between two searches of a missing-search run, between a show's search-on-add searches, between searches of a compat command, and between searches of a Wanted selection | `settings:manage` |
 | `scoring.protocol_preference` | `none`; a quality profile with no preference of its own inherits it (`prefer_usenet`, `prefer_torrent`, `only_usenet`, `only_torrent` reject or prefer by protocol) | `settings:manage` |
 | `scoring.retention_days` | `0`; `0` sets no limit. Above zero, Usenet releases older than this many days are rejected in scoring. The smaller positive limit of this setting and the retention an indexer advertises in its Newznab caps applies | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |

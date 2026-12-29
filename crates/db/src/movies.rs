@@ -241,7 +241,7 @@ async fn insert_profile(
 #[derive(Clone, Copy)]
 enum Scope<'a> {
     Library,
-    Monitored,
+    Wanted(Option<&'a [i32]>),
     Movie(i32),
     Tmdb(i32),
     Collection(i32),
@@ -253,7 +253,16 @@ async fn load(db: &impl ConnectionTrait, scope: Scope<'_>) -> Result<Vec<Movie>,
     let mut query = movies::Entity::find().order_by_asc(movies::Column::SortTitle);
     match scope {
         Scope::Library => {}
-        Scope::Monitored => query = query.filter(movies::Column::Monitored.eq(true)),
+        Scope::Wanted(root_folder_ids) => {
+            query = query.filter(movies::Column::Monitored.eq(true));
+            if let Some(root_folder_ids) = root_folder_ids {
+                if root_folder_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                query = query
+                    .filter(movies::Column::RootFolderId.is_in(root_folder_ids.iter().copied()));
+            }
+        }
         Scope::Movie(id) => query = query.filter(movies::Column::Id.eq(id)),
         Scope::Tmdb(tmdb_id) => query = query.filter(movies::Column::TmdbId.eq(tmdb_id)),
         Scope::Collection(id) => query = query.filter(movies::Column::CollectionId.eq(id)),
@@ -352,7 +361,25 @@ pub struct Wanted {
 /// whether the movie has reached its minimum availability, are the caller's
 /// checks: the first needs the scores, the second needs the date.
 pub async fn wanted(db: &DatabaseConnection, limit: usize) -> Result<Vec<Wanted>, DbErr> {
-    if limit == 0 {
+    wanted_in(db, limit, None).await
+}
+
+/// The first `limit` wanted items among movies in `root_folder_ids`, by movie
+/// sort title and then profile order.
+pub async fn wanted_in_root_folders(
+    db: &DatabaseConnection,
+    limit: usize,
+    root_folder_ids: &[i32],
+) -> Result<Vec<Wanted>, DbErr> {
+    wanted_in(db, limit, Some(root_folder_ids)).await
+}
+
+async fn wanted_in(
+    db: &DatabaseConnection,
+    limit: usize,
+    root_folder_ids: Option<&[i32]>,
+) -> Result<Vec<Wanted>, DbErr> {
+    if limit == 0 || root_folder_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(Vec::new());
     }
     let upgrading: HashSet<i32> = quality_profiles::Entity::find()
@@ -365,7 +392,7 @@ pub async fn wanted(db: &DatabaseConnection, limit: usize) -> Result<Vec<Wanted>
     // Monitored movies only, filtered in SQL, so the relation queries
     // read their tags, files and profiles instead of the whole library.
     let mut wanted = Vec::new();
-    for movie in load(db, Scope::Monitored).await? {
+    for movie in load(db, Scope::Wanted(root_folder_ids)).await? {
         for profile in &movie.profiles {
             if profile.file_id.is_some() && !upgrading.contains(&profile.quality_profile_id) {
                 continue;

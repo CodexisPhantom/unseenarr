@@ -71,6 +71,23 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<shows::Model>, DbErr> {
         .await
 }
 
+/// Every monitored show in `root_folder_ids`, by sort title then id.
+pub async fn list_monitored_in_root_folders(
+    db: &impl ConnectionTrait,
+    root_folder_ids: &[i32],
+) -> Result<Vec<shows::Model>, DbErr> {
+    if root_folder_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    shows::Entity::find()
+        .filter(shows::Column::Monitored.eq(true))
+        .filter(shows::Column::RootFolderId.is_in(root_folder_ids.iter().copied()))
+        .order_by_asc(shows::Column::SortTitle)
+        .order_by_asc(shows::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Sets the monitored flag of a show. Returns `None` when missing.
 pub async fn set_monitored(
     db: &DatabaseConnection,
