@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::IndexerHttp;
+use crate::indexer::{IndexerHttp, append_page};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as NewznabError, MovieQuery, SearchMode, TvQuery,
@@ -545,7 +545,9 @@ impl NewznabClient {
         caps: &Caps,
         query: &MovieQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
-        parse_feed(&self.get(&movie_params(caps, query)?).await?)
+        let mut params = movie_params(caps, query)?;
+        append_page(&mut params, caps, 0);
+        parse_feed(&self.get(&params).await?)
     }
 
     pub async fn search_tv(
@@ -553,7 +555,9 @@ impl NewznabClient {
         caps: &Caps,
         query: &TvQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
-        parse_feed(&self.get(&tv_params(caps, query)?).await?)
+        let mut params = tv_params(caps, query)?;
+        append_page(&mut params, caps, 0);
+        parse_feed(&self.get(&params).await?)
     }
 
     pub async fn search_text(
@@ -562,16 +566,22 @@ impl NewznabClient {
         query: &str,
         category_ids: &[i32],
     ) -> Result<Vec<NzbRelease>, NewznabError> {
-        parse_feed(&self.get(&text_params(caps, query, category_ids)?).await?)
+        let mut params = text_params(caps, query, category_ids)?;
+        append_page(&mut params, caps, 0);
+        parse_feed(&self.get(&params).await?)
     }
 
-    /// The newest releases, for RSS sync.
+    /// The newest releases, for RSS sync, starting `offset` results into the
+    /// feed when the caps describe a page size.
     pub async fn rss(
         &self,
         caps: &Caps,
         category_ids: &[i32],
+        offset: u32,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
-        parse_feed(&self.get(&rss_params(caps, category_ids)?).await?)
+        let mut params = rss_params(caps, category_ids)?;
+        append_page(&mut params, caps, offset);
+        parse_feed(&self.get(&params).await?)
     }
 
     /// Fetches the file at a release download address through this client's

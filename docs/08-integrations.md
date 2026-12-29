@@ -89,6 +89,16 @@ Implementation notes (`torznab.rs`):
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and
   are not filtered against the caps category list.
+- Paging (issue #726): the caps `<limits max= default=/>` sets the page size.
+  A positive default is clamped to the max; when only one is set, that value
+  is used. Search and RSS requests then carry `limit`, and a request for a
+  later page also carries `offset`. Caps without a positive limit are not
+  paged, and their search and RSS requests carry neither parameter. RSS sync
+  reads pages until one is empty, every item on a page was already seen on an
+  earlier page, the page contains the last seen GUID, or it has read 10
+  pages. Without a last seen GUID it reads one page to set the marker. Page
+  requests share the indexer's request pacer, so
+  `minimum_delay_seconds` spaces them. Newznab follows the same rules.
 - Duplicate GUIDs: when a feed repeats a GUID, the first item wins and
   later copies are dropped.
 - Derives indexer flags as Radarr does. A `downloadvolumefactor` of 0 names
@@ -260,10 +270,10 @@ overwrites local edits.
 
 Implementation notes (`newznab.rs`):
 
-- Same capability cache, fallback, category selection and duplicate GUID
-  rules as Torznab above. Passes `extended=1` on every search and RSS request
-  so indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
-  without `tt`, then `tmdbid`, then title search. TV search sends
+- Same capability cache, fallback, category selection, paging and duplicate
+  GUID rules as Torznab above. Passes `extended=1` on every search and RSS
+  request so indexers include `newznab:attr` metadata. Movie search prefers
+  `imdbid` without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
   when the advertised `tv-search` mode supports them, and uses the same
   title fallback and alternative-title queries as Torznab when no id or TV
