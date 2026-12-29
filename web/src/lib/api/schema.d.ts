@@ -3461,6 +3461,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/wanted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One page of wanted items, in the scheduled missing search order. The list
+         *     holds monitored movie profiles with no file or a file below the cutoff
+         *     while upgrades are allowed, and monitored, aired episodes of monitored
+         *     shows that are missing or below their show profile cutoff.
+         */
+        get: operations["list_wanted"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wanted/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Searches one wanted item or a selection as the scheduled missing search
+         *     does. Each target must name a profile of the movie or show; a target that
+         *     is no longer wanted, is already being searched or has an active download
+         *     is skipped and not counted. The response is the total searched and grabbed.
+         */
+        post: operations["search_wanted"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -6426,6 +6470,10 @@ export interface components {
              */
             searched: number;
         };
+        /** @description Selection search request of `POST /api/v1/wanted/search`. */
+        SearchWantedRequest: {
+            items: components["schemas"]["WantedTarget"][];
+        };
         Season: {
             episodes: components["schemas"]["Episode"][];
             monitored: boolean;
@@ -7168,6 +7216,89 @@ export interface components {
             roleAssignments?: components["schemas"]["RoleAssignment"][] | null;
             /** @description Replaces the roles (all libraries). */
             roleIds?: number[] | null;
+        };
+        /** @description One wanted item of the Wanted page. */
+        WantedItem: {
+            /** @enum {string} */
+            kind: "movie";
+            /** Format: int32 */
+            movieId: number;
+            /**
+             * Format: int32
+             * @description The movie profile attachment id (`profiles[].id` of the movie).
+             */
+            movieProfileId: number;
+            /** Format: int32 */
+            qualityProfileId: number;
+            qualityProfileName: string;
+            state: components["schemas"]["WantedState"];
+            title: string;
+            /** Format: int32 */
+            year: number;
+        } | {
+            /** Format: int32 */
+            episodeId: number;
+            /** Format: int32 */
+            episodeNumber: number;
+            episodeTitle: string;
+            /** @enum {string} */
+            kind: "episode";
+            /** Format: int32 */
+            qualityProfileId: number;
+            qualityProfileName: string;
+            /** Format: int32 */
+            seasonNumber: number;
+            /** Format: int32 */
+            showId: number;
+            /**
+             * Format: int32
+             * @description The show profile attachment id (`profiles[].id` of the show), or
+             *     `null` when the show has no profile and uses the default profile.
+             */
+            showProfileId?: number | null;
+            state: components["schemas"]["WantedState"];
+            title: string;
+            /** Format: int32 */
+            year: number;
+        };
+        /** @description One server-paged list of wanted items. */
+        WantedPage: {
+            items: components["schemas"]["WantedItem"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            pageSize: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description Why a wanted item is still wanted: it has no file, or its file is below
+         *     the quality profile cutoff while upgrades are allowed.
+         * @enum {string}
+         */
+        WantedState: "missing" | "belowCutoff";
+        /** @description One wanted item to search. */
+        WantedTarget: {
+            /** @enum {string} */
+            kind: "movie";
+            /** Format: int32 */
+            movieId: number;
+            /**
+             * Format: int32
+             * @description The movie profile attachment id (`profiles[].id` of the movie).
+             */
+            movieProfileId: number;
+        } | {
+            /** Format: int32 */
+            episodeId: number;
+            /** @enum {string} */
+            kind: "episode";
+            /**
+             * Format: int32
+             * @description The show profile attachment id (`profiles[].id` of the show), or
+             *     `null` when the show has no profile and uses the default profile.
+             */
+            showProfileId?: number | null;
         };
     };
     responses: never;
@@ -18657,6 +18788,100 @@ export interface operations {
             };
             /** @description No such user */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_wanted: {
+        parameters: {
+            query?: {
+                /** @description Starts at 1. */
+                page?: number;
+                /** @description 1 to 500. Default 50. */
+                pageSize?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of wanted items */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WantedPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_wanted: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SearchWantedRequest"];
+            };
+        };
+        responses: {
+            /** @description How many wanted items were searched and grabbed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie, show or episode, or one outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
