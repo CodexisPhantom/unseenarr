@@ -32,6 +32,14 @@ describe('entryFor', () => {
 		expect(entryFor('collections/42')?.title).toBe('Collections');
 	});
 
+	it('guards the calendar page with library:read', () => {
+		expect(entryFor('calendar')).toEqual({
+			title: 'Calendar',
+			path: 'calendar',
+			anyOf: ['library:read']
+		});
+	});
+
 	it('lists the subtitle pages for library:read only', () => {
 		for (const path of ['settings/language-profiles', 'settings/subtitles']) {
 			const entry = navEntries.find((candidate) => candidate.path === path);

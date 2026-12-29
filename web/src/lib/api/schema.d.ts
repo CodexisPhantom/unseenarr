@@ -479,6 +479,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/calendar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Movie release dates and episode air dates in the caller's readable
+         *     libraries, from `start` to `end` inclusive, ordered by day.
+         */
+        get: operations["list_calendar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/collections": {
         parameters: {
             query?: never;
@@ -3892,6 +3912,43 @@ export interface components {
             /** Format: int32 */
             seasonNumber: number;
         };
+        /** @description One item on the calendar: a movie release or an episode air date. */
+        CalendarEvent: {
+            /** @description Day of the release, `YYYY-MM-DD`. */
+            date: string;
+            /** @enum {string} */
+            kind: "movie";
+            /** Format: int32 */
+            movieId: number;
+            posterPath?: string | null;
+            releaseType: components["schemas"]["CalendarReleaseType"];
+            title: string;
+            /** Format: int32 */
+            year: number;
+        } | {
+            /** @description Day of the air date, `YYYY-MM-DD`. */
+            date: string;
+            /** Format: int32 */
+            episodeId: number;
+            /** Format: int32 */
+            episodeNumber: number;
+            /** @description The episode title. */
+            episodeTitle: string;
+            /** @enum {string} */
+            kind: "episode";
+            posterPath?: string | null;
+            /** Format: int32 */
+            seasonNumber: number;
+            /** Format: int32 */
+            showId: number;
+            /** @description The show title. */
+            title: string;
+        };
+        /**
+         * @description Which release date of a movie a calendar event marks.
+         * @enum {string}
+         */
+        CalendarReleaseType: "cinema" | "digital" | "physical";
         Collection: {
             addedAt: string;
             /** Format: int32 */
@@ -8765,6 +8822,55 @@ export interface operations {
             };
             /** @description No such blocklist entry */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_calendar: {
+        parameters: {
+            query?: {
+                /**
+                 * @description First day of the window, in `YYYY-MM-DD` form. Defaults to the first
+                 *     day of the month that `end` falls in, or of the current month.
+                 */
+                start?: string;
+                /**
+                 * @description Last day of the window, inclusive, in `YYYY-MM-DD` form. Defaults to
+                 *     the last day of the month that `start` falls in.
+                 */
+                end?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Movie releases and episode air dates in the window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarEvent"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

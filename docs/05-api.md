@@ -34,6 +34,7 @@ This document explains the conventions. The compat APIs are in
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
+| Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
@@ -344,6 +345,27 @@ monitored collection whose default root folder or quality profile was
 deleted (that default is set null, see [04-database.md](04-database.md)) adds
 nothing and fails the refresh with an error naming the collection until
 the defaults are set again; the other collections still refresh.
+
+## Calendar
+
+`GET /api/v1/calendar` (`library:read`) lists movie release dates and episode
+air dates from the caller's libraries, ordered by day: one entry per cinema,
+digital or physical release date of a movie, and one per episode with an air
+date. A movie with several release dates in the window appears once per date
+and release type. Unmonitored titles are included; only libraries the caller
+can read are shown.
+
+`start` and `end` are inclusive days in `YYYY-MM-DD` form. Without `end` the
+window lasts through the last day of `start`'s month; without `start` it
+begins on the first day of `end`'s month, or of the current month when both
+are absent.
+
+Each entry has `kind` (`movie` or `episode`) and `date`. A movie entry carries
+`movieId`, `title`, `year`, `releaseType` (`cinema`, `digital` or `physical`)
+and `posterPath`. An episode entry carries `showId`, `episodeId`, `title` (the
+show title), `seasonNumber`, `episodeNumber`, `episodeTitle` and `posterPath`.
+The web calendar page is at `/calendar` and links each entry to its movie or
+show page.
 
 ## Import sources
 
