@@ -37,6 +37,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Server addresses', path: 'settings/server-addresses', anyOf: ['settings:manage'] },
 	{ title: 'Subtitles', path: 'settings/subtitles', anyOf: ['library:read'] },
 	{ title: 'Tags', path: 'settings/tags', anyOf: ['library:read'] },
+	{ title: 'Import exclusions', path: 'settings/import-exclusions', anyOf: ['library:read'] },
 	{ title: 'Users', path: 'users', anyOf: ['users:manage'] },
 	{ title: 'Roles', path: 'roles', anyOf: ['roles:manage'] },
 	{
@@ -73,7 +74,8 @@ export const navGroups: readonly { title: string; paths: readonly string[] }[] =
 			'settings/language-profiles',
 			'settings/server-addresses',
 			'settings/subtitles',
-			'settings/tags'
+			'settings/tags',
+			'settings/import-exclusions'
 		]
 	},
 	{ title: 'Administration', paths: ['users', 'roles', 'system', 'system/tasks'] }
