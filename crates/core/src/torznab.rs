@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::IndexerHttp;
+use crate::indexer::{INDEXER_FLAG_FREELEECH, IndexerHttp};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as TorznabError, MovieQuery, SearchMode, TvQuery,
@@ -150,7 +150,6 @@ fn attrs<'a>(item: Node<'a, 'a>, name: &'a str) -> impl Iterator<Item = &'a str>
 
 /// Radarr `IndexerFlags` values this parser can produce. A custom
 /// format's `IndexerFlagSpecification` carries one of these numbers.
-const FLAG_FREELEECH: i32 = 1;
 const FLAG_HALFLEECH: i32 = 2;
 const FLAG_DOUBLE_UPLOAD: i32 = 4;
 const FLAG_INTERNAL: i32 = 32;
@@ -176,7 +175,7 @@ fn indexer_flags(item: Node) -> Vec<i32> {
     let mut flags = Vec::new();
     let download = volume_factor(item, "downloadvolumefactor");
     if download == 0.0 {
-        flags.push(FLAG_FREELEECH);
+        flags.push(INDEXER_FLAG_FREELEECH);
     } else if download == 0.25 {
         flags.push(FLAG_FREELEECH_75);
     } else if download == 0.5 {
