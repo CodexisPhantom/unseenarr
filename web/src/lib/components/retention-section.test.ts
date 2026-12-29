@@ -17,6 +17,7 @@ const put = vi.mocked(api.PUT);
 const settings: RetentionSettings = {
 	auditLogRetentionDays: 0,
 	historyRetentionDays: 0,
+	indexerHistoryRetentionDays: 0,
 	chatRetentionDays: 90,
 	eventsRetentionDays: 0,
 	ruleRunRetentionDays: 0,
@@ -64,10 +65,10 @@ describe('RetentionSection', () => {
 	it('uses field groups and renders the corrected retention copy', async () => {
 		const { container } = await renderWith();
 		expect(container.querySelectorAll('[data-slot="field-group"]').length).toBe(1);
-		expect(container.querySelectorAll('[data-slot="field"]').length).toBe(5);
+		expect(container.querySelectorAll('[data-slot="field"]').length).toBe(6);
 		expect(
 			screen.getByText(
-				/How long audit log rows, history rows, AI chats, events and AI rule runs are kept/
+				/How long audit log rows, history rows, indexer history rows, AI chats, events and AI rule runs are kept/
 			)
 		).toBeTruthy();
 		expect(
@@ -83,6 +84,9 @@ describe('RetentionSection', () => {
 		await fireEvent.input(screen.getByLabelText('Events kept for, in days'), {
 			target: { value: '14' }
 		});
+		await fireEvent.input(screen.getByLabelText('Indexer history rows kept for, in days'), {
+			target: { value: '21' }
+		});
 		await fireEvent.input(screen.getByLabelText('AI rule runs kept for, in days'), {
 			target: { value: '45' }
 		});
@@ -93,6 +97,7 @@ describe('RetentionSection', () => {
 				body: {
 					chatRetentionDays: 30,
 					eventsRetentionDays: 14,
+					indexerHistoryRetentionDays: 21,
 					ruleRunRetentionDays: 45
 				}
 			})
