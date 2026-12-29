@@ -14,8 +14,8 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #693 |
+| Movies | `/movies`, `/movies/bulk-edit`, `/movies/bulk-delete`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688, #690 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/bulk-delete`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #690, #693 |
 | Wanted | `/wanted`, `/wanted/search` | #684 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
@@ -195,6 +195,20 @@ folder or a folder inside it in the same root folder. A new movie or show
 whose folder name equals, contains or sits inside another title's folder in
 the same root folder, ignoring case and path separator, is refused with 409
 `folder_taken`.
+
+`POST /api/v1/movies/bulk-delete` and `POST /api/v1/shows/bulk-delete`
+(`library:delete`) remove several titles at once with the options of the
+single delete. The body carries `ids`, `deleteFiles` and
+`addImportExclusion`; the last two default to false. Every id must name a
+title in a library where the caller holds `library:delete`. One missing or
+out-of-scope id, or a non-positive or empty `ids`, answers 404 or 422 and
+deletes nothing. The titles are deleted one by one. A title with active
+downloads is refused and named, its folder and import exclusion stay as they
+were, and the others are deleted. The response is `{ deleted, refused }`.
+Each entry carries `id` and `title`; a refused entry also carries `code` and
+`message`, where an active downloads message names each release and its
+state. Each deleted title records its `movie.deleted` or `show.deleted` audit
+event and publishes its change event.
 
 ## Deleting download clients
 
