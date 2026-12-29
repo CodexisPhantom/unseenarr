@@ -1008,10 +1008,27 @@ pub async fn create_series(
         })?
     };
 
+    let actor = Actor::of(&state, &caller).await;
     let event = Event::new("show.created").target("show", created.id).data(
         json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
     );
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    record(&state, &actor, &ip, event).await;
+    crate::events::emit(
+        &state,
+        "show.added",
+        json!({
+            "showId": created.id,
+            "tmdbId": created.tmdb_id,
+            "tvdbId": created.tvdb_id,
+            "title": created.title,
+            "year": created.year,
+            "rootFolderId": folder.id,
+            "libraryId": library_id,
+        }),
+        &actor.event_actor(),
+        Some(&format!("show:{}", created.id)),
+    )
+    .await;
     state.publish_show_changed_in_library(created.id, library_id);
     if (add.search_for_missing_episodes || add.search_for_cutoff_unmet_episodes)
         && created.monitored

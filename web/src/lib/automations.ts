@@ -23,7 +23,13 @@ export const RULE_EVENT_KINDS = [
 	'download.failed',
 	'import.completed',
 	'import.failed',
-	'search.empty'
+	'search.empty',
+	'show.added',
+	'show.requested',
+	'request.approved',
+	'request.denied',
+	'subtitle.downloaded',
+	'task.failed'
 ] as const;
 
 export const CRON_PRESETS: readonly { label: string; expression: string }[] = [

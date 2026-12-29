@@ -483,7 +483,9 @@ Created by migration `m0042_domain_events` (ADR 0015).
 
 Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
 `download.completed`, `download.failed`, `import.completed`, `import.failed`
-and `search.empty`. `db::events::emit` stores the row. An emit whose kind and
+`search.empty`, `show.added`, `show.requested`, `request.approved`,
+`request.denied`, `subtitle.downloaded` and `task.failed`. `db::events::emit`
+stores the row. An emit whose kind and
 dedupe key already exist returns the stored row and does not write a second
 one; events without a natural identity leave `dedupe_key` null. The API
 wrapper `events::emit` also queues the notification events a domain event

@@ -7,16 +7,20 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tools::{
-    AddMovieInput, ApplyTrashGuidesInput, CreateCustomFormatInput, CreateLanguageProfileInput,
-    CreateQualityProfileInput, CreateTagInput, DeleteFileInput, DeleteMovieInput, DeleteShowInput,
-    EmptyInput, GetCustomFormatInput, GetHealthInput, GetIndexerInput, GetMovieInput,
-    GetQualityProfileInput, GetSettingsInput, GetShowInput, GrabReleaseInput, IdInput,
-    ListCustomFormatsInput, ListHistoryInput, ListIndexersInput, ListLanguageProfilesInput,
-    ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput, ListQualityDefinitionsInput,
-    ListQualityProfilesInput, ListQueueInput, ListRequestsInput, ListShowSubtitlesInput,
-    ListShowsInput, ListTrashGuidesInput, MatchQueueItemInput, MonitoredTarget,
-    RemoveQueueItemInput, RequestMediaInput, RequestTargetKind, RetryQueueItemInput, RunTaskInput,
-    SetMonitoredInput, SettingsSection, TestCustomFormatsInput, ToolDef, ToolError, ToolExecutor,
+    AddMovieInput, AddShowInput, ApplyTrashGuidesInput, CreateCustomFormatInput,
+    CreateLanguageProfileInput, CreateQualityProfileInput, CreateTagInput, DeleteFileInput,
+    DeleteMovieInput, DeleteShowInput, DenyRequestInput, DownloadEpisodeSubtitleInput,
+    DownloadMovieSubtitleInput, EmptyInput, GetCustomFormatInput, GetHealthInput, GetIndexerInput,
+    GetMovieInput, GetQualityProfileInput, GetSettingsInput, GetShowInput, GrabReleaseInput,
+    IdInput, ListCustomFormatsInput, ListHistoryInput, ListIndexersInput,
+    ListLanguageProfilesInput, ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput,
+    ListQualityDefinitionsInput, ListQualityProfilesInput, ListQueueInput, ListRequestsInput,
+    ListShowSubtitlesInput, ListShowsInput, ListTrashGuidesInput, LookupInput, MatchQueueItemInput,
+    MonitoredTarget, RemoveQueueItemInput, RequestMediaInput, RequestTargetKind,
+    RetryQueueItemInput, RunTaskInput, SearchEpisodeReleasesInput, SearchEpisodeSubtitlesInput,
+    SearchMovieReleasesInput, SearchMovieSubtitlesInput, SearchSeasonReleasesInput,
+    SetEpisodeMonitoredInput, SetMonitoredInput, SetSeasonMonitoredInput, SettingsSection,
+    SubtitleKind, TestCustomFormatsInput, ToolDef, ToolError, ToolExecutor, UpdateCollectionInput,
     UpdateCustomFormatInput, UpdateDownloadClientInput, UpdateIndexerInput,
     UpdateLanguageProfileInput, UpdateNotificationInput, UpdateQualityDefinitionInput,
     UpdateQualityProfileInput, UpdateSettingsInput, UpdateSubtitleSettingsInput, UpdateTagInput,
@@ -129,6 +133,49 @@ pub fn backing_routes(tool: &str) -> Vec<(Method, &'static str)> {
         "list_root_folders" => vec![(Method::GET, "/api/v1/root-folders")],
         "list_tasks" => vec![(Method::GET, "/api/v1/tasks")],
         "run_task" => vec![(Method::POST, "/api/v1/tasks/{name}/run")],
+        "lookup_movies" => vec![(Method::GET, "/api/v1/movies/lookup")],
+        "lookup_shows" => vec![(Method::GET, "/api/v1/shows/lookup")],
+        "add_show" => vec![(Method::POST, "/api/v1/shows")],
+        "search_movie_releases" => vec![(Method::GET, "/api/v1/movies/{id}/releases")],
+        "search_episode_releases" => vec![(Method::GET, "/api/v1/episodes/{episode_id}/releases")],
+        "search_season_releases" => vec![(
+            Method::GET,
+            "/api/v1/shows/{id}/seasons/{season_number}/releases",
+        )],
+        "search_movie_now" => vec![(Method::POST, "/api/v1/movies/{id}/search")],
+        "search_show_now" => vec![(Method::POST, "/api/v1/shows/{id}/search")],
+        "set_season_monitored" => {
+            vec![(Method::PATCH, "/api/v1/shows/{id}/seasons/{season_number}")]
+        }
+        "set_episode_monitored" => {
+            vec![(Method::PATCH, "/api/v1/shows/{id}/episodes/{episode_id}")]
+        }
+        "approve_request" => vec![(Method::POST, "/api/v1/requests/{id}/approve")],
+        "deny_request" => vec![(Method::POST, "/api/v1/requests/{id}/deny")],
+        "cancel_request" => vec![(Method::POST, "/api/v1/requests/{id}/cancel")],
+        "list_blocklist" => vec![(Method::GET, "/api/v1/blocklist")],
+        "remove_blocklist_item" => vec![(Method::DELETE, "/api/v1/blocklist/{id}")],
+        "scan_movie_subtitles" => vec![(Method::POST, "/api/v1/movies/{id}/subtitles/scan")],
+        "scan_show_subtitles" => vec![(Method::POST, "/api/v1/shows/{id}/subtitles/scan")],
+        "search_movie_subtitles" => vec![(
+            Method::GET,
+            "/api/v1/movies/{id}/files/{fid}/subtitles/search",
+        )],
+        "search_episode_subtitles" => vec![(
+            Method::GET,
+            "/api/v1/shows/{id}/files/{fid}/subtitles/search",
+        )],
+        "download_movie_subtitle" => vec![(
+            Method::POST,
+            "/api/v1/movies/{id}/files/{fid}/subtitles/download",
+        )],
+        "download_episode_subtitle" => vec![(
+            Method::POST,
+            "/api/v1/shows/{id}/files/{fid}/subtitles/download",
+        )],
+        "list_collections" => vec![(Method::GET, "/api/v1/collections")],
+        "update_collection" => vec![(Method::PATCH, "/api/v1/collections/{id}")],
+        "list_libraries" => vec![(Method::GET, "/api/v1/libraries")],
         _ => Vec::new(),
     }
 }
@@ -591,6 +638,166 @@ impl ToolExecutor for ApiToolExecutor {
                 let path = template.replace("{name}", &encode_path_segment(&input.name));
                 (path, false, None)
             }
+            "lookup_movies" => {
+                let input: LookupInput = parse_args(args)?;
+                (
+                    format!("{template}{}", query(vec![("term", input.term)])),
+                    false,
+                    None,
+                )
+            }
+            "lookup_shows" => {
+                let input: LookupInput = parse_args(args)?;
+                (
+                    format!("{template}{}", query(vec![("term", input.term)])),
+                    false,
+                    None,
+                )
+            }
+            "add_show" => {
+                let input: AddShowInput = parse_args(args)?;
+                (template.to_owned(), false, Some(to_json(&input)?))
+            }
+            "search_movie_releases" => {
+                let input: SearchMovieReleasesInput = parse_args(args)?;
+                let params = input
+                    .profile_id
+                    .map(|profile_id| vec![("profileId", profile_id.to_string())])
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "{}{}",
+                        template.replace("{id}", &input.id.to_string()),
+                        query(params)
+                    ),
+                    false,
+                    None,
+                )
+            }
+            "search_episode_releases" => {
+                let input: SearchEpisodeReleasesInput = parse_args(args)?;
+                let params = input
+                    .profile_id
+                    .map(|profile_id| vec![("profileId", profile_id.to_string())])
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "{}{}",
+                        template.replace("{episode_id}", &input.episode_id.to_string()),
+                        query(params)
+                    ),
+                    false,
+                    None,
+                )
+            }
+            "search_season_releases" => {
+                let input: SearchSeasonReleasesInput = parse_args(args)?;
+                let params = input
+                    .profile_id
+                    .map(|profile_id| vec![("profileId", profile_id.to_string())])
+                    .unwrap_or_default();
+                let path = template
+                    .replace("{id}", &input.show_id.to_string())
+                    .replace("{season_number}", &input.season_number.to_string());
+                (format!("{path}{}", query(params)), false, None)
+            }
+            "search_movie_now" | "search_show_now" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "set_season_monitored" => {
+                let input: SetSeasonMonitoredInput = parse_args(args)?;
+                let path = template
+                    .replace("{id}", &input.show_id.to_string())
+                    .replace("{season_number}", &input.season_number.to_string());
+                (path, false, Some(json!({ "monitored": input.monitored })))
+            }
+            "set_episode_monitored" => {
+                let input: SetEpisodeMonitoredInput = parse_args(args)?;
+                let path = template
+                    .replace("{id}", &input.show_id.to_string())
+                    .replace("{episode_id}", &input.episode_id.to_string());
+                (path, false, Some(json!({ "monitored": input.monitored })))
+            }
+            "approve_request" | "cancel_request" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "deny_request" => {
+                let input: DenyRequestInput = parse_args(args)?;
+                let mut body = serde_json::Map::new();
+                if let Some(reason) = input.reason {
+                    body.insert("reason".to_owned(), Value::String(reason));
+                }
+                (
+                    template.replace("{id}", &input.id.to_string()),
+                    false,
+                    Some(Value::Object(body)),
+                )
+            }
+            "list_blocklist" | "list_collections" | "list_libraries" => {
+                let _: EmptyInput = parse_args(args)?;
+                (template.to_owned(), false, None)
+            }
+            "remove_blocklist_item" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "scan_movie_subtitles" | "scan_show_subtitles" => {
+                let input: IdInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "search_movie_subtitles" => {
+                let input: SearchMovieSubtitlesInput = parse_args(args)?;
+                let params = subtitle_search_query(&input.language, input.kind);
+                let path = template
+                    .replace("{id}", &input.movie_id.to_string())
+                    .replace("{fid}", &input.file_id.to_string());
+                (format!("{path}{}", query(params)), false, None)
+            }
+            "search_episode_subtitles" => {
+                let input: SearchEpisodeSubtitlesInput = parse_args(args)?;
+                let params = subtitle_search_query(&input.language, input.kind);
+                let path = template
+                    .replace("{id}", &input.show_id.to_string())
+                    .replace("{fid}", &input.file_id.to_string());
+                (format!("{path}{}", query(params)), false, None)
+            }
+            "download_movie_subtitle" => {
+                let input: DownloadMovieSubtitleInput = parse_args(args)?;
+                let path = template
+                    .replace("{id}", &input.movie_id.to_string())
+                    .replace("{fid}", &input.file_id.to_string());
+                (
+                    path,
+                    false,
+                    Some(json!({
+                        "providerId": input.provider_id,
+                        "language": input.language,
+                        "kind": subtitle_kind_name(input.kind),
+                    })),
+                )
+            }
+            "download_episode_subtitle" => {
+                let input: DownloadEpisodeSubtitleInput = parse_args(args)?;
+                let path = template
+                    .replace("{id}", &input.show_id.to_string())
+                    .replace("{fid}", &input.file_id.to_string());
+                (
+                    path,
+                    false,
+                    Some(json!({
+                        "providerId": input.provider_id,
+                        "language": input.language,
+                        "kind": subtitle_kind_name(input.kind),
+                    })),
+                )
+            }
+            "update_collection" => {
+                let input: UpdateCollectionInput = parse_args(args)?;
+                let path = template.replace("{id}", &input.id.to_string());
+                (path, false, Some(input.body()?))
+            }
             _ => return Err(ToolError::UnknownTool(name.to_owned())),
         };
         let value = self
@@ -719,8 +926,73 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
             let input = parse_stored::<RunTaskInput>(args)?;
             validate_task_name(&input.name)
         }
+        "add_show" => {
+            let input = parse_stored::<AddShowInput>(args)?;
+            if input.tmdb_id.is_none() && input.tvdb_id.is_none() {
+                return Err(ToolError::InvalidArguments(
+                    "one of tmdbId or tvdbId is required".to_owned(),
+                ));
+            }
+            if let Some(series_type) = &input.series_type
+                && !matches!(series_type.as_str(), "standard" | "daily" | "anime")
+            {
+                return Err(ToolError::InvalidArguments(
+                    "seriesType must be `standard`, `daily` or `anime`".to_owned(),
+                ));
+            }
+            if !matches!(input.monitor_new_items.as_str(), "all" | "none") {
+                return Err(ToolError::InvalidArguments(
+                    "monitorNewItems must be `all` or `none`".to_owned(),
+                ));
+            }
+            if !matches!(
+                input.monitor_option.as_str(),
+                "all" | "future" | "missing" | "none"
+            ) {
+                return Err(ToolError::InvalidArguments(
+                    "monitorOption must be `all`, `future`, `missing` or `none`".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        "search_movie_now"
+        | "search_show_now"
+        | "approve_request"
+        | "cancel_request"
+        | "remove_blocklist_item"
+        | "scan_movie_subtitles"
+        | "scan_show_subtitles" => parse_stored::<IdInput>(args).map(|_| ()),
+        "set_season_monitored" => parse_stored::<SetSeasonMonitoredInput>(args).map(|_| ()),
+        "set_episode_monitored" => parse_stored::<SetEpisodeMonitoredInput>(args).map(|_| ()),
+        "deny_request" => parse_stored::<DenyRequestInput>(args).map(|_| ()),
+        "download_movie_subtitle" => {
+            let input = parse_stored::<DownloadMovieSubtitleInput>(args)?;
+            validate_subtitle_download(input.provider_id.trim(), input.language.trim())
+        }
+        "download_episode_subtitle" => {
+            let input = parse_stored::<DownloadEpisodeSubtitleInput>(args)?;
+            validate_subtitle_download(input.provider_id.trim(), input.language.trim())
+        }
+        "update_collection" => {
+            let input = parse_stored::<UpdateCollectionInput>(args)?;
+            require_update_change(&input, &["id"])
+        }
         _ => Err(ToolError::UnknownTool(name.to_owned())),
     }
+}
+
+fn validate_subtitle_download(provider_id: &str, language: &str) -> Result<(), ToolError> {
+    if provider_id.is_empty() {
+        return Err(ToolError::InvalidArguments(
+            "providerId must not be empty".to_owned(),
+        ));
+    }
+    if language.is_empty() {
+        return Err(ToolError::InvalidArguments(
+            "language must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, ToolError> {
@@ -972,6 +1244,28 @@ fn query(params: Vec<(&str, String)>) -> String {
         serializer.append_pair(key, &value);
     }
     format!("?{}", serializer.finish())
+}
+
+fn subtitle_kind_name(kind: SubtitleKind) -> &'static str {
+    match kind {
+        SubtitleKind::Normal => "normal",
+        SubtitleKind::Hi => "hi",
+        SubtitleKind::Forced => "forced",
+    }
+}
+
+fn subtitle_search_query(
+    language: &Option<String>,
+    kind: Option<SubtitleKind>,
+) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    if let Some(language) = language {
+        params.push(("language", language.clone()));
+    }
+    if let Some(kind) = kind {
+        params.push(("kind", subtitle_kind_name(kind).to_owned()));
+    }
+    params
 }
 
 async fn read_body(body: Body, limit: usize) -> Result<Bytes, ToolError> {

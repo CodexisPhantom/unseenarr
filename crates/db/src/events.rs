@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::entities::events;
 
 /// Event kinds emitted by the app.
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 14] = [
     "movie.added",
     "movie.requested",
     "release.grabbed",
@@ -18,6 +18,12 @@ pub const KINDS: [&str; 8] = [
     "import.completed",
     "import.failed",
     "search.empty",
+    "show.added",
+    "show.requested",
+    "request.approved",
+    "request.denied",
+    "subtitle.downloaded",
+    "task.failed",
 ];
 
 /// Result of storing one event: the persisted row and whether it is new.

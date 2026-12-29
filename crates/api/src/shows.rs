@@ -721,10 +721,27 @@ pub async fn create_show(
         .await
         .map_err(show_error)?
     };
+    let actor = Actor::of(&state, &caller).await;
     let event = Event::new("show.created").target("show", created.id).data(
         json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
     );
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    record(&state, &actor, &ip, event).await;
+    crate::events::emit(
+        &state,
+        "show.added",
+        json!({
+            "showId": created.id,
+            "tmdbId": created.tmdb_id,
+            "tvdbId": created.tvdb_id,
+            "title": created.title,
+            "year": created.year,
+            "rootFolderId": root.id,
+            "libraryId": root.library_id,
+        }),
+        &actor.event_actor(),
+        Some(&format!("show:{}", created.id)),
+    )
+    .await;
     state.publish_show_changed_in_library(created.id, root.library_id);
     if body.search_on_add && created.monitored {
         // Searching needs `search:run` for the show's library, on top of
