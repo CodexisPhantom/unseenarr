@@ -7603,8 +7603,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -14538,6 +14538,134 @@
           }
         },
         "x-permission": "users:manage"
+      }
+    },
+    "/api/v1/wanted": {
+      "get": {
+        "tags": [
+          "wanted"
+        ],
+        "summary": "One page of wanted items, in the scheduled missing search order. The list\nholds monitored movie profiles with no file or a file below the cutoff\nwhile upgrades are allowed, and monitored, aired episodes of monitored\nshows that are missing or below their show profile cutoff.",
+        "operationId": "list_wanted",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Starts at 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "1 to 500. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of wanted items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WantedPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      }
+    },
+    "/api/v1/wanted/search": {
+      "post": {
+        "tags": [
+          "wanted"
+        ],
+        "summary": "Searches one wanted item or a selection as the scheduled missing search\ndoes. Each target must name a profile of the movie or show; a target that\nis no longer wanted, is already being searched or has an active download\nis skipped and not counted. The response is the total searched and grabbed.",
+        "operationId": "search_wanted",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchWantedRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "How many wanted items were searched and grabbed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie, show or episode, or one outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
       }
     }
   },
@@ -22388,6 +22516,21 @@
           }
         }
       },
+      "SearchWantedRequest": {
+        "type": "object",
+        "description": "Selection search request of `POST /api/v1/wanted/search`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WantedTarget"
+            }
+          }
+        }
+      },
       "Season": {
         "type": "object",
         "required": [
@@ -24388,6 +24531,228 @@
             "description": "Replaces the roles (all libraries)."
           }
         }
+      },
+      "WantedItem": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One profile of a monitored movie.",
+            "required": [
+              "movieId",
+              "movieProfileId",
+              "title",
+              "year",
+              "qualityProfileId",
+              "qualityProfileName",
+              "state",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "movie"
+                ]
+              },
+              "movieId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "movieProfileId": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The movie profile attachment id (`profiles[].id` of the movie)."
+              },
+              "qualityProfileId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "qualityProfileName": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/WantedState"
+              },
+              "title": {
+                "type": "string"
+              },
+              "year": {
+                "type": "integer",
+                "format": "int32"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One episode of a monitored show for one show profile.",
+            "required": [
+              "showId",
+              "episodeId",
+              "title",
+              "year",
+              "seasonNumber",
+              "episodeNumber",
+              "episodeTitle",
+              "qualityProfileId",
+              "qualityProfileName",
+              "state",
+              "kind"
+            ],
+            "properties": {
+              "episodeId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "episodeNumber": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "episodeTitle": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "episode"
+                ]
+              },
+              "qualityProfileId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "qualityProfileName": {
+                "type": "string"
+              },
+              "seasonNumber": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "showId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "showProfileId": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "The show profile attachment id (`profiles[].id` of the show), or\n`null` when the show has no profile and uses the default profile."
+              },
+              "state": {
+                "$ref": "#/components/schemas/WantedState"
+              },
+              "title": {
+                "type": "string"
+              },
+              "year": {
+                "type": "integer",
+                "format": "int32"
+              }
+            }
+          }
+        ],
+        "description": "One wanted item of the Wanted page."
+      },
+      "WantedPage": {
+        "type": "object",
+        "description": "One server-paged list of wanted items.",
+        "required": [
+          "items",
+          "page",
+          "pageSize",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WantedItem"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "WantedState": {
+        "type": "string",
+        "description": "Why a wanted item is still wanted: it has no file, or its file is below\nthe quality profile cutoff while upgrades are allowed.",
+        "enum": [
+          "missing",
+          "belowCutoff"
+        ]
+      },
+      "WantedTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One movie profile of the Wanted page.",
+            "required": [
+              "movieId",
+              "movieProfileId",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "movie"
+                ]
+              },
+              "movieId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "movieProfileId": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The movie profile attachment id (`profiles[].id` of the movie)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One episode of a show profile on the Wanted page.",
+            "required": [
+              "episodeId",
+              "kind"
+            ],
+            "properties": {
+              "episodeId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "episode"
+                ]
+              },
+              "showProfileId": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "The show profile attachment id (`profiles[].id` of the show), or\n`null` when the show has no profile and uses the default profile."
+              }
+            }
+          }
+        ],
+        "description": "One wanted item to search."
       }
     }
   }

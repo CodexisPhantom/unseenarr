@@ -100,6 +100,44 @@ impl App {
         (status, body)
     }
 
+    async fn create_role(&self, name: &str, permissions: &[&str]) -> i32 {
+        let (status, body) = self
+            .owner(
+                Method::POST,
+                "/api/v1/roles",
+                Some(json!({ "name": name, "permissions": permissions })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["id"].as_i64().unwrap() as i32
+    }
+
+    async fn create_user(&self, email: &str, role_assignments: Value) -> String {
+        let (status, created) = self
+            .owner(
+                Method::POST,
+                "/api/v1/users",
+                Some(json!({
+                    "name": email,
+                    "email": email,
+                    "password": PASSWORD,
+                    "roleAssignments": role_assignments,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, cookie, reply) = self
+            .send(
+                Method::POST,
+                "/api/auth/sign-in/email",
+                None,
+                Some(json!({ "email": email, "password": PASSWORD })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        cookie.unwrap()
+    }
+
     async fn add_indexer(&self, server: &MockServer) {
         let (status, reply) = self
             .owner(
@@ -677,6 +715,10 @@ async fn mount_empty_indexer(server: &MockServer) {
 }
 
 fn tv_feed(title: &str, guid: &str, size: u64) -> String {
+    tv_feed_with_hash(title, guid, size, HASH)
+}
+
+fn tv_feed_with_hash(title: &str, guid: &str, size: u64, hash: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
@@ -688,8 +730,8 @@ fn tv_feed(title: &str, guid: &str, size: u64) -> String {
       <size>{size}</size>
       <torznab:attr name="seeders" value="10" />
       <torznab:attr name="peers" value="12" />
-      <torznab:attr name="infohash" value="{HASH}" />
-      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}&amp;dn=x" />
+      <torznab:attr name="infohash" value="{hash}" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{hash}&amp;dn=x" />
     </item>
   </channel>
 </rss>
@@ -1328,4 +1370,463 @@ async fn one_missing_search_run_reads_caps_once_for_two_movies() {
     let summary = api::missing_search::run(&app.state).await.unwrap();
     assert_eq!(summary.searched, 2);
     assert_eq!(caps_requests(&indexer).await, 1);
+}
+
+fn wanted_item<'a>(body: &'a Value, kind: &str, title: &str) -> &'a Value {
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == kind && item["title"] == title)
+        .unwrap_or_else(|| panic!("no {kind} row for {title}: {body}"))
+}
+
+#[tokio::test]
+async fn wanted_page_lists_missing_and_below_cutoff_movies_and_episodes() {
+    let app = App::new().await;
+    app.set_bluray_cutoff(true).await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.seed_movie(
+        604,
+        "tt0234215",
+        "The Matrix Reloaded",
+        "matrix reloaded",
+        Dates::released(),
+    )
+    .await;
+    app.manage_file(604, 3).await;
+    app.seed_movie(
+        605,
+        "tt0242653",
+        "The Matrix Revolutions",
+        "matrix revolutions",
+        Dates::released(),
+    )
+    .await;
+    app.manage_file(605, 7).await;
+    app.seed_movie(
+        606,
+        "tt10838180",
+        "The Matrix Resurrections",
+        "matrix resurrections",
+        Dates {
+            minimum: "released",
+            ..Dates::default()
+        },
+    )
+    .await;
+    let (show_id, episode_ids) = seed_wanted_show_episodes(&app, &[1, 2, 3]).await;
+    let show_profile_id = db::shows::primary_profile(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(show_profile_id),
+            relative_path: "Season 1/Example.Show.S01E01.1080p.WEB-DL.mkv".into(),
+            size: 5_000 * MIB as i64,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Example.Show.S01E01.1080p.WEB-DL".into()),
+            episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut unaired: episodes::ActiveModel = episodes::Entity::find_by_id(episode_ids[2])
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    unaired.air_date = Set(Some("2999-01-01".into()));
+    unaired.air_date_utc = Set(Some("2999-01-01T00:00:00Z".into()));
+    unaired.update(&app.state.db).await.unwrap();
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/wanted", None).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 4, "{body}");
+    let summary: Vec<(&str, &str, &str)> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap(),
+                item["title"].as_str().unwrap(),
+                item["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("episode", "Example Show", "belowCutoff"),
+            ("episode", "Example Show", "missing"),
+            ("movie", "The Matrix", "missing"),
+            ("movie", "The Matrix Reloaded", "belowCutoff"),
+        ],
+        "{body}"
+    );
+    let below_cutoff_episode = &body["items"][0];
+    assert_eq!(below_cutoff_episode["episodeId"], episode_ids[0]);
+    assert_eq!(below_cutoff_episode["showId"], show_id);
+    assert_eq!(below_cutoff_episode["seasonNumber"], 1);
+    assert_eq!(below_cutoff_episode["episodeNumber"], 1);
+    assert_eq!(below_cutoff_episode["episodeTitle"], "Episode 1");
+    assert_eq!(below_cutoff_episode["showProfileId"], show_profile_id);
+    assert_eq!(below_cutoff_episode["qualityProfileName"], "Any");
+    let matrix = db::movies::find_movie_by_tmdb_id(&app.state.db, 603)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["items"][2]["movieId"], matrix.model.id);
+    assert_eq!(body["items"][2]["movieProfileId"], matrix.profiles[0].id);
+    assert_eq!(body["items"][2]["qualityProfileName"], "Any");
+    let reloaded = db::movies::find_movie_by_tmdb_id(&app.state.db, 604)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["items"][3]["movieId"], reloaded.model.id);
+}
+
+#[tokio::test]
+async fn wanted_page_pages_on_the_server() {
+    let app = App::new().await;
+    for (index, title) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+        app.seed_movie(
+            700 + index as i32,
+            &format!("tt000070{index}"),
+            title,
+            &title.to_lowercase(),
+            Dates::released(),
+        )
+        .await;
+    }
+
+    let (status, first) = app
+        .owner(Method::GET, "/api/v1/wanted?page=1&pageSize=2", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["page"], 1);
+    assert_eq!(first["pageSize"], 2);
+    assert_eq!(first["total"], 3);
+    let titles: Vec<&str> = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["Alpha", "Beta"]);
+
+    let (status, second) = app
+        .owner(Method::GET, "/api/v1/wanted?page=2&pageSize=2", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["total"], 3);
+    let titles: Vec<&str> = second["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["Gamma"]);
+
+    let (status, beyond) = app
+        .owner(Method::GET, "/api/v1/wanted?page=5&pageSize=2", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{beyond}");
+    assert!(beyond["items"].as_array().unwrap().is_empty());
+    assert_eq!(beyond["total"], 3);
+
+    for path in [
+        "/api/v1/wanted?page=0",
+        "/api/v1/wanted?pageSize=0",
+        "/api/v1/wanted?pageSize=501",
+    ] {
+        let (status, reply) = app.owner(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {reply}");
+        assert_eq!(reply["code"], "validation");
+    }
+}
+
+#[tokio::test]
+async fn wanted_search_searches_one_item() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 1).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    let (_, wanted) = app.owner(Method::GET, "/api/v1/wanted", None).await;
+    let movie = wanted_item(&wanted, "movie", "The Matrix");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({
+                "items": [{
+                    "kind": "movie",
+                    "movieId": movie["movieId"],
+                    "movieProfileId": movie["movieProfileId"],
+                }]
+            })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1);
+    assert_eq!(reply["grabbed"], 1);
+    assert_eq!(downloads(&app).await.len(), 1);
+    let profile = movie_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        profile.last_search_at.is_none(),
+        "a manual wanted search does not change the scheduled search order"
+    );
+}
+
+#[tokio::test]
+async fn wanted_search_searches_a_selection_of_a_movie_and_an_episode() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 1).await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(xml(&tv_feed_with_hash(
+            "Example.Show.S01E01.1080p.WEB-DL.x264-GRP",
+            "example-tv",
+            5_000_000_000,
+            "bbbbccccddddeeeeffff00001111222233334444",
+        )))
+        .mount(&indexer)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 2).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    let (_, episode_id) = seed_wanted_show(&app).await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    let (_, wanted) = app.owner(Method::GET, "/api/v1/wanted", None).await;
+    let movie = wanted_item(&wanted, "movie", "The Matrix");
+    let episode = wanted_item(&wanted, "episode", "Example Show");
+    assert_eq!(episode["episodeId"], episode_id);
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({
+                "items": [
+                    {
+                        "kind": "movie",
+                        "movieId": movie["movieId"],
+                        "movieProfileId": movie["movieProfileId"],
+                    },
+                    {
+                        "kind": "episode",
+                        "episodeId": episode["episodeId"],
+                        "showProfileId": episode["showProfileId"],
+                    }
+                ]
+            })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 2);
+    assert_eq!(reply["grabbed"], 2);
+    assert_eq!(downloads(&app).await.len(), 2);
+}
+
+#[tokio::test]
+async fn wanted_list_and_search_need_their_permissions() {
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    let (_, wanted) = app.owner(Method::GET, "/api/v1/wanted", None).await;
+    let movie = wanted_item(&wanted, "movie", "The Matrix");
+    let target = json!({
+        "items": [{
+            "kind": "movie",
+            "movieId": movie["movieId"],
+            "movieProfileId": movie["movieProfileId"],
+        }]
+    });
+
+    let reader_role = app.create_role("Reader", &["library:read"]).await;
+    let reader = app
+        .create_user(
+            "reader@example.com",
+            json!([{ "roleId": reader_role, "libraryIds": null }]),
+        )
+        .await;
+    let (status, _, list) = app
+        .send(Method::GET, "/api/v1/wanted", Some(&reader), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let (status, _, denied) = app
+        .send(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(&reader),
+            Some(target.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["requiredPermission"], "search:run");
+
+    let searcher_role = app.create_role("Searcher", &["search:run"]).await;
+    let searcher = app
+        .create_user(
+            "searcher@example.com",
+            json!([{ "roleId": searcher_role, "libraryIds": null }]),
+        )
+        .await;
+    let (status, _, denied) = app
+        .send(Method::GET, "/api/v1/wanted", Some(&searcher), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["requiredPermission"], "library:read");
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(&searcher),
+            Some(target),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1);
+}
+
+#[tokio::test]
+async fn wanted_search_validates_targets_and_skips_items_no_longer_wanted() {
+    let app = App::new().await;
+    app.set_bluray_cutoff(true).await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.seed_movie(
+        605,
+        "tt0242653",
+        "The Matrix Revolutions",
+        "matrix revolutions",
+        Dates::released(),
+    )
+    .await;
+    app.manage_file(605, 7).await;
+    let (_, episode_id) = seed_wanted_show(&app).await;
+    let movie = db::movies::find_movie_by_tmdb_id(&app.state.db, 603)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = db::movies::find_movie_by_tmdb_id(&app.state.db, 605)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [{
+                "kind": "movie",
+                "movieId": movie.model.id,
+                "movieProfileId": 999_999,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [{
+                "kind": "movie",
+                "movieId": 999_999,
+                "movieProfileId": movie.profiles[0].id,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [{
+                "kind": "episode",
+                "episodeId": 999_999,
+                "showProfileId": null,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [{
+                "kind": "episode",
+                "episodeId": episode_id,
+                "showProfileId": 999_999,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [{
+                "kind": "episode",
+                "episodeId": episode_id,
+                "showProfileId": null,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+
+    let target = json!({ "kind": "movie", "movieId": movie.model.id, "movieProfileId": movie.profiles[0].id });
+    let settled_target = json!({ "kind": "movie", "movieId": settled.model.id, "movieProfileId": settled.profiles[0].id });
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(json!({ "items": [settled_target, target, target] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1, "{reply}");
+    assert_eq!(reply["grabbed"], 0);
+    assert!(downloads(&app).await.is_empty());
 }

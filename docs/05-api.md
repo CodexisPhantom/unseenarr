@@ -16,6 +16,7 @@ This document explains the conventions. The compat APIs are in
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
 | Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #693 |
+| Wanted | `/wanted`, `/wanted/search` | #684 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
 | Libraries | `/libraries`, `/libraries/{id}/request-limits`, `/assignable-libraries` | M11 (ADR 0012) |
@@ -218,6 +219,39 @@ resolve their show and episode from the payload. The activity page shows
 this list under the queue. Rows are scoped per library like the queue: a
 caller limited to some libraries only sees rows of movies and shows in
 those libraries.
+
+## Wanted
+
+`GET /api/v1/wanted` (`library:read`) returns one page of wanted items in
+the scheduled missing search order: never searched items first, then the
+oldest stored search time. The rules are the same as the scheduled missing
+search ([06-state-machines.md](06-state-machines.md)): a monitored movie
+profile with no file or a file below the cutoff while upgrades are allowed
+and the movie has reached its minimum availability, and a monitored, aired
+episode of a monitored show with no file for a show profile or a file below
+that profile cutoff. A movie before its minimum availability is left out, and
+so is an episode that has not aired. Rows are scoped to the caller's
+libraries.
+
+The response is `{ items, page, pageSize, total }` with the paging of the
+audit log (`page` from 1, `pageSize` 1 to 500, default 50). An item is a
+movie profile (`kind: "movie"`, `movieId`, `movieProfileId`, `title`, `year`,
+`qualityProfileId`, `qualityProfileName`, `state`) or an episode of a show
+profile (`kind: "episode"`, `showId`, `showProfileId`, `episodeId`, `title`,
+`year`, `seasonNumber`, `episodeNumber`, `episodeTitle`, `qualityProfileId`,
+`qualityProfileName`, `state`). `showProfileId` is null for the default
+profile. `state` is `missing` or `belowCutoff`.
+
+`POST /api/v1/wanted/search` (`search:run`, scoped to the title's library)
+takes `{ items }` with movie targets (`kind: "movie"`, `movieId`,
+`movieProfileId`) or episode targets (`kind: "episode"`, `episodeId`,
+`showProfileId`) and searches each with the same automatic search the
+scheduled missing search uses. A target that is no longer wanted, is already
+being searched or has an active download is skipped and not counted. The
+response is `{ searched, grabbed }`. An empty selection, a profile that is
+not a profile of the title or a non-positive id answers 422. A missing title
+or one outside the caller's `search:run` libraries answers 404. The scheduled
+search and its stored search times are unchanged.
 
 ## Queue
 

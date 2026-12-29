@@ -87,6 +87,7 @@ mod trash_guides;
 mod tv_releases;
 mod tvdb;
 mod users;
+mod wanted;
 mod web;
 
 use std::path::PathBuf;
@@ -803,6 +804,8 @@ pub fn routes() -> ApiRouter {
             Permission::SearchRun,
             routes!(missing_search::search_movie_now),
         )
+        .require(Permission::LibraryRead, routes!(wanted::list_wanted))
+        .require(Permission::SearchRun, routes!(wanted::search_wanted))
         .require(Permission::ReleaseGrab, routes!(grab::grab_release))
         .require(
             Permission::LibraryRead,
