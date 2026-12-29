@@ -202,25 +202,28 @@ fn allowed_addresses(found: impl Iterator<Item = SocketAddr>) -> Result<Vec<Sock
     }
 }
 
-/// True when a redirect keeps the scheme, host and port, so credentials for
-/// the original origin stay same-origin.
-fn same_origin(from: &Url, to: &Url) -> bool {
-    from.scheme() == to.scheme()
-        && from.host() == to.host()
-        && from.port_or_known_default() == to.port_or_known_default()
+/// True when a redirect cannot expose credentials: it keeps the origin, or
+/// upgrades the same host from HTTP to HTTPS on the default ports.
+fn keeps_credentials_safe(from: &Url, to: &Url) -> bool {
+    let same_port = from.port_or_known_default() == to.port_or_known_default();
+    let upgrade = from.scheme() == "http"
+        && to.scheme() == "https"
+        && from.port_or_known_default() == Some(80)
+        && to.port_or_known_default() == Some(443);
+    from.host() == to.host() && ((from.scheme() == to.scheme() && same_port) || upgrade)
 }
 
-/// Follows a redirect only to the same scheme, host and port and at most
-/// [`MAX_REDIRECTS`] times.
+/// Follows a redirect only within the same origin, or from HTTP to HTTPS on
+/// the same host, and at most [`MAX_REDIRECTS`] times.
 fn redirect_policy() -> Policy {
     Policy::custom(|attempt| {
-        let stays_same_origin = attempt
+        let safe = attempt
             .previous()
             .last()
-            .is_some_and(|from| same_origin(from, attempt.url()));
+            .is_some_and(|from| keeps_credentials_safe(from, attempt.url()));
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
-        } else if !stays_same_origin || check_url(attempt.url()).is_err() {
+        } else if !safe || check_url(attempt.url()).is_err() {
             attempt.stop()
         } else {
             attempt.follow()
@@ -1120,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn a_redirect_must_keep_scheme_host_and_port() {
+    fn a_redirect_must_keep_the_origin_or_upgrade_to_https() {
         for (from, to, allowed) in [
             (
                 "https://indexer.example/api",
@@ -1140,6 +1143,11 @@ mod tests {
             (
                 "http://indexer.example/api",
                 "https://indexer.example/api",
+                true,
+            ),
+            (
+                "http://indexer.example:8080/api",
+                "https://indexer.example/api",
                 false,
             ),
             (
@@ -1153,7 +1161,11 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(same_origin(&url(from), &url(to)), allowed, "{from} -> {to}");
+            assert_eq!(
+                keeps_credentials_safe(&url(from), &url(to)),
+                allowed,
+                "{from} -> {to}"
+            );
         }
     }
 
