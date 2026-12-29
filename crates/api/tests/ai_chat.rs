@@ -1358,7 +1358,10 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
         names,
         vec![
             "add_movie",
+            "add_show",
             "apply_trash_guides",
+            "approve_request",
+            "cancel_request",
             "create_custom_format",
             "create_language_profile",
             "create_quality_profile",
@@ -1373,6 +1376,9 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
             "delete_quality_profile",
             "delete_show",
             "delete_tag",
+            "deny_request",
+            "download_episode_subtitle",
+            "download_movie_subtitle",
             "get_custom_format",
             "get_health",
             "get_indexer",
@@ -1382,11 +1388,14 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
             "get_show",
             "get_subtitle_settings",
             "grab_release",
+            "list_blocklist",
+            "list_collections",
             "list_custom_formats",
             "list_download_clients",
             "list_history",
             "list_indexers",
             "list_language_profiles",
+            "list_libraries",
             "list_movie_subtitles",
             "list_movies",
             "list_my_requests",
@@ -1401,15 +1410,30 @@ async fn a_turn_runs_read_tools_quotes_redacts_and_audits() {
             "list_tags",
             "list_tasks",
             "list_trash_guides",
+            "lookup_movies",
+            "lookup_shows",
             "match_queue_item",
             "preview_trash_guides",
+            "remove_blocklist_item",
             "remove_queue_item",
             "request_media",
             "retry_queue_item",
             "run_task",
+            "scan_movie_subtitles",
+            "scan_show_subtitles",
+            "search_episode_releases",
+            "search_episode_subtitles",
+            "search_movie_now",
+            "search_movie_releases",
+            "search_movie_subtitles",
+            "search_season_releases",
+            "search_show_now",
+            "set_episode_monitored",
             "set_monitored",
+            "set_season_monitored",
             "sync_trash_guides",
             "test_custom_formats",
+            "update_collection",
             "update_custom_format",
             "update_download_client",
             "update_indexer",
@@ -1579,6 +1603,14 @@ async fn a_repeated_identical_tool_call_is_refused_without_a_second_audit_row() 
 #[tokio::test]
 async fn a_turn_stops_after_eight_tool_iterations() {
     let app = App::new().await;
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/ai",
+            Some(json!({ "maxTokensPerTurn": 1_000_000 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
     let responses: Vec<Vec<String>> = (1..=9)
         .map(|id| {
             vec![
@@ -2267,6 +2299,7 @@ async fn an_api_key_caller_runs_tools_with_the_keys_permissions() {
             "get_movie",
             "get_show",
             "get_subtitle_settings",
+            "list_collections",
             "list_language_profiles",
             "list_movie_subtitles",
             "list_movies",
@@ -3516,6 +3549,7 @@ async fn hostile_fixtures_cannot_widen_chat_tools_or_skip_approval() {
         "get_health",
         "get_subtitle_settings",
         "list_tags",
+        "list_collections",
     ];
     for request in &requests {
         let offered: Vec<&str> = request["tools"]
