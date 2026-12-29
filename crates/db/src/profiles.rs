@@ -139,6 +139,15 @@ pub async fn list_for_kind(
         .await
 }
 
+/// Every quality profile, both media kinds, by name and then id.
+pub async fn list_all(db: &impl ConnectionTrait) -> Result<Vec<quality_profiles::Model>, DbErr> {
+    quality_profiles::Entity::find()
+        .order_by_asc(quality_profiles::Column::Name)
+        .order_by_asc(quality_profiles::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Every movie profile, by name. Show profiles are [`list_for_kind`] with
 /// `"show"`; the Radarr paths read movie profiles, as they always have.
 pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<quality_profiles::Model>, DbErr> {

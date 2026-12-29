@@ -285,7 +285,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /audit-log` | `system:audit` |
 | `GET /api-keys`, `DELETE /api-keys/{id}` | `apikeys:manage` |
 | `GET /movies`, `GET /movies/{id}`, `GET /movies/{id}/files`, `GET /collections`, `GET /collections/{id}`, `GET /tags` | `library:read` |
-| `GET /import-exclusions`, `GET /shows`, `GET /shows/{id}` | `library:read` |
+| `GET /import-exclusions`, `GET /shows`, `GET /shows/{id}`, `GET /wanted` | `library:read` |
 | `GET /language-profiles`, `GET /movies/{id}/subtitles`, `GET /shows/{id}/subtitles`, `GET /settings/subtitles` | `library:read` |
 | `POST /language-profiles`, `PUT /language-profiles/{id}`, `DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `GET /movies/{id}/files/{fid}/subtitles/search`, `POST /movies/{id}/files/{fid}/subtitles/download`, `DELETE /movies/{id}/subtitles/{sid}`, `PUT /shows/{id}/language-profile`, `POST /shows/{id}/subtitles/scan`, `GET /shows/{id}/files/{fid}/subtitles/search`, `POST /shows/{id}/files/{fid}/subtitles/download`, `DELETE /shows/{id}/subtitles/{sid}`, `PUT /settings/subtitles` | `subtitles:manage` |
 | `GET /movies/lookup`, `POST /movies`, `POST /movies/{id}/profiles`, `GET /shows/lookup`, `POST /shows`, `POST /shows/{id}/profiles` | `library:add` |
@@ -304,7 +304,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `POST /import/manual/scan`, `POST /import/manual`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |
 | `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test` | `indexers:manage` |
-| `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search` | `search:run` |
+| `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search`, `POST /wanted/search` | `search:run` |
 | `POST /releases/grab` | `release:grab` |
 | `GET /download-clients` | `clients:read` |
 | `POST /download-clients`, `PATCH /download-clients/{id}`, `DELETE /download-clients/{id}`, `POST /download-clients/{id}/test` | `clients:manage` |

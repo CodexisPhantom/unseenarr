@@ -40,6 +40,14 @@ describe('entryFor', () => {
 		});
 	});
 
+	it('guards the wanted page with library:read', () => {
+		expect(entryFor('wanted')).toEqual({
+			title: 'Wanted',
+			path: 'wanted',
+			anyOf: ['library:read']
+		});
+	});
+
 	it('lists the subtitle pages for library:read only', () => {
 		for (const path of ['settings/language-profiles', 'settings/subtitles']) {
 			const entry = navEntries.find((candidate) => candidate.path === path);

@@ -14,6 +14,7 @@
 	import LanguagesIcon from '@lucide/svelte/icons/languages';
 	import LayersIcon from '@lucide/svelte/icons/layers';
 	import LibraryIcon from '@lucide/svelte/icons/library';
+	import ListChecksIcon from '@lucide/svelte/icons/list-checks';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RulerIcon from '@lucide/svelte/icons/ruler';
 	import SearchIcon from '@lucide/svelte/icons/search';
@@ -39,6 +40,7 @@
 		shows: TvIcon,
 		calendar: CalendarIcon,
 		collections: LayersIcon,
+		wanted: ListChecksIcon,
 		add: PlusIcon,
 		assistant: MessageCircleIcon,
 		automations: WorkflowIcon,
@@ -69,6 +71,7 @@
 		'shows': resolve('shows'),
 		'calendar': resolve('calendar'),
 		'collections': resolve('collections'),
+		'wanted': resolve('wanted'),
 		'add': resolve('add'),
 		'assistant': resolve('assistant'),
 		'automations': resolve('automations'),

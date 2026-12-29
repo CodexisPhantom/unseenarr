@@ -13,6 +13,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'TV shows', path: 'shows', anyOf: ['library:read'] },
 	{ title: 'Calendar', path: 'calendar', anyOf: ['library:read'] },
 	{ title: 'Collections', path: 'collections', anyOf: ['library:read'] },
+	{ title: 'Wanted', path: 'wanted', anyOf: ['library:read'] },
 	{ title: 'Add', path: 'add', anyOf: ['library:add'] },
 	{ title: 'Assistant', path: 'assistant', anyOf: ['ai:chat'] },
 	{ title: 'Automations', path: 'automations', anyOf: ['ai:manage'] },
@@ -57,7 +58,7 @@ export function entryFor(relativePath: string): NavEntry | undefined {
 
 /** Sidebar sections, in display order. Each entry belongs to exactly one. */
 export const navGroups: readonly { title: string; paths: readonly string[] }[] = [
-	{ title: 'Media', paths: ['library', 'shows', 'calendar', 'collections', 'add', 'import'] },
+	{ title: 'Media', paths: ['library', 'shows', 'calendar', 'collections', 'wanted', 'add', 'import'] },
 	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'approvals', 'my-requests', 'requests', 'activity'] },
 	{
 		title: 'Configuration',

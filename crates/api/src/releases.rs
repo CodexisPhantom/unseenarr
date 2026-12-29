@@ -307,6 +307,220 @@ pub(crate) struct ScoringInput {
     pub retention_days: Option<u32>,
 }
 
+/// The scoring input needed to decide whether a movie file is below the
+/// profile cutoff.
+pub(crate) struct WantedMovieInput {
+    pub profile: Profile,
+    pub upgrade_allowed: bool,
+    pub existing: Option<scoring::Existing>,
+}
+
+/// The scoring inputs shared by every movie of one request: the stored movie
+/// quality profiles, scoring settings, size limits and minimum seeders.
+/// Loading them once avoids repeating the same global queries for each movie,
+/// while scored custom formats are cached per quality profile as they are
+/// first needed.
+pub(crate) struct MovieScoringGlobals {
+    models: Vec<db::entities::quality_profiles::Model>,
+    global_protocol: ProtocolPreference,
+    retention_days: Option<u32>,
+    shared_size_limits: HashMap<Quality, SizeLimits>,
+    profile_size_limits: HashMap<i32, HashMap<Quality, SizeLimits>>,
+    minimum_seeders: u32,
+}
+
+struct MovieProfileFacts {
+    quality_profile_id: i32,
+    profile: Profile,
+    upgrade_allowed: bool,
+    scored_formats: Vec<ScoredFormat>,
+    size_limits: HashMap<Quality, SizeLimits>,
+    protocol_preference: ProtocolPreference,
+}
+
+impl MovieScoringGlobals {
+    pub(crate) async fn load(state: &AppState) -> Result<Self, Problem> {
+        let models = db::profiles::list_all(&state.db).await.map_err(failed)?;
+        let global_protocol = crate::scoring_settings::protocol_preference(state).await;
+        let retention_days = crate::scoring_settings::retention_days(state).await;
+        let shared_rows =
+            db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::MOVIE)
+                .await
+                .map_err(failed)?;
+        let shared_size_limits = crate::profiles::effective_size_limits(&shared_rows, &[]);
+        let profile_size_limits = models
+            .iter()
+            .map(|model| {
+                let overrides = crate::profiles::stored_quality_sizes(model.quality_sizes.as_ref());
+                (
+                    model.id,
+                    crate::profiles::effective_size_limits(&shared_rows, &overrides),
+                )
+            })
+            .collect();
+        let minimum_seeders = minimum_seeders(state).await;
+        Ok(Self {
+            models,
+            global_protocol,
+            retention_days,
+            shared_size_limits,
+            profile_size_limits,
+            minimum_seeders,
+        })
+    }
+
+    async fn profile_facts(
+        &self,
+        state: &AppState,
+        quality_profile_id: i32,
+        format_cache: &mut HashMap<i32, Vec<ScoredFormat>>,
+    ) -> Result<MovieProfileFacts, Problem> {
+        let model = self
+            .models
+            .iter()
+            .find(|model| model.id == quality_profile_id)
+            .ok_or_else(|| failed("movie profile references missing quality profile"))?;
+        let profile_items: Vec<Item> =
+            serde_json::from_value(model.items.clone()).map_err(failed)?;
+        let profile = Profile {
+            name: model.name.clone(),
+            items: profile_items,
+            cutoff_quality_id: model.cutoff_quality_id,
+            language: model.language.clone(),
+            min_format_score: model.min_format_score,
+            cutoff_format_score: model.cutoff_format_score,
+            min_upgrade_format_score: model.min_upgrade_format_score,
+        };
+        let profile_preference = match model.protocol_preference.as_deref() {
+            Some(raw) => match ProtocolPreference::parse(raw) {
+                Some(preference) => Some(preference),
+                None => {
+                    tracing::warn!(
+                        quality_profile_id,
+                        value = %raw,
+                        "stored protocol_preference is unreadable; inheriting the global setting"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let upgrade_allowed = model.upgrade_allowed;
+        let scored_formats = match format_cache.entry(quality_profile_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let formats = scored_formats_for_profile(state, quality_profile_id).await?;
+                entry.insert(formats).clone()
+            }
+        };
+        let size_limits = self
+            .profile_size_limits
+            .get(&quality_profile_id)
+            .cloned()
+            .unwrap_or_else(|| self.shared_size_limits.clone());
+        let protocol_preference =
+            ProtocolPreference::resolve(profile_preference, self.global_protocol);
+        Ok(MovieProfileFacts {
+            quality_profile_id,
+            profile,
+            upgrade_allowed,
+            scored_formats,
+            size_limits,
+            protocol_preference,
+        })
+    }
+
+    /// The full scoring input of one movie profile, resolving its existing
+    /// file and blocklist.
+    pub(crate) async fn input(
+        &self,
+        state: &AppState,
+        movie: &db::movies::Movie,
+        profile_id: Option<i32>,
+        format_cache: &mut HashMap<i32, Vec<ScoredFormat>>,
+    ) -> Result<ScoringInput, Problem> {
+        let selected_profile = match profile_id {
+            Some(profile_id) => movie
+                .profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+                .ok_or_else(|| {
+                    Problem::validation("profileId", "must be a profile of this movie")
+                })?,
+            None => movie
+                .profiles
+                .iter()
+                .find(|profile| profile.is_primary)
+                .or_else(|| movie.profiles.first())
+                .ok_or_else(|| failed("movie has no quality profile"))?,
+        };
+        let facts = self
+            .profile_facts(state, selected_profile.quality_profile_id, format_cache)
+            .await?;
+        let existing = match selected_profile.file_id {
+            Some(file_id) => db::movies::find_file(&state.db, movie.model.id, file_id)
+                .await
+                .map_err(failed)?
+                .map(|file| {
+                    existing_file_decision_info(
+                        &file,
+                        movie.model.year,
+                        movie.model.original_language.as_deref(),
+                        &facts.scored_formats,
+                    )
+                }),
+            None => None,
+        };
+        let blocklisted = db::downloads::list_blocklist_for_movie(&state.db, movie.model.id)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|row| row.release_title_normalized)
+            .collect();
+        Ok(ScoringInput {
+            movie_profile_id: selected_profile.id,
+            quality_profile_id: facts.quality_profile_id,
+            profile: facts.profile,
+            upgrade_allowed: facts.upgrade_allowed,
+            scored_formats: facts.scored_formats,
+            size_limits: facts.size_limits,
+            existing,
+            blocklisted,
+            minimum_seeders: self.minimum_seeders,
+            protocol_preference: facts.protocol_preference,
+            retention_days: self.retention_days,
+        })
+    }
+
+    /// The scoring facts needed to decide whether the profile has a file
+    /// below its cutoff, using a file row the caller already loaded.
+    pub(crate) async fn wanted_input(
+        &self,
+        state: &AppState,
+        movie: &db::movies::Movie,
+        profile: &db::movies::ProfileLink,
+        file: Option<&movie_files::Model>,
+        format_cache: &mut HashMap<i32, Vec<ScoredFormat>>,
+    ) -> Result<WantedMovieInput, Problem> {
+        let facts = self
+            .profile_facts(state, profile.quality_profile_id, format_cache)
+            .await?;
+        let existing = file.map(|file| {
+            existing_file_decision_info(
+                file,
+                movie.model.year,
+                movie.model.original_language.as_deref(),
+                &facts.scored_formats,
+            )
+        });
+        Ok(WantedMovieInput {
+            profile: facts.profile,
+            upgrade_allowed: facts.upgrade_allowed,
+            existing,
+        })
+    }
+}
+
 /// The scored custom formats of one quality profile, each with its media
 /// kind from the stored row. A format with unreadable specifications is
 /// skipped with a warning, as a stored row this old should not fail a
@@ -353,103 +567,11 @@ pub(crate) async fn scoring_input(
     movie: &db::movies::Movie,
     profile_id: Option<i32>,
 ) -> Result<ScoringInput, Problem> {
-    let selected_profile = match profile_id {
-        Some(profile_id) => movie
-            .profiles
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .ok_or_else(|| Problem::validation("profileId", "must be a profile of this movie"))?,
-        None => movie
-            .profiles
-            .iter()
-            .find(|profile| profile.is_primary)
-            .or_else(|| movie.profiles.first())
-            .ok_or_else(|| failed("movie has no quality profile"))?,
-    };
-
-    let quality_profile_model = db::profiles::find(&state.db, selected_profile.quality_profile_id)
+    let globals = MovieScoringGlobals::load(state).await?;
+    let mut format_cache = HashMap::new();
+    globals
+        .input(state, movie, profile_id, &mut format_cache)
         .await
-        .map_err(failed)?
-        .ok_or_else(|| failed("movie profile references missing quality profile"))?;
-    let quality_profile_id = quality_profile_model.id;
-    let upgrade_allowed = quality_profile_model.upgrade_allowed;
-    let stored_sizes =
-        crate::profiles::stored_quality_sizes(quality_profile_model.quality_sizes.as_ref());
-    let profile_items: Vec<Item> =
-        serde_json::from_value(quality_profile_model.items).map_err(failed)?;
-    let profile = Profile {
-        name: quality_profile_model.name,
-        items: profile_items,
-        cutoff_quality_id: quality_profile_model.cutoff_quality_id,
-        language: quality_profile_model.language,
-        min_format_score: quality_profile_model.min_format_score,
-        cutoff_format_score: quality_profile_model.cutoff_format_score,
-        min_upgrade_format_score: quality_profile_model.min_upgrade_format_score,
-    };
-
-    let scored_formats = scored_formats_for_profile(state, quality_profile_id).await?;
-
-    let shared_sizes = db::quality_definitions::list(&state.db)
-        .await
-        .map_err(failed)?;
-    let size_limits = crate::profiles::effective_size_limits(&shared_sizes, &stored_sizes);
-
-    let existing = match selected_profile.file_id {
-        Some(file_id) => db::movies::find_file(&state.db, movie.model.id, file_id)
-            .await
-            .map_err(failed)?
-            .map(|file| {
-                existing_file_decision_info(
-                    &file,
-                    movie.model.year,
-                    movie.model.original_language.as_deref(),
-                    &scored_formats,
-                )
-            }),
-        None => None,
-    };
-
-    let blocklisted = db::downloads::list_blocklist_for_movie(&state.db, movie.model.id)
-        .await
-        .map_err(failed)?
-        .into_iter()
-        .map(|row| row.release_title_normalized)
-        .collect();
-    let minimum_seeders = minimum_seeders(state).await;
-
-    let profile_preference = match quality_profile_model.protocol_preference.as_deref() {
-        Some(raw) => match ProtocolPreference::parse(raw) {
-            Some(preference) => Some(preference),
-            None => {
-                tracing::warn!(
-                    quality_profile_id,
-                    value = %raw,
-                    "stored protocol_preference is unreadable; inheriting the global setting"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    let protocol_preference = ProtocolPreference::resolve(
-        profile_preference,
-        crate::scoring_settings::protocol_preference(state).await,
-    );
-    let retention_days = crate::scoring_settings::retention_days(state).await;
-
-    Ok(ScoringInput {
-        movie_profile_id: selected_profile.id,
-        quality_profile_id,
-        profile,
-        upgrade_allowed,
-        scored_formats,
-        size_limits,
-        existing,
-        blocklisted,
-        minimum_seeders,
-        protocol_preference,
-        retention_days,
-    })
 }
 
 /// Queries all enabled indexers in parallel for releases of a movie, parses
