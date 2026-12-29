@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svel
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
 import IndexerFormDialog from '#lib/components/indexer-form-dialog.svelte';
+import type { Indexer } from '#lib/indexers.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 
 vi.mock('#lib/api/client.js', () => ({
@@ -10,6 +11,29 @@ vi.mock('#lib/api/client.js', () => ({
 }));
 
 const post = vi.mocked(api.POST);
+const patch = vi.mocked(api.PATCH);
+
+const existing: Indexer = {
+	id: 7,
+	name: 'Tracker',
+	kind: 'torznab',
+	url: 'http://prowlarr:9696/1/api',
+	hasApiKey: true,
+	apiKeyMustBeReentered: false,
+	categories: [2000],
+	tvCategories: [5000],
+	priority: 10,
+	useProxy: false,
+	minimumDelaySeconds: 0,
+	consecutiveFailures: 0,
+	backoffUntil: null,
+	enabled: true,
+	enableRss: true,
+	enableAutomaticSearch: true,
+	enableInteractiveSearch: true,
+	tags: [],
+	createdAt: '2026-11-25T00:00:00.000Z'
+};
 
 beforeEach(async () => {
 	await setup();
@@ -72,6 +96,54 @@ describe('indexer-form-dialog', () => {
 						priority: 15,
 						minimumDelaySeconds: 45
 					})
+				})
+			)
+		);
+	});
+
+	it('shows the stored proxy value and saves a change', async () => {
+		patch.mockResolvedValue({ data: existing } as never);
+		render(
+			IndexerFormDialog,
+			{ props: { open: true, indexer: existing } },
+			{ wrapper: QueryWrapper }
+		);
+		await screen.findByLabelText('Name');
+		const proxy = screen.getByRole('switch', { name: 'Use proxy' });
+		expect(proxy.getAttribute('aria-checked')).toBe('false');
+
+		await fireEvent.click(proxy);
+		expect(proxy.getAttribute('aria-checked')).toBe('true');
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith(
+				'/api/v1/indexers/{id}',
+				expect.objectContaining({
+					params: { path: { id: existing.id } },
+					body: expect.objectContaining({ useProxy: true })
+				})
+			)
+		);
+	});
+
+	it('keeps the stored proxy value when saving another field', async () => {
+		patch.mockResolvedValue({ data: existing } as never);
+		render(
+			IndexerFormDialog,
+			{ props: { open: true, indexer: existing } },
+			{ wrapper: QueryWrapper }
+		);
+		await screen.findByLabelText('Name');
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Renamed' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith(
+				'/api/v1/indexers/{id}',
+				expect.objectContaining({
+					params: { path: { id: existing.id } },
+					body: expect.objectContaining({ name: 'Renamed', useProxy: false })
 				})
 			)
 		);

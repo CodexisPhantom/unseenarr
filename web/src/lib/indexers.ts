@@ -36,6 +36,8 @@ export interface Draft {
   /** Tag ids. Empty: the indexer serves every movie and show. */
   tags: number[];
   priority: number | null;
+  /** Send requests to this indexer through the configured proxy. */
+  useProxy: boolean;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: number | null;
   enabled: boolean;
@@ -58,6 +60,7 @@ export function draftOf(indexer: Indexer | null): Draft {
     tvCategories: indexer?.tvCategories.join(', ') ?? '',
     tags: [...(indexer?.tags ?? [])],
     priority: indexer?.priority ?? 25,
+    useProxy: indexer?.useProxy ?? true,
     minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
     enabled: indexer?.enabled ?? true,
     enableRss: indexer?.enableRss ?? true,
@@ -125,6 +128,7 @@ export function requestBody(draft: Draft) {
     tvCategories: parseCategories(draft.tvCategories) ?? [],
     tags: draft.tags,
     priority,
+    useProxy: draft.useProxy,
     minimumDelaySeconds,
     enabled: draft.enabled,
     enableRss: draft.enableRss,

@@ -212,9 +212,9 @@ wrong.
 
 Indexer traffic can go through one proxy. Set it under Settings, Proxy
 for indexers. The proxy applies to indexer traffic only, never to TMDB,
-download clients, or import sources. Each indexer has a `useProxy` API
-setting, on by default. The Indexers UI does not expose it. See
-[08-integrations.md](08-integrations.md).
+download clients, or import sources. Each indexer has a Use proxy
+switch, on by default, in the indexer form. The API field is `useProxy`.
+See [08-integrations.md](08-integrations.md).
 
 ## Add your first movie
 
