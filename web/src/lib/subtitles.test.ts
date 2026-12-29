@@ -16,6 +16,7 @@ import {
 	isLanguageCode,
 	itemLabel,
 	itemsSummary,
+	missingSubtitles,
 	moveDraftItem,
 	newDraftItem,
 	problemMessage,
@@ -27,9 +28,11 @@ import {
 	settingsProblem,
 	sortSubtitles,
 	sourceLabel,
+	subtitleFileId,
+	wantedItems,
 	type Draft,
 	type LanguageProfile,
-	type MovieSubtitle,
+	type Subtitle,
 	type SubtitleCandidate,
 	type SubtitleSettings
 } from './subtitles.js';
@@ -83,7 +86,7 @@ describe('labels', () => {
 });
 
 describe('sortSubtitles', () => {
-	const subtitle = (movieFileId: number, relativePath: string): MovieSubtitle => ({
+	const subtitle = (movieFileId: number, relativePath: string): Subtitle => ({
 		id: movieFileId * 100 + relativePath.length,
 		movieFileId,
 		language: 'en',
@@ -107,6 +110,37 @@ describe('sortSubtitles', () => {
 			'z.en.srt',
 			'b.en.srt'
 		]);
+	});
+
+	it('orders episode subtitles by episode file', () => {
+		const episodeSubtitle = (episodeFileId: number, relativePath: string): Subtitle => ({
+			id: episodeFileId * 100 + relativePath.length,
+			episodeFileId,
+			language: 'en',
+			kind: 'normal',
+			relativePath,
+			provider: null,
+			score: null,
+			addedAt: '2026-01-01T00:00:00Z'
+		});
+		const rows = [
+			episodeSubtitle(9, 'b.en.srt'),
+			episodeSubtitle(2, 'z.en.srt'),
+			episodeSubtitle(1, 'a.en.srt')
+		];
+		expect(sortSubtitles(rows, [1, 2]).map((row) => row.relativePath)).toEqual([
+			'a.en.srt',
+			'z.en.srt',
+			'b.en.srt'
+		]);
+	});
+});
+
+describe('subtitleFileId', () => {
+	it('reads whichever file id the subtitle has', () => {
+		expect(subtitleFileId({ movieFileId: 4, episodeFileId: null })).toBe(4);
+		expect(subtitleFileId({ movieFileId: null, episodeFileId: 9 })).toBe(9);
+		expect(subtitleFileId({})).toBeNull();
 	});
 });
 
@@ -135,9 +169,7 @@ describe('draftProblem', () => {
 		expect(draftProblem(draft({ name: ' ' }))).toContain('name');
 		expect(draftProblem(draft({ items: [] }))).toContain('at least one');
 		expect(draftProblem(draft({ items: [newDraftItem('EN')] }))).toContain('language code');
-		expect(
-			draftProblem(draft({ items: [newDraftItem(), newDraftItem()] }))
-		).toContain('repeats');
+		expect(draftProblem(draft({ items: [newDraftItem(), newDraftItem()] }))).toContain('repeats');
 		expect(draftProblem(draft({ cutoff: 1 }))).toContain('cutoff');
 	});
 });
@@ -262,9 +294,9 @@ describe('settings changes', () => {
 		expect(credentialsRemovalPatch({ ...settings, overridden: ['username'] })).toEqual({
 			password: ''
 		});
-		expect(
-			credentialsRemovalPatch({ ...settings, overridden: ['username', 'password'] })
-		).toEqual({});
+		expect(credentialsRemovalPatch({ ...settings, overridden: ['username', 'password'] })).toEqual(
+			{}
+		);
 	});
 
 	it('flags a minimum score outside 0 to 100', () => {
@@ -306,13 +338,15 @@ describe('manual search candidates', () => {
 	it('lists only the flags a candidate has, in a fixed order', () => {
 		expect(candidateFlags(candidate)).toEqual(['Hash match']);
 		expect(candidateFlags({ ...candidate, hashMatch: false })).toEqual([]);
-		expect(
-			candidateFlags({ ...candidate, trusted: true, machineTranslated: true })
-		).toEqual(['Hash match', 'Trusted', 'Machine translated']);
+		expect(candidateFlags({ ...candidate, trusted: true, machineTranslated: true })).toEqual([
+			'Hash match',
+			'Trusted',
+			'Machine translated'
+		]);
 	});
 
 	it('sees the subtitle a file already has, by language and kind', () => {
-		const existing: MovieSubtitle[] = [
+		const existing: Subtitle[] = [
 			{
 				id: 1,
 				movieFileId: 7,
@@ -331,6 +365,24 @@ describe('manual search candidates', () => {
 		expect(fileHasSubtitle([], 7, 'en', 'normal')).toBe(false);
 	});
 
+	it('sees an episode subtitle by its episode file', () => {
+		const existing: Subtitle[] = [
+			{
+				id: 2,
+				episodeFileId: 11,
+				language: 'fr',
+				kind: 'forced',
+				relativePath: 'Pilot.fr.forced.srt',
+				provider: null,
+				score: null,
+				addedAt: '2026-01-01T00:00:00Z'
+			}
+		];
+		expect(fileHasSubtitle(existing, 11, 'fr', 'forced')).toBe(true);
+		expect(fileHasSubtitle(existing, 11, 'fr', 'normal')).toBe(false);
+		expect(fileHasSubtitle(existing, 12, 'fr', 'forced')).toBe(false);
+	});
+
 	it('disables Download once downloaded, while pending, or already present', () => {
 		expect(isDownloadDisabled(false, false, false)).toBe(false);
 		expect(isDownloadDisabled(true, false, false)).toBe(true);
@@ -345,7 +397,7 @@ describe('manual search candidates', () => {
 		expect(formatRating(4.666)).toBe('4.7');
 		expect(formatRating(5)).toBe('5.0');
 		expect(formatRating(Number.NaN)).toBe('—');
-		expect(downloadedMessage({ relativePath: 'Movie.en.srt' } as MovieSubtitle)).toBe(
+		expect(downloadedMessage({ relativePath: 'Movie.en.srt' } as Subtitle)).toBe(
 			'Downloaded Movie.en.srt.'
 		);
 	});
@@ -357,5 +409,49 @@ describe('manual search candidates', () => {
 		expect(searchLanguageProblem(' pt-BR ')).toBe('');
 		expect(searchLanguageProblem('EN')).toContain('language code');
 		expect(searchLanguageProblem('english')).toContain('language code');
+	});
+});
+
+describe('missing subtitles', () => {
+	const subtitles: Subtitle[] = [
+		{
+			id: 1,
+			episodeFileId: 7,
+			language: 'en',
+			kind: 'normal',
+			relativePath: 'Pilot.en.srt',
+			provider: null,
+			score: null,
+			addedAt: '2026-01-01T00:00:00Z'
+		},
+		{
+			id: 2,
+			episodeFileId: 8,
+			language: 'en',
+			kind: 'normal',
+			relativePath: 'Second.en.srt',
+			provider: null,
+			score: null,
+			addedAt: '2026-01-01T00:00:00Z'
+		}
+	];
+
+	it('lists the wanted items only up to the cutoff', () => {
+		expect(wantedItems(profile)).toEqual(profile.items.slice(0, 2));
+		expect(wantedItems({ ...profile, cutoff: null })).toEqual(profile.items);
+		expect(wantedItems({ ...profile, cutoff: -1 })).toEqual([]);
+	});
+
+	it('lists the wanted items a file does not have yet', () => {
+		expect(missingSubtitles(profile, subtitles, 7)).toEqual([{ language: 'en', kind: 'hi' }]);
+		expect(missingSubtitles({ ...profile, cutoff: null }, subtitles, 8)).toEqual([
+			{ language: 'en', kind: 'hi' },
+			{ language: 'fr', kind: 'forced' }
+		]);
+	});
+
+	it('reports nothing without a language profile', () => {
+		expect(missingSubtitles(null, subtitles, 7)).toEqual([]);
+		expect(missingSubtitles(undefined, subtitles, 7)).toEqual([]);
 	});
 });
