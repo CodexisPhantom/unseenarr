@@ -1335,6 +1335,69 @@ async fn seed_available_movie(
     .id
 }
 
+async fn seed_available_show(
+    app: &App,
+    tvdb_id: i32,
+    title: &str,
+    root_folder_id: i32,
+) -> (i32, i32) {
+    let show = db::shows::create(
+        &app.state.db,
+        db::shows::NewShow {
+            metadata: db::shows::Metadata {
+                tmdb_id: tvdb_id,
+                tvdb_id: Some(tvdb_id),
+                imdb_id: None,
+                title: title.into(),
+                original_title: None,
+                original_language: None,
+                sort_title: title.to_lowercase(),
+                year: 2024,
+                overview: None,
+                runtime: Some(60),
+                status: "continuing".into(),
+                network: None,
+                poster_path: None,
+                proposed_series_type: "standard".into(),
+                alternative_titles: Vec::new(),
+                seasons: vec![db::shows::SeasonMetadata {
+                    season_number: 1,
+                    episodes: vec![db::shows::EpisodeMetadata {
+                        tmdb_id: 0,
+                        tvdb_id: Some(tvdb_id * 10 + 1),
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        title: "Episode 1".into(),
+                        overview: None,
+                        air_date: Some("2020-01-01".into()),
+                        air_date_utc: Some("2020-01-01T00:00:00Z".into()),
+                        runtime: Some(60),
+                    }],
+                }],
+            },
+            metadata_provider: "tvdb".into(),
+            root_folder_id,
+            folder_name: title.into(),
+            season_folder: true,
+            series_type: "standard".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let episode = db::shows::episodes_of(&app.state.db, show.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    (show.id, episode.id)
+}
+
 #[tokio::test]
 async fn wanted_list_and_search_are_scoped_to_the_callers_libraries() {
     let app = App::new().await;
@@ -1435,4 +1498,99 @@ async fn wanted_list_and_search_are_scoped_to_the_callers_libraries() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["searched"], 1);
+}
+
+#[tokio::test]
+async fn wanted_list_and_search_scope_shows_and_episodes_to_the_callers_libraries() {
+    let app = App::new().await;
+    let (status, kids) = app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids Shows" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids}");
+    let kids_lib_id = kids["id"].as_i64().unwrap() as i32;
+    let default_lib_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let adult_show_rf = db::root_folders::create_with_kind(
+        &app.state.db,
+        "/adult-shows".into(),
+        default_lib_id,
+        db::profiles::SHOW,
+    )
+    .await
+    .unwrap()
+    .id;
+    let kids_show_rf = db::root_folders::create_with_kind(
+        &app.state.db,
+        "/kids-shows".into(),
+        kids_lib_id,
+        db::profiles::SHOW,
+    )
+    .await
+    .unwrap()
+    .id;
+    let (adult_show_id, adult_episode_id) =
+        seed_available_show(&app, 801, "Adult Show", adult_show_rf).await;
+    let (kids_show_id, kids_episode_id) =
+        seed_available_show(&app, 802, "Kids Show", kids_show_rf).await;
+    let adult_profile_id = db::shows::profiles_of(&app.state.db, adult_show_id)
+        .await
+        .unwrap()[0]
+        .id;
+    let role_id = app
+        .create_role("Kids Show Wanted", &["library:read", "search:run"])
+        .await;
+    let (_, cookie) = app
+        .create_user(
+            "kid-show-wanted@example.com",
+            json!([{ "roleId": role_id, "libraryIds": [kids_lib_id] }]),
+        )
+        .await;
+
+    let (status, _, wanted) = app
+        .send(Method::GET, "/api/v1/wanted", Some(&cookie), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wanted}");
+    assert_eq!(wanted["total"], 1, "{wanted}");
+    let items = wanted["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["showId"], kids_show_id, "{wanted}");
+    assert_eq!(items[0]["episodeId"], kids_episode_id, "{wanted}");
+
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(&cookie),
+            None,
+            Some(json!({ "items": [{
+                "kind": "episode",
+                "episodeId": adult_episode_id,
+                "showProfileId": adult_profile_id,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    let kids_profile_id = items[0]["showProfileId"].as_i64().unwrap() as i32;
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            "/api/v1/wanted/search",
+            Some(&cookie),
+            None,
+            Some(json!({ "items": [{
+                "kind": "episode",
+                "episodeId": kids_episode_id,
+                "showProfileId": kids_profile_id,
+            }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1, "{reply}");
 }

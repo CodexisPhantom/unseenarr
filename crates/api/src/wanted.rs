@@ -20,12 +20,16 @@ use crate::access::{
 use crate::error::Problem;
 use crate::missing_search::{
     RunKind, SearchSummary, WantedQueue, WantedShow, WantedState, claim_episode_search,
-    claim_movie_profile_search, collect_wanted, search_wanted_episode, search_wanted_movie_profile,
-    today, wanted_movie_profile, wanted_shows_for,
+    claim_movie_profile_search, collect_wanted_in, indexer_delay_ms, load_tv_scoring_globals,
+    search_wanted_episode, search_wanted_movie_profile, sleep_delay, today, wanted_movie_profile,
+    wanted_movie_profile_with, wanted_shows_for_with_scoring,
 };
+use crate::releases::MovieScoringGlobals;
+use crate::tv_releases::TvScoringGlobals;
 
 const DEFAULT_PAGE_SIZE: u64 = 50;
 const MAX_PAGE_SIZE: u64 = 500;
+const MAX_SEARCH_ITEMS: usize = 500;
 
 fn internal(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "wanted");
@@ -114,6 +118,7 @@ pub enum WantedTarget {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchWantedRequest {
+    /// At least one and at most 500 wanted items.
     pub items: Vec<WantedTarget>,
 }
 
@@ -157,23 +162,33 @@ pub async fn list_wanted(
         return Err(Problem::validation("pageSize", "must be 1 to 500"));
     }
     let allowed = allowed_root_folders(&state, &caller, Permission::LibraryRead).await?;
+    let allowed_roots: Option<Vec<i32>> = allowed
+        .as_ref()
+        .map(|allowed| allowed.iter().copied().collect());
     let today = today();
-    let WantedQueue { shows, items } = collect_wanted(&state, &today).await.map_err(internal)?;
+    let WantedQueue { shows, items } = collect_wanted_in(&state, &today, allowed_roots.as_deref())
+        .await
+        .map_err(internal)?;
+    let movie_scoring = MovieScoringGlobals::load(&state).await?;
+    let movie_file_ids: Vec<i32> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            RunKind::Movie(wanted) => wanted.profile.file_id,
+            RunKind::Episode { .. } => None,
+        })
+        .collect();
+    let movie_files = db::movies::files_by_ids(&state.db, &movie_file_ids)
+        .await
+        .map_err(internal)?;
+    let mut format_cache = HashMap::new();
     // Movie rows use movie profiles and episode rows use show profiles. Read
     // both kinds so a row always names its quality profile.
-    let mut profile_names: HashMap<i32, String> = db::profiles::list(&state.db)
+    let profile_names: HashMap<i32, String> = db::profiles::list_all(&state.db)
         .await
         .map_err(internal)?
         .into_iter()
         .map(|profile| (profile.id, profile.name))
         .collect();
-    profile_names.extend(
-        db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
-            .await
-            .map_err(internal)?
-            .into_iter()
-            .map(|profile| (profile.id, profile.name)),
-    );
     let mut rows: Vec<WantedItem> = Vec::new();
     for item in items {
         match item.kind {
@@ -185,20 +200,30 @@ pub async fn list_wanted(
                 {
                     continue;
                 }
-                let wanted_state =
-                    match wanted_movie_profile(&state, &movie, &profile, &today).await {
-                        Ok(Some(wanted_state)) => wanted_state,
-                        Ok(None) => continue,
-                        Err(problem) => {
-                            tracing::warn!(
-                                movie_id = movie.model.id,
-                                movie_profile_id = profile.id,
-                                detail = %problem.title,
-                                "wanted could not score the existing file"
-                            );
-                            continue;
-                        }
-                    };
+                let file = profile.file_id.and_then(|id| movie_files.get(&id));
+                let wanted_state = match wanted_movie_profile_with(
+                    &state,
+                    &movie,
+                    &profile,
+                    &today,
+                    &movie_scoring,
+                    file,
+                    &mut format_cache,
+                )
+                .await
+                {
+                    Ok(Some(wanted_state)) => wanted_state,
+                    Ok(None) => continue,
+                    Err(problem) => {
+                        tracing::warn!(
+                            movie_id = movie.model.id,
+                            movie_profile_id = profile.id,
+                            detail = %problem.title,
+                            "wanted could not score the existing file"
+                        );
+                        continue;
+                    }
+                };
                 rows.push(WantedItem::Movie {
                     movie_id: movie.model.id,
                     movie_profile_id: profile.id,
@@ -271,6 +296,28 @@ enum PlannedSearch {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TargetKey {
+    Movie {
+        movie_id: i32,
+        movie_profile_id: i32,
+    },
+    Episode {
+        episode_id: i32,
+        show_profile_id: Option<i32>,
+    },
+}
+
+async fn tv_scoring_for_request<'a>(
+    state: &AppState,
+    slot: &'a mut Option<TvScoringGlobals>,
+) -> Result<&'a TvScoringGlobals, Problem> {
+    if slot.is_none() {
+        *slot = Some(load_tv_scoring_globals(state).await.map_err(internal)?);
+    }
+    slot.as_ref().ok_or_else(Problem::internal)
+}
+
 /// Searches one wanted item or a selection as the scheduled missing search
 /// does. Each target must name a profile of the movie or show; a target that
 /// is no longer wanted, is already being searched or has an active download
@@ -299,12 +346,40 @@ pub async fn search_wanted(
             "must hold at least one wanted item",
         ));
     }
+    if body.items.len() > MAX_SEARCH_ITEMS {
+        return Err(Problem::validation(
+            "items",
+            "must hold at most 500 wanted items",
+        ));
+    }
+    let mut unique: Vec<WantedTarget> = Vec::with_capacity(body.items.len());
+    let mut seen: HashSet<TargetKey> = HashSet::with_capacity(body.items.len());
+    for target in body.items {
+        let key = match &target {
+            WantedTarget::Movie {
+                movie_id,
+                movie_profile_id,
+            } => TargetKey::Movie {
+                movie_id: *movie_id,
+                movie_profile_id: *movie_profile_id,
+            },
+            WantedTarget::Episode {
+                episode_id,
+                show_profile_id,
+            } => TargetKey::Episode {
+                episode_id: *episode_id,
+                show_profile_id: *show_profile_id,
+            },
+        };
+        if seen.insert(key) {
+            unique.push(target);
+        }
+    }
     let today = today();
     let mut planned: Vec<PlannedSearch> = Vec::new();
-    let mut seen_movies: HashSet<(i32, i32)> = HashSet::new();
-    let mut seen_episodes: HashSet<(i32, Option<i32>)> = HashSet::new();
     let mut shows: HashMap<i32, Vec<WantedShow>> = HashMap::new();
-    for target in body.items {
+    let mut tv_scoring: Option<TvScoringGlobals> = None;
+    for target in unique {
         match target {
             WantedTarget::Movie {
                 movie_id,
@@ -340,18 +415,19 @@ pub async fn search_wanted(
                     .ok_or_else(|| {
                         Problem::validation("movieProfileId", "must be a profile of this movie")
                     })?;
+                if !movie.model.monitored {
+                    continue;
+                }
                 if wanted_movie_profile(&state, &movie, profile, &today)
                     .await?
                     .is_none()
                 {
                     continue;
                 }
-                if seen_movies.insert((movie_id, movie_profile_id)) {
-                    planned.push(PlannedSearch::Movie {
-                        movie,
-                        movie_profile_id,
-                    });
-                }
+                planned.push(PlannedSearch::Movie {
+                    movie,
+                    movie_profile_id,
+                });
             }
             WantedTarget::Episode {
                 episode_id,
@@ -398,10 +474,15 @@ pub async fn search_wanted(
                         "must be a profile of this show",
                     ));
                 }
+                if !show.monitored {
+                    continue;
+                }
                 if let std::collections::hash_map::Entry::Vacant(entry) = shows.entry(show.id) {
-                    let contexts = wanted_shows_for(&state, vec![show.clone()], &today)
-                        .await
-                        .map_err(internal)?;
+                    let scoring = tv_scoring_for_request(&state, &mut tv_scoring).await?;
+                    let contexts =
+                        wanted_shows_for_with_scoring(&state, vec![show.clone()], &today, scoring)
+                            .await
+                            .map_err(internal)?;
                     entry.insert(contexts);
                 }
                 let Some(context) = shows.get(&show.id).and_then(|contexts| {
@@ -414,32 +495,38 @@ pub async fn search_wanted(
                 if context.state(episode_id).is_none() {
                     continue;
                 }
-                if seen_episodes.insert((episode_id, show_profile_id)) {
-                    planned.push(PlannedSearch::Episode {
-                        show: context.show.clone(),
-                        episodes: context.episodes.clone(),
-                        episode_id,
-                        show_profile_id,
-                        quality_profile_id: context.quality_profile_id,
-                    });
-                }
+                planned.push(PlannedSearch::Episode {
+                    show: context.show.clone(),
+                    episodes: context.episodes.clone(),
+                    episode_id,
+                    show_profile_id,
+                    quality_profile_id: context.quality_profile_id,
+                });
             }
         }
     }
+    let delay = indexer_delay_ms(&state).await;
     let actor = crate::events::actor_of(&caller);
     let mut summary = SearchSummary::default();
+    let mut requests = 0usize;
     for item in planned {
         match item {
             PlannedSearch::Movie {
                 movie,
                 movie_profile_id,
             } => {
-                let Some(_guard) = claim_movie_profile_search(&state, movie_profile_id)
-                    .await
-                    .map_err(internal)?
-                else {
-                    continue;
+                let _guard = match claim_movie_profile_search(&state, movie_profile_id).await {
+                    Ok(Some(guard)) => guard,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(movie_profile_id, %error, "wanted movie search failed");
+                        continue;
+                    }
                 };
+                if requests > 0 {
+                    sleep_delay(delay).await;
+                }
+                requests += 1;
                 let part =
                     search_wanted_movie_profile(&state, &movie, movie_profile_id, &actor).await;
                 summary.searched += part.searched;
@@ -460,6 +547,10 @@ pub async fn search_wanted(
                         continue;
                     }
                 };
+                if requests > 0 {
+                    sleep_delay(delay).await;
+                }
+                requests += 1;
                 let part = search_wanted_episode(
                     &state,
                     &show,

@@ -19,6 +19,7 @@ use axum::extract::{Path, State};
 use chrono::Utc;
 use serde::Serialize;
 use unseenarr_core::availability::is_available;
+use unseenarr_core::custom_format::ScoredFormat;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::scoring::{TvExisting, TvTarget, episode_is_wanted};
 use utoipa::ToSchema;
@@ -27,7 +28,7 @@ use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::error::Problem;
 use crate::grab::grab_cached;
-use crate::releases::search_movie_profile;
+use crate::releases::{MovieScoringGlobals, search_movie_profile};
 use crate::tv_releases::{
     TvRelease, TvScoringGlobals, TvScoringInput, existing_episode_files,
     existing_episode_files_from, links_by_file, search_tv, tv_episode_refs, tv_scoring_input,
@@ -112,6 +113,7 @@ pub(crate) struct WantedShow {
     pub(crate) quality_profile_id: i32,
     is_primary: bool,
     pub(crate) episodes: Vec<db::entities::episodes::Model>,
+    episode_index: HashMap<i32, usize>,
     /// Every wanted episode of this show profile, by episode id.
     pub(crate) wanted: HashMap<i32, WantedState>,
 }
@@ -125,9 +127,8 @@ impl WantedShow {
 
     /// The episode row of `episode_id` among every episode of the show.
     pub(crate) fn episode(&self, episode_id: i32) -> Option<&db::entities::episodes::Model> {
-        self.episodes
-            .iter()
-            .find(|episode| episode.id == episode_id)
+        let index = *self.episode_index.get(&episode_id)?;
+        self.episodes.get(index)
     }
 }
 
@@ -209,12 +210,18 @@ fn wanted_show_from(
     if wanted.is_empty() {
         return None;
     }
+    let episode_index = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| (episode.id, index))
+        .collect();
     Some(WantedShow {
         show: show.clone(),
         show_profile_id: input.show_profile_id,
         quality_profile_id: input.quality_profile_id,
         is_primary,
         episodes: episodes.to_vec(),
+        episode_index,
         wanted,
     })
 }
@@ -275,10 +282,38 @@ pub struct SearchSummary {
 /// same profile choice, scoring inputs, existing-file rules and aired check
 /// as the scheduled missing search. A show without a wanted episode under a
 /// profile is left out.
+pub(crate) async fn load_tv_scoring_globals(state: &AppState) -> Result<TvScoringGlobals, String> {
+    match TvScoringGlobals::load(state).await {
+        Ok(scoring) => Ok(scoring),
+        Err(problem) => {
+            tracing::warn!(
+                detail = %problem.title,
+                "missing search could not read the show scoring settings"
+            );
+            Err(problem.title)
+        }
+    }
+}
+
 pub(crate) async fn wanted_shows_for(
+    state: &AppState,
+    mut shows: Vec<db::entities::shows::Model>,
+    today: &str,
+) -> Result<Vec<WantedShow>, String> {
+    shows.retain(|show| show.monitored);
+    if shows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scoring = load_tv_scoring_globals(state).await?;
+    wanted_shows_for_with_scoring(state, shows, today, &scoring).await
+}
+
+/// [`wanted_shows_for`] using scoring globals already loaded for the request.
+pub(crate) async fn wanted_shows_for_with_scoring(
     state: &AppState,
     shows: Vec<db::entities::shows::Model>,
     today: &str,
+    scoring: &TvScoringGlobals,
 ) -> Result<Vec<WantedShow>, String> {
     let shows: Vec<_> = shows.into_iter().filter(|show| show.monitored).collect();
     let show_ids: Vec<i32> = shows.iter().map(|show| show.id).collect();
@@ -297,16 +332,6 @@ pub(crate) async fn wanted_shows_for(
     let links = db::shows::file_links_of(&state.db, &show_ids)
         .await
         .map_err(|error| error.to_string())?;
-    let scoring = match TvScoringGlobals::load(state).await {
-        Ok(scoring) => scoring,
-        Err(problem) => {
-            tracing::warn!(
-                detail = %problem.title,
-                "missing search could not read the show scoring settings"
-            );
-            return Err(problem.title);
-        }
-    };
     let mut episodes_by_show: HashMap<i32, Vec<_>> = HashMap::new();
     for episode in episodes {
         episodes_by_show
@@ -383,9 +408,26 @@ pub(crate) struct WantedQueue {
 }
 
 pub(crate) async fn collect_wanted(state: &AppState, today: &str) -> Result<WantedQueue, String> {
-    let wanted = db::movies::wanted(&state.db, usize::MAX)
-        .await
-        .map_err(|error| error.to_string())?;
+    collect_wanted_in(state, today, None).await
+}
+
+/// [`collect_wanted`] limited to titles in `root_folder_ids` when set.
+pub(crate) async fn collect_wanted_in(
+    state: &AppState,
+    today: &str,
+    root_folder_ids: Option<&[i32]>,
+) -> Result<WantedQueue, String> {
+    if root_folder_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(WantedQueue {
+            shows: Vec::new(),
+            items: Vec::new(),
+        });
+    }
+    let wanted = match root_folder_ids {
+        Some(ids) => db::movies::wanted_in_root_folders(&state.db, usize::MAX, ids).await,
+        None => db::movies::wanted(&state.db, usize::MAX).await,
+    }
+    .map_err(|error| error.to_string())?;
     let mut queue = Vec::new();
     for item in wanted {
         queue.push(RunItem {
@@ -402,12 +444,17 @@ pub(crate) async fn collect_wanted(state: &AppState, today: &str) -> Result<Want
             kind: RunKind::Movie(Box::new(item)),
         });
     }
-    let show_models: Vec<_> = db::shows::list(&state.db)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|show| show.monitored)
-        .collect();
+    let show_models: Vec<_> = match root_folder_ids {
+        Some(ids) => db::shows::list_monitored_in_root_folders(&state.db, ids)
+            .await
+            .map_err(|error| error.to_string())?,
+        None => db::shows::list(&state.db)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|show| show.monitored)
+            .collect(),
+    };
     let shows = wanted_shows_for(state, show_models, today).await?;
     let profile_ids: Vec<i32> = shows
         .iter()
@@ -1233,22 +1280,63 @@ pub(crate) async fn wanted_movie_profile(
     profile: &db::movies::ProfileLink,
     today: &str,
 ) -> Result<Option<WantedState>, Problem> {
-    if !is_available(
-        &movie.model.minimum_availability,
-        movie.model.in_cinemas.as_deref(),
-        movie.model.digital_release.as_deref(),
-        movie.model.physical_release.as_deref(),
+    if !movie_available(movie, today) {
+        return Ok(None);
+    }
+    let Some(file_id) = profile.file_id else {
+        return Ok(Some(WantedState::Missing));
+    };
+    let scoring = MovieScoringGlobals::load(state).await?;
+    let file = db::movies::find_file(&state.db, movie.model.id, file_id)
+        .await
+        .map_err(internal)?;
+    let mut format_cache = HashMap::new();
+    wanted_movie_profile_with(
+        state,
+        movie,
+        profile,
         today,
-    ) {
+        &scoring,
+        file.as_ref(),
+        &mut format_cache,
+    )
+    .await
+}
+
+/// [`wanted_movie_profile`] using scoring globals and the existing file row
+/// already loaded for the request.
+pub(crate) async fn wanted_movie_profile_with(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    profile: &db::movies::ProfileLink,
+    today: &str,
+    scoring: &MovieScoringGlobals,
+    file: Option<&db::entities::movie_files::Model>,
+    format_cache: &mut HashMap<i32, Vec<ScoredFormat>>,
+) -> Result<Option<WantedState>, Problem> {
+    if !movie_available(movie, today) {
         return Ok(None);
     }
     if profile.file_id.is_none() {
         return Ok(Some(WantedState::Missing));
     }
-    let input = crate::releases::scoring_input(state, movie, Some(profile.id)).await?;
+    let file = file.filter(|file| file.movie_id == movie.model.id);
+    let input = scoring
+        .wanted_input(state, movie, profile, file, format_cache)
+        .await?;
     Ok(
         unseenarr_core::scoring::wants_file(&input.profile, input.upgrade_allowed, input.existing)
             .then_some(WantedState::BelowCutoff),
+    )
+}
+
+fn movie_available(movie: &db::movies::Movie, today: &str) -> bool {
+    is_available(
+        &movie.model.minimum_availability,
+        movie.model.in_cinemas.as_deref(),
+        movie.model.digital_release.as_deref(),
+        movie.model.physical_release.as_deref(),
+        today,
     )
 }
 
@@ -1389,6 +1477,9 @@ pub(crate) async fn search_movie_for_profiles(
     allowed: Option<&[i32]>,
 ) -> Result<SearchSummary, Problem> {
     let today = today();
+    if !movie_available(movie, &today) {
+        return Ok(SearchSummary::default());
+    }
     let mut summary = SearchSummary::default();
     for profile in &movie.profiles {
         if allowed.is_some_and(|ids| !ids.contains(&profile.quality_profile_id)) {

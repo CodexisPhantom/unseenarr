@@ -6472,6 +6472,7 @@ export interface components {
         };
         /** @description Selection search request of `POST /api/v1/wanted/search`. */
         SearchWantedRequest: {
+            /** @description At least one and at most 500 wanted items. */
             items: components["schemas"]["WantedTarget"][];
         };
         Season: {

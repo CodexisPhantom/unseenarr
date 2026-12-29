@@ -22527,7 +22527,8 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/WantedTarget"
-            }
+            },
+            "description": "At least one and at most 500 wanted items."
           }
         }
       },

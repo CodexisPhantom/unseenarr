@@ -246,9 +246,11 @@ profile. `state` is `missing` or `belowCutoff`.
 takes `{ items }` with movie targets (`kind: "movie"`, `movieId`,
 `movieProfileId`) or episode targets (`kind: "episode"`, `episodeId`,
 `showProfileId`) and searches each with the same automatic search the
-scheduled missing search uses. A target that is no longer wanted, is already
-being searched or has an active download is skipped and not counted. The
-response is `{ searched, grabbed }`. An empty selection, a profile that is
+scheduled missing search uses, pausing between searches by
+`search.missing_search_delay_ms`. The selection holds 1 to 500 items; an
+empty or larger selection answers 422. A target that is no longer wanted, is
+unmonitored, is already being searched or has an active download is skipped
+and not counted. The response is `{ searched, grabbed }`. A profile that is
 not a profile of the title or a non-positive id answers 422. A missing title
 or one outside the caller's `search:run` libraries answers 404. The scheduled
 search and its stored search times are unchanged.
