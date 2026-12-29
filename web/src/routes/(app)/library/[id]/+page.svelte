@@ -538,7 +538,9 @@
 			</Table.Root>
 		{/if}
 
-		<TitleSubtitles kind="movie" id={id} files={files.data ?? []} />
+		{#key id}
+			<TitleSubtitles kind="movie" id={id} files={files.data ?? []} />
+		{/key}
 
 		{#if search}
 			<MovieSearchDialog

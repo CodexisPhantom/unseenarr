@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
+import { QueryClient } from '@tanstack/svelte-query';
+import { cleanup, fireEvent, render, screen, setup, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
 import type { ImportSource } from '#lib/import-sources.js';
@@ -16,6 +17,8 @@ vi.mock('#lib/api/client.js', () => ({
 
 const get = vi.mocked(api.GET);
 const post = vi.mocked(api.POST);
+const patch = vi.mocked(api.PATCH);
+const del = vi.mocked(api.DELETE);
 
 const source: ImportSource = {
 	id: 4,
@@ -32,6 +35,22 @@ const source: ImportSource = {
 	importQualityDefinitions: false,
 	lastImportAt: null,
 	createdAt: '2026-12-20T12:00:00.000Z'
+};
+
+const radarrSource: ImportSource = {
+	...source,
+	id: 3,
+	kind: 'radarr',
+	name: 'Radarr',
+	url: 'http://radarr:7878',
+	resources: ['movies']
+};
+
+const secondProwlarr: ImportSource = {
+	...source,
+	id: 5,
+	name: 'Prowlarr 2',
+	url: 'http://prowlarr2:9696'
 };
 
 beforeEach(async () => {
@@ -131,7 +150,7 @@ describe('ProwlarrImportPage', () => {
 		}) as never);
 
 		render(ProwlarrImportPage, {}, { wrapper: QueryWrapper });
-		await screen.findByText('Prowlarr');
+		await screen.findByText('http://prowlarr:9696');
 		const importButton = screen.getByRole('button', { name: 'Import' }) as HTMLButtonElement;
 		expect(importButton.disabled).toBe(true);
 
@@ -155,5 +174,92 @@ describe('ProwlarrImportPage', () => {
 			})
 		);
 		expect(await screen.findByText('Import finished · Prowlarr')).toBeTruthy();
+	});
+
+	it('shows each kind and only previews Prowlarr sources on this page', async () => {
+		get.mockResolvedValue({ data: [radarrSource, source], error: undefined } as never);
+
+		render(ProwlarrImportPage, {}, { wrapper: QueryWrapper });
+		const radarrRow = (await screen.findByText('http://radarr:7878')).closest('tr');
+		if (!radarrRow) throw new Error('The Radarr source row did not render.');
+		expect(within(radarrRow).getByText('Radarr', { selector: '[data-slot="badge"]' })).toBeTruthy();
+		expect(within(radarrRow).queryByRole('button', { name: 'Preview' })).toBeNull();
+		expect(within(radarrRow).queryByRole('button', { name: 'Import' })).toBeNull();
+		expect(
+			within(radarrRow).getByRole('link', { name: 'Open Radarr import' }).getAttribute('href')
+		).toBe('/import/radarr');
+
+		const prowlarrRow = screen.getByText('http://prowlarr:9696').closest('tr');
+		if (!prowlarrRow) throw new Error('The Prowlarr source row did not render.');
+		expect(within(prowlarrRow).getByText('Prowlarr', { selector: '[data-slot="badge"]' })).toBeTruthy();
+		expect(within(prowlarrRow).getByRole('button', { name: 'Preview' })).toBeTruthy();
+		expect(within(prowlarrRow).getByRole('button', { name: 'Import' })).toBeTruthy();
+	});
+
+	it('edits, reorders and removes a source', async () => {
+		get.mockResolvedValue({ data: [source, secondProwlarr], error: undefined } as never);
+		patch.mockResolvedValue({ data: undefined, error: undefined } as never);
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+
+		render(ProwlarrImportPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('http://prowlarr2:9696');
+		await fireEvent.click(screen.getByRole('button', { name: 'Move Prowlarr down' }));
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith('/api/v1/import-sources/order', {
+				body: { ids: [5, 4] }
+			})
+		);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit Prowlarr' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(await within(dialog).findByText('Edit Prowlarr')).toBeTruthy();
+		expect((within(dialog).getByLabelText('Name') as HTMLInputElement).value).toBe('Prowlarr');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+		const row = screen.getByText('http://prowlarr:9696').closest('tr');
+		if (!row) throw new Error('The Prowlarr source row did not render.');
+		await fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
+		const confirm = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Remove' }));
+		await vi.waitFor(() =>
+			expect(del).toHaveBeenCalledWith('/api/v1/import-sources/{id}', {
+				params: { path: { id: 4 } }
+			})
+		);
+	});
+
+	it('reports a failed source list load', async () => {
+		get.mockResolvedValue({
+			data: undefined,
+			error: { detail: 'The import sources are unavailable.' }
+		} as never);
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+		render(ProwlarrImportPage, {}, { wrapper: QueryWrapper, wrapperProps: { client } });
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('The import sources are unavailable.');
+	});
+
+	it('reports an action failure', async () => {
+		get.mockResolvedValue({ data: [source], error: undefined } as never);
+		post.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Bad gateway', detail: 'Prowlarr refused the connection.' }
+		} as never);
+
+		render(ProwlarrImportPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('http://prowlarr:9696');
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('Prowlarr refused the connection.');
+	});
+
+	it('shows no access without import:run', async () => {
+		session.me!.permissions = ['library:read'];
+
+		render(ProwlarrImportPage, {}, { wrapper: QueryWrapper });
+		expect(await screen.findByRole('heading', { name: 'No access' })).toBeTruthy();
+		expect(get).not.toHaveBeenCalled();
 	});
 });

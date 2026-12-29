@@ -9,6 +9,7 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { formatTimestamp } from '#lib/logs.js';
 	import { session } from '#lib/session.svelte.js';
+	import { languageProfilesQueryOptions, subtitlesQueryOptions } from '#lib/subtitle-queries.js';
 	import {
 		kindLabel,
 		problemMessage,
@@ -42,34 +43,32 @@
 	let deleteFailure = $state('');
 
 	const subtitles = createQuery(() => ({
-		queryKey: [kind, id, 'subtitles'],
-		enabled: read && Number.isInteger(id),
-		queryFn: async (): Promise<SubtitlesResponse> => {
-			if (kind === 'movie') {
-				const { data, error } = await api.GET('/api/v1/movies/{id}/subtitles', {
-					params: { path: { id } }
-				});
-				if (!data) throw new Error(problemMessage(error ?? {}));
-				return data;
-			}
-			const { data, error } = await api.GET('/api/v1/shows/{id}/subtitles', {
-				params: { path: { id } }
-			});
-			if (!data) throw new Error(problemMessage(error ?? {}));
-			return data;
-		}
+		...subtitlesQueryOptions(kind, id),
+		enabled: read && Number.isInteger(id)
 	}));
 	const profiles = createQuery(() => ({
-		queryKey: ['language-profiles'],
-		enabled: read,
-		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/language-profiles');
-			if (!data) throw new Error(problemMessage(error ?? {}));
-			return data;
-		}
+		...languageProfilesQueryOptions(),
+		enabled: read
 	}));
 
 	const queryClient = useQueryClient();
+
+	interface TitleTarget {
+		kind: MediaKind;
+		id: number;
+	}
+
+	interface SetProfileInput extends TitleTarget {
+		languageProfileId: number | null;
+	}
+
+	interface RemoveInput extends TitleTarget {
+		subtitle: Subtitle;
+	}
+
+	function isCurrent(target: TitleTarget): boolean {
+		return target.kind === kind && target.id === id;
+	}
 
 	function profileName(profileId: number | null | undefined): string {
 		if (profileId == null) return 'No subtitles wanted';
@@ -77,76 +76,83 @@
 	}
 
 	const scan = createMutation(() => ({
-		mutationFn: async (): Promise<SubtitlesResponse> => {
-			if (kind === 'movie') {
+		mutationFn: async (target: TitleTarget): Promise<SubtitlesResponse> => {
+			if (target.kind === 'movie') {
 				const { data, error } = await api.POST('/api/v1/movies/{id}/subtitles/scan', {
-					params: { path: { id } }
+					params: { path: { id: target.id } }
 				});
 				if (!data) throw new Error(problemMessage(error ?? {}));
 				return data;
 			}
 			const { data, error } = await api.POST('/api/v1/shows/{id}/subtitles/scan', {
-				params: { path: { id } }
+				params: { path: { id: target.id } }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
 		},
-		onSuccess: (data) => {
+		onSuccess: (data, target) => {
+			queryClient.setQueryData<SubtitlesResponse>([target.kind, target.id, 'subtitles'], data);
+			if (!isCurrent(target)) return;
 			failure = '';
 			status = scanFinishedMessage(data.subtitles.length);
-			queryClient.setQueryData<SubtitlesResponse>([kind, id, 'subtitles'], data);
 		},
-		onError: (error) => {
+		onError: (error, target) => {
+			if (!isCurrent(target)) return;
 			failure = error.message;
 			status = '';
 		}
 	}));
 
 	const setProfile = createMutation(() => ({
-		mutationFn: async (languageProfileId: number | null): Promise<SubtitlesResponse> => {
-			if (kind === 'movie') {
+		mutationFn: async ({
+			kind: targetKind,
+			id: targetId,
+			languageProfileId
+		}: SetProfileInput): Promise<SubtitlesResponse> => {
+			if (targetKind === 'movie') {
 				const { data, error } = await api.PUT('/api/v1/movies/{id}/language-profile', {
-					params: { path: { id } },
+					params: { path: { id: targetId } },
 					body: { languageProfileId }
 				});
 				if (!data) throw new Error(problemMessage(error ?? {}));
 				return data;
 			}
 			const { data, error } = await api.PUT('/api/v1/shows/{id}/language-profile', {
-				params: { path: { id } },
+				params: { path: { id: targetId } },
 				body: { languageProfileId }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
 		},
-		onSuccess: (data) => {
+		onSuccess: (data, target) => {
+			queryClient.setQueryData<SubtitlesResponse>([target.kind, target.id, 'subtitles'], data);
+			if (!isCurrent(target)) return;
 			failure = '';
 			status = '';
-			queryClient.setQueryData<SubtitlesResponse>([kind, id, 'subtitles'], data);
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error, target) => {
+			if (!isCurrent(target)) return;
+			failure = error.message;
+		}
 	}));
 
 	const remove = createMutation(() => ({
-		mutationFn: async (subtitle: Subtitle) => {
-			if (kind === 'movie') {
+		mutationFn: async ({ kind: targetKind, id: targetId, subtitle }: RemoveInput) => {
+			if (targetKind === 'movie') {
 				const { error } = await api.DELETE('/api/v1/movies/{id}/subtitles/{sid}', {
-					params: { path: { id, sid: subtitle.id } }
+					params: { path: { id: targetId, sid: subtitle.id } }
 				});
 				if (error) throw new Error(problemMessage(error ?? {}));
 				return subtitle;
 			}
 			const { error } = await api.DELETE('/api/v1/shows/{id}/subtitles/{sid}', {
-				params: { path: { id, sid: subtitle.id } }
+				params: { path: { id: targetId, sid: subtitle.id } }
 			});
 			if (error) throw new Error(problemMessage(error ?? {}));
 			return subtitle;
 		},
-		onSuccess: (subtitle) => {
-			deleting = null;
-			failure = '';
-			status = `Deleted ${subtitle.relativePath}.`;
-			queryClient.setQueryData<SubtitlesResponse>([kind, id, 'subtitles'], (current) =>
+		onSuccess: (subtitle, target) => {
+			queryClient.setQueryData<SubtitlesResponse>([target.kind, target.id, 'subtitles'], (current) =>
 				current
 					? {
 							...current,
@@ -154,8 +160,14 @@
 						}
 					: current
 			);
+			if (!isCurrent(target)) return;
+			deleting = null;
+			deleteFailure = '';
+			failure = '';
+			status = `Deleted ${subtitle.relativePath}.`;
 		},
-		onError: (error) => {
+		onError: (error, target) => {
+			if (!isCurrent(target)) return;
 			deleteFailure = error.message;
 		}
 	}));
@@ -183,7 +195,11 @@
 						: String(subtitles.data.languageProfileId)}
 					onValueChange={(value) => {
 						status = '';
-						setProfile.mutate(value === 'none' ? null : Number(value));
+						setProfile.mutate({
+							kind,
+							id,
+							languageProfileId: value === 'none' ? null : Number(value)
+						});
 					}}
 					disabled={setProfile.isPending}
 				>
@@ -191,10 +207,12 @@
 						{profileName(subtitles.data.languageProfileId)}
 					</Select.Trigger>
 					<Select.Content>
-						<Select.Item value="none" label="No subtitles wanted" />
-						{#each profiles.data ?? [] as profile (profile.id)}
-							<Select.Item value={String(profile.id)} label={profile.name} />
-						{/each}
+						<Select.Group>
+							<Select.Item value="none" label="No subtitles wanted" />
+							{#each profiles.data ?? [] as profile (profile.id)}
+								<Select.Item value={String(profile.id)} label={profile.name} />
+							{/each}
+						</Select.Group>
 					</Select.Content>
 				</Select.Root>
 			{:else}
@@ -210,7 +228,7 @@
 				disabled={scan.isPending}
 				onclick={() => {
 					status = '';
-					scan.mutate();
+					scan.mutate({ kind, id });
 				}}
 			>
 				{scan.isPending ? 'Scanning…' : 'Scan for subtitles'}
@@ -322,10 +340,16 @@
 	<AlertDialog.Root
 		open={deleting !== null}
 		onOpenChange={(open) => {
-			if (!open) deleting = null;
+			if (open || remove.isPending) return;
+			deleting = null;
+			deleteFailure = '';
 		}}
 	>
-		<AlertDialog.Content>
+		<AlertDialog.Content
+			onEscapeKeydown={(event) => {
+				if (remove.isPending) event.preventDefault();
+			}}
+		>
 			<AlertDialog.Header>
 				<AlertDialog.Title>Delete this subtitle?</AlertDialog.Title>
 				<AlertDialog.Description>
@@ -338,13 +362,15 @@
 				<p role="alert" class="text-sm text-destructive">{deleteFailure}</p>
 			{/if}
 			<AlertDialog.Footer>
-				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Cancel disabled={remove.isPending}>Cancel</AlertDialog.Cancel>
 				<AlertDialog.Action
 					disabled={remove.isPending || !deleting}
 					onclick={(event) => {
 						// Stay open until the request answers, so a failure is visible.
 						event.preventDefault();
-						if (deleting) remove.mutate(deleting);
+						if (deleting && !remove.isPending) {
+							remove.mutate({ kind, id, subtitle: deleting });
+						}
 					}}
 				>
 					Delete

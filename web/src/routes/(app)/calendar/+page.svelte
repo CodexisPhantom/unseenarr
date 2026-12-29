@@ -122,7 +122,12 @@
 		</a>
 		<div class="min-w-0 flex-1">
 			<div class="flex flex-wrap items-center gap-2">
-				<a href={href} class="truncate text-sm font-medium hover:underline">{event.title}</a>
+				<a
+					href={href}
+					class="min-w-0 max-w-full truncate text-sm font-medium hover:underline"
+				>
+					{event.title}
+				</a>
 				<Badge variant={event.kind === 'movie' ? 'secondary' : 'outline'}>
 					{eventKindLabel(event)}
 				</Badge>
@@ -176,7 +181,7 @@
 	</div>
 
 	<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-		<div class="flex items-center gap-1">
+		<div class="flex flex-wrap items-center gap-1">
 			<Button variant="outline" size="icon" aria-label="Previous month" onclick={() => stepMonth(-1)}>
 				<ChevronLeftIcon />
 			</Button>
@@ -236,7 +241,7 @@
 						<button
 							type="button"
 							class={cn(
-								'flex w-full items-center gap-1 rounded-md py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+								'flex w-full flex-1 flex-col items-center justify-start gap-1 rounded-md py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:flex-initial sm:flex-row sm:items-start',
 								isSelected && 'bg-muted/70'
 							)}
 							aria-pressed={isSelected}
@@ -254,7 +259,10 @@
 							>
 								{dayOfMonth(day)}
 							</span>
-							<span class="flex min-w-0 flex-wrap items-center gap-0.5 sm:hidden" aria-hidden="true">
+							<span
+								class="flex w-full min-w-0 flex-wrap items-center justify-center gap-0.5 sm:hidden"
+								aria-hidden="true"
+							>
 								{#each events.slice(0, CELL_EVENT_LIMIT) as event (eventKey(event))}
 									<span
 										class={cn(
@@ -276,7 +284,7 @@
 									<a
 										href={eventHref(event)}
 										class="flex min-w-0 items-center gap-1.5 rounded-sm px-0.5 py-0.5 text-[11px] leading-4 text-muted-foreground hover:bg-muted hover:text-foreground"
-										title={`${eventCellLabel(event)} — ${eventMeta(event)}`}
+										title={`${eventCellLabel(event)}: ${eventMeta(event)}`}
 										aria-label={`${event.title}: ${eventMeta(event)}`}
 									>
 										<span
@@ -295,6 +303,7 @@
 									<button
 										type="button"
 										class="px-0.5 text-[11px] leading-4 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+										aria-label={`Show all ${countLabel(events.length)} on ${dayLabel(day)}`}
 										onclick={() => (selected = day)}
 									>
 										+{events.length - CELL_EVENT_LIMIT} more

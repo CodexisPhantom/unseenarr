@@ -5,6 +5,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
+	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
@@ -64,6 +65,16 @@
 
 	const fieldProblems = $derived(draftErrors(draft, source));
 	const problem = $derived(draftProblem(draft, source));
+	const nameError = $derived(fieldProblems.name || fieldErrors.name);
+	const urlError = $derived(fieldProblems.url || fieldErrors.url);
+	const apiKeyError = $derived(fieldProblems.apiKey || fieldErrors.apiKey);
+	const targetProfileError = $derived(
+		fieldProblems.targetQualityProfileId || fieldErrors.targetQualityProfileId
+	);
+	const remotePathError = $derived(fieldProblems.remotePath || fieldErrors.remotePath);
+	const localPathError = $derived(fieldProblems.localPath || fieldErrors.localPath);
+	const resourcesError = $derived(fieldProblems.resources || fieldErrors.resources);
+	const qualityDefinitionsError = $derived(fieldErrors.importQualityDefinitions);
 	const urlChanged = $derived(source !== null && draft.url.trim() !== source.url.trim());
 	const apiKeyHint = $derived(
 		urlChanged
@@ -155,166 +166,182 @@
 			</Dialog.Description>
 		</Dialog.Header>
 		<form
-			class="grid gap-4"
+			class="flex flex-col gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
 				if (!problem && source) save.mutate({ id: source.id, draft: { ...draft } });
 			}}
 		>
-			<div class="grid gap-2">
-				<Label for="import-source-name">Name</Label>
-				<Input id="import-source-name" bind:value={draft.name} />
-				<FieldError message={fieldProblems.name || fieldErrors.name} />
-			</div>
-			<div class="grid gap-2">
-				<Label for="import-source-url">URL</Label>
-				<Input
-					id="import-source-url"
-					placeholder="http://radarr:7878"
-					bind:value={draft.url}
-				/>
-				<FieldError message={fieldProblems.url || fieldErrors.url} />
-			</div>
-			<div class="grid gap-2">
-				<Label for="import-source-api-key">API key</Label>
-				<Input
-					id="import-source-api-key"
-					type="password"
-					autocomplete="off"
-					class="font-mono"
-					placeholder={source?.hasApiKey
-						? 'Leave empty to keep the stored key'
-						: 'Enter the API key'}
-					aria-describedby={apiKeyHint ? 'import-source-api-key-hint' : undefined}
-					bind:value={draft.apiKey}
-				/>
-				<FieldError message={fieldProblems.apiKey || fieldErrors.apiKey} />
-				{#if apiKeyHint}
-					<p id="import-source-api-key-hint" class={apiKeyHintClass}>
-						{apiKeyHint}
-					</p>
-				{/if}
-			</div>
-			{#if showTarget}
-				<div class="grid gap-2">
-					<Label class="gap-2 font-normal">
-						<Switch
-							checked={draft.targetQualityProfileId !== null}
-							disabled={profiles.isPending ||
-								(availableProfiles.length === 0 && draft.targetQualityProfileId === null)}
-							onCheckedChange={setTarget}
-						/>
-						Give every {mediaWord} one quality profile
-					</Label>
-					{#if draft.targetQualityProfileId !== null}
-						<Select.Root
-							type="single"
-							value={String(draft.targetQualityProfileId)}
-							onValueChange={(value) => (draft.targetQualityProfileId = Number(value))}
-						>
-							<Select.Trigger
-								id="import-source-target-profile"
-								class="w-full"
-								aria-label="Quality profile"
-							>
-								{availableProfiles.find(
-									(profile) => profile.id === draft.targetQualityProfileId
-								)?.name ?? `Profile #${draft.targetQualityProfileId}`}
-							</Select.Trigger>
-							<Select.Content>
-								{#each availableProfiles as profile (profile.id)}
-									<Select.Item value={String(profile.id)} label={profile.name} />
-								{/each}
-							</Select.Content>
-						</Select.Root>
-						<FieldError
-							message={fieldProblems.targetQualityProfileId ||
-								fieldErrors.targetQualityProfileId}
-						/>
-						<p class="text-xs text-muted-foreground">
-							Its own quality profiles are not imported then.
+			<Field.FieldGroup class="gap-4">
+				<Field.Field data-invalid={Boolean(nameError)}>
+					<Field.FieldLabel for="import-source-name">Name</Field.FieldLabel>
+					<Input
+						id="import-source-name"
+						aria-invalid={Boolean(nameError)}
+						bind:value={draft.name}
+					/>
+					<FieldError message={nameError} />
+				</Field.Field>
+				<Field.Field data-invalid={Boolean(urlError)}>
+					<Field.FieldLabel for="import-source-url">URL</Field.FieldLabel>
+					<Input
+						id="import-source-url"
+						placeholder="http://radarr:7878"
+						aria-invalid={Boolean(urlError)}
+						bind:value={draft.url}
+					/>
+					<FieldError message={urlError} />
+				</Field.Field>
+				<Field.Field data-invalid={Boolean(apiKeyError)}>
+					<Field.FieldLabel for="import-source-api-key">API key</Field.FieldLabel>
+					<Input
+						id="import-source-api-key"
+						type="password"
+						autocomplete="off"
+						class="font-mono"
+						placeholder={source?.hasApiKey
+							? 'Leave empty to keep the stored key'
+							: 'Enter the API key'}
+						aria-invalid={Boolean(apiKeyError)}
+						aria-describedby={apiKeyHint ? 'import-source-api-key-hint' : undefined}
+						bind:value={draft.apiKey}
+					/>
+					<FieldError message={apiKeyError} />
+					{#if apiKeyHint}
+						<p id="import-source-api-key-hint" class={apiKeyHintClass}>
+							{apiKeyHint}
 						</p>
+					{/if}
+				</Field.Field>
+				{#if showTarget}
+					<Field.Field>
+						<Label class="gap-2 font-normal">
+							<Switch
+								checked={draft.targetQualityProfileId !== null}
+								disabled={profiles.isPending ||
+									(availableProfiles.length === 0 && draft.targetQualityProfileId === null)}
+								onCheckedChange={setTarget}
+							/>
+							Give every {mediaWord} one quality profile
+						</Label>
+					</Field.Field>
+					{#if draft.targetQualityProfileId !== null}
+						<Field.Field data-invalid={Boolean(targetProfileError)}>
+							<Select.Root
+								type="single"
+								value={String(draft.targetQualityProfileId)}
+								onValueChange={(value) => (draft.targetQualityProfileId = Number(value))}
+							>
+								<Select.Trigger
+									id="import-source-target-profile"
+									class="w-full"
+									aria-label="Quality profile"
+									aria-invalid={Boolean(targetProfileError)}
+								>
+									{availableProfiles.find(
+										(profile) => profile.id === draft.targetQualityProfileId
+									)?.name ?? `Profile #${draft.targetQualityProfileId}`}
+								</Select.Trigger>
+								<Select.Content>
+									<Select.Group>
+										{#each availableProfiles as profile (profile.id)}
+											<Select.Item value={String(profile.id)} label={profile.name} />
+										{/each}
+									</Select.Group>
+								</Select.Content>
+							</Select.Root>
+							<FieldError message={targetProfileError} />
+							<Field.Description>
+								Its own quality profiles are not imported then.
+							</Field.Description>
+						</Field.Field>
 					{/if}
 					{#if profiles.isError}
 						<p role="alert" class="text-sm text-destructive">{profiles.error.message}</p>
 					{/if}
-				</div>
-				<div class="grid gap-2">
-					<Label class="gap-2 font-normal">
-						<Switch
-							checked={draft.usePaths}
-							onCheckedChange={(on) => (draft.usePaths = on)}
-						/>
-						The source sees the files under another path
-					</Label>
+					<Field.Field>
+						<Label class="gap-2 font-normal">
+							<Switch
+								checked={draft.usePaths}
+								onCheckedChange={(on) => (draft.usePaths = on)}
+							/>
+							The source sees the files under another path
+						</Label>
+					</Field.Field>
 					{#if draft.usePaths}
 						<div class="grid gap-4 sm:grid-cols-2">
-							<div class="grid gap-2">
-								<Label for="import-source-remote-path">Path on the source</Label>
+							<Field.Field data-invalid={Boolean(remotePathError)}>
+								<Field.FieldLabel for="import-source-remote-path">
+									Path on the source
+								</Field.FieldLabel>
 								<Input
 									id="import-source-remote-path"
 									placeholder={kind === 'sonarr' ? '/tv' : '/movies'}
+									aria-invalid={Boolean(remotePathError)}
 									bind:value={draft.remotePath}
 								/>
-								<FieldError
-									message={fieldProblems.remotePath || fieldErrors.remotePath}
-								/>
-							</div>
-							<div class="grid gap-2">
-								<Label for="import-source-local-path">Path on this machine</Label>
+								<FieldError message={remotePathError} />
+							</Field.Field>
+							<Field.Field data-invalid={Boolean(localPathError)}>
+								<Field.FieldLabel for="import-source-local-path">
+									Path on this machine
+								</Field.FieldLabel>
 								<Input
 									id="import-source-local-path"
 									placeholder={kind === 'sonarr' ? 'D:\\TV' : 'D:\\Movies'}
+									aria-invalid={Boolean(localPathError)}
 									bind:value={draft.localPath}
 								/>
-								<FieldError
-									message={fieldProblems.localPath || fieldErrors.localPath}
-								/>
-							</div>
+								<FieldError message={localPathError} />
+							</Field.Field>
 						</div>
 					{/if}
-				</div>
-			{/if}
-			<div class="grid gap-2">
-				<Label>Resources</Label>
-				{#if kind === 'prowlarr'}
-					<p class="text-xs text-muted-foreground">
-						A Prowlarr source imports indexers only.
-					</p>
-				{:else}
-					<p class="text-xs text-muted-foreground">
-						{kind === 'sonarr' ? 'Series' : 'Movies'} need root folders and, unless you choose one
-						target profile, quality profiles.
-					</p>
 				{/if}
-				<div class="grid gap-2 sm:grid-cols-2">
-					{#each groups as group (group.value)}
+				<Field.FieldSet>
+					<Field.FieldLegend variant="label">Resources</Field.FieldLegend>
+					<Field.Description>
+						{#if kind === 'prowlarr'}
+							A Prowlarr source imports indexers only.
+						{:else}
+							{kind === 'sonarr' ? 'Series' : 'Movies'} need root folders and, unless you choose one
+							target profile, quality profiles.
+						{/if}
+					</Field.Description>
+					<Field.Field data-invalid={Boolean(resourcesError)}>
+						<div class="grid gap-2 sm:grid-cols-2">
+							{#each groups as group (group.value)}
+								<Label class="gap-2 font-normal">
+									<Checkbox
+										checked={draft.resources.includes(group.value)}
+										disabled={resourceDisabled(
+											kind,
+											draft.resources,
+											group.value,
+											draft.targetQualityProfileId !== null
+										)}
+										aria-invalid={Boolean(resourcesError)}
+										onCheckedChange={(on) => toggle(group.value, on === true)}
+									/>
+									{group.label}
+								</Label>
+							{/each}
+						</div>
+						<FieldError message={resourcesError} />
+					</Field.Field>
+				</Field.FieldSet>
+				{#if showDefinitions}
+					<Field.Field data-invalid={Boolean(qualityDefinitionsError)}>
 						<Label class="gap-2 font-normal">
-							<Checkbox
-								checked={draft.resources.includes(group.value)}
-								disabled={resourceDisabled(
-									kind,
-									draft.resources,
-									group.value,
-									draft.targetQualityProfileId !== null
-								)}
-								onCheckedChange={(on) => toggle(group.value, on === true)}
+							<Switch
+								bind:checked={draft.importQualityDefinitions}
+								aria-invalid={Boolean(qualityDefinitionsError)}
 							/>
-							{group.label}
+							Apply the source's quality sizes to the global limits
 						</Label>
-					{/each}
-				</div>
-				<FieldError message={fieldProblems.resources || fieldErrors.resources} />
-			</div>
-			{#if showDefinitions}
-				<div class="grid gap-2">
-					<Label class="gap-2 font-normal">
-						<Switch bind:checked={draft.importQualityDefinitions} />
-						Apply the source's quality sizes to the global limits
-					</Label>
-					<FieldError message={fieldErrors.importQualityDefinitions} />
-				</div>
-			{/if}
+						<FieldError message={qualityDefinitionsError} />
+					</Field.Field>
+				{/if}
+			</Field.FieldGroup>
 			{#if failure && !problem}
 				<p role="alert" class="text-sm text-destructive">{failure}</p>
 			{/if}

@@ -4,11 +4,13 @@ import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svel
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
 import {
+	CELL_EVENT_LIMIT,
 	addMonths,
 	dayLabel,
 	gridRange,
 	monthKey,
 	monthLabel,
+	monthGrid,
 	monthOf,
 	todayIso
 } from '#lib/calendar.js';
@@ -102,6 +104,7 @@ describe('CalendarPage', () => {
 			name: 'Alpha Movie: Digital release · 2026'
 		});
 		expect(movieLink.getAttribute('href')).toBe('/library/1');
+		expect(movieLink.getAttribute('title')).toBe('Alpha Movie: Digital release · 2026');
 		const showLink = screen.getByRole('link', { name: 'Default Show: S01E02 · Pilot' });
 		expect(showLink.getAttribute('href')).toBe('/shows/2');
 		expect(screen.getByText('No releases or episodes on this day.')).toBeTruthy();
@@ -181,6 +184,104 @@ describe('CalendarPage', () => {
 
 		const alert = await screen.findByRole('alert');
 		expect(alert.textContent).toContain('The calendar is unavailable.');
+	});
+
+	it('shows the empty list message when the month has no events', async () => {
+		mockCalendar([]);
+		render(CalendarPage, {}, { wrapper: QueryWrapper });
+
+		await screen.findByText('0 events this month');
+		await fireEvent.click(screen.getByRole('button', { name: 'List' }));
+		expect(
+			screen.getByText(`No releases or episode air dates in ${monthLabel(month)}.`)
+		).toBeTruthy();
+	});
+
+	it('shows every event for a day from the more button', async () => {
+		const crowdedDate = day(15);
+		const crowded = Array.from({ length: CELL_EVENT_LIMIT + 1 }, (_, index) => ({
+			kind: 'movie' as const,
+			date: crowdedDate,
+			movieId: 100 + index,
+			title: `Crowd ${index + 1}`,
+			year: 2026,
+			releaseType: 'digital' as const,
+			posterPath: null
+		}));
+		mockCalendar(crowded);
+		render(CalendarPage, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText(`${CELL_EVENT_LIMIT + 1} events this month`)).toBeTruthy();
+		const more = screen.getByRole('button', {
+			name: `Show all ${CELL_EVENT_LIMIT + 1} events on ${dayLabel(crowdedDate)}`
+		});
+		await fireEvent.click(more);
+		expect(await screen.findByRole('heading', { name: dayLabel(crowdedDate) })).toBeTruthy();
+		expect(screen.getByRole('link', { name: 'Crowd 4' })).toBeTruthy();
+		expect(screen.getByText(`${CELL_EVENT_LIMIT + 1} events`)).toBeTruthy();
+	});
+
+	it('selects an adjacent-month day without counting its events in the month header', async () => {
+		let targetMonth = month;
+		let adjacent = monthGrid(targetMonth)
+			.flat()
+			.find((value) => !value.startsWith(`${monthKey(targetMonth)}-`));
+		if (!adjacent) {
+			targetMonth = addMonths(month, 1);
+			adjacent = monthGrid(targetMonth)
+				.flat()
+				.find((value) => !value.startsWith(`${monthKey(targetMonth)}-`));
+		}
+		if (!adjacent) throw new Error('The month grid has no adjacent day.');
+
+		const key = monthKey(targetMonth);
+		const monthEvents = [
+			{
+				kind: 'movie' as const,
+				date: `${key}-10`,
+				movieId: 1,
+				title: 'Alpha Movie',
+				year: 2026,
+				releaseType: 'digital' as const,
+				posterPath: null
+			},
+			{
+				kind: 'episode' as const,
+				date: `${key}-12`,
+				showId: 2,
+				episodeId: 3,
+				title: 'Default Show',
+				seasonNumber: 1,
+				episodeNumber: 2,
+				episodeTitle: 'Pilot',
+				posterPath: null
+			}
+		];
+		const adjacentEvent = {
+			kind: 'movie' as const,
+			date: adjacent,
+			movieId: 9,
+			title: 'Adjacent Movie',
+			year: 2026,
+			releaseType: 'digital' as const,
+			posterPath: null
+		};
+		mockCalendar([...monthEvents, adjacentEvent]);
+		render(CalendarPage, {}, { wrapper: QueryWrapper });
+		if (targetMonth !== month) {
+			await screen.findByText('0 events this month');
+			await fireEvent.click(screen.getByRole('button', { name: 'Next month' }));
+		}
+
+		expect(await screen.findByText('2 events this month')).toBeTruthy();
+		await fireEvent.click(
+			screen.getByRole('button', { name: `${dayLabel(adjacent)}, 1 event` })
+		);
+		expect(await screen.findByRole('heading', { name: dayLabel(adjacent) })).toBeTruthy();
+		expect(screen.getByRole('link', { name: 'Adjacent Movie' }).getAttribute('href')).toBe(
+			'/library/9'
+		);
+		expect(screen.queryByText('3 events this month')).toBeNull();
 	});
 
 	it('shows no access without library:read', async () => {

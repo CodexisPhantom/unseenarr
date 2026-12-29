@@ -175,8 +175,20 @@
 	}
 
 	function requestImport(id: number, run: boolean) {
+		const source = sources.data?.find((item) => item.id === id);
+		if (!source || source.kind !== 'prowlarr') return;
 		importMode = run ? 'run' : 'preview';
 		importer.mutate({ id, run });
+	}
+
+	function sourceKindLabel(kind: ImportSource['kind']): string {
+		if (kind === 'radarr') return 'Radarr';
+		if (kind === 'sonarr') return 'Sonarr';
+		return 'Prowlarr';
+	}
+
+	function sourceImportHref(kind: ImportSource['kind']): string {
+		return kind === 'radarr' ? resolve('import/radarr') : resolve('import/sonarr');
 	}
 
 	function lastImport(at: string | null | undefined) {
@@ -235,6 +247,7 @@
 					<Table.Row>
 						<Table.Cell>
 							<span class="font-medium">{source.name}</span>
+							<Badge variant="outline" class="ms-2">{sourceKindLabel(source.kind)}</Badge>
 							{#if source.apiKeyMustBeReentered}
 								<Badge variant="destructive" class="ms-2">API key must be re-entered</Badge>
 							{/if}
@@ -272,22 +285,32 @@
 								>
 									↓
 								</Button>
-								<Button
-									variant="outline"
-									size="sm"
-									disabled={importer.isPending}
-									onclick={() => requestImport(source.id, false)}
-								>
-									Preview
-								</Button>
-								<Button
-									size="sm"
-									disabled={importer.isPending || previewed !== source.id}
-									title={previewed === source.id ? '' : 'Preview this source first.'}
-									onclick={() => requestImport(source.id, true)}
-								>
-									Import
-								</Button>
+								{#if source.kind === 'prowlarr'}
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={importer.isPending}
+										onclick={() => requestImport(source.id, false)}
+									>
+										Preview
+									</Button>
+									<Button
+										size="sm"
+										disabled={importer.isPending || previewed !== source.id}
+										title={previewed === source.id ? '' : 'Preview this source first.'}
+										onclick={() => requestImport(source.id, true)}
+									>
+										Import
+									</Button>
+								{:else}
+									<Button
+										variant="outline"
+										size="sm"
+										href={sourceImportHref(source.kind)}
+									>
+										Open {sourceKindLabel(source.kind)} import
+									</Button>
+								{/if}
 								<Button
 									variant="outline"
 									size="sm"
