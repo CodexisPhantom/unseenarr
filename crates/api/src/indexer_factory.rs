@@ -11,6 +11,14 @@ use crate::error::Problem;
 use crate::indexer_backoff::pace;
 use crate::proxy::indexer_client;
 
+/// The stored kinds with an implementation.
+pub(crate) const SUPPORTED_KINDS: &[&str] = &[indexer::TORZNAB, indexer::NEWZNAB];
+
+/// Whether a stored kind has an implementation.
+pub(crate) fn is_supported_kind(kind: &str) -> bool {
+    SUPPORTED_KINDS.contains(&kind)
+}
+
 pub(crate) enum BuildError {
     Unsupported(String),
     Proxy(Problem),
@@ -65,7 +73,7 @@ impl IndexerFactory {
     }
 
     pub(crate) fn check_kind(kind: &str) -> Result<(), BuildError> {
-        if indexer::is_supported_kind(kind) {
+        if is_supported_kind(kind) {
             Ok(())
         } else {
             Err(BuildError::Unsupported(format!(
@@ -90,8 +98,17 @@ impl IndexerFactory {
             Err(problem) => return Err(BuildError::Proxy(problem.clone())),
         };
         let (min_delay, pacer) = pace(state, model.id, model.minimum_delay_seconds);
-        indexer::build(&model.kind, http, &model.url, api_key, min_delay, pacer).ok_or_else(|| {
-            BuildError::Unsupported(format!("unsupported indexer kind `{}`", model.kind))
-        })
+        match model.kind.as_str() {
+            indexer::TORZNAB => Ok(Box::new(indexer::TorznabIndexer::new(
+                http, &model.url, api_key, min_delay, pacer,
+            ))),
+            indexer::NEWZNAB => Ok(Box::new(indexer::NewznabIndexer::new(
+                http, &model.url, api_key, min_delay, pacer,
+            ))),
+            _ => Err(BuildError::Unsupported(format!(
+                "unsupported indexer kind `{}`",
+                model.kind
+            ))),
+        }
     }
 }

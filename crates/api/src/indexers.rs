@@ -18,7 +18,7 @@ use crate::access::{IndexersManage, IndexersRead, Require};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::indexer_backoff::{IndexerFailure, record_failure, record_success};
-use crate::indexer_factory::{BuildError, IndexerFactory};
+use crate::indexer_factory::{BuildError, IndexerFactory, SUPPORTED_KINDS, is_supported_kind};
 
 const DEFAULT_PRIORITY: i32 = 25;
 
@@ -179,7 +179,7 @@ async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
 }
 
 fn supported_kinds() -> String {
-    let kinds: Vec<String> = indexer::SUPPORTED_KINDS
+    let kinds: Vec<String> = SUPPORTED_KINDS
         .iter()
         .map(|kind| format!("`{kind}`"))
         .collect();
@@ -196,7 +196,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     if name.is_empty() {
         return Err(Problem::validation("name", "must not be empty"));
     }
-    if !indexer::is_supported_kind(&new.kind) {
+    if !is_supported_kind(&new.kind) {
         return Err(Problem::validation("kind", &supported_kinds()));
     }
     let url = new.url.trim().to_owned();

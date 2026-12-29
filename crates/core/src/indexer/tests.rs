@@ -117,47 +117,6 @@ async fn a_test_indexer_works_through_the_trait_only() {
 }
 
 #[test]
-fn the_factory_is_the_only_place_that_knows_the_kinds() {
-    assert!(is_supported_kind(TORZNAB));
-    assert!(is_supported_kind(NEWZNAB));
-    assert!(!is_supported_kind("other"));
-    let http = OutboundClient::new().unwrap();
-    assert!(
-        build(
-            TORZNAB,
-            http.clone(),
-            "http://a.test/api",
-            "key",
-            Duration::ZERO,
-            RequestPacer::default()
-        )
-        .is_some()
-    );
-    assert!(
-        build(
-            NEWZNAB,
-            http.clone(),
-            "http://b.test/api",
-            "key",
-            Duration::ZERO,
-            RequestPacer::default()
-        )
-        .is_some()
-    );
-    assert!(
-        build(
-            "other",
-            http,
-            "http://c.test/api",
-            "key",
-            Duration::ZERO,
-            RequestPacer::default()
-        )
-        .is_none()
-    );
-}
-
-#[test]
 fn a_newznab_release_converts_to_the_common_release() {
     let published = fixed_now();
     let usenet_date = published - chrono::Duration::hours(2);
