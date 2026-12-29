@@ -3968,7 +3968,7 @@ export interface components {
         };
         /** @description What a source's URL and key reach. Nothing is stored. */
         Connection: {
-            /** @description `Radarr` for a Radarr, `Sonarr` for a Sonarr. */
+            /** @description `Radarr` for a Radarr, `Prowlarr` for a Prowlarr, `Sonarr` for a Sonarr. */
             appName: string;
             /** @description The instance name set in the source's settings. */
             instanceName: string;
@@ -6973,7 +6973,7 @@ export interface components {
              * @description The source's API key. It is not stored.
              */
             apiKey: string;
-            /** @description The kind of source: `radarr` (the default) or `sonarr`. */
+            /** @description The kind of source: `radarr` (the default), `prowlarr` or `sonarr`. */
             kind?: string | null;
             url: string;
         };

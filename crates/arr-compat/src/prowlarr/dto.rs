@@ -1,6 +1,38 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{default_true, null_as_true};
+
+/// Deserializes `null` as `T::default()`, so nullable upstream fields that
+/// Prowlarr emits as `null` parse into the same defaults as omitted keys.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// The parts of `GET /api/v1/system/status` a connection test reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SystemResource {
+    #[serde(deserialize_with = "null_as_default")]
+    pub app_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub instance_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub version: String,
+}
+
+impl Default for SystemResource {
+    fn default() -> Self {
+        Self {
+            app_name: "Prowlarr".to_owned(),
+            instance_name: "Prowlarr".to_owned(),
+            version: String::new(),
+        }
+    }
+}
 
 /// One named setting of a Prowlarr indexer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
