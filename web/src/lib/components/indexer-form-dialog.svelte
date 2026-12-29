@@ -80,6 +80,7 @@
 					'tvCategories',
 					'tags',
 					'priority',
+					'useProxy',
 					'minimumDelaySeconds',
 					'enableRss',
 					'enableAutomaticSearch',
@@ -306,6 +307,20 @@
 					/>
 				</div>
 				<FieldError message={fieldErrors.enableInteractiveSearch} />
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-use-proxy">Use proxy</Label>
+						<p id="indexer-use-proxy-description" class="text-xs text-muted-foreground">
+							Send requests to this indexer through the configured proxy.
+						</p>
+					</div>
+					<Switch
+						id="indexer-use-proxy"
+						aria-describedby="indexer-use-proxy-description"
+						bind:checked={draft.useProxy}
+					/>
+				</div>
+				<FieldError message={fieldErrors.useProxy} />
 			</div>
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>
