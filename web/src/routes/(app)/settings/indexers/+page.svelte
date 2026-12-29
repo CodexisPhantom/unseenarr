@@ -34,6 +34,16 @@
 		}
 	}));
 
+	const proxies = createQuery(() => ({
+		queryKey: ['proxies'],
+		enabled: read && session.can('settings:read'),
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/proxies');
+			if (!data) throw new Error(error?.detail ?? 'The proxies could not be loaded.');
+			return data;
+		}
+	}));
+
 	let editing = $state<Indexer | null>(null);
 	let formOpen = $state(false);
 	let removing = $state<Indexer | null>(null);
@@ -111,6 +121,7 @@
 					<Table.Head>Name</Table.Head>
 					<Table.Head>Kind</Table.Head>
 					<Table.Head>URL</Table.Head>
+					<Table.Head>Proxy</Table.Head>
 					<Table.Head>Categories</Table.Head>
 					<Table.Head>TV categories</Table.Head>
 					<Table.Head>Tags</Table.Head>
@@ -151,6 +162,10 @@
 							<Badge variant="outline">{indexerKindLabel(indexer.kind)}</Badge>
 						</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.url}</Table.Cell>
+						<Table.Cell class="text-xs">
+							{proxies.data?.find((proxy) => proxy.id === indexer.proxyId)?.name ??
+								(indexer.proxyId === null ? 'None' : `#${indexer.proxyId}`)}
+						</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.categories.join(', ')}</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.tvCategories.join(', ')}</Table.Cell>
 						<Table.Cell class="text-xs">
@@ -192,7 +207,12 @@
 	{/if}
 
 	{#if manage}
-		<IndexerFormDialog bind:open={formOpen} indexer={editing} tags={tags.data ?? []} />
+		<IndexerFormDialog
+			bind:open={formOpen}
+			indexer={editing}
+			tags={tags.data ?? []}
+			proxies={proxies.data ?? []}
+		/>
 	{/if}
 
 	<AlertDialog.Root open={removing !== null} onOpenChange={(open) => !open && (removing = null)}>

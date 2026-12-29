@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { api } from '#lib/api/client.js';
 import IndexerFormDialog from '#lib/components/indexer-form-dialog.svelte';
 import type { Indexer } from '#lib/indexers.js';
+import type { Proxy } from '#lib/proxy.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 
 vi.mock('#lib/api/client.js', () => ({
@@ -23,7 +24,7 @@ const existing: Indexer = {
 	categories: [2000],
 	tvCategories: [5000],
 	priority: 10,
-	useProxy: false,
+	proxyId: null,
 	minimumDelaySeconds: 0,
 	consecutiveFailures: 0,
 	backoffUntil: null,
@@ -34,6 +35,25 @@ const existing: Indexer = {
 	tags: [],
 	createdAt: '2026-11-25T00:00:00.000Z'
 };
+
+const proxy: Proxy = {
+	id: 4,
+	name: 'Work',
+	address: 'socks5h://proxy.example:1080',
+	hasCredentials: false,
+	urlMustBeReentered: false,
+	bypassLocal: true,
+	indexerCount: 1
+};
+
+async function chooseSelect(id: string, label: string) {
+	const trigger = document.getElementById(id);
+	if (!trigger) throw new Error(`Missing select ${id}`);
+	await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+	const option = await screen.findByRole('option', { name: label });
+	await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+	await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+}
 
 beforeEach(async () => {
 	await setup();
@@ -101,19 +121,16 @@ describe('indexer-form-dialog', () => {
 		);
 	});
 
-	it('shows the stored proxy value and saves a change', async () => {
+	it('chooses a proxy and saves the assignment', async () => {
 		patch.mockResolvedValue({ data: existing } as never);
 		render(
 			IndexerFormDialog,
-			{ props: { open: true, indexer: existing } },
+			{ props: { open: true, indexer: existing, proxies: [proxy] } },
 			{ wrapper: QueryWrapper }
 		);
 		await screen.findByLabelText('Name');
-		const proxy = screen.getByRole('switch', { name: 'Use proxy' });
-		expect(proxy.getAttribute('aria-checked')).toBe('false');
-
-		await fireEvent.click(proxy);
-		expect(proxy.getAttribute('aria-checked')).toBe('true');
+		expect(screen.getByRole('combobox', { name: 'Proxy' }).textContent).toContain('No proxy');
+		await chooseSelect('indexer-proxy', 'Work');
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
 		await vi.waitFor(() =>
@@ -121,20 +138,27 @@ describe('indexer-form-dialog', () => {
 				'/api/v1/indexers/{id}',
 				expect.objectContaining({
 					params: { path: { id: existing.id } },
-					body: expect.objectContaining({ useProxy: true })
+					body: expect.objectContaining({ proxyId: 4 })
 				})
 			)
 		);
 	});
 
-	it('keeps the stored proxy value when saving another field', async () => {
+	it('keeps the stored proxy assignment when saving another field', async () => {
 		patch.mockResolvedValue({ data: existing } as never);
 		render(
 			IndexerFormDialog,
-			{ props: { open: true, indexer: existing } },
+			{
+				props: {
+					open: true,
+					indexer: { ...existing, proxyId: 4 },
+					proxies: [proxy]
+				}
+			},
 			{ wrapper: QueryWrapper }
 		);
 		await screen.findByLabelText('Name');
+		expect(screen.getByRole('combobox', { name: 'Proxy' }).textContent).toContain('Work');
 		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Renamed' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
@@ -143,7 +167,7 @@ describe('indexer-form-dialog', () => {
 				'/api/v1/indexers/{id}',
 				expect.objectContaining({
 					params: { path: { id: existing.id } },
-					body: expect.objectContaining({ name: 'Renamed', useProxy: false })
+					body: expect.objectContaining({ name: 'Renamed', proxyId: 4 })
 				})
 			)
 		);
