@@ -15,6 +15,7 @@ mod backups;
 mod base_path;
 mod blocklist;
 mod bulk_edit;
+mod calendar;
 mod collections;
 mod compat_addresses;
 mod compose_example;

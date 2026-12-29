@@ -14,6 +14,7 @@ mod automation;
 pub mod backups;
 pub mod base_path;
 mod blocklist;
+mod calendar;
 mod collections;
 pub mod compat;
 mod compat_addresses;
@@ -735,6 +736,7 @@ pub fn routes() -> ApiRouter {
             routes!(import_exclusions::delete_exclusion),
         )
         .require(Permission::LibraryAdd, routes!(lookup::lookup_shows))
+        .require(Permission::LibraryRead, routes!(calendar::list_calendar))
         .require(Permission::LibraryRead, routes!(movies::list_movies))
         .require(Permission::LibraryAdd, routes!(movies::create_movie))
         .require(Permission::LibraryRead, routes!(movies::get_movie))
