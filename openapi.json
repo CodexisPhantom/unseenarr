@@ -2060,12 +2060,13 @@
           "calendar"
         ],
         "summary": "Movie release dates and episode air dates in the caller's readable\nlibraries, from `start` to `end` inclusive, ordered by day.",
+        "description": "Days are UTC calendar days. A stored date is used as that day; a\ntimestamp, including an RFC 3339 value with an offset, is converted to UTC\nbefore its date is taken. An episode's `airDateUtc` takes precedence over\nits `airDate`.",
         "operationId": "list_calendar",
         "parameters": [
           {
             "name": "start",
             "in": "query",
-            "description": "First day of the window, in `YYYY-MM-DD` form. Defaults to the first\nday of the month that `end` falls in, or of the current month.",
+            "description": "First day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.\nDefaults to the first day of the month that `end` falls in, or of the\ncurrent UTC month.",
             "required": false,
             "schema": {
               "type": "string"
@@ -2074,7 +2075,7 @@
           {
             "name": "end",
             "in": "query",
-            "description": "Last day of the window, inclusive, in `YYYY-MM-DD` form. Defaults to\nthe last day of the month that `start` falls in.",
+            "description": "Last day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.\nDefaults to the last day of the month that `start` falls in. The\nwindow may span at most 366 days.",
             "required": false,
             "schema": {
               "type": "string"
@@ -2106,7 +2107,7 @@
             }
           },
           "422": {
-            "description": "Validation failed",
+            "description": "Validation failed, or the window spans more than 366 days",
             "content": {
               "application/json": {
                 "schema": {
@@ -7668,8 +7669,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -15874,7 +15875,7 @@
             "properties": {
               "date": {
                 "type": "string",
-                "description": "Day of the release, `YYYY-MM-DD`."
+                "description": "UTC day of the release, `YYYY-MM-DD`."
               },
               "kind": {
                 "type": "string",
@@ -15920,7 +15921,7 @@
             "properties": {
               "date": {
                 "type": "string",
-                "description": "Day of the air date, `YYYY-MM-DD`."
+                "description": "UTC day of the air date, `YYYY-MM-DD`."
               },
               "episodeId": {
                 "type": "integer",

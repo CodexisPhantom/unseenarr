@@ -127,7 +127,7 @@ impl App {
 
     /// An API key owned by a member whose `library:read` grant covers only
     /// `library_id`.
-    async fn scoped_key(&self, email: &str, library_id: i32) -> String {
+    async fn scoped_key(&self, email: &str, library_id: Option<i32>) -> String {
         self.state.policy.admit_next_signup(email);
         let (status, cookie, body) = self
             .send(
@@ -170,14 +170,16 @@ impl App {
         .insert(&self.state.db)
         .await
         .unwrap();
-        user_role_libraries::ActiveModel {
-            user_id: Set(user_id),
-            role_id: Set(role.id),
-            library_id: Set(library_id),
+        if let Some(library_id) = library_id {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role.id),
+                library_id: Set(library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
         }
-        .insert(&self.state.db)
-        .await
-        .unwrap();
         self.create_key(&cookie, &["library:read"]).await
     }
 }
@@ -209,6 +211,7 @@ struct MovieSeed<'a> {
     digital: Option<&'a str>,
     physical: Option<&'a str>,
     poster_path: Option<&'a str>,
+    monitored: bool,
 }
 
 async fn seed_movie(app: &App, folder_id: i32, profile_id: i32, seed: MovieSeed<'_>) -> i32 {
@@ -235,7 +238,7 @@ async fn seed_movie(app: &App, folder_id: i32, profile_id: i32, seed: MovieSeed<
             collection_id: None,
             root_folder_id: folder_id,
             folder_name: seed.title.into(),
-            monitored: true,
+            monitored: seed.monitored,
             minimum_availability: "announced".into(),
         },
         &[profile_id],
@@ -351,6 +354,7 @@ async fn calendar_lists_releases_and_air_dates_in_the_window() {
             digital: Some("2026-03-15"),
             physical: Some("2026-04-01"),
             poster_path: Some("/alpha.jpg"),
+            monitored: true,
         },
     )
     .await;
@@ -502,6 +506,7 @@ async fn calendar_shows_only_readable_libraries_and_requires_library_read() {
             digital: Some("2026-03-04"),
             physical: None,
             poster_path: None,
+            monitored: true,
         },
     )
     .await;
@@ -516,6 +521,7 @@ async fn calendar_shows_only_readable_libraries_and_requires_library_read() {
             digital: Some("2026-03-10"),
             physical: None,
             poster_path: None,
+            monitored: true,
         },
     )
     .await;
@@ -554,7 +560,7 @@ async fn calendar_shows_only_readable_libraries_and_requires_library_read() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body.as_array().unwrap().len(), 4, "{body}");
 
-    let key = app.scoped_key("kid@example.com", kids_library).await;
+    let key = app.scoped_key("kid@example.com", Some(kids_library)).await;
     let (status, body) = app
         .get(
             "/api/v1/calendar?start=2026-03-01&end=2026-03-31",
@@ -582,6 +588,17 @@ async fn calendar_shows_only_readable_libraries_and_requires_library_read() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["requiredPermission"], "library:read", "{body}");
 
+    let empty_key = app.scoped_key("empty@example.com", None).await;
+    let (status, body) = app
+        .get(
+            "/api/v1/calendar?start=2026-03-01&end=2026-03-31",
+            None,
+            Some(&empty_key),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]), "{body}");
+
     for path in [
         "/api/v1/calendar?start=2026-13-01",
         "/api/v1/calendar?start=2026-03-31&end=2026-03-01",
@@ -590,4 +607,310 @@ async fn calendar_shows_only_readable_libraries_and_requires_library_read() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
         assert_eq!(body["code"], "validation", "{path}: {body}");
     }
+}
+
+#[tokio::test]
+async fn calendar_includes_unmonitored_titles_and_same_day_release_types() {
+    let app = App::new().await;
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let movie_folder = db::root_folders::create_with_kind(
+        &app.state.db,
+        "C:\\library\\movies".into(),
+        library_id,
+        db::profiles::MOVIE,
+    )
+    .await
+    .unwrap()
+    .id;
+    let show_folder = db::root_folders::create_with_kind(
+        &app.state.db,
+        "C:\\library\\shows".into(),
+        library_id,
+        db::profiles::SHOW,
+    )
+    .await
+    .unwrap()
+    .id;
+    let profile_id = seed_profile(&app).await;
+    let movie_id = seed_movie(
+        &app,
+        movie_folder,
+        profile_id,
+        MovieSeed {
+            tmdb_id: 501,
+            title: "Same Day",
+            in_cinemas: Some("2026-03-02"),
+            digital: Some("2026-03-02"),
+            physical: Some("2026-03-02"),
+            poster_path: None,
+            monitored: false,
+        },
+    )
+    .await;
+    let show_id = seed_show(&app, show_folder, 502, "Unmonitored Show").await;
+    db::shows::set_monitored(&app.state.db, show_id, false)
+        .await
+        .unwrap();
+    seed_season(&app, show_id, 1).await;
+    let episode_id = seed_episode(
+        &app,
+        show_id,
+        1,
+        1,
+        "Unmonitored Episode",
+        Some("2026-03-03T12:00:00Z"),
+        None,
+    )
+    .await;
+    db::shows::set_episode_monitored(&app.state.db, episode_id, false)
+        .await
+        .unwrap();
+
+    let (status, body) = app
+        .get(
+            "/api/v1/calendar?start=2026-03-01&end=2026-03-31",
+            Some(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = body.as_array().unwrap();
+    assert_eq!(events.len(), 4, "{body}");
+    let movie_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["movieId"] == movie_id)
+        .collect();
+    assert_eq!(movie_events.len(), 3, "{body}");
+    let release_types: Vec<&str> = movie_events
+        .iter()
+        .map(|event| event["releaseType"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        release_types,
+        vec!["cinema", "digital", "physical"],
+        "{body}"
+    );
+    let episode = events
+        .iter()
+        .find(|event| event["episodeId"] == episode_id)
+        .unwrap_or_else(|| panic!("no episode event: {body}"));
+    assert_eq!(episode["date"], "2026-03-03", "{body}");
+    assert_eq!(episode["title"], "Unmonitored Show", "{body}");
+}
+
+#[tokio::test]
+async fn calendar_prefers_air_date_utc_and_omits_missing_dates() {
+    let app = App::new().await;
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let show_folder = db::root_folders::create_with_kind(
+        &app.state.db,
+        "C:\\library\\shows".into(),
+        library_id,
+        db::profiles::SHOW,
+    )
+    .await
+    .unwrap()
+    .id;
+    let show_id = seed_show(&app, show_folder, 601, "Air Dates").await;
+    seed_season(&app, show_id, 1).await;
+    let precedence = seed_episode(
+        &app,
+        show_id,
+        1,
+        1,
+        "Precedence",
+        Some("2026-03-02T01:00:00Z"),
+        Some("2026-03-01"),
+    )
+    .await;
+    let offset = seed_episode(
+        &app,
+        show_id,
+        1,
+        2,
+        "Offset",
+        Some("2026-03-04T23:30:00-02:00"),
+        Some("2026-03-03"),
+    )
+    .await;
+    seed_episode(&app, show_id, 1, 3, "Missing", None, None).await;
+    seed_episode(
+        &app,
+        show_id,
+        1,
+        4,
+        "Bad",
+        Some("not a date"),
+        Some("still bad"),
+    )
+    .await;
+    let fallback = seed_episode(
+        &app,
+        show_id,
+        1,
+        5,
+        "Fallback",
+        Some("not a date"),
+        Some("2026-03-08"),
+    )
+    .await;
+
+    let (status, body) = app
+        .get(
+            "/api/v1/calendar?start=2026-03-01&end=2026-03-10",
+            Some(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = body.as_array().unwrap();
+    assert_eq!(events.len(), 3, "{body}");
+    assert_eq!(
+        dates(events),
+        vec!["2026-03-02", "2026-03-05", "2026-03-08"]
+    );
+    let date_of = |episode_id: i32| {
+        events
+            .iter()
+            .find(|event| event["episodeId"] == episode_id)
+            .map(|event| event["date"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(date_of(precedence), "2026-03-02");
+    assert_eq!(date_of(offset), "2026-03-05");
+    assert_eq!(date_of(fallback), "2026-03-08");
+}
+
+#[tokio::test]
+async fn calendar_applies_default_and_single_sided_bounds() {
+    let app = App::new().await;
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let movie_folder = db::root_folders::create_with_kind(
+        &app.state.db,
+        "C:\\library\\movies".into(),
+        library_id,
+        db::profiles::MOVIE,
+    )
+    .await
+    .unwrap()
+    .id;
+    let profile_id = seed_profile(&app).await;
+    let dates_movie = seed_movie(
+        &app,
+        movie_folder,
+        profile_id,
+        MovieSeed {
+            tmdb_id: 701,
+            title: "Dates",
+            in_cinemas: Some("2026-01-31"),
+            digital: Some("2026-02-01"),
+            physical: Some("2026-02-28"),
+            poster_path: None,
+            monitored: true,
+        },
+    )
+    .await;
+    seed_movie(
+        &app,
+        movie_folder,
+        profile_id,
+        MovieSeed {
+            tmdb_id: 702,
+            title: "March",
+            in_cinemas: Some("2026-03-01"),
+            digital: None,
+            physical: None,
+            poster_path: None,
+            monitored: true,
+        },
+    )
+    .await;
+    let today = chrono::Utc::now().date_naive().to_string();
+    let current_movie = seed_movie(
+        &app,
+        movie_folder,
+        profile_id,
+        MovieSeed {
+            tmdb_id: 703,
+            title: "Today",
+            in_cinemas: None,
+            digital: Some(today.as_str()),
+            physical: None,
+            poster_path: None,
+            monitored: true,
+        },
+    )
+    .await;
+
+    let (status, body) = app
+        .get("/api/v1/calendar?start=2026-02-10", Some(&app.owner), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = body.as_array().unwrap();
+    assert_eq!(events.len(), 1, "{body}");
+    assert_eq!(events[0]["date"], "2026-02-28", "{body}");
+    assert_eq!(events[0]["movieId"], dates_movie, "{body}");
+
+    let (status, body) = app
+        .get("/api/v1/calendar?end=2026-02-10", Some(&app.owner), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = body.as_array().unwrap();
+    assert_eq!(events.len(), 1, "{body}");
+    assert_eq!(events[0]["date"], "2026-02-01", "{body}");
+    assert_eq!(events[0]["movieId"], dates_movie, "{body}");
+
+    let (status, body) = app.get("/api/v1/calendar", Some(&app.owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["movieId"] == current_movie && event["date"] == today }),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn calendar_rejects_a_window_wider_than_366_days() {
+    let app = App::new().await;
+    let (status, body) = app
+        .get(
+            "/api/v1/calendar?start=2026-01-01&end=2027-01-01",
+            Some(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]), "{body}");
+
+    let (status, body) = app
+        .get(
+            "/api/v1/calendar?start=2026-01-01&end=2027-01-02",
+            Some(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "validation", "{body}");
+    assert_eq!(body["errors"][0]["field"], "end", "{body}");
+
+    let (status, body) = app
+        .get(
+            "/api/v1/calendar?start=0001-01-01&end=9999-12-31",
+            Some(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "validation", "{body}");
 }

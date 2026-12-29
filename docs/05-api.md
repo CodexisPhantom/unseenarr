@@ -355,10 +355,13 @@ date. A movie with several release dates in the window appears once per date
 and release type. Unmonitored titles are included; only libraries the caller
 can read are shown.
 
-`start` and `end` are inclusive days in `YYYY-MM-DD` form. Without `end` the
-window lasts through the last day of `start`'s month; without `start` it
-begins on the first day of `end`'s month, or of the current month when both
-are absent.
+`start` and `end` are inclusive UTC days in `YYYY-MM-DD` form. A stored date
+is used as that day; a timestamp, including an RFC 3339 value with an offset,
+is converted to UTC before its date is taken, and an episode's `air_date_utc`
+takes precedence over `air_date`. Without `end` the window lasts through the
+last day of `start`'s month; without `start` it begins on the first day of
+`end`'s month, or of the current UTC month when both are absent. A window may
+span at most 366 days inclusive; a wider window answers 422 `validation`.
 
 Each entry has `kind` (`movie` or `episode`) and `date`. A movie entry carries
 `movieId`, `title`, `year`, `releaseType` (`cinema`, `digital` or `physical`)

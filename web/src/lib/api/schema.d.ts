@@ -489,6 +489,10 @@ export interface paths {
         /**
          * Movie release dates and episode air dates in the caller's readable
          *     libraries, from `start` to `end` inclusive, ordered by day.
+         * @description Days are UTC calendar days. A stored date is used as that day; a
+         *     timestamp, including an RFC 3339 value with an offset, is converted to UTC
+         *     before its date is taken. An episode's `airDateUtc` takes precedence over
+         *     its `airDate`.
          */
         get: operations["list_calendar"];
         put?: never;
@@ -3914,7 +3918,7 @@ export interface components {
         };
         /** @description One item on the calendar: a movie release or an episode air date. */
         CalendarEvent: {
-            /** @description Day of the release, `YYYY-MM-DD`. */
+            /** @description UTC day of the release, `YYYY-MM-DD`. */
             date: string;
             /** @enum {string} */
             kind: "movie";
@@ -3926,7 +3930,7 @@ export interface components {
             /** Format: int32 */
             year: number;
         } | {
-            /** @description Day of the air date, `YYYY-MM-DD`. */
+            /** @description UTC day of the air date, `YYYY-MM-DD`. */
             date: string;
             /** Format: int32 */
             episodeId: number;
@@ -8835,13 +8839,15 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description First day of the window, in `YYYY-MM-DD` form. Defaults to the first
-                 *     day of the month that `end` falls in, or of the current month.
+                 * @description First day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.
+                 *     Defaults to the first day of the month that `end` falls in, or of the
+                 *     current UTC month.
                  */
                 start?: string;
                 /**
-                 * @description Last day of the window, inclusive, in `YYYY-MM-DD` form. Defaults to
-                 *     the last day of the month that `start` falls in.
+                 * @description Last day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.
+                 *     Defaults to the last day of the month that `start` falls in. The
+                 *     window may span at most 366 days.
                  */
                 end?: string;
             };
@@ -8869,7 +8875,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Validation failed */
+            /** @description Validation failed, or the window spans more than 366 days */
             422: {
                 headers: {
                     [name: string]: unknown;
