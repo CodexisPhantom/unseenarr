@@ -716,6 +716,8 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/movies/{id}/search",
                 Permission::SearchRun
             ),
+            profiles(Method::GET, "/api/v1/wanted", Permission::LibraryRead),
+            profiles(Method::POST, "/api/v1/wanted/search", Permission::SearchRun),
             profiles(
                 Method::POST,
                 "/api/v1/releases/grab",
