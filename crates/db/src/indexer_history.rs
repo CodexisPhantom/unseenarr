@@ -1,0 +1,427 @@
+//! Indexer request history (issue #723, docs/04-database.md, "Indexer
+//! history"). One row records one search, RSS, grab, login or caps request.
+//! No API key, cookie, passkey or download URL is stored.
+
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, Set,
+};
+
+use crate::entities::indexer_history;
+
+/// What an indexer request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Search,
+    Rss,
+    Grab,
+    Login,
+    Caps,
+}
+
+impl Kind {
+    /// The stored spelling of every kind.
+    pub const ALL: [Kind; 5] = [Self::Search, Self::Rss, Self::Grab, Self::Login, Self::Caps];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Rss => "rss",
+            Self::Grab => "grab",
+            Self::Login => "login",
+            Self::Caps => "caps",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+}
+
+/// How a request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Failed,
+}
+
+impl Outcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ok" => Some(Self::Ok),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// What asked the indexer for the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Interactive,
+    Automatic,
+    Rss,
+    Test,
+}
+
+impl Source {
+    /// The stored spelling of every source.
+    pub const ALL: [Source; 4] = [Self::Interactive, Self::Automatic, Self::Rss, Self::Test];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Automatic => "automatic",
+            Self::Rss => "rss",
+            Self::Test => "test",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str() == value)
+    }
+}
+
+impl From<crate::indexers::SearchKind> for Source {
+    fn from(kind: crate::indexers::SearchKind) -> Self {
+        match kind {
+            crate::indexers::SearchKind::Interactive => Self::Interactive,
+            crate::indexers::SearchKind::Automatic => Self::Automatic,
+            crate::indexers::SearchKind::Rss => Self::Rss,
+        }
+    }
+}
+
+/// One row to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub indexer_id: Option<i32>,
+    pub indexer_name: String,
+    pub kind: Kind,
+    pub source: Source,
+    pub result_count: Option<i32>,
+    pub duration_ms: i64,
+    pub outcome: Outcome,
+    pub created_at: String,
+}
+
+/// Writes one history row.
+pub async fn insert(
+    db: &impl sea_orm::ConnectionTrait,
+    entry: Entry,
+) -> Result<indexer_history::Model, DbErr> {
+    indexer_history::ActiveModel {
+        indexer_id: Set(entry.indexer_id),
+        indexer_name: Set(entry.indexer_name),
+        kind: Set(entry.kind.as_str().to_owned()),
+        source: Set(entry.source.as_str().to_owned()),
+        result_count: Set(entry.result_count),
+        duration_ms: Set(entry.duration_ms),
+        outcome: Set(entry.outcome.as_str().to_owned()),
+        created_at: Set(entry.created_at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
+/// Narrows a history listing. Every set field must match; `None` does not
+/// narrow.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Filter {
+    pub indexer_id: Option<i32>,
+    pub kind: Option<Kind>,
+    pub source: Option<Source>,
+    pub outcome: Option<Outcome>,
+}
+
+impl Filter {
+    fn apply(
+        &self,
+        mut query: sea_orm::Select<indexer_history::Entity>,
+    ) -> sea_orm::Select<indexer_history::Entity> {
+        if let Some(indexer_id) = self.indexer_id {
+            query = query.filter(indexer_history::Column::IndexerId.eq(indexer_id));
+        }
+        if let Some(kind) = self.kind {
+            query = query.filter(indexer_history::Column::Kind.eq(kind.as_str()));
+        }
+        if let Some(source) = self.source {
+            query = query.filter(indexer_history::Column::Source.eq(source.as_str()));
+        }
+        if let Some(outcome) = self.outcome {
+            query = query.filter(indexer_history::Column::Outcome.eq(outcome.as_str()));
+        }
+        query
+    }
+}
+
+/// One page of matching rows and the number of matches, newest first. `page`
+/// starts at 1 and `page_size` must be at least 1.
+pub async fn list_page(
+    db: &DatabaseConnection,
+    filter: &Filter,
+    page: u64,
+    page_size: u64,
+) -> Result<(Vec<indexer_history::Model>, u64), DbErr> {
+    let query = filter
+        .apply(indexer_history::Entity::find())
+        .order_by_desc(indexer_history::Column::CreatedAt)
+        .order_by_desc(indexer_history::Column::Id);
+    let paginator = query.paginate(db, page_size);
+    let total = paginator.num_items().await?;
+    let rows = paginator.fetch_page(page.saturating_sub(1)).await?;
+    Ok((rows, total))
+}
+
+/// Deletes rows created before `cutoff`, in the stored timestamp format
+/// (`crate::now`). Returns the number of rows deleted.
+pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    let result = indexer_history::Entity::delete_many()
+        .filter(indexer_history::Column::CreatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::entities::indexers;
+    use crate::testing::temp_db;
+
+    async fn seed_indexer(db: &DatabaseConnection, name: &str) -> i32 {
+        indexers::ActiveModel {
+            name: Set(name.into()),
+            kind: Set("torznab".into()),
+            url: Set(format!("http://{name}.test/api")),
+            api_key: Set(String::new()),
+            categories: Set(json!([])),
+            tv_categories: Set(json!([])),
+            priority: Set(25),
+            use_proxy: Set(false),
+            enabled: Set(true),
+            enable_rss: Set(true),
+            enable_automatic_search: Set(true),
+            enable_interactive_search: Set(true),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    fn entry(
+        indexer_id: Option<i32>,
+        indexer_name: &str,
+        kind: Kind,
+        source: Source,
+        outcome: Outcome,
+        created_at: &str,
+    ) -> Entry {
+        Entry {
+            indexer_id,
+            indexer_name: indexer_name.into(),
+            kind,
+            source,
+            result_count: matches!(kind, Kind::Search | Kind::Rss).then_some(3),
+            duration_ms: 12,
+            outcome,
+            created_at: created_at.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_are_listed_newest_first_filtered_and_paged() {
+        let (db, _dir) = temp_db().await;
+        let alpha = seed_indexer(&db, "Alpha").await;
+        let beta = seed_indexer(&db, "Beta").await;
+        insert(
+            &db,
+            entry(
+                Some(alpha),
+                "Alpha",
+                Kind::Caps,
+                Source::Interactive,
+                Outcome::Ok,
+                "2026-12-01T10:00:00.000Z",
+            ),
+        )
+        .await
+        .unwrap();
+        insert(
+            &db,
+            entry(
+                Some(alpha),
+                "Alpha",
+                Kind::Search,
+                Source::Interactive,
+                Outcome::Ok,
+                "2026-12-01T10:00:01.000Z",
+            ),
+        )
+        .await
+        .unwrap();
+        insert(
+            &db,
+            entry(
+                Some(beta),
+                "Beta",
+                Kind::Grab,
+                Source::Automatic,
+                Outcome::Failed,
+                "2026-12-01T10:00:02.000Z",
+            ),
+        )
+        .await
+        .unwrap();
+        insert(
+            &db,
+            entry(
+                Some(beta),
+                "Beta",
+                Kind::Login,
+                Source::Test,
+                Outcome::Failed,
+                "2026-12-01T10:00:03.000Z",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let (page, total) = list_page(&db, &Filter::default(), 1, 2).await.unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            page.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>(),
+            vec!["login", "grab"]
+        );
+        let (second, total) = list_page(&db, &Filter::default(), 2, 2).await.unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            second
+                .iter()
+                .map(|row| row.kind.as_str())
+                .collect::<Vec<_>>(),
+            vec!["search", "caps"]
+        );
+        assert_eq!(second[0].result_count, Some(3));
+        assert_eq!(second[1].result_count, None);
+        assert_eq!(second[0].outcome, "ok");
+        assert_eq!(page[1].outcome, "failed");
+
+        let by_indexer = Filter {
+            indexer_id: Some(alpha),
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &by_indexer, 1, 50).await.unwrap();
+        assert_eq!(total, 2);
+        assert!(rows.iter().all(|row| row.indexer_id == Some(alpha)));
+
+        let by_kind = Filter {
+            kind: Kind::parse("grab"),
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &by_kind, 1, 50).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].kind, "grab");
+        assert_eq!(rows[0].source, "automatic");
+
+        let by_source = Filter {
+            source: Source::parse("test"),
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &by_source, 1, 50).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].kind, "login");
+
+        let failed = Filter {
+            outcome: Outcome::parse("failed"),
+            ..Default::default()
+        };
+        assert_eq!(list_page(&db, &failed, 1, 50).await.unwrap().1, 2);
+
+        for kind in Kind::ALL {
+            assert_eq!(Kind::parse(kind.as_str()), Some(kind));
+        }
+        for source in Source::ALL {
+            assert_eq!(Source::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(Outcome::parse("ok"), Some(Outcome::Ok));
+        assert_eq!(Outcome::parse("unknown"), None);
+        assert_eq!(Kind::parse("unknown"), None);
+        assert_eq!(Source::parse("unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn deleting_the_indexer_keeps_the_row_and_its_name() {
+        let (db, _dir) = temp_db().await;
+        let indexer_id = seed_indexer(&db, "Alpha").await;
+        let row = insert(
+            &db,
+            entry(
+                Some(indexer_id),
+                "Alpha",
+                Kind::Rss,
+                Source::Rss,
+                Outcome::Ok,
+                "2026-12-01T10:00:00.000Z",
+            ),
+        )
+        .await
+        .unwrap();
+        indexers::Entity::delete_by_id(indexer_id)
+            .exec(&db)
+            .await
+            .unwrap();
+        let (rows, total) = list_page(&db, &Filter::default(), 1, 50).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, row.id);
+        assert_eq!(rows[0].indexer_id, None);
+        assert_eq!(rows[0].indexer_name, "Alpha");
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_only_rows_before_the_cutoff() {
+        let (db, _dir) = temp_db().await;
+        let indexer_id = seed_indexer(&db, "Alpha").await;
+        for stamp in [
+            "2026-01-01T00:00:00.000Z",
+            "2026-06-01T00:00:00.000Z",
+            "2026-12-01T00:00:00.000Z",
+        ] {
+            insert(
+                &db,
+                entry(
+                    Some(indexer_id),
+                    "Alpha",
+                    Kind::Search,
+                    Source::Automatic,
+                    Outcome::Ok,
+                    stamp,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+
+        let removed = prune_older_than(&db, "2026-06-01T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        let (_, total) = list_page(&db, &Filter::default(), 1, 50).await.unwrap();
+        assert_eq!(total, 2);
+    }
+}

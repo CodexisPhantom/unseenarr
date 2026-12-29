@@ -33,6 +33,7 @@ pub mod events;
 pub mod history;
 pub mod import_exclusions;
 pub mod import_sources;
+pub mod indexer_history;
 pub mod indexers;
 pub mod libraries;
 mod migration;
