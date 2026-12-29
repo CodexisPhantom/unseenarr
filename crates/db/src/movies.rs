@@ -331,6 +331,68 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<Movie>, DbErr> {
     load(db, Scope::Library).await
 }
 
+/// The movie fields the calendar reads, without tags, files or profiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarRelease {
+    pub id: i32,
+    pub title: String,
+    pub year: i32,
+    pub poster_path: Option<String>,
+    pub in_cinemas: Option<String>,
+    pub digital_release: Option<String>,
+    pub physical_release: Option<String>,
+}
+
+/// Movie release fields, only from the given root folders when scoped.
+pub async fn calendar_releases(
+    db: &impl ConnectionTrait,
+    allowed_root_folders: Option<&[i32]>,
+) -> Result<Vec<CalendarRelease>, DbErr> {
+    let mut query = movies::Entity::find()
+        .select_only()
+        .column(movies::Column::Id)
+        .column(movies::Column::Title)
+        .column(movies::Column::Year)
+        .column(movies::Column::PosterPath)
+        .column(movies::Column::InCinemas)
+        .column(movies::Column::DigitalRelease)
+        .column(movies::Column::PhysicalRelease);
+    if let Some(ids) = allowed_root_folders {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query = query.filter(movies::Column::RootFolderId.is_in(ids.iter().copied()));
+    }
+    let rows = query
+        .into_tuple::<(
+            i32,
+            String,
+            i32,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, title, year, poster_path, in_cinemas, digital_release, physical_release)| {
+                CalendarRelease {
+                    id,
+                    title,
+                    year,
+                    poster_path,
+                    in_cinemas,
+                    digital_release,
+                    physical_release,
+                }
+            },
+        )
+        .collect())
+}
+
 pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<Movie>, DbErr> {
     Ok(load(db, Scope::Movie(id)).await?.pop())
 }

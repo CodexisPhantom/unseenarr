@@ -22,22 +22,25 @@
 		problemMessage,
 		searchLanguageProblem,
 		subtitleKinds,
-		type MovieSubtitle,
+		type MediaKind,
+		type Subtitle,
 		type SubtitleCandidate,
 		type SubtitleKind
 	} from '#lib/subtitles.js';
 
 	let {
 		open = $bindable(false),
-		movieId,
+		kind,
+		id,
 		file,
 		existing
 	}: {
 		open: boolean;
-		movieId: number;
+		kind: MediaKind;
+		id: number;
 		file: { id: number; relativePath: string };
-		/** Every subtitle recorded for the movie; this dialog reads its file's share. */
-		existing: readonly MovieSubtitle[];
+		/** Every subtitle recorded for the movie or show; this dialog reads its file's share. */
+		existing: readonly Subtitle[];
 	} = $props();
 
 	const canDownload = $derived(session.can('subtitles:manage'));
@@ -49,6 +52,16 @@
 	let downloadedKeys = $state<string[]>([]);
 	let failures = $state<Record<string, string>>({});
 	let downloadedText = $state('');
+	interface DownloadInput {
+		kind: MediaKind;
+		id: number;
+		fileId: number;
+		candidate: SubtitleCandidate;
+	}
+
+	function isCurrent(input: { kind: MediaKind; id: number; fileId: number }): boolean {
+		return input.kind === kind && input.id === id && input.fileId === file.id;
+	}
 
 	// Start from an unfiltered search each time the dialog opens.
 	$effect(() => {
@@ -66,8 +79,8 @@
 
 	const search = createQuery(() => ({
 		queryKey: [
-			'movie',
-			movieId,
+			kind,
+			id,
 			'files',
 			file.id,
 			'subtitles',
@@ -80,14 +93,19 @@
 		gcTime: 0,
 		refetchOnWindowFocus: false,
 		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/movies/{id}/files/{fid}/subtitles/search', {
-				params: {
-					path: { id: movieId, fid: file.id },
-					query: {
-						...(appliedLanguage ? { language: appliedLanguage } : {}),
-						...(appliedKind ? { kind: appliedKind } : {})
-					}
-				}
+			const query = {
+				...(appliedLanguage ? { language: appliedLanguage } : {}),
+				...(appliedKind ? { kind: appliedKind } : {})
+			};
+			if (kind === 'movie') {
+				const { data, error } = await api.GET('/api/v1/movies/{id}/files/{fid}/subtitles/search', {
+					params: { path: { id, fid: file.id }, query }
+				});
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
+			const { data, error } = await api.GET('/api/v1/shows/{id}/files/{fid}/subtitles/search', {
+				params: { path: { id, fid: file.id }, query }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
@@ -96,26 +114,47 @@
 
 	const queryClient = useQueryClient();
 	const download = createMutation(() => ({
-		mutationFn: async (candidate: SubtitleCandidate) => {
+		mutationFn: async ({
+			kind: targetKind,
+			id: targetId,
+			fileId,
+			candidate
+		}: DownloadInput) => {
+			if (targetKind === 'movie') {
+				const { data, error } = await api.POST(
+					'/api/v1/movies/{id}/files/{fid}/subtitles/download',
+					{
+						params: { path: { id: targetId, fid: fileId } },
+						body: downloadBody(candidate)
+					}
+				);
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
 			const { data, error } = await api.POST(
-				'/api/v1/movies/{id}/files/{fid}/subtitles/download',
+				'/api/v1/shows/{id}/files/{fid}/subtitles/download',
 				{
-					params: { path: { id: movieId, fid: file.id } },
+					params: { path: { id: targetId, fid: fileId } },
 					body: downloadBody(candidate)
 				}
 			);
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
 		},
-		onSuccess: async (subtitle, candidate) => {
-			const key = candidateKey(candidate);
-			if (!downloadedKeys.includes(key)) downloadedKeys = [...downloadedKeys, key];
-			failures[key] = '';
-			downloadedText = downloadedMessage(subtitle);
-			await queryClient.invalidateQueries({ queryKey: ['movie', movieId, 'subtitles'] });
+		onSuccess: async (subtitle, input) => {
+			if (isCurrent(input)) {
+				const key = candidateKey(input.candidate);
+				if (!downloadedKeys.includes(key)) downloadedKeys = [...downloadedKeys, key];
+				failures[key] = '';
+				downloadedText = downloadedMessage(subtitle);
+			}
+			await queryClient.invalidateQueries({
+				queryKey: [input.kind, input.id, 'subtitles']
+			});
 		},
-		onError: (error, candidate) => {
-			failures[candidateKey(candidate)] = error.message;
+		onError: (error, input) => {
+			if (!isCurrent(input)) return;
+			failures[candidateKey(input.candidate)] = error.message;
 		}
 	}));
 
@@ -172,10 +211,12 @@
 						{kindName(draftKind === 'all' ? null : draftKind)}
 					</Select.Trigger>
 					<Select.Content>
-						<Select.Item value="all" label="All kinds" />
-						{#each subtitleKinds as kind (kind.value)}
-							<Select.Item value={kind.value} label={kind.label} />
-						{/each}
+						<Select.Group>
+							<Select.Item value="all" label="All kinds" />
+							{#each subtitleKinds as kind (kind.value)}
+								<Select.Item value={kind.value} label={kind.label} />
+							{/each}
+						</Select.Group>
 					</Select.Content>
 				</Select.Root>
 			</div>
@@ -222,7 +263,7 @@
 						{@const pending =
 							download.isPending &&
 							download.variables !== undefined &&
-							candidateKey(download.variables) === key}
+							candidateKey(download.variables.candidate) === key}
 						{@const alreadyPresent = fileHasSubtitle(
 							existing,
 							file.id,
@@ -261,7 +302,7 @@
 										aria-label={`Download ${candidate.release}`}
 										onclick={() => {
 											failures[key] = '';
-											download.mutate(candidate);
+											download.mutate({ kind, id, fileId: file.id, candidate });
 										}}
 									>
 										{downloadLabel(downloaded, pending)}

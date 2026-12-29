@@ -35,6 +35,7 @@ This document explains the conventions. The compat APIs are in
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
+| Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
@@ -381,6 +382,30 @@ deleted (that default is set null, see [04-database.md](04-database.md)) adds
 nothing and fails the refresh with an error naming the collection until
 the defaults are set again; the other collections still refresh.
 
+## Calendar
+
+`GET /api/v1/calendar` (`library:read`) lists movie release dates and episode
+air dates from the caller's libraries, ordered by day: one entry per cinema,
+digital or physical release date of a movie, and one per episode with an air
+date. A movie with several release dates in the window appears once per date
+and release type. Unmonitored titles are included; only libraries the caller
+can read are shown.
+
+`start` and `end` are inclusive UTC days in `YYYY-MM-DD` form. A stored date
+is used as that day; a timestamp, including an RFC 3339 value with an offset,
+is converted to UTC before its date is taken, and an episode's `air_date_utc`
+takes precedence over `air_date`. Without `end` the window lasts through the
+last day of `start`'s month; without `start` it begins on the first day of
+`end`'s month, or of the current UTC month when both are absent. A window may
+span at most 366 days inclusive; a wider window answers 422 `validation`.
+
+Each entry has `kind` (`movie` or `episode`) and `date`. A movie entry carries
+`movieId`, `title`, `year`, `releaseType` (`cinema`, `digital` or `physical`)
+and `posterPath`. An episode entry carries `showId`, `episodeId`, `title` (the
+show title), `seasonNumber`, `episodeNumber`, `episodeTitle` and `posterPath`.
+The web calendar page is at `/calendar` and links each entry to its movie or
+show page.
+
 ## Import sources
 
 Import source routes need `import:run`. `GET /api/v1/import-sources` lists the
@@ -398,9 +423,9 @@ import; an empty list or absent field imports every group of that kind.
 (Radarr movie, Sonarr show) and is rejected for Prowlarr. `remotePath` and
 `localPath` are both set or both null. A duplicate URL answers 409.
 
-`POST /api/v1/import-sources/test` takes `kind` (`radarr`, the default, or
-`sonarr`; `prowlarr` is rejected with 422), `url` and `apiKey`, stores nothing
-and answers the source's `appName`, `instanceName` and `version`.
+`POST /api/v1/import-sources/test` takes `kind` (`radarr`, the default,
+`prowlarr` or `sonarr`), `url` and `apiKey`, stores nothing and answers the
+source's `appName`, `instanceName` and `version`.
 `PATCH /api/v1/import-sources/{id}` changes an import source. A field that is
 absent keeps its stored value, and `null` clears `targetQualityProfileId`,
 `remotePath` and `localPath`; the other fields reject `null`. `apiKey` absent

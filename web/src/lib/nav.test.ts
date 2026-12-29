@@ -32,6 +32,14 @@ describe('entryFor', () => {
 		expect(entryFor('collections/42')?.title).toBe('Collections');
 	});
 
+	it('guards the calendar page with library:read', () => {
+		expect(entryFor('calendar')).toEqual({
+			title: 'Calendar',
+			path: 'calendar',
+			anyOf: ['library:read']
+		});
+	});
+
 	it('guards the wanted page with library:read', () => {
 		expect(entryFor('wanted')).toEqual({
 			title: 'Wanted',

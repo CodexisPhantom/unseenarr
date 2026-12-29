@@ -32,6 +32,7 @@ export interface MovieUpdatedEvent {
 export function movieUpdatedQueryKeys(payload: MovieUpdatedEvent): QueryKey[] {
 	const queryKeys: QueryKey[] = [['movies']];
 	if (typeof payload.id === 'number') queryKeys.push(['movie', payload.id]);
+	queryKeys.push(['calendar']);
 	return queryKeys;
 }
 
@@ -42,6 +43,7 @@ export interface ShowUpdatedEvent {
 export function showUpdatedQueryKeys(payload: ShowUpdatedEvent): QueryKey[] {
 	const queryKeys: QueryKey[] = [['shows']];
 	if (typeof payload.id === 'number') queryKeys.push(['show', payload.id]);
+	queryKeys.push(['calendar']);
 	return queryKeys;
 }
 

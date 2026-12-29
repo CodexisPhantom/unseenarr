@@ -10,20 +10,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use crate::{default_true, null_as_true};
-
-/// Deserializes `null` as `T::default()`, so nullable upstream fields that
-/// Radarr emits as `null` parse into the same defaults as omitted keys while
-/// keeping serialisation unchanged.
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
+use crate::{default_true, null_as_default, null_as_true};
 
 /// A string enum with the wire names of the upstream schema. The first
 /// variant is the default.

@@ -479,6 +479,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/calendar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Movie release dates and episode air dates in the caller's readable
+         *     libraries, from `start` to `end` inclusive, ordered by day.
+         * @description Days are UTC calendar days. A stored date is used as that day; a
+         *     timestamp, including an RFC 3339 value with an offset, is converted to UTC
+         *     before its date is taken. An episode's `airDateUtc` takes precedence over
+         *     its `airDate`.
+         */
+        get: operations["list_calendar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/collections": {
         parameters: {
             query?: never;
@@ -3936,6 +3960,43 @@ export interface components {
             /** Format: int32 */
             seasonNumber: number;
         };
+        /** @description One item on the calendar: a movie release or an episode air date. */
+        CalendarEvent: {
+            /** @description UTC day of the release, `YYYY-MM-DD`. */
+            date: string;
+            /** @enum {string} */
+            kind: "movie";
+            /** Format: int32 */
+            movieId: number;
+            posterPath?: string | null;
+            releaseType: components["schemas"]["CalendarReleaseType"];
+            title: string;
+            /** Format: int32 */
+            year: number;
+        } | {
+            /** @description UTC day of the air date, `YYYY-MM-DD`. */
+            date: string;
+            /** Format: int32 */
+            episodeId: number;
+            /** Format: int32 */
+            episodeNumber: number;
+            /** @description The episode title. */
+            episodeTitle: string;
+            /** @enum {string} */
+            kind: "episode";
+            posterPath?: string | null;
+            /** Format: int32 */
+            seasonNumber: number;
+            /** Format: int32 */
+            showId: number;
+            /** @description The show title. */
+            title: string;
+        };
+        /**
+         * @description Which release date of a movie a calendar event marks.
+         * @enum {string}
+         */
+        CalendarReleaseType: "cinema" | "digital" | "physical";
         Collection: {
             addedAt: string;
             /** Format: int32 */
@@ -4012,7 +4073,7 @@ export interface components {
         };
         /** @description What a source's URL and key reach. Nothing is stored. */
         Connection: {
-            /** @description `Radarr` for a Radarr, `Sonarr` for a Sonarr. */
+            /** @description `Radarr` for a Radarr, `Prowlarr` for a Prowlarr, `Sonarr` for a Sonarr. */
             appName: string;
             /** @description The instance name set in the source's settings. */
             instanceName: string;
@@ -7022,7 +7083,7 @@ export interface components {
              * @description The source's API key. It is not stored.
              */
             apiKey: string;
-            /** @description The kind of source: `radarr` (the default) or `sonarr`. */
+            /** @description The kind of source: `radarr` (the default), `prowlarr` or `sonarr`. */
             kind?: string | null;
             url: string;
         };
@@ -8897,6 +8958,57 @@ export interface operations {
             };
             /** @description No such blocklist entry */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_calendar: {
+        parameters: {
+            query?: {
+                /**
+                 * @description First day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.
+                 *     Defaults to the first day of the month that `end` falls in, or of the
+                 *     current UTC month.
+                 */
+                start?: string;
+                /**
+                 * @description Last day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.
+                 *     Defaults to the last day of the month that `start` falls in. The
+                 *     window may span at most 366 days.
+                 */
+                end?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Movie releases and episode air dates in the window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarEvent"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed, or the window spans more than 366 days */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

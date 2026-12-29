@@ -6,6 +6,7 @@ import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import { session } from '#lib/session.svelte.js';
 import type { Show } from '#lib/shows.js';
+import type { LanguageProfile, SubtitlesResponse } from '#lib/subtitles.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 import { pageState } from '#lib/test-utils/page-state.svelte.js';
 import ShowPage from './+page.svelte';
@@ -98,6 +99,10 @@ describe('ShowPage', () => {
 			}
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
 			if (path === '/api/v1/shows/{id}/files') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/subtitles') {
+				return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
+			}
+			if (path === '/api/v1/language-profiles') return { data: [], error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		del.mockResolvedValue({ data: undefined, error: undefined } as never);
@@ -142,6 +147,10 @@ describe('ShowPage', () => {
 			}
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
 			if (path === '/api/v1/shows/{id}/files') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/subtitles') {
+				return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
+			}
+			if (path === '/api/v1/language-profiles') return { data: [], error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		del.mockResolvedValue({
@@ -169,10 +178,15 @@ describe('ShowPage', () => {
 	});
 
 	function answerGets() {
-		get.mockImplementation((async (path: string) =>
-			path === '/api/v1/shows/{id}'
-				? { data: show, error: undefined, response: { status: 200 } }
-				: { data: [], error: undefined }) as never);
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows/{id}') {
+				return { data: show, error: undefined, response: { status: 200 } };
+			}
+			if (path === '/api/v1/shows/{id}/subtitles') {
+				return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
+			}
+			return { data: [], error: undefined };
+		}) as never);
 	}
 
 	async function openDelete(client = new QueryClient()) {
@@ -322,7 +336,10 @@ describe('ShowPage', () => {
 		addedAt: '2026-01-01T00:00:00.000Z'
 	};
 
-	function answerEpisodeGets() {
+	function answerEpisodeGets(
+		subtitlesData: SubtitlesResponse = { languageProfileId: null, subtitles: [] },
+		profiles: LanguageProfile[] = []
+	) {
 		get.mockImplementation((async (path: string) => {
 			if (path === '/api/v1/shows/{id}') {
 				return { data: episodeShow, error: undefined, response: { status: 200 } };
@@ -332,6 +349,10 @@ describe('ShowPage', () => {
 			}
 			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/subtitles') {
+				return { data: subtitlesData, error: undefined };
+			}
+			if (path === '/api/v1/language-profiles') return { data: profiles, error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 	}
@@ -439,11 +460,18 @@ describe('ShowPage', () => {
 			if (path === '/api/v1/shows/{id}/files') {
 				return {
 					data: undefined,
-					error: { title: 'Internal Server Error', detail: 'The episode files could not be loaded.' }
+					error: {
+						title: 'Internal Server Error',
+						detail: 'The episode files could not be loaded.'
+					}
 				};
 			}
 			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/subtitles') {
+				return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
+			}
+			if (path === '/api/v1/language-profiles') return { data: [], error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		render(ShowPage, {}, { wrapper: QueryWrapper });
@@ -555,6 +583,10 @@ describe('ShowPage', () => {
 				};
 			}
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/shows/{id}/subtitles') {
+				return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
+			}
+			if (path === '/api/v1/language-profiles') return { data: [], error: undefined };
 			if (
 				path === '/api/v1/episodes/{episode_id}/releases' ||
 				path === '/api/v1/shows/{id}/seasons/{season_number}/releases'
@@ -645,9 +677,7 @@ describe('ShowPage', () => {
 			})
 		);
 		pageState.params.id = '8';
-		await vi.waitFor(() =>
-			expect(screen.queryByRole('button', { name: 'Searching…' })).toBeNull()
-		);
+		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Searching…' })).toBeNull());
 		resolveSearch({
 			data: { searched: 2, grabbed: 0 },
 			error: undefined,
@@ -671,5 +701,125 @@ describe('ShowPage', () => {
 		expect(await screen.findByText('The search failed.')).toBeTruthy();
 		pageState.params.id = '8';
 		await vi.waitFor(() => expect(screen.queryByText('The search failed.')).toBeNull());
+	});
+
+	it('closes subtitle dialogs and reloads subtitles when navigating to another show', async () => {
+		session.me!.permissions = ['library:read', 'subtitles:manage'];
+		answerEpisodeGets({
+			languageProfileId: null,
+			subtitles: [
+				{
+					id: 11,
+					movieFileId: null,
+					episodeFileId: 55,
+					language: 'en',
+					kind: 'normal',
+					relativePath: 'Season 1/Pilot.en.srt',
+					provider: 'opensubtitles',
+					score: 88,
+					addedAt: '2026-01-01T00:00:00.000Z'
+				}
+			]
+		});
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		await fireEvent.click(
+			await screen.findByRole('button', { name: 'Delete subtitle Season 1/Pilot.en.srt' })
+		);
+		expect(await screen.findByRole('alertdialog')).toBeTruthy();
+		pageState.params.id = '8';
+		await vi.waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/shows/{id}/subtitles', {
+				params: { path: { id: 8 } }
+			})
+		);
+	});
+
+	it('shows missing subtitle languages on each episode', async () => {
+		const profile: LanguageProfile = {
+			id: 3,
+			name: 'English and French',
+			items: [
+				{ language: 'en', kind: 'normal' },
+				{ language: 'fr', kind: 'normal' }
+			],
+			cutoff: null,
+			createdAt: '2026-01-01T00:00:00Z',
+			updatedAt: '2026-01-01T00:00:00Z'
+		};
+		answerEpisodeGets(
+			{
+				languageProfileId: 3,
+				subtitles: [
+					{
+						id: 1,
+						movieFileId: null,
+						episodeFileId: 55,
+						language: 'en',
+						kind: 'normal',
+						relativePath: 'Season 1/Pilot.en.srt',
+						provider: null,
+						score: null,
+						addedAt: '2026-01-01T00:00:00.000Z'
+					}
+				]
+			},
+			[profile]
+		);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		const paths = await screen.findAllByText(episodeFile.relativePath);
+		const row = paths[0]?.closest('tr');
+		if (!row) throw new Error('The episode row did not render.');
+		expect(await within(row).findByText('Missing subtitles:')).toBeTruthy();
+		expect(within(row).getByText('fr')).toBeTruthy();
+		expect(within(row).queryByText('en', { selector: '[data-slot="badge"]' })).toBeNull();
+	});
+
+	it('lists, scans and deletes subtitles from the show page', async () => {
+		session.me!.permissions = ['library:read', 'subtitles:manage'];
+		answerEpisodeGets({
+			languageProfileId: null,
+			subtitles: [
+				{
+					id: 11,
+					movieFileId: null,
+					episodeFileId: 55,
+					language: 'en',
+					kind: 'normal',
+					relativePath: 'Season 1/Pilot.en.srt',
+					provider: 'opensubtitles',
+					score: 88,
+					addedAt: '2026-01-01T00:00:00.000Z'
+				}
+			]
+		});
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		post.mockResolvedValue({
+			data: { languageProfileId: null, subtitles: [] },
+			error: undefined
+		} as never);
+		render(ShowPage, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByRole('heading', { name: 'Subtitles' })).toBeTruthy();
+		await fireEvent.click(
+			await screen.findByRole('button', { name: 'Delete subtitle Season 1/Pilot.en.srt' })
+		);
+		const dialog = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() =>
+			expect(del).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/subtitles/{sid}', {
+				params: { path: { id: 7, sid: 11 } }
+			})
+		);
+		expect(await screen.findByText('Deleted Season 1/Pilot.en.srt.')).toBeTruthy();
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Scan for subtitles' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}/subtitles/scan', {
+				params: { path: { id: 7 } }
+			})
+		);
 	});
 });

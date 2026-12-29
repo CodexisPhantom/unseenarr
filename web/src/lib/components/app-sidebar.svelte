@@ -1,6 +1,7 @@
 <script lang="ts">
 	import ActivityIcon from '@lucide/svelte/icons/activity';
 	import BellIcon from '@lucide/svelte/icons/bell';
+	import CalendarIcon from '@lucide/svelte/icons/calendar';
 	import CaptionsIcon from '@lucide/svelte/icons/captions';
 	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import ClipboardListIcon from '@lucide/svelte/icons/clipboard-list';
@@ -37,6 +38,7 @@
 	const icons = {
 		library: LibraryIcon,
 		shows: TvIcon,
+		calendar: CalendarIcon,
 		collections: LayersIcon,
 		wanted: ListChecksIcon,
 		add: PlusIcon,
@@ -67,6 +69,7 @@
 	const hrefs = {
 		'library': resolve('library'),
 		'shows': resolve('shows'),
+		'calendar': resolve('calendar'),
 		'collections': resolve('collections'),
 		'wanted': resolve('wanted'),
 		'add': resolve('add'),

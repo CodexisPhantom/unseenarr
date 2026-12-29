@@ -325,7 +325,7 @@ local network, so private addresses cannot be blocked. The check is:
   The blocked classes are link-local
   (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast and multicast,
   literal and resolved, for our own requests and for forwarded URLs.
-- Redirects are followed only to the same host, at most 5.
+- Redirects are followed only to the same scheme, host and port, or from HTTP to HTTPS on the same host with default ports, at most 5.
 - "Test" endpoints return a status and a short message, never the raw
   response body.
 

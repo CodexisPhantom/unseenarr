@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { api } from '#lib/api/client.js';
 import type { Movie, MovieFile } from '#lib/library.js';
 import { session } from '#lib/session.svelte.js';
+import { pageState } from '#lib/test-utils/page-state.svelte.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 import MoviePage from './+page.svelte';
 
@@ -11,9 +12,10 @@ vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)
 }));
-vi.mock('$app/state', () => ({
-	page: { params: { id: '4' }, url: new URL('http://localhost/library/4') }
-}));
+vi.mock('$app/state', async () => {
+	const { pageState } = await import('#lib/test-utils/page-state.svelte.js');
+	return { page: pageState };
+});
 vi.mock('#lib/api/client.js', () => ({
 	api: { GET: vi.fn(), POST: vi.fn(), PATCH: vi.fn(), PUT: vi.fn(), DELETE: vi.fn() }
 }));
@@ -94,6 +96,9 @@ function answerGets(
 		if (path === '/api/v1/movies/{id}/subtitles') {
 			return { data: { languageProfileId: null, subtitles: [] }, error: undefined };
 		}
+		if (path === '/api/v1/movies/{id}/files/{fid}/subtitles/search') {
+			return { data: [], error: undefined };
+		}
 		if (path === '/api/v1/language-profiles') return { data: [], error: undefined };
 		if (path === '/api/v1/queue') return { data: [], error: undefined };
 		throw new Error(`Unexpected GET ${path}`);
@@ -102,6 +107,7 @@ function answerGets(
 
 beforeEach(async () => {
 	await setup();
+	pageState.params.id = '4';
 	answerGets();
 	session.me = {
 		user: {
@@ -408,5 +414,26 @@ describe('MoviePage', () => {
 		expect(screen.queryByRole('button', { name: 'Remove' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Delete file' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Search now' })).toBeNull();
+	});
+
+	it('closes the subtitle dialog when navigating to another movie', async () => {
+		session.me!.permissions = [...session.me!.permissions, 'subtitles:manage'];
+
+		render(MoviePage, {}, { wrapper: QueryWrapper });
+		await fireEvent.click(
+			await screen.findByRole('button', {
+				name: 'Search subtitles for The Matrix (1999)/The.Matrix.1999.mkv'
+			})
+		);
+		expect(await screen.findByRole('heading', { name: 'Search subtitles' })).toBeTruthy();
+		pageState.params.id = '5';
+		await vi.waitFor(() =>
+			expect(screen.queryByRole('heading', { name: 'Search subtitles' })).toBeNull()
+		);
+		await vi.waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/movies/{id}/subtitles', {
+				params: { path: { id: 5 } }
+			})
+		);
 	});
 });

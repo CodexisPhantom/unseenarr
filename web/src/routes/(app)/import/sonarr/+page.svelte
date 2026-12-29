@@ -15,7 +15,6 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import {
 		allResources,
-		describeResources,
 		moveItem,
 		reportRows,
 		resourceGroups,
@@ -23,7 +22,7 @@
 		type Report,
 		type ResourceGroup
 	} from '#lib/sonarr-import.js';
-	import type { ImportSource } from '#lib/import-sources.js';
+	import { describeSourceResources, type ImportSource } from '#lib/import-sources.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const allowed = $derived(session.can('import:run'));
@@ -236,6 +235,12 @@
 		Preview first: a preview counts everything a run would do without writing. <a
 			class="underline underline-offset-4"
 			href={resolve('import')}>Adopt a library instead</a
+		>, <a
+			class="underline underline-offset-4"
+			href={resolve('import/radarr')}>import from Radarr</a
+		>, or <a
+			class="underline underline-offset-4"
+			href={resolve('import/prowlarr')}>import from Prowlarr</a
 		>.
 	</p>
 
@@ -277,7 +282,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="font-mono text-xs break-all">{source.url}</Table.Cell>
-						<Table.Cell class="text-sm">{describeResources(source.resources)}</Table.Cell>
+						<Table.Cell class="text-sm">{describeSourceResources(source)}</Table.Cell>
 						<Table.Cell class="text-sm">{lastImport(source.lastImportAt)}</Table.Cell>
 						<Table.Cell class="text-end">
 							<div class="flex flex-wrap justify-end gap-2">

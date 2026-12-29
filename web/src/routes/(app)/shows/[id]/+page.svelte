@@ -10,6 +10,7 @@
 	import ShowDeleteDialog from '#lib/components/show-delete-dialog.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
 	import TitleFilesDialog from '#lib/components/title-files-dialog.svelte';
+	import TitleSubtitles from '#lib/components/title-subtitles.svelte';
 	import TvSearchDialog from '#lib/components/tv-search-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -21,6 +22,8 @@
 	import { qualityName, tvQualityIds } from '#lib/profiles.js';
 	import { formatBytes } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
+	import { languageProfilesQueryOptions, subtitlesQueryOptions } from '#lib/subtitle-queries.js';
+	import { itemLabel, missingSubtitles } from '#lib/subtitles.js';
 	import {
 		defaultOpenSeason,
 		episodeCode,
@@ -103,6 +106,16 @@
 		}
 	}));
 
+	const subtitles = createQuery(() => ({
+		...subtitlesQueryOptions('show', id),
+		enabled: read && validId && show.isSuccess
+	}));
+
+	const languageProfiles = createQuery(() => ({
+		...languageProfilesQueryOptions(),
+		enabled: read && validId && show.isSuccess
+	}));
+
 	let failure = $state('');
 	let searchOpen = $state(false);
 	let searchTarget = $state<TvSearchTarget | null>(null);
@@ -179,6 +192,12 @@
 	);
 
 	const queryClient = useQueryClient();
+
+	const languageProfile = $derived.by(() => {
+		const profileId = subtitles.data?.languageProfileId;
+		if (profileId == null) return null;
+		return languageProfiles.data?.find((profile) => profile.id === profileId) ?? null;
+	});
 
 	function patchShow(next: Show) {
 		queryClient.setQueryData<Show>(['show', id], next);
@@ -779,6 +798,11 @@
 													{:else}
 														<div class="flex flex-col gap-3">
 															{#each episodeFiles as file (file.id)}
+																{@const missing = missingSubtitles(
+																	languageProfile,
+																	subtitles.data?.subtitles ?? [],
+																	file.id
+																)}
 																<div class="flex flex-col gap-1">
 																	<span class="break-all text-xs font-medium">{file.relativePath}</span>
 																	<div class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
@@ -823,6 +847,18 @@
 																			<span>{file.languages.join(', ')}</span>
 																		{/if}
 																	</div>
+																	{#if missing.length > 0}
+																		<div class="flex flex-wrap items-center gap-1">
+																			<span class="text-xs text-muted-foreground">
+																				Missing subtitles:
+																			</span>
+																			{#each missing as item (`${item.language}|${item.kind}`)}
+																				<Badge variant="destructive" class="text-xs">
+																					{itemLabel(item)}
+																				</Badge>
+																			{/each}
+																		</div>
+																	{/if}
 																	{#if remove}
 																		<Button
 																			variant="outline"
@@ -871,6 +907,9 @@
 				{/each}
 			</div>
 		{/if}
+		{#key id}
+			<TitleSubtitles kind="show" id={id} files={files.data ?? []} />
+		{/key}
 		{#if edit}
 			<TitleFilesDialog
 				bind:open={filesOpen}

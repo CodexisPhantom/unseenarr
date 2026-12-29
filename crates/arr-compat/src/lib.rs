@@ -18,6 +18,17 @@ where
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
 }
 
+/// Deserializes `null` as `T::default()`, so nullable upstream fields that
+/// Radarr, Sonarr and Prowlarr emit as `null` parse without failing while
+/// keeping serialisation unchanged.
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Whether a stored file path is absolute on POSIX or Windows, so joining it
 /// to a folder must keep it as it is.
 pub(crate) fn is_absolute_path(path: &str) -> bool {

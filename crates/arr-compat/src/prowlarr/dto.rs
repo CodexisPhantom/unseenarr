@@ -1,6 +1,28 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{default_true, null_as_true};
+use crate::{default_true, null_as_default, null_as_true};
+
+/// The parts of `GET /api/v1/system/status` a connection test reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SystemResource {
+    #[serde(deserialize_with = "null_as_default")]
+    pub app_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub instance_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub version: String,
+}
+
+impl Default for SystemResource {
+    fn default() -> Self {
+        Self {
+            app_name: "Prowlarr".to_owned(),
+            instance_name: "Prowlarr".to_owned(),
+            version: String::new(),
+        }
+    }
+}
 
 /// One named setting of a Prowlarr indexer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -122,5 +144,34 @@ mod tests {
         }))
         .unwrap();
         assert!(!off.enable_rss && !off.enable_automatic_search && !off.enable_interactive_search);
+    }
+
+    #[test]
+    fn system_status_defaults_null_and_missing_fields() {
+        let null: SystemResource = serde_json::from_value(json!({
+            "appName": null,
+            "instanceName": null,
+            "version": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            null,
+            SystemResource {
+                app_name: String::new(),
+                instance_name: String::new(),
+                version: String::new(),
+            }
+        );
+        let missing: SystemResource = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(missing, SystemResource::default());
+        let present: SystemResource = serde_json::from_value(json!({
+            "appName": "Prowlarr",
+            "instanceName": "Docker",
+            "version": "2.3.0.5236",
+        }))
+        .unwrap();
+        assert_eq!(present.app_name, "Prowlarr");
+        assert_eq!(present.instance_name, "Docker");
+        assert_eq!(present.version, "2.3.0.5236");
     }
 }

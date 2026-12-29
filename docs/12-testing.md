@@ -45,7 +45,8 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
   `GET /queue` had no fixture on the same terms until #114 implemented it
   (with the other dashboard reads and the ICS feed, inventoried like
   Radarr's).
-- `fixtures/prowlarr`: a v1 GET /api/v1/indexer answer, shaped from the API schema.
+- `fixtures/prowlarr`: v1 GET /api/v1/indexer and GET /api/v1/system/status
+  answers, shaped from the API schema.
 - `fixtures/ai/hostile_media.json`: hostile release names and file names that
   ask a model to widen its tools or skip approval. The injection tests feed
   them through the real tool allow-list and approval code with a fake

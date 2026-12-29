@@ -2054,6 +2054,72 @@
         "x-permission": "queue:manage"
       }
     },
+    "/api/v1/calendar": {
+      "get": {
+        "tags": [
+          "calendar"
+        ],
+        "summary": "Movie release dates and episode air dates in the caller's readable\nlibraries, from `start` to `end` inclusive, ordered by day.",
+        "description": "Days are UTC calendar days. A stored date is used as that day; a\ntimestamp, including an RFC 3339 value with an offset, is converted to UTC\nbefore its date is taken. An episode's `airDateUtc` takes precedence over\nits `airDate`.",
+        "operationId": "list_calendar",
+        "parameters": [
+          {
+            "name": "start",
+            "in": "query",
+            "description": "First day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.\nDefaults to the first day of the month that `end` falls in, or of the\ncurrent UTC month.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "description": "Last day of the window, inclusive, in `YYYY-MM-DD` form, a UTC day.\nDefaults to the last day of the month that `start` falls in. The\nwindow may span at most 366 days.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Movie releases and episode air dates in the window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CalendarEvent"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed, or the window spans more than 366 days",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      }
+    },
     "/api/v1/collections": {
       "get": {
         "tags": [
@@ -15921,6 +15987,120 @@
           }
         }
       },
+      "CalendarEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A cinema, digital or physical release of a movie.",
+            "required": [
+              "date",
+              "movieId",
+              "title",
+              "year",
+              "releaseType",
+              "kind"
+            ],
+            "properties": {
+              "date": {
+                "type": "string",
+                "description": "UTC day of the release, `YYYY-MM-DD`."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "movie"
+                ]
+              },
+              "movieId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "posterPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "releaseType": {
+                "$ref": "#/components/schemas/CalendarReleaseType"
+              },
+              "title": {
+                "type": "string"
+              },
+              "year": {
+                "type": "integer",
+                "format": "int32"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An episode air date.",
+            "required": [
+              "date",
+              "showId",
+              "episodeId",
+              "title",
+              "seasonNumber",
+              "episodeNumber",
+              "episodeTitle",
+              "kind"
+            ],
+            "properties": {
+              "date": {
+                "type": "string",
+                "description": "UTC day of the air date, `YYYY-MM-DD`."
+              },
+              "episodeId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "episodeNumber": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "episodeTitle": {
+                "type": "string",
+                "description": "The episode title."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "episode"
+                ]
+              },
+              "posterPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "seasonNumber": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "showId": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "title": {
+                "type": "string",
+                "description": "The show title."
+              }
+            }
+          }
+        ],
+        "description": "One item on the calendar: a movie release or an episode air date."
+      },
+      "CalendarReleaseType": {
+        "type": "string",
+        "description": "Which release date of a movie a calendar event marks.",
+        "enum": [
+          "cinema",
+          "digital",
+          "physical"
+        ]
+      },
       "Collection": {
         "type": "object",
         "required": [
@@ -16137,7 +16317,7 @@
         "properties": {
           "appName": {
             "type": "string",
-            "description": "`Radarr` for a Radarr, `Sonarr` for a Sonarr."
+            "description": "`Radarr` for a Radarr, `Prowlarr` for a Prowlarr, `Sonarr` for a Sonarr."
           },
           "instanceName": {
             "type": "string",
@@ -23969,7 +24149,7 @@
               "string",
               "null"
             ],
-            "description": "The kind of source: `radarr` (the default) or `sonarr`."
+            "description": "The kind of source: `radarr` (the default), `prowlarr` or `sonarr`."
           },
           "url": {
             "type": "string"

@@ -138,7 +138,6 @@ fn prowlarr_failed(error: ProwlarrError) -> Problem {
         "The source did not answer",
     );
     problem.detail = Some(error.to_string());
-    tracing::error!(?error, "prowlarr import");
     problem
 }
 
@@ -3883,7 +3882,7 @@ pub async fn update_source(
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
-    /// `Radarr` for a Radarr, `Sonarr` for a Sonarr.
+    /// `Radarr` for a Radarr, `Prowlarr` for a Prowlarr, `Sonarr` for a Sonarr.
     pub app_name: String,
     /// The instance name set in the source's settings.
     pub instance_name: String,
@@ -3894,7 +3893,7 @@ pub struct Connection {
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestSource {
-    /// The kind of source: `radarr` (the default) or `sonarr`.
+    /// The kind of source: `radarr` (the default), `prowlarr` or `sonarr`.
     #[serde(default)]
     pub kind: Option<String>,
     pub url: String,
@@ -3947,8 +3946,20 @@ pub async fn test_source(
                     .map_err(sonarr_failed)?;
             (status.app_name, status.instance_name, status.version)
         }
+        Some("prowlarr") => {
+            let status =
+                ProwlarrClient::new(state.http.clone(), body.url.trim(), body.api_key.trim())
+                    .with_timeout(timeout)
+                    .system_status()
+                    .await
+                    .map_err(prowlarr_failed)?;
+            (status.app_name, status.instance_name, status.version)
+        }
         Some(_) => {
-            return Err(Problem::validation("kind", "must be `radarr` or `sonarr`"));
+            return Err(Problem::validation(
+                "kind",
+                "must be `radarr`, `prowlarr` or `sonarr`",
+            ));
         }
     };
     Ok(Json(Connection {

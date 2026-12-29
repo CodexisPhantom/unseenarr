@@ -62,6 +62,98 @@ pub async fn find_by_tmdb_id(
         .await
 }
 
+/// The show fields the calendar reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarShow {
+    pub id: i32,
+    pub title: String,
+    pub poster_path: Option<String>,
+}
+
+/// Shows with their calendar fields, only from the given root folders when
+/// scoped.
+pub async fn calendar_shows(
+    db: &impl ConnectionTrait,
+    allowed_root_folders: Option<&[i32]>,
+) -> Result<Vec<CalendarShow>, DbErr> {
+    let mut query = shows::Entity::find()
+        .select_only()
+        .column(shows::Column::Id)
+        .column(shows::Column::Title)
+        .column(shows::Column::PosterPath);
+    if let Some(ids) = allowed_root_folders {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query = query.filter(shows::Column::RootFolderId.is_in(ids.iter().copied()));
+    }
+    Ok(query
+        .into_tuple::<(i32, String, Option<String>)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|(id, title, poster_path)| CalendarShow {
+            id,
+            title,
+            poster_path,
+        })
+        .collect())
+}
+
+/// The episode fields the calendar reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarEpisode {
+    pub id: i32,
+    pub show_id: i32,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub title: String,
+    pub air_date: Option<String>,
+    pub air_date_utc: Option<String>,
+}
+
+/// The episodes of `show_ids` with only their calendar fields.
+pub async fn calendar_episodes(
+    db: &impl ConnectionTrait,
+    show_ids: &[i32],
+) -> Result<Vec<CalendarEpisode>, DbErr> {
+    if show_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = episodes::Entity::find()
+        .select_only()
+        .column(episodes::Column::Id)
+        .column(episodes::Column::ShowId)
+        .column(episodes::Column::SeasonNumber)
+        .column(episodes::Column::EpisodeNumber)
+        .column(episodes::Column::Title)
+        .column(episodes::Column::AirDate)
+        .column(episodes::Column::AirDateUtc)
+        .filter(episodes::Column::ShowId.is_in(show_ids.iter().copied()))
+        .order_by_asc(episodes::Column::ShowId)
+        .order_by_asc(episodes::Column::SeasonNumber)
+        .order_by_asc(episodes::Column::EpisodeNumber)
+        .into_tuple::<(i32, i32, i32, i32, String, Option<String>, Option<String>)>()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, show_id, season_number, episode_number, title, air_date, air_date_utc)| {
+                CalendarEpisode {
+                    id,
+                    show_id,
+                    season_number,
+                    episode_number,
+                    title,
+                    air_date,
+                    air_date_utc,
+                }
+            },
+        )
+        .collect())
+}
+
 /// Every show, by sort title then id.
 pub async fn list(db: &DatabaseConnection) -> Result<Vec<shows::Model>, DbErr> {
     shows::Entity::find()

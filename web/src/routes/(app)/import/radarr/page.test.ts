@@ -59,4 +59,37 @@ describe('RadarrImportPage', () => {
 
 		expect(await screen.findByRole('combobox', { name: 'Quality profile' })).toBeTruthy();
 	});
+
+	it('describes resources of a source of another kind', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/import-sources') {
+				return {
+					data: [
+						{
+							id: 8,
+							kind: 'sonarr',
+							name: 'Sonarr',
+							url: 'http://sonarr:8989',
+							hasApiKey: true,
+							apiKeyMustBeReentered: false,
+							targetQualityProfileId: null,
+							remotePath: null,
+							localPath: null,
+							position: 1,
+							resources: ['rootFolders', 'series'],
+							importQualityDefinitions: false,
+							lastImportAt: null,
+							createdAt: '2026-12-20T12:00:00.000Z'
+						}
+					],
+					error: undefined
+				};
+			}
+			if (path === '/api/v1/quality-profiles') return { data: [], error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+
+		render(RadarrImportPage, {}, { wrapper: QueryWrapper });
+		expect(await screen.findByText('Root folders, Series')).toBeTruthy();
+	});
 });
