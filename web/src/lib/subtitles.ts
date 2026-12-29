@@ -5,8 +5,11 @@ import type { components } from './api/schema.js';
 export type LanguageProfile = components['schemas']['LanguageProfile'];
 export type LanguageItem = components['schemas']['LanguageItem'];
 export type SubtitleKind = components['schemas']['SubtitleKind'];
-export type MovieSubtitle = components['schemas']['Subtitle'];
+export type Subtitle = components['schemas']['Subtitle'];
 export type MovieSubtitles = components['schemas']['MovieSubtitles'];
+export type ShowSubtitles = components['schemas']['ShowSubtitles'];
+export type SubtitlesResponse = MovieSubtitles | ShowSubtitles;
+export type MediaKind = 'movie' | 'show';
 export type SubtitleSettings = components['schemas']['SubtitleSettings'];
 export type SubtitleSettingsPatch = components['schemas']['SubtitleSettingsPatch'];
 export type SubtitleCandidate = components['schemas']['SubtitleCandidate'];
@@ -41,7 +44,7 @@ export function cutoffLabel(profile: Pick<LanguageProfile, 'items' | 'cutoff'>):
 }
 
 /** A name for a stored subtitle kind, which the API sends as plain text. */
-export function sourceLabel(subtitle: Pick<MovieSubtitle, 'provider'>): string {
+export function sourceLabel(subtitle: Pick<Subtitle, 'provider'>): string {
 	return subtitle.provider ? subtitle.provider : 'On disk';
 }
 
@@ -50,17 +53,25 @@ export function scanFinishedMessage(subtitleCount: number): string {
 	return subtitleCount === 0 ? 'Scan finished, no subtitles found.' : '';
 }
 
+/** The video file a subtitle belongs to, whether it is a movie or episode file. */
+export function subtitleFileId(
+	subtitle: Pick<Subtitle, 'movieFileId' | 'episodeFileId'>
+): number | null {
+	return subtitle.movieFileId ?? subtitle.episodeFileId ?? null;
+}
+
 /**
- * Subtitles ordered by the movie file they belong to (in `fileIds` order,
+ * Subtitles ordered by the video file they belong to (in `fileIds` order,
  * unknown files last), then by file name.
  */
 export function sortSubtitles(
-	subtitles: readonly MovieSubtitle[],
+	subtitles: readonly Subtitle[],
 	fileIds: readonly number[]
-): MovieSubtitle[] {
-	const rank = (subtitle: MovieSubtitle) => {
-		if (subtitle.movieFileId == null) return fileIds.length;
-		const index = fileIds.indexOf(subtitle.movieFileId);
+): Subtitle[] {
+	const rank = (subtitle: Subtitle) => {
+		const fileId = subtitleFileId(subtitle);
+		if (fileId == null) return fileIds.length;
+		const index = fileIds.indexOf(fileId);
 		return index === -1 ? fileIds.length : index;
 	};
 	return [...subtitles].sort(
@@ -209,7 +220,10 @@ export function settingsProblem(draft: SettingsDraft): string {
  * one was typed; an empty secret field keeps the stored one. A field the
  * environment sets is never sent: the server refuses it.
  */
-export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings): SubtitleSettingsPatch {
+export function settingsChanges(
+	draft: SettingsDraft,
+	settings: SubtitleSettings
+): SubtitleSettingsPatch {
 	const body: SubtitleSettingsPatch = {};
 	if (
 		draft.defaultProfileId !== (settings.defaultProfileId ?? null) &&
@@ -229,7 +243,8 @@ export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings
 	) {
 		body.excludeMachineTranslated = draft.excludeMachineTranslated;
 	}
-	if (draft.apiKey.trim() && !settings.overridden.includes('apiKey')) body.apiKey = draft.apiKey.trim();
+	if (draft.apiKey.trim() && !settings.overridden.includes('apiKey'))
+		body.apiKey = draft.apiKey.trim();
 	if (draft.username.trim() && !settings.overridden.includes('username'))
 		body.username = draft.username.trim();
 	if (draft.password.trim() && !settings.overridden.includes('password'))
@@ -274,16 +289,34 @@ export function candidateFlags(candidate: SubtitleCandidate): string[] {
 
 /** Whether a video file already has a subtitle of this language and kind. */
 export function fileHasSubtitle(
-	subtitles: readonly MovieSubtitle[],
-	movieFileId: number,
+	subtitles: readonly Subtitle[],
+	fileId: number,
 	language: string,
 	kind: string
 ): boolean {
 	return subtitles.some(
 		(subtitle) =>
-			subtitle.movieFileId === movieFileId &&
+			subtitleFileId(subtitle) === fileId &&
 			subtitle.language === language &&
 			subtitle.kind === kind
+	);
+}
+
+/** The profile items Unseenarr looks for: every item up to and including the cutoff. */
+export function wantedItems(profile: Pick<LanguageProfile, 'items' | 'cutoff'>): LanguageItem[] {
+	if (profile.cutoff == null) return [...profile.items];
+	return profile.items.slice(0, profile.cutoff + 1);
+}
+
+/** Wanted subtitles of a profile that a video file does not have yet. */
+export function missingSubtitles(
+	profile: Pick<LanguageProfile, 'items' | 'cutoff'> | null | undefined,
+	subtitles: readonly Subtitle[],
+	fileId: number
+): LanguageItem[] {
+	if (!profile) return [];
+	return wantedItems(profile).filter(
+		(item) => !fileHasSubtitle(subtitles, fileId, item.language, item.kind)
 	);
 }
 
@@ -313,7 +346,7 @@ export function downloadLabel(downloaded: boolean, pending: boolean): string {
 }
 
 /** The confirmation shown after a manual download. */
-export function downloadedMessage(subtitle: MovieSubtitle): string {
+export function downloadedMessage(subtitle: Subtitle): string {
 	return `Downloaded ${subtitle.relativePath}.`;
 }
 

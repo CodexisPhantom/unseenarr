@@ -22,22 +22,25 @@
 		problemMessage,
 		searchLanguageProblem,
 		subtitleKinds,
-		type MovieSubtitle,
+		type MediaKind,
+		type Subtitle,
 		type SubtitleCandidate,
 		type SubtitleKind
 	} from '#lib/subtitles.js';
 
 	let {
 		open = $bindable(false),
-		movieId,
+		kind,
+		id,
 		file,
 		existing
 	}: {
 		open: boolean;
-		movieId: number;
+		kind: MediaKind;
+		id: number;
 		file: { id: number; relativePath: string };
-		/** Every subtitle recorded for the movie; this dialog reads its file's share. */
-		existing: readonly MovieSubtitle[];
+		/** Every subtitle recorded for the movie or show; this dialog reads its file's share. */
+		existing: readonly Subtitle[];
 	} = $props();
 
 	const canDownload = $derived(session.can('subtitles:manage'));
@@ -66,8 +69,8 @@
 
 	const search = createQuery(() => ({
 		queryKey: [
-			'movie',
-			movieId,
+			kind,
+			id,
 			'files',
 			file.id,
 			'subtitles',
@@ -80,14 +83,19 @@
 		gcTime: 0,
 		refetchOnWindowFocus: false,
 		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/movies/{id}/files/{fid}/subtitles/search', {
-				params: {
-					path: { id: movieId, fid: file.id },
-					query: {
-						...(appliedLanguage ? { language: appliedLanguage } : {}),
-						...(appliedKind ? { kind: appliedKind } : {})
-					}
-				}
+			const query = {
+				...(appliedLanguage ? { language: appliedLanguage } : {}),
+				...(appliedKind ? { kind: appliedKind } : {})
+			};
+			if (kind === 'movie') {
+				const { data, error } = await api.GET('/api/v1/movies/{id}/files/{fid}/subtitles/search', {
+					params: { path: { id, fid: file.id }, query }
+				});
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
+			const { data, error } = await api.GET('/api/v1/shows/{id}/files/{fid}/subtitles/search', {
+				params: { path: { id, fid: file.id }, query }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
@@ -97,10 +105,21 @@
 	const queryClient = useQueryClient();
 	const download = createMutation(() => ({
 		mutationFn: async (candidate: SubtitleCandidate) => {
+			if (kind === 'movie') {
+				const { data, error } = await api.POST(
+					'/api/v1/movies/{id}/files/{fid}/subtitles/download',
+					{
+						params: { path: { id, fid: file.id } },
+						body: downloadBody(candidate)
+					}
+				);
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
 			const { data, error } = await api.POST(
-				'/api/v1/movies/{id}/files/{fid}/subtitles/download',
+				'/api/v1/shows/{id}/files/{fid}/subtitles/download',
 				{
-					params: { path: { id: movieId, fid: file.id } },
+					params: { path: { id, fid: file.id } },
 					body: downloadBody(candidate)
 				}
 			);
@@ -112,7 +131,7 @@
 			if (!downloadedKeys.includes(key)) downloadedKeys = [...downloadedKeys, key];
 			failures[key] = '';
 			downloadedText = downloadedMessage(subtitle);
-			await queryClient.invalidateQueries({ queryKey: ['movie', movieId, 'subtitles'] });
+			await queryClient.invalidateQueries({ queryKey: [kind, id, 'subtitles'] });
 		},
 		onError: (error, candidate) => {
 			failures[candidateKey(candidate)] = error.message;

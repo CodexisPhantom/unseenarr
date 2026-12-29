@@ -15,33 +15,45 @@
 		scanFinishedMessage,
 		sortSubtitles,
 		sourceLabel,
-		type MovieSubtitle,
-		type MovieSubtitles
+		subtitleFileId,
+		type MediaKind,
+		type Subtitle,
+		type SubtitlesResponse
 	} from '#lib/subtitles.js';
 
 	let {
-		movieId,
+		kind,
+		id,
 		files
 	}: {
-		movieId: number;
+		kind: MediaKind;
+		id: number;
 		files: readonly { id: number; relativePath: string }[];
 	} = $props();
 
 	const read = $derived(session.can('library:read'));
 	const manage = $derived(session.can('subtitles:manage'));
+	const fileKind = $derived(kind === 'movie' ? 'video' : 'episode');
 	let failure = $state('');
 	let status = $state('');
 	let searchFile = $state<{ id: number; relativePath: string } | null>(null);
 	let searchOpen = $state(false);
-	let deleting = $state<MovieSubtitle | null>(null);
+	let deleting = $state<Subtitle | null>(null);
 	let deleteFailure = $state('');
 
 	const subtitles = createQuery(() => ({
-		queryKey: ['movie', movieId, 'subtitles'],
-		enabled: read && Number.isInteger(movieId),
-		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/movies/{id}/subtitles', {
-				params: { path: { id: movieId } }
+		queryKey: [kind, id, 'subtitles'],
+		enabled: read && Number.isInteger(id),
+		queryFn: async (): Promise<SubtitlesResponse> => {
+			if (kind === 'movie') {
+				const { data, error } = await api.GET('/api/v1/movies/{id}/subtitles', {
+					params: { path: { id } }
+				});
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
+			const { data, error } = await api.GET('/api/v1/shows/{id}/subtitles', {
+				params: { path: { id } }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
@@ -65,17 +77,24 @@
 	}
 
 	const scan = createMutation(() => ({
-		mutationFn: async () => {
-			const { data, error } = await api.POST('/api/v1/movies/{id}/subtitles/scan', {
-				params: { path: { id: movieId } }
+		mutationFn: async (): Promise<SubtitlesResponse> => {
+			if (kind === 'movie') {
+				const { data, error } = await api.POST('/api/v1/movies/{id}/subtitles/scan', {
+					params: { path: { id } }
+				});
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
+			const { data, error } = await api.POST('/api/v1/shows/{id}/subtitles/scan', {
+				params: { path: { id } }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
 		},
-		onSuccess: (data: MovieSubtitles) => {
+		onSuccess: (data) => {
 			failure = '';
 			status = scanFinishedMessage(data.subtitles.length);
-			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], data);
+			queryClient.setQueryData<SubtitlesResponse>([kind, id, 'subtitles'], data);
 		},
 		onError: (error) => {
 			failure = error.message;
@@ -84,26 +103,41 @@
 	}));
 
 	const setProfile = createMutation(() => ({
-		mutationFn: async (languageProfileId: number | null) => {
-			const { data, error } = await api.PUT('/api/v1/movies/{id}/language-profile', {
-				params: { path: { id: movieId } },
+		mutationFn: async (languageProfileId: number | null): Promise<SubtitlesResponse> => {
+			if (kind === 'movie') {
+				const { data, error } = await api.PUT('/api/v1/movies/{id}/language-profile', {
+					params: { path: { id } },
+					body: { languageProfileId }
+				});
+				if (!data) throw new Error(problemMessage(error ?? {}));
+				return data;
+			}
+			const { data, error } = await api.PUT('/api/v1/shows/{id}/language-profile', {
+				params: { path: { id } },
 				body: { languageProfileId }
 			});
 			if (!data) throw new Error(problemMessage(error ?? {}));
 			return data;
 		},
-		onSuccess: (data: MovieSubtitles) => {
+		onSuccess: (data) => {
 			failure = '';
 			status = '';
-			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], data);
+			queryClient.setQueryData<SubtitlesResponse>([kind, id, 'subtitles'], data);
 		},
 		onError: (error) => (failure = error.message)
 	}));
 
 	const remove = createMutation(() => ({
-		mutationFn: async (subtitle: MovieSubtitle) => {
-			const { error } = await api.DELETE('/api/v1/movies/{id}/subtitles/{sid}', {
-				params: { path: { id: movieId, sid: subtitle.id } }
+		mutationFn: async (subtitle: Subtitle) => {
+			if (kind === 'movie') {
+				const { error } = await api.DELETE('/api/v1/movies/{id}/subtitles/{sid}', {
+					params: { path: { id, sid: subtitle.id } }
+				});
+				if (error) throw new Error(problemMessage(error ?? {}));
+				return subtitle;
+			}
+			const { error } = await api.DELETE('/api/v1/shows/{id}/subtitles/{sid}', {
+				params: { path: { id, sid: subtitle.id } }
 			});
 			if (error) throw new Error(problemMessage(error ?? {}));
 			return subtitle;
@@ -112,7 +146,7 @@
 			deleting = null;
 			failure = '';
 			status = `Deleted ${subtitle.relativePath}.`;
-			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], (current) =>
+			queryClient.setQueryData<SubtitlesResponse>([kind, id, 'subtitles'], (current) =>
 				current
 					? {
 							...current,
@@ -140,7 +174,7 @@
 {:else}
 	<div class="mt-2 flex flex-wrap items-end gap-3">
 		<div class="grid min-w-56 gap-2">
-			<Label for="movie-language-profile">Language profile</Label>
+			<Label for="{kind}-language-profile">Language profile</Label>
 			{#if manage}
 				<Select.Root
 					type="single"
@@ -153,7 +187,7 @@
 					}}
 					disabled={setProfile.isPending}
 				>
-					<Select.Trigger id="movie-language-profile" class="w-full">
+					<Select.Trigger id="{kind}-language-profile" class="w-full">
 						{profileName(subtitles.data.languageProfileId)}
 					</Select.Trigger>
 					<Select.Content>
@@ -164,7 +198,7 @@
 					</Select.Content>
 				</Select.Root>
 			{:else}
-				<p id="movie-language-profile" class="text-sm">
+				<p id="{kind}-language-profile" class="text-sm">
 					{profileName(subtitles.data.languageProfileId)}
 				</p>
 			{/if}
@@ -195,14 +229,14 @@
 
 	{#if rows.length === 0}
 		<p class="mt-2 text-sm text-muted-foreground">
-			No subtitle files are recorded for this movie{#if manage}. Scan to look next to the video
-				files again{/if}.
+			No subtitle files are recorded for this {kind}{#if manage}. Scan to look next to the
+				{fileKind} files again{/if}.
 		</p>
 	{:else}
 		<Table.Root class="mt-2">
 			<Table.Header>
 				<Table.Row>
-					<Table.Head>Video file</Table.Head>
+					<Table.Head>{kind === 'movie' ? 'Video file' : 'Episode file'}</Table.Head>
 					<Table.Head>Language</Table.Head>
 					<Table.Head>Kind</Table.Head>
 					<Table.Head>Subtitle file</Table.Head>
@@ -217,7 +251,7 @@
 			<Table.Body>
 				{#each rows as subtitle (subtitle.id)}
 					<Table.Row>
-						<Table.Cell class="break-all">{fileName(subtitle.movieFileId)}</Table.Cell>
+						<Table.Cell class="break-all">{fileName(subtitleFileId(subtitle))}</Table.Cell>
 						<Table.Cell><code>{subtitle.language}</code></Table.Cell>
 						<Table.Cell>{kindLabel(subtitle.kind)}</Table.Cell>
 						<Table.Cell class="break-all">{subtitle.relativePath}</Table.Cell>
@@ -248,7 +282,9 @@
 
 	{#if manage && files.length > 0}
 		<div class="mt-4 grid gap-2">
-			<p class="text-sm font-medium">Search subtitles for a video file</p>
+			<p class="text-sm font-medium">
+				Search subtitles for {kind === 'movie' ? 'a video file' : 'an episode file'}
+			</p>
 			{#each files as file (file.id)}
 				<div class="flex flex-wrap items-center gap-3">
 					<span class="min-w-0 flex-1 break-all text-sm">{file.relativePath}</span>
@@ -274,7 +310,8 @@
 	{#key searchFile.id}
 		<SubtitleSearchDialog
 			bind:open={searchOpen}
-			{movieId}
+			{kind}
+			{id}
 			file={searchFile}
 			existing={subtitles.data?.subtitles ?? []}
 		/>
