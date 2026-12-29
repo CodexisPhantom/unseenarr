@@ -8598,7 +8598,7 @@
             }
           },
           "502": {
-            "description": "The download client did not accept the release",
+            "description": "The indexer did not return a usable release file, or the download client did not accept the release",
             "content": {
               "application/json": {
                 "schema": {
