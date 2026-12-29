@@ -109,6 +109,12 @@ describe('calendar dates', () => {
 		});
 	});
 
+	it('keeps years below 100 in the proleptic calendar', () => {
+		expect(daysInMonth({ year: 0, month: 2 })).toBe(29);
+		expect(monthGrid({ year: 42, month: 9 }).flat()).toContain('0042-09-15');
+		expect(dayLabel('0042-09-15')).toContain('September 15, 42');
+	});
+
 	it('formats day numbers and labels', () => {
 		expect(dayOfMonth('2026-03-05')).toBe(5);
 		expect(dayLabel('2026-03-05')).toBe('Thursday, March 5, 2026');
@@ -189,5 +195,15 @@ describe('calendar events', () => {
 		]);
 		expect(groups[1].events).toHaveLength(1);
 		expect(CELL_EVENT_LIMIT).toBe(3);
+	});
+
+	it('orders same-day episodes by season and episode number, not episode id text', () => {
+		const sorted = sortEvents([
+			episode({ date: '2026-03-15', episodeId: 10, seasonNumber: 1, episodeNumber: 10 }),
+			episode({ date: '2026-03-15', episodeId: 2, seasonNumber: 1, episodeNumber: 2 })
+		]);
+		expect(sorted.map((event) => (event.kind === 'episode' ? event.episodeId : 0))).toEqual([
+			2, 10
+		]);
 	});
 });

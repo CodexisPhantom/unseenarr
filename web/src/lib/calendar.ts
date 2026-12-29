@@ -46,7 +46,9 @@ const pad2 = (value: number): string => String(value).padStart(2, '0');
 
 function utcDate(iso: string): Date {
 	const [year, month, day] = iso.split('-').map(Number);
-	return new Date(Date.UTC(year, month - 1, day));
+	const date = new Date(0);
+	date.setUTCFullYear(year, month - 1, day);
+	return date;
 }
 
 function isoFromUtc(date: Date): string {
@@ -73,7 +75,9 @@ export function addMonths({ year, month }: Month, delta: number): Month {
 }
 
 export function daysInMonth({ year, month }: Month): number {
-	return new Date(Date.UTC(year, month, 0)).getUTCDate();
+	const date = new Date(0);
+	date.setUTCFullYear(year, month, 0);
+	return date.getUTCDate();
 }
 
 export function firstDay(month: Month): string {
@@ -160,16 +164,36 @@ export function eventMeta(event: CalendarEvent): string {
 }
 
 function compareEvents(a: CalendarEvent, b: CalendarEvent): number {
-	return (
-		a.date.localeCompare(b.date) ||
-		eventKindOrder(a) - eventKindOrder(b) ||
-		a.title.localeCompare(b.title) ||
-		eventKey(a).localeCompare(eventKey(b))
-	);
+	const byDate = a.date.localeCompare(b.date);
+	if (byDate !== 0) return byDate;
+	const byKind = eventKindOrder(a) - eventKindOrder(b);
+	if (byKind !== 0) return byKind;
+	const byTitle = a.title.localeCompare(b.title);
+	if (byTitle !== 0) return byTitle;
+	if (a.kind === 'movie' && b.kind === 'movie') {
+		const byId = a.movieId - b.movieId;
+		if (byId !== 0) return byId;
+		return releaseTypeOrder(a.releaseType) - releaseTypeOrder(b.releaseType);
+	}
+	if (a.kind === 'episode' && b.kind === 'episode') {
+		const bySeason = a.seasonNumber - b.seasonNumber;
+		if (bySeason !== 0) return bySeason;
+		const byEpisode = a.episodeNumber - b.episodeNumber;
+		if (byEpisode !== 0) return byEpisode;
+		return a.episodeId - b.episodeId;
+	}
+	return 0;
 }
 
 function eventKindOrder(event: CalendarEvent): number {
 	return event.kind === 'movie' ? 0 : 1;
+}
+
+function releaseTypeOrder(releaseType: string): number {
+	if (releaseType === 'cinema') return 0;
+	if (releaseType === 'digital') return 1;
+	if (releaseType === 'physical') return 2;
+	return 3;
 }
 
 /** A sorted copy of `events`; never changes the input. */

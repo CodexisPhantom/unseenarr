@@ -164,10 +164,12 @@ describe('events', () => {
 		source.emitEvent('movie.updated', { id: 42 });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movies'] });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movie', 42] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['calendar'] });
 
 		source.emitEvent('show.updated', { id: 7 });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['shows'] });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['show', 7] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['calendar'] });
 
 		source.emitEvent('request.updated', { id: 9, state: 'pending' });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['my-requests'] });
@@ -305,7 +307,7 @@ describe('events', () => {
 	});
 
 	it('maps a movie update to its movie query key', () => {
-		expect(movieUpdatedQueryKeys({ id: 42 })).toEqual([['movies'], ['movie', 42]]);
+		expect(movieUpdatedQueryKeys({ id: 42 })).toEqual([['movies'], ['movie', 42], ['calendar']]);
 	});
 
 	it('maps a request update to the request lists and detail key', () => {
@@ -317,7 +319,7 @@ describe('events', () => {
 	});
 
 	it('maps a show update to its show query key', () => {
-		expect(showUpdatedQueryKeys({ id: 7 })).toEqual([['shows'], ['show', 7]]);
+		expect(showUpdatedQueryKeys({ id: 7 })).toEqual([['shows'], ['show', 7], ['calendar']]);
 	});
 
 	it('ignores invalid event payloads without throwing', () => {
