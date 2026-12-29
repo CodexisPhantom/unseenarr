@@ -15,6 +15,11 @@
 		void show.id;
 		return false;
 	});
+	let addImportExclusion = $derived.by(() => {
+		void open;
+		void show.id;
+		return false;
+	});
 	let failure = $derived.by(() => {
 		void open;
 		void show.id;
@@ -25,7 +30,7 @@
 	const remove = createMutation(() => ({
 		mutationFn: async () => {
 			const { error } = await api.DELETE('/api/v1/shows/{id}', {
-				params: { path: { id: show.id }, query: { deleteFiles } }
+				params: { path: { id: show.id }, query: { deleteFiles, addImportExclusion } }
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
@@ -49,13 +54,26 @@
 			<AlertDialog.Title>Delete {show.title}?</AlertDialog.Title>
 			<AlertDialog.Description>
 				Unseenarr forgets the show. The folder <code class="break-all">{show.folderName}</code> stays
-				on disk unless you tick the box below. Removing the show from Unseenarr cannot be undone.
+				on disk unless you tick the delete box below. Removing the show from Unseenarr cannot be
+				undone.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
-		<Label class="gap-2 font-normal">
-			<Checkbox bind:checked={deleteFiles} disabled={remove.isPending} />
-			Also delete the show folder and its files from disk
-		</Label>
+		<div class="flex flex-col gap-3">
+			<Label class="gap-2 font-normal">
+				<Checkbox bind:checked={deleteFiles} disabled={remove.isPending} />
+				Also delete the show folder and its files from disk
+			</Label>
+			<div class="flex flex-col gap-1">
+				<Label class="gap-2 font-normal">
+					<Checkbox bind:checked={addImportExclusion} disabled={remove.isPending} />
+					Exclude from imports
+				</Label>
+				<p class="ps-6 text-sm text-muted-foreground">
+					Keeps the show out of imports until you remove the exclusion on the Import exclusions
+					page.
+				</p>
+			</div>
+		</div>
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
 		{/if}
