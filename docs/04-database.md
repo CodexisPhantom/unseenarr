@@ -227,6 +227,35 @@ an indexer with its switch off without a request or a failure record.
 Sonarr, Radarr and Prowlarr imports copy `enableRss`,
 `enableAutomaticSearch` and `enableInteractiveSearch`.
 
+## Indexer history
+
+Created by migration `m0064_indexer_history` (issue #723).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_history` | `id` int PK, `indexer_id` int null FK indexers set null, `indexer_name` text, `kind` text (`search`, `rss`, `grab`, `login`, `caps`), `source` text (`interactive`, `automatic`, `rss`, `test`), `result_count` int null, `duration_ms` int, `outcome` text (`ok`, `failed`), `created_at` | check `result_count is null or result_count >= 0`; check `duration_ms >= 0`; index(`created_at`); index(`indexer_id`, `created_at`) |
+
+One row records one indexer request or grab attempt: a caps fetch, a search
+request (a TV search with alternative titles writes one row per title
+request), an RSS feed fetch, a grab attempt and, for definition indexers, a
+login. `source` names the flow that asked: `interactive` for a release list
+opened by a user or a manual grab, `automatic` for a missing search, search
+on add, retry after a failed download, compat search command or wanted
+selection, `rss` for the RSS sync and its grabs, and `test` for the indexer
+test endpoint (one `caps` row). `result_count` is the number of releases a
+search or RSS request returned and null for the other kinds. `duration_ms`
+is the milliseconds from the call to its answer. `outcome` is `ok` or
+`failed` and `created_at` is the UTC ISO 8601 completion time.
+
+No API key, cookie, passkey, request URL, download URL or response body is
+stored. `indexer_name` is copied at write time, like `audit_log.actor_name`,
+so a row stays readable after the indexer is deleted; deleting an indexer
+sets `indexer_id` null and keeps its rows. Writes run in a background task
+and a failed write is logged and dropped, so recording never slows or fails
+a search or grab. The daily `indexer_history.prune` task deletes rows older
+than `indexer_history.retention_days` when that setting is above zero
+(default 0 keeps every row).
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -744,6 +773,7 @@ erDiagram
   custom_formats ||--o{ quality_profile_custom_formats : ""
   user ||--o{ user_permissions : ""
   indexers ||--o{ indexer_tags : ""
+  indexers ||--o{ indexer_history : ""
   download_clients ||--o{ download_client_tags : ""
   movies ||--o{ movie_tags : ""
   tags ||--o{ movie_tags : ""

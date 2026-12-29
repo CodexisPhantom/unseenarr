@@ -77,6 +77,7 @@ Settings. A missing row means the default below.
 | `logs.retention_days` | `14`; daily files older than this are pruned at startup, once a day after that, and when the setting changes | `settings:manage` |
 | `audit_log.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
+| `indexer_history.retention_days` | `0`; `0` keeps every row. Above zero, indexer history rows older than this many days are deleted once a day in `indexer_history.prune` and when the setting changes | `settings:manage` |
 | `events.retention_days` | `0`; `0` keeps every event. Above zero, events older than this many days are deleted once a day in `events.prune` and when the setting changes, from 0 to 3650, in bounded batches. Events a pending or running AI rule run points to stay. Deleting an event sets a finished run's `ai_rule_runs.event_id` null and leaves its dedupe key, and resets notification dedupe so the same event can notify again | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |

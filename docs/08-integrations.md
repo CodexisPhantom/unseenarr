@@ -130,6 +130,13 @@ release lists. The overall `enabled` switch gates all three. A flow skips
 an indexer with its switch off without sending a request, and the skip is
 not an error or a back-off.
 
+Request history (issue #723, docs/04-database.md, docs/05-api.md): every
+caps fetch, search request, RSS fetch, grab attempt and indexer test writes
+one row to `indexer_history` with the indexer, kind, source, result count,
+duration, outcome and time. A definition login will record kind `login`.
+No key, cookie, passkey or download URL is stored. Writes run in a
+background task and never slow or fail a search or grab.
+
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
 descriptions, HTTP error body snippets and transport errors have the

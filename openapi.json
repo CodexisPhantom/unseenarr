@@ -4411,6 +4411,109 @@
         "x-permission": "indexers:manage"
       }
     },
+    "/api/v1/indexers/history": {
+      "get": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "One page of indexer request history, newest first.",
+        "operationId": "list_indexer_history",
+        "parameters": [
+          {
+            "name": "indexerId",
+            "in": "query",
+            "description": "Only rows of this indexer.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Only rows from this source: `interactive`, `automatic`, `rss` or `test`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Only rows with this outcome: `ok` or `failed`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Starts at 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "1 to 500. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of indexer history rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerHistoryPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:read"
+      }
+    },
     "/api/v1/indexers/{id}": {
       "get": {
         "tags": [
@@ -7669,8 +7772,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -11108,7 +11211,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "The retention settings for audit log rows, history rows, AI chats, events\nand AI rule runs.",
+        "summary": "The retention settings for audit log rows, history rows, indexer history\nrows, AI chats, events and AI rule runs.",
         "operationId": "get_retention_settings",
         "responses": {
           "200": {
@@ -11138,7 +11241,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the retention settings for audit log rows, history rows, AI chats,\nevents and AI rule runs, then prunes with the new windows right away.",
+        "summary": "Changes the retention settings for audit log rows, history rows, indexer\nhistory rows, AI chats, events and AI rule runs, then prunes with the new\nwindows right away.",
         "operationId": "update_retention_settings",
         "requestBody": {
           "content": {
@@ -17663,6 +17766,94 @@
           }
         }
       },
+      "IndexerHistoryItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "indexerName",
+          "kind",
+          "source",
+          "durationMs",
+          "outcome",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "durationMs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null after the indexer is deleted; `indexerName` keeps the name."
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`search`, `rss`, `grab`, `login` or `caps`."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`ok` or `failed`."
+          },
+          "resultCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Releases a search or RSS request returned; null for the other kinds."
+          },
+          "source": {
+            "type": "string",
+            "description": "`interactive`, `automatic`, `rss` or `test`."
+          }
+        }
+      },
+      "IndexerHistoryPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "page",
+          "pageSize",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerHistoryItem"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "IndexerPatch": {
         "type": "object",
         "properties": {
@@ -22137,6 +22328,13 @@
             ],
             "format": "int64"
           },
+          "indexerHistoryRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "ruleRunRetentionDays": {
             "type": [
               "integer",
@@ -22148,10 +22346,11 @@
       },
       "RetentionSettings": {
         "type": "object",
-        "description": "The retention settings for audit log, history, AI chat, event and AI rule\nrun rows.",
+        "description": "The retention settings for audit log, history, indexer history, AI chat,\nevent and AI rule run rows.",
         "required": [
           "auditLogRetentionDays",
           "historyRetentionDays",
+          "indexerHistoryRetentionDays",
           "chatRetentionDays",
           "eventsRetentionDays",
           "ruleRunRetentionDays",
@@ -22177,6 +22376,11 @@
             "type": "integer",
             "format": "int64",
             "description": "Days history rows are kept. Zero keeps them all."
+          },
+          "indexerHistoryRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days indexer history rows are kept. Zero keeps them all."
           },
           "overridden": {
             "type": "array",
