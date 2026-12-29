@@ -159,6 +159,17 @@ describe('import-source-edit-dialog', () => {
 		expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy();
 	});
 
+	it('marks invalid fields and labels the resource checkbox group', async () => {
+		const form = await renderDialog(source);
+		expect(screen.getByRole('group', { name: 'Resources' })).toBeTruthy();
+		const name = screen.getByLabelText('Name');
+		expect(name.getAttribute('aria-invalid')).toBe('false');
+		await fireEvent.input(name, { target: { value: '   ' } });
+		expect(name.getAttribute('aria-invalid')).toBe('true');
+		expect(name.closest('[data-slot="field"]')?.getAttribute('data-invalid')).toBe('true');
+		expect(form.textContent).toContain('Enter a name.');
+	});
+
 	it('asks for the API key again when the URL changes', async () => {
 		patch.mockResolvedValue({ data: source } as never);
 		const form = await renderDialog(source);
