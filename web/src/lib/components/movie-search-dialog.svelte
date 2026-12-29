@@ -18,6 +18,7 @@
 		grabLabel,
 		grabProblemMessage,
 		isGrabDisabled,
+		otherSources,
 		qualityChoices,
 		rejectionText,
 		sortReleases,
@@ -234,6 +235,7 @@
 					</Table.Header>
 					<Table.Body>
 						{#each rows as release (release.id)}
+							{@const others = otherSources(release)}
 							<Table.Row class={release.accepted ? '' : 'opacity-60'}>
 								<Table.Cell class="max-w-md whitespace-normal break-all">
 									{release.title}
@@ -260,7 +262,14 @@
 										</p>
 									{/if}
 								</Table.Cell>
-								<Table.Cell>{release.indexerName}</Table.Cell>
+								<Table.Cell>
+									{release.indexerName}
+									{#if others.length > 0}
+										<p class="text-xs text-muted-foreground">
+											Also on {others.map((source) => source.indexerName).join(', ')}
+										</p>
+									{/if}
+								</Table.Cell>
 								<Table.Cell>{release.qualityName}</Table.Cell>
 								<Table.Cell class="text-end">{formatBytes(release.size)}</Table.Cell>
 								<Table.Cell class="text-end">{release.seeders ?? '—'}</Table.Cell>

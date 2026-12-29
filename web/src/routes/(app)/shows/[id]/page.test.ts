@@ -536,6 +536,15 @@ describe('ShowPage', () => {
 				title: 'Pilot.S01E01.1080p',
 				indexerId: 1,
 				indexerName: 'Indexer',
+				sources: [
+					{
+						id: 'rel-1',
+						guid: 'rel-1',
+						indexerId: 1,
+						indexerName: 'Indexer',
+						freeleech: false
+					}
+				],
 				qualityId: 7,
 				qualityName: 'WEBDL-1080p',
 				size: 1000,

@@ -2,15 +2,20 @@ import type { components } from './api/schema.js';
 
 export type Release = components['schemas']['Release'];
 export type TvRelease = components['schemas']['TvRelease'];
+export type ReleaseSource = components['schemas']['ReleaseSource'];
 export type MovieReleases = components['schemas']['MovieReleases'];
 export type TvReleases = components['schemas']['TvReleases'];
 export type Problem = components['schemas']['Problem'];
+
+/** The source fields the search dialogs read. */
+export type ReleaseSourceLike = Pick<ReleaseSource, 'id' | 'indexerName'>;
 
 /** The fields every scored release of a manual search carries. */
 export interface ReleaseLike {
 	id: string;
 	title: string;
 	indexerName: string;
+	sources?: readonly ReleaseSourceLike[];
 	qualityId: number;
 	qualityName: string;
 	size?: number | null;
@@ -81,6 +86,13 @@ export function filterByQuality<T extends ReleaseLike>(
 /** The reasons a release is rejected, one per line. */
 export function rejectionText(release: Pick<ReleaseLike, 'rejections'>): string {
 	return release.rejections.map((rejection) => rejection.reason).join('\n');
+}
+
+/** The other indexer sources of a grouped release, in server order. */
+export function otherSources(
+	release: Pick<ReleaseLike, 'id' | 'sources'>
+): ReleaseSourceLike[] {
+	return (release.sources ?? []).filter((source) => source.id !== release.id);
 }
 
 /** `45 min`, `5 h`, `12 d` or `3 y`, or a dash. */
