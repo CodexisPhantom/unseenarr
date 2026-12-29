@@ -11,6 +11,14 @@ use sea_orm::{
 };
 
 use crate::entities::{indexers, proxies};
+use crate::secret::{Secret, SecretKey};
+use crate::settings::Overrides;
+
+/// The proxy entry migrated from the old global proxy and updated by the
+/// legacy proxy environment variables.
+pub const DEFAULT_NAME: &str = "Default";
+const LEGACY_URL_KEY: &str = "proxy.url";
+const LEGACY_BYPASS_LOCAL_KEY: &str = "proxy.bypass_local";
 
 /// A proxy with the number of indexers assigned to it.
 #[derive(Debug, Clone, PartialEq)]
@@ -224,6 +232,88 @@ pub async fn delete(
     }
 }
 
+fn environment_bypass(overrides: &Overrides) -> Option<bool> {
+    overrides.get(LEGACY_BYPASS_LOCAL_KEY).map(|value| {
+        !matches!(
+            value.expose().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no"
+        )
+    })
+}
+
+/// Applies the legacy proxy environment variables (`proxy.url` and
+/// `proxy.bypass_local`, from `UNSEENARR_SETTING_PROXY_URL` and
+/// `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`) to the `Default` proxy at startup.
+///
+/// The environment URL wins over the stored one and creates `Default` when no
+/// stored proxy exists. When no URL is set, a `Default` placeholder left by
+/// the proxy migration (empty URL) is removed and its indexers are cleared so
+/// they connect directly, as before the migration. The URL is stored
+/// encrypted like any proxy entered through the API.
+pub async fn apply_environment(
+    db: &DatabaseConnection,
+    secrets: &SecretKey,
+    overrides: &Overrides,
+) -> Result<(), DbErr> {
+    let url = overrides.get(LEGACY_URL_KEY).map(Secret::expose);
+    let bypass = environment_bypass(overrides);
+    let txn = crate::begin_immediate(db).await?;
+    let result: Result<(), DbErr> = async {
+        let existing = proxies::Entity::find()
+            .filter(proxies::Column::Name.eq(DEFAULT_NAME))
+            .one(&txn)
+            .await?;
+        match (url, existing) {
+            (Some(url), Some(row)) => {
+                let bypass = bypass.unwrap_or(row.bypass_local);
+                let mut active: proxies::ActiveModel = row.into();
+                active.url = Set(crate::secret::encrypt(secrets, &Secret::new(url)));
+                active.bypass_local = Set(bypass);
+                active.update(&txn).await?;
+            }
+            (Some(url), None) => {
+                proxies::ActiveModel {
+                    name: Set(DEFAULT_NAME.into()),
+                    url: Set(crate::secret::encrypt(secrets, &Secret::new(url))),
+                    bypass_local: Set(bypass.unwrap_or(true)),
+                    created_at: Set(crate::now()),
+                    ..Default::default()
+                }
+                .insert(&txn)
+                .await?;
+            }
+            (None, Some(row)) if row.url.is_empty() => {
+                indexers::Entity::update_many()
+                    .col_expr(indexers::Column::ProxyId, Expr::value(Option::<i32>::None))
+                    .filter(indexers::Column::ProxyId.eq(row.id))
+                    .exec(&txn)
+                    .await?;
+                proxies::Entity::delete_by_id(row.id).exec(&txn).await?;
+            }
+            (None, Some(row)) => {
+                if let Some(bypass) = bypass {
+                    let mut active: proxies::ActiveModel = row.into();
+                    active.bypass_local = Set(bypass);
+                    active.update(&txn).await?;
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            txn.commit().await?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = txn.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -358,6 +448,66 @@ mod tests {
                 .model
                 .proxy_id,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn environment_proxy_creates_and_updates_the_default_row_encrypted() {
+        let (db, _dir) = temp_db().await;
+        let key = SecretKey::derive("test secret");
+        let environment = Overrides::from_vars([(
+            "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+            "socks5://user:needle@proxy.example:1080".to_owned(),
+        )]);
+        apply_environment(&db, &key, &environment).await.unwrap();
+        let rows = list(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].model.id;
+        assert_eq!(rows[0].model.name, "Default");
+        assert!(rows[0].model.bypass_local);
+        assert!(crate::secret::is_ciphertext(&rows[0].model.url));
+        assert!(!rows[0].model.url.contains("needle"));
+        assert_eq!(
+            crate::secret::decrypt(&key, &rows[0].model.url)
+                .unwrap()
+                .expose(),
+            "socks5://user:needle@proxy.example:1080"
+        );
+
+        let changed = Overrides::from_vars([
+            (
+                "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+                "http://proxy2.example:3128".to_owned(),
+            ),
+            (
+                "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+                "false".to_owned(),
+            ),
+        ]);
+        apply_environment(&db, &key, &changed).await.unwrap();
+        let rows = list(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model.id, id);
+        assert!(!rows[0].model.bypass_local);
+        assert_eq!(
+            crate::secret::decrypt(&key, &rows[0].model.url)
+                .unwrap()
+                .expose(),
+            "http://proxy2.example:3128"
+        );
+
+        // Without environment overrides an existing Default proxy stays.
+        apply_environment(&db, &key, &Overrides::default())
+            .await
+            .unwrap();
+        let rows = list(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model.id, id);
+        assert_eq!(
+            crate::secret::decrypt(&key, &rows[0].model.url)
+                .unwrap()
+                .expose(),
+            "http://proxy2.example:3128"
         );
     }
 }

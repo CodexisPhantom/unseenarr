@@ -3270,7 +3270,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m0064_creates_no_proxy_when_none_would_be_used() {
+    async fn m0064_creates_no_proxy_when_no_indexer_uses_one_or_a_setting_exists() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
         let before = migration::Migrator::migrations()
@@ -3282,7 +3282,7 @@ mod tests {
         db.execute_raw(Statement::from_string(
             backend,
             "INSERT INTO indexers (id, name, kind, url, api_key, categories, use_proxy, enabled, created_at) \
-             VALUES (1, 'Indexer', 'torznab', 'http://indexer.test/api', '', '[]', 1, 1, '2026-01-01T00:00:00.000Z')"
+             VALUES (1, 'Indexer', 'torznab', 'http://indexer.test/api', '', '[]', 0, 1, '2026-01-01T00:00:00.000Z')"
                 .to_owned(),
         ))
         .await
@@ -3298,5 +3298,234 @@ mod tests {
                 .proxy_id,
             None
         );
+    }
+
+    /// Opens a database at the schema just before `m0064_proxies`.
+    async fn open_before_proxies_migration() -> (DatabaseConnection, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0064_proxies")
+            .expect("the proxies migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        (db, dir)
+    }
+
+    async fn insert_legacy_indexer(db: &DatabaseConnection, id: i32, use_proxy: bool) {
+        let sql = format!(
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, use_proxy, enabled, created_at) \
+             VALUES ({id}, 'Indexer {id}', 'torznab', 'http://{id}.test/api', '', '[]', {}, 1, '2026-01-01T00:00:00.000Z')",
+            if use_proxy { 1 } else { 0 }
+        );
+        db.execute_raw(Statement::from_string(db.get_database_backend(), sql))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn m0064_environment_only_proxy_keeps_indexers_proxied() {
+        let (db, _dir) = open_before_proxies_migration().await;
+        insert_legacy_indexer(&db, 1, true).await;
+        insert_legacy_indexer(&db, 2, false).await;
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+
+        // The migration preserves the use switch as a placeholder until the
+        // startup environment is available.
+        let placeholder = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(placeholder.len(), 1);
+        assert!(placeholder[0].model.url.is_empty());
+        let placeholder_id = placeholder[0].model.id;
+        assert_eq!(
+            crate::indexers::find(&db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            Some(placeholder_id)
+        );
+        assert_eq!(
+            crate::indexers::find(&db, 2)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            None
+        );
+
+        let key = crate::secret::SecretKey::derive("test secret");
+        let overrides = crate::settings::Overrides::from_vars([
+            (
+                "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+                "http://user:env-secret@env.example:8080".to_owned(),
+            ),
+            (
+                "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+                "false".to_owned(),
+            ),
+        ]);
+        crate::proxies::apply_environment(&db, &key, &overrides)
+            .await
+            .unwrap();
+        let proxies = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(proxies.len(), 1);
+        let proxy = &proxies[0];
+        assert_eq!(proxy.model.name, "Default");
+        assert_eq!(proxy.model.id, placeholder_id);
+        assert!(!proxy.model.bypass_local);
+        assert!(crate::secret::is_ciphertext(&proxy.model.url));
+        assert!(!proxy.model.url.contains("env-secret"));
+        assert_eq!(
+            crate::secret::decrypt(&key, &proxy.model.url)
+                .unwrap()
+                .expose(),
+            "http://user:env-secret@env.example:8080"
+        );
+        assert_eq!(proxy.indexer_count, 1);
+        assert_eq!(
+            crate::indexers::find(&db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            Some(placeholder_id)
+        );
+        assert_eq!(
+            crate::indexers::find(&db, 2)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn m0064_environment_proxy_overrides_stored_proxy_and_bypass() {
+        let (db, _dir) = open_before_proxies_migration().await;
+        let key = crate::secret::SecretKey::derive("test secret");
+        let stored = crate::secret::encrypt(
+            &key,
+            &crate::secret::Secret::new("http://stored.example:3128"),
+        );
+        db.execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO settings (key, value, updated_at) \
+             VALUES ('proxy.url', json_quote(?), '2026-01-01T00:00:00.000Z')",
+            [stored.clone().into()],
+        ))
+        .await
+        .unwrap();
+        crate::settings::set_bool(&db, "proxy.bypass_local", false)
+            .await
+            .unwrap();
+        insert_legacy_indexer(&db, 1, true).await;
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+
+        let after_migration = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(after_migration.len(), 1);
+        let proxy_id = after_migration[0].model.id;
+        assert_eq!(after_migration[0].model.url, stored);
+        assert!(!after_migration[0].model.bypass_local);
+
+        let environment = crate::settings::Overrides::from_vars([(
+            "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+            "http://env.example:9090".to_owned(),
+        )]);
+        crate::proxies::apply_environment(&db, &key, &environment)
+            .await
+            .unwrap();
+        let overridden = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(overridden.len(), 1);
+        assert_eq!(overridden[0].model.id, proxy_id);
+        assert_eq!(
+            crate::secret::decrypt(&key, &overridden[0].model.url)
+                .unwrap()
+                .expose(),
+            "http://env.example:9090"
+        );
+        assert!(
+            !overridden[0].model.bypass_local,
+            "the stored bypass stays when the environment sets no bypass"
+        );
+        assert_eq!(
+            crate::indexers::find(&db, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .proxy_id,
+            Some(proxy_id)
+        );
+
+        let both = crate::settings::Overrides::from_vars([
+            (
+                "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+                "http://env2.example:9091".to_owned(),
+            ),
+            (
+                "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+                "true".to_owned(),
+            ),
+        ]);
+        crate::proxies::apply_environment(&db, &key, &both)
+            .await
+            .unwrap();
+        let updated = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(
+            crate::secret::decrypt(&key, &updated[0].model.url)
+                .unwrap()
+                .expose(),
+            "http://env2.example:9091"
+        );
+        assert!(updated[0].model.bypass_local);
+
+        // A bypass override alone applies to the existing proxy without
+        // replacing its URL.
+        let bypass_only = crate::settings::Overrides::from_vars([(
+            "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+            "0".to_owned(),
+        )]);
+        crate::proxies::apply_environment(&db, &key, &bypass_only)
+            .await
+            .unwrap();
+        let changed = crate::proxies::list(&db).await.unwrap();
+        assert_eq!(
+            crate::secret::decrypt(&key, &changed[0].model.url)
+                .unwrap()
+                .expose(),
+            "http://env2.example:9091"
+        );
+        assert!(!changed[0].model.bypass_local);
+    }
+
+    #[tokio::test]
+    async fn m0064_no_proxy_at_all_leaves_indexers_direct() {
+        let (db, _dir) = open_before_proxies_migration().await;
+        insert_legacy_indexer(&db, 1, true).await;
+        insert_legacy_indexer(&db, 2, false).await;
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert_eq!(crate::proxies::list(&db).await.unwrap().len(), 1);
+
+        let key = crate::secret::SecretKey::derive("test secret");
+        crate::proxies::apply_environment(&db, &key, &crate::settings::Overrides::default())
+            .await
+            .unwrap();
+        assert!(crate::proxies::list(&db).await.unwrap().is_empty());
+        for id in [1, 2] {
+            assert_eq!(
+                crate::indexers::find(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .model
+                    .proxy_id,
+                None
+            );
+        }
     }
 }

@@ -4324,7 +4324,11 @@ impl MigrationName for M0064Proxies {
 /// Named indexer proxies (issue #719, docs/04-database.md, docs/08-integrations.md).
 /// The existing global proxy and its local bypass switch become one proxy named
 /// `Default`; indexers with their use switch on are assigned to it and those
-/// with it off keep connecting directly. The old settings keys are removed.
+/// with it off keep connecting directly. When no global proxy URL is stored
+/// but an indexer has its use switch on or a bypass setting exists, a
+/// `Default` placeholder with an empty URL is created so startup can fill it
+/// from `UNSEENARR_SETTING_PROXY_URL` or remove it when no proxy is set. The
+/// old settings keys are removed.
 #[async_trait::async_trait]
 impl MigrationTrait for M0064Proxies {
     fn use_transaction(&self) -> Option<bool> {
@@ -4346,16 +4350,31 @@ CREATE TABLE IF NOT EXISTS proxies (
 INSERT INTO proxies (name, url, bypass_local, created_at)
 SELECT
     'Default',
-    json_extract(value, '$'),
+    COALESCE(
+        (
+            SELECT json_extract(value, '$')
+            FROM settings
+            WHERE key = 'proxy.url'
+              AND json_type(value) = 'text'
+              AND json_extract(value, '$') IS NOT NULL
+        ),
+        ''
+    ),
     COALESCE(
         (SELECT json_extract(value, '$') FROM settings WHERE key = 'proxy.bypass_local'),
         1
     ) != 0,
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-FROM settings
-WHERE key = 'proxy.url'
-  AND json_type(value) = 'text'
-  AND json_extract(value, '$') IS NOT NULL
+WHERE (
+    EXISTS (
+        SELECT 1 FROM settings
+        WHERE key = 'proxy.url'
+          AND json_type(value) = 'text'
+          AND json_extract(value, '$') IS NOT NULL
+    )
+    OR EXISTS (SELECT 1 FROM settings WHERE key = 'proxy.bypass_local')
+    OR EXISTS (SELECT 1 FROM indexers WHERE use_proxy = 1)
+)
   AND NOT EXISTS (SELECT 1 FROM proxies WHERE name = 'Default');
 "#,
         )
@@ -4408,6 +4427,7 @@ SELECT
     json_quote(url),
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 FROM proxies
+WHERE url != ''
 ORDER BY id
 LIMIT 1
 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;

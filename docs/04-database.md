@@ -233,7 +233,12 @@ Migration `m0064_proxies` (issue #719) moves the single global proxy into the
 drops `indexers.use_proxy`. Indexers whose use switch was on point at the
 migrated proxy; the others keep a null `proxy_id` and connect directly. A
 null `proxy_id` means no proxy. The API refuses to delete a proxy that an
-indexer uses unless the request names a replacement proxy or `null`.
+indexer uses unless the request names a replacement proxy or `null`. When no
+proxy URL was stored but indexers had the use switch on or a bypass setting
+existed, the migration creates a `Default` row with an empty URL and assigns
+those indexers to it. Startup fills that placeholder from
+`UNSEENARR_SETTING_PROXY_URL`, or removes it and clears the assignments when
+no environment proxy is set.
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least

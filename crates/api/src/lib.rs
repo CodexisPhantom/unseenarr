@@ -431,7 +431,7 @@ impl AppState {
         for id in &disabled {
             policy.disable(id);
         }
-        Ok(Self {
+        let state = Self {
             events: events::EventBus::new(),
             db,
             base_path,
@@ -471,7 +471,11 @@ impl AppState {
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),
-        })
+        };
+        db::proxies::apply_environment(&state.db, &state.secrets, &state.settings_overrides)
+            .await
+            .map_err(|error| AuthError::internal(format!("apply proxy environment: {error}")))?;
+        Ok(state)
     }
 
     /// Sets where the TRaSH guide data is downloaded from.

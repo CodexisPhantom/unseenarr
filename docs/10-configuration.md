@@ -169,18 +169,33 @@ use `UNSEENARR_SETTING_TASKS_NOTIFICATIONS_DELIVERY_INTERVAL_SECONDS`,
 startup; an empty value does not override.
 
 - The environment value wins over the table. The table is never written for
-  an overridden key, and a secret in the environment is not stored.
+  an overridden key, and a secret in the environment is not stored for a
+  settings key.
 - A request that changes an overridden setting is refused with 409
   `setting_overridden`, naming the variable.
 - The settings response lists the overridden fields in `overridden`, so a UI
   can show them as read-only.
 - Only settings, not tables: indexers, clients, profiles and the rest cannot
-  be declared in the environment.
-- The former `proxy.url` and `proxy.bypass_local` keys are gone. Proxies live
-  in the `proxies` table (docs/04-database.md, issue #719), and the migration
-  moved a stored proxy into the list.
+  be declared in the environment. The legacy
+  `UNSEENARR_SETTING_PROXY_URL` and `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`
+  pair is the exception and is applied to the `Default` proxy at startup.
 - An invalid or out-of-range `UNSEENARR_SETTING_AI_*` override falls back to
   the default and logs a warning.
+
+The old `proxy.url` and `proxy.bypass_local` settings keys are gone; proxies
+live in the `proxies` table (docs/04-database.md, issue #719). The matching
+environment variables are read at startup and applied to the proxy named
+`Default`. `UNSEENARR_SETTING_PROXY_URL` wins over the stored URL and creates
+`Default` when the row is missing. `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`,
+when set, wins over the stored bypass; without the URL it updates a stored
+`Default` row. The URL is stored encrypted in the row, so the API shows the
+address without credentials and never returns them. On upgrade from the old
+schema, `m0064_proxies` keeps the indexers whose use switch was on assigned
+to `Default` and startup fills the placeholder from the environment; an old
+stored proxy URL is replaced by the environment URL. With no environment URL
+and no stored proxy, startup removes the placeholder and those indexers
+connect directly, as before. Removing an environment variable leaves the
+stored `Default` row as it is; edit or delete it in the UI to change it.
 
 `auth.require_two_factor` decides who must have a second factor (an
 authenticator app or a passkey) before the API answers: nobody (`off`, the

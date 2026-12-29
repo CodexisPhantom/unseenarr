@@ -148,6 +148,10 @@ moved the former global proxy into the list as `Default` and assigned the
 indexers whose use switch was on to it; indexers whose switch was off keep no
 proxy.
 
+The legacy environment overrides `UNSEENARR_SETTING_PROXY_URL` and
+`UNSEENARR_SETTING_PROXY_BYPASS_LOCAL` still win at startup and update the
+`Default` proxy (docs/10-configuration.md).
+
 Details: the URL is `http://`, `https://`, `socks4://`, `socks5://` or
 `socks5h://`, with optional `user:password@`, stored encrypted in
 `proxies.url` and never returned (the API shows the address without

@@ -687,3 +687,67 @@ async fn reading_needs_settings_read_and_changing_needs_settings_manage() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["proxyId"], id);
 }
+
+#[tokio::test]
+async fn an_environment_proxy_updates_default_and_routes_indexers() {
+    let app = App::new().await;
+    let (first, seen_first) = indexer_proxy().await;
+    let environment = db::settings::Overrides::from_vars([
+        (
+            "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+            format!("http://user:{SECRET}@{first}"),
+        ),
+        (
+            "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+            "false".to_owned(),
+        ),
+    ]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &environment)
+        .await
+        .unwrap();
+    let (status, list) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let id = list[0]["id"].as_i64().unwrap();
+    assert_eq!(list[0]["name"], "Default");
+    assert_eq!(list[0]["address"], format!("http://{first}"));
+    assert_eq!(list[0]["hasCredentials"], true);
+    assert_eq!(list[0]["bypassLocal"], false);
+    assert!(!list.to_string().contains(SECRET));
+
+    let indexer_id = indexer(&app, "http://indexer.example/api", Some(id)).await;
+    assert_eq!(test_indexer(&app, indexer_id).await.0, StatusCode::OK);
+    assert!(!seen_first.lock().unwrap().is_empty());
+    let first_count = seen_first.lock().unwrap().len();
+
+    // A new environment URL replaces the Default URL; the stale one is not
+    // used and the existing indexer keeps its assignment.
+    let (second, seen_second) = indexer_proxy().await;
+    let replacement = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+        format!("http://{second}"),
+    )]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &replacement)
+        .await
+        .unwrap();
+    let (status, updated) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated.as_array().unwrap().len(), 1);
+    assert_eq!(updated[0]["id"], id);
+    assert_eq!(updated[0]["address"], format!("http://{second}"));
+    assert_eq!(test_indexer(&app, indexer_id).await.0, StatusCode::OK);
+    assert!(!seen_second.lock().unwrap().is_empty());
+    assert_eq!(seen_first.lock().unwrap().len(), first_count);
+
+    // An invalid environment URL fails the indexer instead of going direct.
+    let invalid = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+        "ftp://bad-proxy:21".to_owned(),
+    )]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &invalid)
+        .await
+        .unwrap();
+    let (status, reply) = test_indexer(&app, indexer_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "proxy_invalid");
+}
