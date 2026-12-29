@@ -10,16 +10,26 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use reqwest::header::LOCATION;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use roxmltree::Document;
+use url::Url;
 
-use crate::http::{OutboundClient, RequestPacer, UrlError};
+use crate::http::{MAX_RESPONSE_BYTES, OutboundClient, RequestPacer, UrlError};
 use crate::scoring::Protocol;
 
 /// Stored kind of a Torznab indexer.
 pub const TORZNAB: &str = "torznab";
 /// Stored kind of a Newznab indexer.
 pub const NEWZNAB: &str = "newznab";
+
+/// What fetching a release file produced: the file bytes, or a magnet link
+/// when a torrent download redirects to one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadedRelease {
+    File(Vec<u8>),
+    Magnet(String),
+}
 
 /// Why an indexer call failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -343,6 +353,15 @@ pub trait Indexer: Send + Sync {
     ) -> Result<Vec<IndexerRelease>, IndexerError>;
     /// Downloads the release file, or the release's HTTP download address.
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError>;
+    /// Downloads the release file and also reports a redirect to a magnet
+    /// link. Implementations without a magnet redirect return the file from
+    /// [`Indexer::download`].
+    async fn download_release(
+        &self,
+        release: &IndexerRelease,
+    ) -> Result<DownloadedRelease, IndexerError> {
+        self.download(release).await.map(DownloadedRelease::File)
+    }
     /// Reads `caps` and asks for one item, so a key refused only by search is
     /// found too.
     async fn test(&self) -> Result<Caps, IndexerError>;
@@ -467,6 +486,13 @@ impl Indexer for TorznabIndexer {
         self.client.download(download_url(release)?).await
     }
 
+    async fn download_release(
+        &self,
+        release: &IndexerRelease,
+    ) -> Result<DownloadedRelease, IndexerError> {
+        self.client.download_release(download_url(release)?).await
+    }
+
     async fn test(&self) -> Result<Caps, IndexerError> {
         self.client.test().await
     }
@@ -545,6 +571,13 @@ impl Indexer for NewznabIndexer {
 
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
         self.client.download(download_url(release)?).await
+    }
+
+    async fn download_release(
+        &self,
+        release: &IndexerRelease,
+    ) -> Result<DownloadedRelease, IndexerError> {
+        self.client.download_release(download_url(release)?).await
     }
 
     async fn test(&self) -> Result<Caps, IndexerError> {
@@ -687,6 +720,18 @@ impl IndexerHttp {
     }
 
     pub(crate) async fn get_file(&self, url: &str) -> Result<Vec<u8>, HttpFailure> {
+        match self.download_file(url).await? {
+            DownloadedRelease::File(bytes) => Ok(bytes),
+            DownloadedRelease::Magnet(_) => Err(HttpFailure::Unavailable(
+                "the indexer redirected the download to a magnet link".to_owned(),
+            )),
+        }
+    }
+
+    /// Fetches a release file through this client's proxy and pacer. A
+    /// redirect to a magnet link is returned as [`DownloadedRelease::Magnet`].
+    /// Bodies are capped at [`MAX_RESPONSE_BYTES`] before buffering.
+    pub(crate) async fn download_file(&self, url: &str) -> Result<DownloadedRelease, HttpFailure> {
         let request = self
             .http
             .request(Method::GET, url)
@@ -694,26 +739,31 @@ impl IndexerHttp {
         let response = self.send(request).await?;
         let status = response.status();
         let retry_after = crate::http::retry_after(response.headers());
+        if status.is_redirection() {
+            if let Some(magnet) = redirect_magnet(&response) {
+                return Ok(DownloadedRelease::Magnet(magnet));
+            }
+            return Err(HttpFailure::HttpStatus {
+                status: status.as_u16(),
+                description: "the indexer redirected the download to another address".to_owned(),
+                retry_after,
+            });
+        }
         match status {
             StatusCode::TOO_MANY_REQUESTS => Err(HttpFailure::RateLimited { retry_after }),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(HttpFailure::ApiKey),
             status if status.is_success() => {
-                let body = response
-                    .bytes()
-                    .await
-                    .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
+                let body = self.read_capped(response).await?;
                 if let Ok(text) = std::str::from_utf8(&body)
                     && let Some(failure) = self.error_element(text, status, retry_after)
                 {
                     return Err(failure);
                 }
-                Ok(body.to_vec())
+                Ok(DownloadedRelease::File(body))
             }
             status => {
-                let body = response
-                    .text()
-                    .await
-                    .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
+                let body = self.read_capped(response).await?;
+                let body = String::from_utf8_lossy(&body);
                 Err(HttpFailure::HttpStatus {
                     status: status.as_u16(),
                     description: self.scrub(snippet(&body)),
@@ -722,6 +772,44 @@ impl IndexerHttp {
             }
         }
     }
+
+    async fn read_capped(&self, mut response: Response) -> Result<Vec<u8>, HttpFailure> {
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(HttpFailure::Unavailable(format!(
+                "the answer is larger than {} MiB",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            )));
+        }
+        let mut body = Vec::new();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
+            let Some(chunk) = chunk else {
+                return Ok(body);
+            };
+            if body
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|length| length > MAX_RESPONSE_BYTES)
+            {
+                return Err(HttpFailure::Unavailable(format!(
+                    "the answer is larger than {} MiB",
+                    MAX_RESPONSE_BYTES / (1024 * 1024)
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+}
+
+fn redirect_magnet(response: &Response) -> Option<String> {
+    let location = response.headers().get(LOCATION)?.to_str().ok()?.trim();
+    (Url::parse(location).ok()?.scheme() == "magnet").then(|| location.to_owned())
 }
 
 /// The first words of a body, to tell an indexer message from a proxy page.
