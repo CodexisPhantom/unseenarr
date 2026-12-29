@@ -53,10 +53,11 @@ src/routes/
   login/
   (app)/                    authenticated shell: sidebar, header
     +layout.ts              loads /me, redirects to /login or /setup
-    library/                list with bulk selection and edit, movie detail,
-                            collections
-    shows/                  list with bulk selection and edit (including
-                            season flags), show detail with season accordions
+    library/                list with bulk selection, edit and delete, movie
+                            detail, collections
+    shows/                  list with bulk selection, edit and delete
+                            (including season flags), show detail with season
+                            accordions
     wanted/                 missing movies and episodes and below-cutoff
                             items, paged on the server, with single and
                             selection search
