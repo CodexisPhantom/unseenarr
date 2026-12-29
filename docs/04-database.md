@@ -227,6 +227,23 @@ an indexer with its switch off without a request or a failure record.
 Sonarr, Radarr and Prowlarr imports copy `enableRss`,
 `enableAutomaticSearch` and `enableInteractiveSearch`.
 
+Tag rule, as in Radarr: an indexer or download client without tags is used
+for every movie. With tags, it is used only for movies that share at least
+one tag.
+
+Download client priority is 1 to 50, lower wins, as with indexers. A grab
+sends the release to the enabled client with the lowest priority that
+serves the movie or show for the release protocol (torrent to qBittorrent,
+Usenet to SABnzbd). Equal priorities fall back to name order, the order
+the client list returns. Tags only filter the candidates: a tagged client
+has no precedence over an untagged one, so set the priority to choose the
+order. When no enabled client serves the movie or show, the grab is
+refused with a 409 `no_download_client` problem and nothing is sent.
+
+A download client's remote path mapping is `remote_path` (the folder as the
+client sees it) and `local_path` (the same folder as Unseenarr sees it). Both are
+set or both are null.
+
 ## Indexer history
 
 Created by migration `m0064_indexer_history` (issue #723).
@@ -255,23 +272,6 @@ and a failed write is logged and dropped, so recording never slows or fails
 a search or grab. The daily `indexer_history.prune` task deletes rows older
 than `indexer_history.retention_days` when that setting is above zero
 (default 0 keeps every row).
-
-Tag rule, as in Radarr: an indexer or download client without tags is used
-for every movie. With tags, it is used only for movies that share at least
-one tag.
-
-Download client priority is 1 to 50, lower wins, as with indexers. A grab
-sends the release to the enabled client with the lowest priority that
-serves the movie or show for the release protocol (torrent to qBittorrent,
-Usenet to SABnzbd). Equal priorities fall back to name order, the order
-the client list returns. Tags only filter the candidates: a tagged client
-has no precedence over an untagged one, so set the priority to choose the
-order. When no enabled client serves the movie or show, the grab is
-refused with a 409 `no_download_client` problem and nothing is sent.
-
-A download client's remote path mapping is `remote_path` (the folder as the
-client sees it) and `local_path` (the same folder as Unseenarr sees it). Both are
-set or both are null.
 
 ## Subtitle tables (M10)
 
@@ -830,8 +830,8 @@ Not in the diagram, because no foreign key touches them: `verification`,
 
 ## Open questions
 
-None. Retention of `audit_log` and `history` rows is decided (issue
-#372): both default to `0` and keep every row. A value above zero in
-`audit_log.retention_days` or `history.retention_days` prunes rows older
-than that many days, daily and on change. See
-[10-configuration.md](10-configuration.md).
+None. Retention of `audit_log`, `history` and `indexer_history` rows is
+decided (issues #372 and #723): all default to `0` and keep every row. A
+value above zero in `audit_log.retention_days`, `history.retention_days` or
+`indexer_history.retention_days` prunes rows older than that many days,
+daily and on change. See [10-configuration.md](10-configuration.md).
