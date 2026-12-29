@@ -2789,7 +2789,6 @@ async fn request_decision_tools_run_and_emit_their_events() {
 
     let insert_request = |requester: &str, title: &str| {
         let db = state.db.clone();
-        let library_id = library_id;
         let root_id = root.id;
         let profile_id = profile.id;
         let requester = requester.to_owned();

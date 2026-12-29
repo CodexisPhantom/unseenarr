@@ -14,6 +14,7 @@ import {
 	ruleDraftOf,
 	ruleDraftProblem,
 	ruleNextRunLabel,
+	RULE_EVENT_KINDS,
 	ruleTrigger,
 	ruleTriggerLabel,
 	ruleUpdateBody,
@@ -99,6 +100,25 @@ const draft = (overrides: Partial<RuleDraft> = {}): RuleDraft => ({
 });
 
 describe('rule drafts', () => {
+	it('lists the persisted event kinds for event rules', () => {
+		expect(RULE_EVENT_KINDS).toEqual([
+			'movie.added',
+			'movie.requested',
+			'release.grabbed',
+			'download.completed',
+			'download.failed',
+			'import.completed',
+			'import.failed',
+			'search.empty',
+			'show.added',
+			'show.requested',
+			'request.approved',
+			'request.denied',
+			'subtitle.downloaded',
+			'task.failed'
+		]);
+	});
+
 	it('copies an event or scheduled rule into a draft', () => {
 		const event = ruleDraftOf(eventRule);
 		expect(event.trigger).toBe('event');

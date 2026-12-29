@@ -414,6 +414,7 @@ pub struct AddShowInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchMovieReleasesInput {
     /// Movie id.
+    #[serde(alias = "movieId")]
     pub id: i32,
     /// Movie profile attachment id. Defaults to the movie's primary profile.
     #[serde(default)]
@@ -425,6 +426,7 @@ pub struct SearchMovieReleasesInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchEpisodeReleasesInput {
     /// Episode id.
+    #[serde(alias = "id")]
     pub episode_id: i32,
     /// Show quality profile id. Defaults to the show's primary profile.
     #[serde(default)]
