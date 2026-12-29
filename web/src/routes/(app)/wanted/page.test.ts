@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, setup, waitFor, within } from '@testing-library/svelte';
+import { QueryClient } from '@tanstack/svelte-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
 import { session } from '#lib/session.svelte.js';
@@ -130,6 +131,8 @@ describe('WantedPage', () => {
 		expect(screen.getByText('TV HD')).toBeTruthy();
 		expect(screen.getByText('Missing')).toBeTruthy();
 		expect(screen.getByText('Below cutoff')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Search The Matrix' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Search Example Show S01E02' })).toBeTruthy();
 		expect(screen.getByText('Page 1 of 3')).toBeTruthy();
 		expect(
 			(screen.getByRole('button', { name: 'Previous' }) as HTMLButtonElement).disabled
@@ -149,7 +152,7 @@ describe('WantedPage', () => {
 
 		const row = (await screen.findByText('The Matrix')).closest('tr');
 		if (!row) throw new Error('The movie row did not render.');
-		await fireEvent.click(within(row).getByRole('button', { name: 'Search' }));
+		await fireEvent.click(within(row).getByRole('button', { name: 'Search The Matrix' }));
 
 		await waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/wanted/search', {
@@ -218,5 +221,191 @@ describe('WantedPage', () => {
 
 		expect(screen.getByText('No access')).toBeTruthy();
 		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('shows a loading state while the first page loads', async () => {
+		get.mockImplementation((() => new Promise(() => {})) as never);
+
+		render(WantedPageView, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText('Loading…')).toBeTruthy();
+	});
+
+	it('shows the error message when the list fails', async () => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		get.mockResolvedValue({
+			data: undefined,
+			error: { detail: 'The wanted list is unavailable.' },
+			response: { status: 500 }
+		} as never);
+
+		render(WantedPageView, {}, { wrapper: QueryWrapper, wrapperProps: { client } });
+
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toBe('The wanted list is unavailable.');
+	});
+
+	it('shows the empty message when nothing is wanted', async () => {
+		get.mockResolvedValue({
+			data: { items: [], page: 1, pageSize: 50, total: 0 },
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+
+		render(WantedPageView, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText(/No wanted items/)).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'Next' })).toBeNull();
+	});
+
+	it('resets the selection when the page changes', async () => {
+		render(WantedPageView, {}, { wrapper: QueryWrapper });
+		await screen.findByText('The Matrix');
+
+		await fireEvent.click(screen.getByLabelText('Select The Matrix'));
+		expect(screen.getByRole('button', { name: 'Search selected (1)' })).toBeTruthy();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+		await screen.findByText('The Matrix Reloaded');
+
+		expect(
+			(screen.getByRole('button', { name: 'Search selected' }) as HTMLButtonElement).disabled
+		).toBe(true);
+		expect(screen.getByLabelText('Select The Matrix Reloaded').getAttribute('aria-checked')).toBe(
+			'false'
+		);
+	});
+
+	it('disables paging and shows loading while the next page loads', async () => {
+		let resolvePage: ((value: unknown) => void) | undefined;
+		get.mockImplementation((async (
+			path: string,
+			options?: { params?: { query?: { page?: number } } }
+		) => {
+			if (path !== '/api/v1/wanted') throw new Error(`Unexpected GET ${path}`);
+			const requested = options?.params?.query?.page ?? 1;
+			if (requested === 2) {
+				return await new Promise((resolve) => {
+					resolvePage = resolve;
+				});
+			}
+			return { data: pageData(requested), error: undefined, response: { status: 200 } };
+		}) as never);
+
+		render(WantedPageView, {}, { wrapper: QueryWrapper });
+		await screen.findByText('The Matrix');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+
+		expect(await screen.findByText('Loading…')).toBeTruthy();
+		expect((screen.getByRole('button', { name: 'Previous' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+
+		resolvePage?.({ data: pageData(2), error: undefined, response: { status: 200 } });
+		expect(await screen.findByText('The Matrix Reloaded')).toBeTruthy();
+		await waitFor(() => expect(screen.queryByText('Loading…')).toBeNull());
+	});
+
+	it('counts only rows still on the page in the selection button', async () => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(WantedPageView, {}, { wrapper: QueryWrapper, wrapperProps: { client } });
+		await screen.findByText('The Matrix');
+		await fireEvent.click(screen.getByLabelText('Select The Matrix'));
+		expect(screen.getByRole('button', { name: 'Search selected (1)' })).toBeTruthy();
+
+		get.mockResolvedValueOnce({
+			data: { items: [episode], page: 1, pageSize: 50, total: 1 },
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		await client.invalidateQueries({ queryKey: ['wanted'] });
+
+		await waitFor(() =>
+			expect(
+				(screen.getByRole('button', { name: 'Search selected' }) as HTMLButtonElement).disabled
+			).toBe(true)
+		);
+		expect(screen.queryByRole('button', { name: 'Search selected (1)' })).toBeNull();
+	});
+
+	it('clamps the page when the total shrinks below it', async () => {
+		let shrunk = false;
+		get.mockImplementation((async (
+			path: string,
+			options?: { params?: { query?: { page?: number } } }
+		) => {
+			if (path !== '/api/v1/wanted') throw new Error(`Unexpected GET ${path}`);
+			const requested = options?.params?.query?.page ?? 1;
+			if (shrunk) {
+				return {
+					data: {
+						items: requested === 1 ? [movie] : [],
+						page: requested,
+						pageSize: 50,
+						total: 50
+					},
+					error: undefined,
+					response: { status: 200 }
+				};
+			}
+			return { data: pageData(requested), error: undefined, response: { status: 200 } };
+		}) as never);
+
+		render(WantedPageView, {}, { wrapper: QueryWrapper });
+		await screen.findByText('The Matrix');
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+		await screen.findByText('The Matrix Reloaded');
+		expect(screen.getByText('Page 2 of 3')).toBeTruthy();
+
+		shrunk = true;
+		await fireEvent.click(screen.getByRole('button', { name: 'Search The Matrix Reloaded' }));
+		await waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/wanted/search', {
+				body: {
+					items: [{ kind: 'movie', movieId: 13, movieProfileId: 5 }]
+				}
+			})
+		);
+
+		expect(await screen.findByText('Page 1 of 1')).toBeTruthy();
+		expect(screen.queryByText(/No wanted items/)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Previous' })).toBeTruthy();
+		expect((screen.getByRole('button', { name: 'Previous' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect(await screen.findByText('The Matrix')).toBeTruthy();
+	});
+
+	it('shows and searches an episode whose show has no profile', async () => {
+		const noProfile: EpisodeItem = {
+			...episode,
+			episodeId: 34,
+			showProfileId: null,
+			episodeTitle: 'No Profile'
+		};
+		get.mockResolvedValue({
+			data: { items: [noProfile], page: 1, pageSize: 50, total: 1 },
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+
+		render(WantedPageView, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText('S01E02 No Profile')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Search Example Show S01E02' }));
+		await waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/wanted/search', {
+				body: {
+					items: [{ kind: 'episode', episodeId: 34, showProfileId: null }]
+				}
+			})
+		);
 	});
 });

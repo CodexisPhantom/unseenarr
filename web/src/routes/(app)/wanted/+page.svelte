@@ -47,6 +47,8 @@
 	}));
 
 	const pages = $derived(pageCount(wanted.data?.total ?? 0, PAGE_SIZE));
+	const total = $derived(wanted.data?.total ?? 0);
+	const currentPage = $derived(Math.min(page, pages));
 	const items = $derived(wanted.data?.items ?? []);
 	const pageKeys = $derived(items.map(wantedKey));
 	const allSelected = $derived(
@@ -86,6 +88,16 @@
 		page = next;
 		selected = [];
 	}
+
+	$effect(() => {
+		const data = wanted.data;
+		if (!data) return;
+		const last = pageCount(data.total, PAGE_SIZE);
+		if (page > last) {
+			page = last;
+			selected = [];
+		}
+	});
 
 	function toggle(key: string) {
 		selected = selected.includes(key)
@@ -141,7 +153,7 @@
 			>
 				{search.isPending
 					? 'Searching…'
-					: `Search selected${selected.length > 0 ? ` (${selected.length})` : ''}`}
+					: `Search selected${selectedItems.length > 0 ? ` (${selectedItems.length})` : ''}`}
 			</Button>
 		{/if}
 	</div>
@@ -157,7 +169,7 @@
 		<p class="mt-4 text-muted-foreground">Loading…</p>
 	{:else if wanted.isError}
 		<p role="alert" class="mt-4 text-destructive">{wanted.error.message}</p>
-	{:else if items.length === 0}
+	{:else if total === 0}
 		<p class="mt-4 text-muted-foreground">
 			No wanted items. Every monitored movie and aired episode has a file at or above its
 			profile cutoff.
@@ -230,6 +242,7 @@
 									variant="outline"
 									size="sm"
 									disabled={search.isPending}
+									aria-label={`Search ${itemLabel(item)}`}
 									onclick={() => searchOne(item)}
 								>
 									Search
@@ -241,18 +254,26 @@
 			</Table.Body>
 		</Table.Root>
 		<div class="mt-4 flex items-center gap-3 text-sm">
-			<Button variant="outline" size="sm" disabled={page <= 1} onclick={() => goTo(page - 1)}>
-				Previous
-			</Button>
-			<span>Page {page} of {pages}</span>
 			<Button
 				variant="outline"
 				size="sm"
-				disabled={page >= pages}
-				onclick={() => goTo(page + 1)}
+				disabled={wanted.isFetching || currentPage <= 1}
+				onclick={() => goTo(currentPage - 1)}
+			>
+				Previous
+			</Button>
+			<span>Page {currentPage} of {pages}</span>
+			<Button
+				variant="outline"
+				size="sm"
+				disabled={wanted.isFetching || currentPage >= pages}
+				onclick={() => goTo(currentPage + 1)}
 			>
 				Next
 			</Button>
+			{#if wanted.isFetching}
+				<span role="status" class="text-muted-foreground">Loading…</span>
+			{/if}
 		</div>
 	{/if}
 {/if}
