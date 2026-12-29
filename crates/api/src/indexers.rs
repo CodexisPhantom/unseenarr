@@ -567,6 +567,13 @@ pub async fn test_indexer(
             return Err(test_error(CoreIndexerError::Unsupported(error.message())));
         }
     };
+    let client = crate::indexer_history::recorded_client(
+        state.db.clone(),
+        client,
+        indexer_id,
+        model.name.clone(),
+        db::indexer_history::Source::Test,
+    );
     let tested = client.test().await;
     state.indexer_caps.invalidate(id);
     let caps = match tested {

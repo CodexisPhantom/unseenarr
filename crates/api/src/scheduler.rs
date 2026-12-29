@@ -69,7 +69,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const INTERRUPTED_BY_SHUTDOWN: &str = "Interrupted by shutdown.";
 /// Retention prunes run once a day. The window they prune by is a setting
 /// (`logs.retention_days`, `audit_log.retention_days`,
-/// `history.retention_days`, `ai.chat_retention_days`, `events.retention_days`,
+/// `history.retention_days`, `indexer_history.retention_days`,
+/// `ai.chat_retention_days`, `events.retention_days`,
 /// `ai.rule_run_retention_days`); the interval itself is fixed so a prune
 /// setting never needs its own interval setting.
 const RETENTION_PRUNE_SECONDS: u64 = 86_400;
@@ -184,7 +185,7 @@ impl Scheduler {
     /// Registers the built-in work: download polling, metadata refresh, RSS
     /// sync, subtitle search, backups, notification delivery, disk scan and
     /// request expiry and the daily retention prunes for log files, audit
-    /// log, history, AI chat, event and AI rule run rows.
+    /// log, history, indexer history, AI chat, event and AI rule run rows.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let recovered_runs = db::ai_rules::recover_stale_runs(&state.db, &db::now()).await?;
         if recovered_runs > 0 {
@@ -414,6 +415,15 @@ impl Scheduler {
             })
         });
 
+        let indexer_history_prune_state = state.clone();
+        let indexer_history_prune: TaskHandler = Arc::new(move || {
+            let state = indexer_history_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_indexer_history(&state).await?;
+                Ok(None)
+            })
+        });
+
         let chat_prune_state = state.clone();
         let chat_prune: TaskHandler = Arc::new(move || {
             let state = chat_prune_state.clone();
@@ -597,6 +607,11 @@ impl Scheduler {
                     crate::retention::HISTORY_PRUNE_TASK,
                     Interval::Fixed(RETENTION_PRUNE_SECONDS),
                     history_prune,
+                ),
+                Task::new(
+                    crate::retention::INDEXER_HISTORY_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    indexer_history_prune,
                 ),
                 Task::new(
                     crate::retention::CHAT_PRUNE_TASK,

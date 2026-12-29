@@ -29,6 +29,7 @@ mod health;
 mod history;
 mod import_settings;
 mod import_sources;
+mod indexer_history;
 mod indexers;
 mod library;
 mod library_access_scope;

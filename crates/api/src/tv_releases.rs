@@ -623,6 +623,7 @@ pub(crate) async fn search_tv(
         .collect();
     let factory =
         IndexerFactory::new(&state, enabled_indexers.iter().map(|i| i.model.use_proxy)).await;
+    let source = db::indexer_history::Source::from(search_kind);
 
     let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
     let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
@@ -689,6 +690,13 @@ pub(crate) async fn search_tv(
         };
         let indexer_id = model.id;
         let indexer_name = model.name.clone();
+        let client = crate::indexer_history::recorded_client(
+            state.db.clone(),
+            client,
+            indexer_id,
+            indexer_name.clone(),
+            source,
+        );
         let indexer_url = model.url.clone();
         let indexer_kind = model.kind.clone();
         let stored_key = model.api_key.clone();
