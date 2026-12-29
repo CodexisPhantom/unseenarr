@@ -971,7 +971,7 @@ fn newznab_caps(retention_days: u32) -> String {
     )
 }
 
-fn nzb_rss_feed(usenet_date: &str) -> String {
+fn nzb_rss_feed(usenet_date: &str, nzb_url: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
@@ -981,7 +981,7 @@ fn nzb_rss_feed(usenet_date: &str) -> String {
   <title>The.Matrix.1999.1080p.BluRay.x264-GROUP</title>
   <guid>guid-nzb-matrix</guid>
   <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
-  <enclosure url="https://nzb.test/getnzb/matrix.nzb" length="10000000000" type="application/x-nzb" />
+  <enclosure url="{nzb_url}" length="10000000000" type="application/x-nzb" />
   <newznab:attr name="size" value="10000000000" />
   <newznab:attr name="category" value="2040" />
   <newznab:attr name="usenetdate" value="{usenet_date}" />
@@ -1008,10 +1008,11 @@ async fn mount_newznab(server: &MockServer, retention_days: u32, feed_body: Stri
 }
 
 async fn mount_sabnzbd(server: &MockServer, adds: u64) {
-    Mock::given(method("GET"))
+    Mock::given(method("POST"))
         .and(path("/api"))
-        .and(query_param("mode", "addurl"))
+        .and(query_param("mode", "addfile"))
         .and(query_param("apikey", "sabkey"))
+        .and(body_string_contains("<nzb"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "status": true,
             "nzo_ids": ["SABnzbd_nzo_rss1"],
@@ -1027,7 +1028,10 @@ async fn rss_does_not_grab_usenet_when_the_global_preference_is_only_torrent() {
     mount_newznab(
         &usenet,
         3500,
-        nzb_rss_feed("Sat, 21 Nov 2026 12:30:00 +0000"),
+        nzb_rss_feed(
+            "Sat, 21 Nov 2026 12:30:00 +0000",
+            "https://nzb.test/getnzb/matrix.nzb",
+        ),
     )
     .await;
     let sabnzbd = MockServer::start().await;
@@ -1059,7 +1063,15 @@ async fn rss_does_not_grab_usenet_when_the_global_preference_is_only_torrent() {
 #[tokio::test]
 async fn rss_does_not_grab_usenet_past_the_indexer_retention() {
     let usenet = MockServer::start().await;
-    mount_newznab(&usenet, 10, nzb_rss_feed("Wed, 01 Jan 2020 12:30:00 +0000")).await;
+    mount_newznab(
+        &usenet,
+        10,
+        nzb_rss_feed(
+            "Wed, 01 Jan 2020 12:30:00 +0000",
+            "https://nzb.test/getnzb/matrix.nzb",
+        ),
+    )
+    .await;
     let sabnzbd = MockServer::start().await;
     mount_sabnzbd(&sabnzbd, 0).await;
 
@@ -1085,7 +1097,19 @@ async fn rss_grabs_usenet_within_the_indexer_retention() {
         .format("%a, %d %b %Y %H:%M:%S +0000")
         .to_string();
     let usenet = MockServer::start().await;
-    mount_newznab(&usenet, 10, nzb_rss_feed(&recent)).await;
+    let nzb_url = format!("{}/getnzb/matrix.nzb", usenet.uri());
+    mount_newznab(&usenet, 10, nzb_rss_feed(&recent, &nzb_url)).await;
+    Mock::given(method("GET"))
+        .and(path("/getnzb/matrix.nzb"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                b"<?xml version=\"1.0\"?><nzb><file><segments><segment>abc</segment></segments></file></nzb>".to_vec(),
+                "application/x-nzb",
+            ),
+        )
+        .expect(1)
+        .mount(&usenet)
+        .await;
     let sabnzbd = MockServer::start().await;
     mount_sabnzbd(&sabnzbd, 1).await;
 
