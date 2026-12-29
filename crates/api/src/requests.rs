@@ -737,7 +737,6 @@ pub async fn create_request(
                 Some(&format!("request:{}", created.id)),
             )
             .await;
-            notify(&state, "request_created", notification_payload(&created)).await;
         }
     }
     publish_updated(&state, &created);
