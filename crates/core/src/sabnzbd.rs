@@ -9,7 +9,9 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use reqwest::StatusCode;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::multipart::{Form, Part};
+use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 
 use crate::http::{OutboundClient, UrlError, check_forwarded_url};
@@ -199,6 +201,16 @@ impl SabClient {
             request = request.query(&[(key, value)]);
         }
         let response = request.send().await.map_err(unavailable)?;
+        self.handle_api_response(step, response, release_refusals)
+            .await
+    }
+
+    async fn handle_api_response(
+        &self,
+        step: &str,
+        response: Response,
+        release_refusals: bool,
+    ) -> Result<serde_json::Value, SabError> {
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(SabError::ApiKey),
             status if !status.is_success() => {
@@ -275,6 +287,45 @@ impl SabClient {
             params.push(("nzbname", nzbname));
         }
         let json = self.api_with("the add call", &params, true).await?;
+        let answer: AddAnswer = serde_json::from_value(json).map_err(|_| {
+            SabError::Unavailable("the add call did not answer with JSON".to_owned())
+        })?;
+        Ok(answer.nzo_ids.into_iter().next())
+    }
+
+    /// Uploads an NZB file under `category` with `mode=addfile`, with an
+    /// optional display name, and returns the first nzo id SABnzbd assigned.
+    pub async fn add_file(
+        &self,
+        category: &str,
+        filename: &str,
+        nzb: &[u8],
+        name: Option<&str>,
+    ) -> Result<Option<String>, SabError> {
+        check_category(category)?;
+        let url = format!("{}/api", self.base_url);
+        let mut request = self.http.post(&url)?.query(&[
+            ("output", "json"),
+            ("apikey", self.api_key.as_str()),
+            ("mode", "addfile"),
+            ("cat", category),
+        ]);
+        if let Some(nzbname) = name.filter(|name| !name.trim().is_empty()) {
+            request = request.query(&[("nzbname", nzbname)]);
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-nzb"));
+        let part = Part::bytes(nzb.to_vec())
+            .file_name(filename.to_owned())
+            .headers(headers);
+        let response = request
+            .multipart(Form::new().part("name", part))
+            .send()
+            .await
+            .map_err(unavailable)?;
+        let json = self
+            .handle_api_response("the add call", response, true)
+            .await?;
         let answer: AddAnswer = serde_json::from_value(json).map_err(|_| {
             SabError::Unavailable("the add call did not answer with JSON".to_owned())
         })?;
@@ -408,7 +459,7 @@ fn check_category(category: &str) -> Result<(), SabError> {
 
 #[cfg(test)]
 mod tests {
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -512,6 +563,61 @@ mod tests {
                 .add("radarr", "https://indexer.example/dl/1.nzb", None)
                 .await,
             Err(SabError::Release(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn add_file_posts_the_nzb_as_multipart_with_mode_addfile() {
+        let server = MockServer::start().await;
+        let nzb = b"<?xml version=\"1.0\"?><nzb><file/></nzb>";
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(query_param("mode", "addfile"))
+            .and(query_param("apikey", "secret"))
+            .and(query_param("cat", "radarr"))
+            .and(query_param("nzbname", "Movie.2024"))
+            .and(body_string_contains("name=\"name\""))
+            .and(body_string_contains("filename=\"Movie.2024.nzb\""))
+            .and(body_string_contains(
+                "<?xml version=\"1.0\"?><nzb><file/></nzb>",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ADDURL))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server)
+                .add_file("radarr", "Movie.2024.nzb", nzb, Some("Movie.2024"))
+                .await,
+            Ok(Some("SABnzbd_nzo_kyt1f0".to_owned()))
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.starts_with("multipart/form-data; boundary=")),
+            Some(true)
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(query_param("mode", "addfile"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status": false, "nzo_ids": []}"#),
+            )
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client(&server).add_file("radarr", "1.nzb", nzb, None).await,
+            Err(SabError::Release(_))
+        ));
+        assert!(matches!(
+            client(&server).add_file(" ", "1.nzb", nzb, None).await,
+            Err(SabError::Unavailable(_))
         ));
     }
 

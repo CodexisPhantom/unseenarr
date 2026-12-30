@@ -240,3 +240,101 @@ async fn get_file_returns_bytes_and_names_an_error_element() {
         other => panic!("expected an HTTP status error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_download_redirect_to_a_magnet_link_returns_the_magnet() {
+    let server = MockServer::start().await;
+    let magnet = "magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223333&dn=Matrix";
+    Mock::given(method("GET"))
+        .and(path("/dl.torrent"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet))
+        .mount(&server)
+        .await;
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "download-secret",
+    );
+    assert_eq!(
+        http.download_file(&format!("{}/dl.torrent", server.uri()))
+            .await
+            .unwrap(),
+        DownloadedRelease::Magnet(magnet.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_download_follows_a_same_host_redirect_and_caps_the_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/files/1.torrent", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(vec![1, 2, 3], "application/x-bittorrent"),
+        )
+        .mount(&server)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &server.uri(), "key");
+    assert_eq!(
+        http.download_file(&format!("{}/dl.torrent", server.uri()))
+            .await
+            .unwrap(),
+        DownloadedRelease::File(vec![1, 2, 3])
+    );
+
+    let big = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/big.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            vec![0u8; MAX_RESPONSE_BYTES + 1],
+            "application/x-bittorrent",
+        ))
+        .mount(&big)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &big.uri(), "key");
+    match http
+        .download_file(&format!("{}/big.torrent", big.uri()))
+        .await
+    {
+        Err(HttpFailure::Unavailable(reason)) => {
+            assert!(reason.contains("larger than"), "{reason}");
+        }
+        other => panic!("expected a size error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_download_refuses_a_blocked_address_and_an_unsafe_redirect() {
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), "http://indexer.test", "key");
+    assert!(matches!(
+        http.download_file("http://169.254.169.254/1.torrent")
+            .await
+            .unwrap_err(),
+        HttpFailure::Url(UrlError::Address)
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/1.torrent"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &server.uri(), "key");
+    match http
+        .download_file(&format!("{}/dl.torrent", server.uri()))
+        .await
+    {
+        Err(HttpFailure::HttpStatus { status, .. }) => assert_eq!(status, 302),
+        other => panic!("expected the redirect to be refused, got {other:?}"),
+    }
+}

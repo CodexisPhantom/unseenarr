@@ -606,7 +606,7 @@ fn feed_many(items: &[(&str, &str, u64, &str)]) -> String {
 
 const NEWZNAB_CAPS: &str = include_str!("../../../fixtures/newznab/nzbgeek_caps.xml");
 
-fn nzb_feed(title: &str, guid: &str, size: u64) -> String {
+fn nzb_feed(title: &str, guid: &str, size: u64, base_url: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
@@ -615,7 +615,7 @@ fn nzb_feed(title: &str, guid: &str, size: u64) -> String {
 <title>{title}</title>
 <guid>{guid}</guid>
 <pubDate>Sat, 21 Nov 2026 12:30:00 +0000</pubDate>
-<enclosure url="https://nzb.test/getnzb/{guid}.nzb" length="{size}" type="application/x-nzb" />
+<enclosure url="{base_url}/getnzb/{guid}.nzb" length="{size}" type="application/x-nzb" />
 <newznab:attr name="size" value="{size}" />
 <newznab:attr name="category" value="5040" />
 <newznab:attr name="usenetdate" value="Sat, 21 Nov 2026 12:30:00 +0000" />
@@ -626,10 +626,11 @@ fn nzb_feed(title: &str, guid: &str, size: u64) -> String {
 }
 
 async fn mount_sabnzbd(server: &MockServer, adds: u64) {
-    Mock::given(method("GET"))
+    Mock::given(method("POST"))
         .and(path("/api"))
-        .and(query_param("mode", "addurl"))
+        .and(query_param("mode", "addfile"))
         .and(query_param("apikey", "sabkey"))
+        .and(body_string_contains("<nzb"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "status": true,
             "nzo_ids": ["SABnzbd_nzo_tv1"],
@@ -3825,7 +3826,19 @@ async fn a_newznab_tv_search_uses_tv_categories_and_grabs_the_nzb() {
             "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
             "guid-tv-nzb",
             5_000_000_000,
+            &newznab.uri(),
         )))
+        .expect(1)
+        .mount(&newznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/getnzb/guid-tv-nzb.nzb"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                b"<?xml version=\"1.0\"?><nzb><file><segments><segment>abc</segment></segments></file></nzb>".to_vec(),
+                "application/x-nzb",
+            ),
+        )
         .expect(1)
         .mount(&newznab)
         .await;
@@ -3970,7 +3983,19 @@ async fn rss_sync_grabs_a_newznab_episode_with_both_category_sets() {
             "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
             "guid-rss-nzb",
             5_000_000_000,
+            &usenet.uri(),
         )))
+        .expect(1)
+        .mount(&usenet)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/getnzb/guid-rss-nzb.nzb"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                b"<?xml version=\"1.0\"?><nzb><file><segments><segment>abc</segment></segments></file></nzb>".to_vec(),
+                "application/x-nzb",
+            ),
+        )
         .expect(1)
         .mount(&usenet)
         .await;

@@ -309,20 +309,28 @@ local network, so private addresses cannot be blocked. The check is:
   the resolved-address check.
 - Proxy environment variables (`HTTP_PROXY` and others) are ignored; the
   only proxy is the one in settings, and it applies to indexer traffic only.
+- Release files (`.torrent` and NZB) are fetched by Unseenarr itself through
+  the indexer client, not by a download client. The request URL and every
+  redirect pass the checks above, and the body is capped at 4 MiB before
+  buffering. A redirect to a `magnet:` link is not fetched; the magnet link
+  is passed to qBittorrent as the release's magnet. A body that is not a
+  torrent or NZB is refused. The indexer URL and its key never reach the
+  download client for a release file.
 - A URL that another service fetches itself passes the scheme and literal
-  address checks above: the NZB link sent to SABnzbd with `addurl`, and an
-  http torrent URL sent to qBittorrent. Unseenarr also resolves the name
-  itself and refuses the URL when any resolved address is blocked. When
-  the name does not resolve here, the other service resolves it its own
-  way, as with a proxied target. A name that rebinds between this check
-  and that fetch can still reach a blocked address through the other
-  service. Unseenarr cannot pin the other service's resolution, so that
-  case cannot be prevented from here. Only the first URL is checked. The
-  fetching service follows redirects itself, so a public host can
-  redirect it to a blocked address after this check has passed, and
-  Unseenarr never sees the redirect target. Running the download client
-  on a network that cannot reach internal addresses removes that risk.
-  The blocked classes are link-local
+  address checks above: the `addurl` helper for SABnzbd and the `add` helper
+  for an http torrent URL in qBittorrent. Release grabs upload files instead
+  and do not use these helpers. Unseenarr also resolves the name itself and
+  refuses the URL when any resolved address is blocked. When the name does
+  not resolve here, the other service resolves it its own way, as with a
+  proxied target. A name that rebinds between this check and that fetch can
+  still reach a blocked address through the other service. Unseenarr cannot
+  pin the other service's resolution, so that case cannot be prevented from
+  here. Only the first URL is checked. The fetching service follows
+  redirects itself, so a public host can redirect it to a blocked address
+  after this check has passed, and Unseenarr never sees the redirect target.
+  Running the download client on a network that cannot reach internal
+  addresses removes that risk.
+- The blocked classes are link-local
   (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast and multicast,
   literal and resolved, for our own requests and for forwarded URLs.
 - Redirects are followed only to the same scheme, host and port, or from HTTP to HTTPS on the same host with default ports, at most 5.

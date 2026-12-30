@@ -19,7 +19,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
-use reqwest::header::{AUTHORIZATION, COOKIE, REFERER, SET_COOKIE};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, REFERER, SET_COOKIE,
+};
+use reqwest::multipart::{Form, Part};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -466,6 +469,48 @@ impl QbClient {
         Ok(magnet_hash(url))
     }
 
+    /// Uploads a `.torrent` file under `category`, creating the category when
+    /// it is missing. qBittorrent reports no hash for an uploaded file, so the
+    /// caller passes the hash it read from the file.
+    pub async fn add_file(
+        &self,
+        category: &str,
+        filename: &str,
+        torrent: &[u8],
+    ) -> Result<(), QbError> {
+        check_category(category)?;
+        self.ensure_category(category).await?;
+        let response = self
+            .call_with(
+                "the add call",
+                Method::POST,
+                "/api/v2/torrents/add",
+                |r| {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/x-bittorrent"),
+                    );
+                    let part = Part::bytes(torrent.to_vec())
+                        .file_name(filename.to_owned())
+                        .headers(headers);
+                    r.multipart(
+                        Form::new()
+                            .part("torrents", part)
+                            .text("category", category.to_owned()),
+                    )
+                },
+                true,
+            )
+            .await?;
+        // qBittorrent answers 200 with `Ok.` or `Fails.`; older versions send
+        // an empty body on success.
+        if response.text().await.map_err(unavailable)?.trim() == "Fails." {
+            return Err(QbError::Rejected);
+        }
+        Ok(())
+    }
+
     /// The torrents of `category`, and no others.
     pub async fn torrents(&self, category: &str) -> Result<Vec<Torrent>, QbError> {
         check_category(category)?;
@@ -569,17 +614,39 @@ pub fn magnet_hash(link: &str) -> Option<String> {
     let link = Url::parse(link)
         .ok()
         .filter(|url| url.scheme() == "magnet")?;
-    let topic = link.query_pairs().find_map(|(key, value)| {
-        let prefix = value
-            .get(..9)
-            .filter(|p| p.eq_ignore_ascii_case("urn:btih:"))?;
-        (key == "xt").then(|| value[prefix.len()..].to_owned())
-    })?;
-    match topic.len() {
-        40 if topic.bytes().all(|b| b.is_ascii_hexdigit()) => Some(topic.to_ascii_lowercase()),
-        32 => base32_to_hex(&topic),
-        _ => None,
+    for (key, value) in link.query_pairs() {
+        if key != "xt" {
+            continue;
+        }
+        if let Some(topic) = prefixed(&value, "urn:btih:") {
+            let hash = match topic.len() {
+                40 if topic.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(topic.to_ascii_lowercase())
+                }
+                32 => base32_to_hex(topic),
+                _ => None,
+            };
+            if hash.is_some() {
+                return hash;
+            }
+        }
+        if let Some(topic) = prefixed(&value, "urn:btmh:")
+            && let Some(hash) = topic
+                .strip_prefix("1220")
+                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            // qBittorrent reports the first 20 bytes of a v2 info hash.
+            return Some(hash[..40].to_ascii_lowercase());
+        }
     }
+    None
+}
+
+fn prefixed<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|start| start.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
 }
 
 fn base32_to_hex(text: &str) -> Option<String> {
@@ -1075,6 +1142,50 @@ Found",
     }
 
     #[tokio::test]
+    async fn a_torrent_file_is_uploaded_as_multipart_with_its_category() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        categories_answer(&server, CATEGORIES).await;
+        let torrent = b"d4:infod4:name4:testee";
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/add"))
+            .and(body_string_contains("name=\"torrents\""))
+            .and(body_string_contains("filename=\"The.Matrix.torrent\""))
+            .and(body_string_contains("d4:infod4:name4:testee"))
+            .and(body_string_contains("name=\"category\""))
+            .and(body_string_contains("unseenarr"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .add_file("unseenarr", "The.Matrix.torrent", torrent)
+                .await,
+            Ok(())
+        );
+        let added = requests_to(&server, "/api/v2/torrents/add").await;
+        assert_eq!(added.len(), 1);
+        assert!(!added[0].contains("http://"));
+        assert!(!added[0].contains("/api/v2"));
+
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        categories_answer(&server, CATEGORIES).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/add"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .add_file("unseenarr", "The.Matrix.torrent", torrent)
+                .await,
+            Err(QbError::Rejected)
+        );
+    }
+
+    #[tokio::test]
     async fn an_existing_category_is_not_created_again() {
         let server = MockServer::start().await;
         let client = logged_in(&server).await;
@@ -1394,6 +1505,11 @@ Found",
         ] {
             assert_eq!(magnet_hash(link), None, "{link}");
         }
+        let v2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            magnet_hash(&format!("magnet:?xt=urn:btmh:1220{v2}")).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
     }
 
     fn finished_torrent(state: &str, progress: f64) -> Torrent {
