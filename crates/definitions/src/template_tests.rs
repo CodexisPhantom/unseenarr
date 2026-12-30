@@ -108,6 +108,17 @@ fn invalid_download_uri_is_rejected() {
 }
 
 #[test]
+fn download_uri_without_query_has_empty_query_fields() {
+    let uri = DownloadUri::parse("https://example.test/path").expect("valid URL");
+    let mut context = base_context();
+    context.download_uri = Some(uri);
+    assert_eq!(render("{{ .DownloadUri.Query }}", &context), "");
+    assert_eq!(render("{{ .DownloadUri.PathAndQuery }}", &context), "/path");
+    assert_eq!(render("{{ .DownloadUri.Query.id }}", &context), "");
+    assert_eq!(render("{{ .DownloadUri.Port }}", &context), "443");
+}
+
+#[test]
 fn if_else_matches_prowlarr_fixture() {
     let context = base_context();
     assert_eq!(render("{{if .False }}0{{else}}1{{end}}", &context), "1");
@@ -511,6 +522,18 @@ fn url_escaping_applies_to_range_items() {
 }
 
 #[test]
+fn url_path_escape_rewrites_literal_plus_like_prowlarr() {
+    let context = base_context();
+    let template = Template::parse("a+b/{{ .Keywords }}").expect("parses");
+    assert_eq!(
+        template
+            .render_with(&context, Escape::UrlPath)
+            .expect("renders"),
+        "a%20b/big%20buck%20bunny"
+    );
+}
+
+#[test]
 fn url_encode_matches_web_utility_url_encode() {
     assert_eq!(
         url_encode("a b+c/d?e=f&g~h*i'j(k)l!m.n_o-p"),
@@ -629,12 +652,22 @@ fn expression_nesting_depth_limit_is_enforced() {
 
 #[test]
 fn parse_errors_name_the_problem() {
+    let template = Template::parse("{{ .Keywords }}").expect("parses");
+    assert_eq!(template.source(), "{{ .Keywords }}");
+
     let error = parse_error("{{ .Keywords");
     assert!(error.reason.contains("expected `}}`"), "{error}");
     assert_eq!(error.offset, Some(12));
+    assert!(
+        error.to_string().starts_with("template error at byte 12: "),
+        "{error}"
+    );
 
     let error = parse_error("{{ }}");
     assert!(error.reason.contains("empty action"), "{error}");
+
+    let error = parse_error("{{");
+    assert!(error.reason.contains("unclosed action"), "{error}");
 
     let error = parse_error("{{ if .True }}x");
     assert!(error.reason.contains("unclosed `if`"), "{error}");
@@ -662,6 +695,24 @@ fn parse_errors_name_the_problem() {
 
     let error = parse_error("{{ and eq .True \"True\" }}");
     assert!(error.reason.contains("parentheses"), "{error}");
+
+    let error = parse_error("{{ .A .B }}");
+    assert!(
+        error.reason.contains("unexpected token after expression"),
+        "{error}"
+    );
+
+    let error = parse_error("{{ 1 }}");
+    assert!(error.reason.contains("unexpected character"), "{error}");
+
+    let error = parse_error("{{ () }}");
+    assert!(error.reason.contains("expected expression"), "{error}");
+
+    let error = parse_error("{{ range $i .Categories }}x{{ end }}");
+    assert!(error.reason.contains("`:=`"), "{error}");
+
+    let error = parse_error("{{ range $, $e := .Categories }}x{{ end }}");
+    assert!(error.reason.contains("empty loop variable"), "{error}");
 
     let error = parse_error("{{ if .True }}x{{ else if .False }}y{{ end }}");
     assert!(error.reason.contains("expected `}}`"), "{error}");
