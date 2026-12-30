@@ -143,9 +143,9 @@ not an error or a back-off.
 Request history (issue #723, docs/04-database.md, docs/05-api.md): every
 caps fetch, search request, RSS fetch, grab attempt and indexer test writes
 one row to `indexer_history` with the indexer, kind, source, result count,
-duration, outcome and time. A definition login will record kind `login`.
-No key, cookie, passkey or download URL is stored. Writes run in a
-background task and never slow or fail a search or grab.
+duration, outcome and time. Indexers make no login request. No key, cookie,
+passkey or download URL is stored. Writes run in a background task and never
+slow or fail a search or grab.
 
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
@@ -159,7 +159,7 @@ Proxy: a list of named proxies in the `proxies` table (issue #719). Each proxy
 has a name, a URL with optional credentials and a switch that lets local
 addresses bypass it, on by default. Each indexer picks one proxy, or none. The
 chosen proxy applies to every request the indexer makes: caps, search, test,
-login and download. TMDB, download clients and import sources are never
+and download. TMDB, download clients and import sources are never
 proxied. With no proxy assigned the indexer connects directly. The migration
 moved the former global proxy into the list as `Default` and assigned the
 indexers whose use switch was on to it; indexers whose switch was off keep no
@@ -167,12 +167,17 @@ proxy.
 
 The legacy environment overrides `UNSEENARR_SETTING_PROXY_URL` and
 `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL` still win at startup and update the
-`Default` proxy (docs/10-configuration.md).
+`Default` proxy (docs/10-configuration.md). While one of them is set, the
+`Default` proxy response lists the affected field in `overridden` (`url` or
+`bypassLocal`); changing that field, renaming `Default` or deleting `Default`
+is refused with 409 `setting_overridden`.
 
 Details: the URL is `http://`, `https://`, `socks4://`, `socks5://` or
 `socks5h://`, with optional `user:password@`, stored encrypted in
 `proxies.url` and never returned (the API shows the address without
-credentials). SOCKS5 always lets the proxy resolve names, so `socks5://` is
+credentials). `urlMustBeReentered` means the stored URL cannot be decrypted;
+`urlInvalid` means it decrypts but is not a valid proxy URL. SOCKS5 always
+lets the proxy resolve names, so `socks5://` is
 stored and shown as `socks5h://`; SOCKS4 resolves the target name locally.
 "Local" for the bypass means a private, loopback or link-local address,
 `localhost`, a name without a dot (a container name) and the suffixes `.local`,

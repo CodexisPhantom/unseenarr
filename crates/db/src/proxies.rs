@@ -17,8 +17,27 @@ use crate::settings::Overrides;
 /// The proxy entry migrated from the old global proxy and updated by the
 /// legacy proxy environment variables.
 pub const DEFAULT_NAME: &str = "Default";
-const LEGACY_URL_KEY: &str = "proxy.url";
-const LEGACY_BYPASS_LOCAL_KEY: &str = "proxy.bypass_local";
+/// The legacy setting key that `UNSEENARR_SETTING_PROXY_URL` overrides.
+pub const LEGACY_URL_KEY: &str = "proxy.url";
+/// The legacy setting key that `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`
+/// overrides.
+pub const LEGACY_BYPASS_LOCAL_KEY: &str = "proxy.bypass_local";
+
+/// The `Proxy` response fields the legacy environment variables set on the
+/// `Default` proxy. Those fields are read-only until the variables are gone.
+pub fn overridden_fields(overrides: &Overrides, name: &str) -> Vec<&'static str> {
+    if name != DEFAULT_NAME {
+        return Vec::new();
+    }
+    let mut fields = Vec::new();
+    if overrides.contains(LEGACY_URL_KEY) {
+        fields.push("url");
+    }
+    if overrides.contains(LEGACY_BYPASS_LOCAL_KEY) {
+        fields.push("bypassLocal");
+    }
+    fields
+}
 
 /// A proxy with the number of indexers assigned to it.
 #[derive(Debug, Clone, PartialEq)]
@@ -484,6 +503,11 @@ mod tests {
                 "false".to_owned(),
             ),
         ]);
+        assert_eq!(
+            overridden_fields(&changed, DEFAULT_NAME),
+            ["url", "bypassLocal"]
+        );
+        assert!(overridden_fields(&changed, "Work").is_empty());
         apply_environment(&db, &key, &changed).await.unwrap();
         let rows = list(&db).await.unwrap();
         assert_eq!(rows.len(), 1);

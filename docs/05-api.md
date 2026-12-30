@@ -405,11 +405,16 @@ the defaults are set again; the other collections still refresh.
 `PATCH /api/v1/proxies/{id}` changes it and `DELETE /api/v1/proxies/{id}`
 removes it. `POST /api/v1/proxies/{id}/test` sends one request through the
 saved proxy. Responses never carry the URL or its credentials; they show the
-address without credentials and `hasCredentials`. Indexers choose a proxy
-with `proxyId`; `null` connects directly. When a proxy is in use, its delete
+address without credentials and `hasCredentials`. `urlMustBeReentered` says
+the stored URL cannot be decrypted and `urlInvalid` says it decrypts to an
+invalid address. `overridden` lists the fields on the `Default` proxy set by
+`UNSEENARR_SETTING_PROXY_URL` or `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`
+(`url` and `bypassLocal`); changing those fields, renaming `Default` or
+deleting it answers 409 `setting_overridden`. Indexers choose a proxy with
+`proxyId`; `null` connects directly. When a proxy is in use, its delete
 request must carry `{"replacementProxyId": id}` to move its indexers to
-another proxy, or `{"replacementProxyId": null}` to connect them directly.
-Without a replacement the delete answers 409 `proxy_in_use`.
+another proxy, or `{"replacementProxyId": null}` to connect them directly;
+no body or `{}` answers 409 `proxy_in_use`.
 
 ## Calendar
 

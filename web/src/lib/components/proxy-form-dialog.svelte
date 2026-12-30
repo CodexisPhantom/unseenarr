@@ -12,6 +12,7 @@
 		createBody,
 		draftOf,
 		draftProblem,
+		overrideVariable,
 		patchBody,
 		summary,
 		type Draft,
@@ -39,14 +40,20 @@
 
 	const problem = $derived(draftProblem(draft, proxy !== null));
 	const note = $derived(proxy ? summary(proxy) : '');
+	const overridden = $derived(proxy?.overridden ?? []);
+	const nameLocked = $derived(overridden.length > 0);
+	const urlLocked = $derived(overridden.includes('url'));
+	const bypassLocked = $derived(overridden.includes('bypassLocal'));
+	const patch = $derived(proxy ? patchBody(draft, proxy) : null);
+	const nothingToSave = $derived(patch !== null && Object.keys(patch).length === 0);
 
 	const save = createMutation(() => ({
 		mutationFn: async () => {
 			const { error } = proxy
-				? await api.PATCH('/api/v1/proxies/{id}', {
-						params: { path: { id: proxy.id } },
-						body: patchBody(draft)
-					})
+			? await api.PATCH('/api/v1/proxies/{id}', {
+					params: { path: { id: proxy.id } },
+					body: patchBody(draft, proxy)
+				})
 				: await api.POST('/api/v1/proxies', { body: createBody(draft) });
 			if (error) throw problemError(error);
 		},
@@ -85,10 +92,17 @@
 						id="proxy-name"
 						required
 						maxlength={64}
+						readonly={nameLocked}
 						aria-invalid={Boolean(fieldErrors.name)}
 						bind:value={draft.name}
 					/>
 					<FieldError message={fieldErrors.name} />
+					{#if nameLocked}
+						<Field.Description>
+							Managed by the environment; the name cannot be changed while the proxy environment
+							variables are set.
+						</Field.Description>
+					{/if}
 				</Field.Field>
 				<Field.Field data-invalid={Boolean(fieldErrors.url)}>
 					<Field.FieldLabel for="proxy-url">Proxy URL</Field.FieldLabel>
@@ -98,6 +112,7 @@
 						autocomplete="off"
 						class="font-mono"
 						required={proxy === null}
+						readonly={urlLocked}
 						aria-invalid={Boolean(fieldErrors.url)}
 						placeholder="socks5://user:password@proxy.example:1080"
 						bind:value={draft.url}
@@ -105,16 +120,27 @@
 					<FieldError message={fieldErrors.url} />
 					{#if proxy && proxy.urlMustBeReentered}
 						<p class="text-sm text-destructive">
-							The stored URL cannot be read. Enter it again.
+							The stored URL cannot be read.
 						</p>
+					{:else if proxy && proxy.urlInvalid}
+						<p class="text-sm text-destructive">The stored URL is not valid.</p>
 					{:else if note}
 						<Field.Description>
-							Stored: <code>{note}</code>. Leave the field empty to keep it.
+							Stored: <code>{note}</code>{#if !urlLocked}. Leave the field empty to keep it.{/if}
 						</Field.Description>
 					{/if}
-					<Field.Description>
-						HTTP, HTTPS, SOCKS4, SOCKS5 and SOCKS5h URLs with optional credentials.
-					</Field.Description>
+					{#if urlLocked}
+						<Field.Description>
+							Set by <code>{overrideVariable('url')}</code>. Remove the variable to change it.
+						</Field.Description>
+					{:else}
+						{#if proxy && (proxy.urlMustBeReentered || proxy.urlInvalid)}
+							<Field.Description>Enter a new URL to replace it.</Field.Description>
+						{/if}
+						<Field.Description>
+							HTTP, HTTPS, SOCKS4, SOCKS5 and SOCKS5h URLs with optional credentials.
+						</Field.Description>
+					{/if}
 				</Field.Field>
 				<Field.Field orientation="horizontal">
 					<Field.Content class="gap-0.5">
@@ -122,11 +148,17 @@
 							Skip the proxy for local addresses
 						</Field.FieldLabel>
 						<Field.Description>
-							Local names and private, loopback or link-local addresses connect directly.
+							{#if bypassLocked}
+								Set by <code>{overrideVariable('bypassLocal')}</code>. Remove the variable to change
+								it.
+							{:else}
+								Local names and private, loopback or link-local addresses connect directly.
+							{/if}
 						</Field.Description>
 					</Field.Content>
 					<Switch
 						id="proxy-bypass-local"
+						disabled={bypassLocked}
 						bind:checked={draft.bypassLocal}
 					/>
 				</Field.Field>
@@ -137,7 +169,9 @@
 			{/if}
 			<Dialog.Footer>
 				<Button type="button" variant="outline" onclick={() => (open = false)}>Cancel</Button>
-				<Button type="submit" disabled={save.isPending || problem !== ''}>Save</Button>
+				<Button type="submit" disabled={save.isPending || problem !== '' || nothingToSave}>
+					Save
+				</Button>
 			</Dialog.Footer>
 		</form>
 	</Dialog.Content>

@@ -3529,4 +3529,111 @@ mod tests {
             );
         }
     }
+
+    async fn insert_proxy_row(
+        db: &DatabaseConnection,
+        id: i32,
+        name: &str,
+        url: &str,
+        bypass_local: bool,
+    ) {
+        db.execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO proxies (id, name, url, bypass_local, created_at) \
+             VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z')",
+            [
+                id.into(),
+                name.into(),
+                url.into(),
+                (if bypass_local { 1 } else { 0 }).into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn m0064_down_prefers_the_default_row_for_url_and_bypass() {
+        let (db, _dir) = open_before_proxies_migration().await;
+        let key = crate::secret::SecretKey::derive("test secret");
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let other_url = crate::secret::encrypt(
+            &key,
+            &crate::secret::Secret::new("http://other.example:3128"),
+        );
+        let default_url = crate::secret::encrypt(
+            &key,
+            &crate::secret::Secret::new("http://default.example:3128"),
+        );
+        insert_proxy_row(&db, 1, "Alpha", &other_url, false).await;
+        insert_proxy_row(&db, 2, "Default", &default_url, true).await;
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+
+        let stored: String = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT json_extract(value, '$') AS value FROM settings WHERE key = 'proxy.url'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "value")
+            .unwrap();
+        assert_eq!(stored, default_url);
+        assert_eq!(
+            crate::secret::decrypt(&key, &stored).unwrap().expose(),
+            "http://default.example:3128"
+        );
+        assert_eq!(
+            crate::settings::get_bool(&db, "proxy.bypass_local")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn m0064_down_restores_url_and_bypass_from_the_same_proxy_row() {
+        let (db, _dir) = open_before_proxies_migration().await;
+        let key = crate::secret::SecretKey::derive("test secret");
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let work_url = crate::secret::encrypt(
+            &key,
+            &crate::secret::Secret::new("http://work.example:3128"),
+        );
+        let home_url = crate::secret::encrypt(
+            &key,
+            &crate::secret::Secret::new("http://home.example:3128"),
+        );
+        insert_proxy_row(&db, 1, "Placeholder", "", false).await;
+        insert_proxy_row(&db, 2, "Work", &work_url, true).await;
+        insert_proxy_row(&db, 3, "Home", &home_url, false).await;
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+
+        let stored: String = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT json_extract(value, '$') AS value FROM settings WHERE key = 'proxy.url'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "value")
+            .unwrap();
+        assert_eq!(stored, work_url);
+        assert_eq!(
+            crate::secret::decrypt(&key, &stored).unwrap().expose(),
+            "http://work.example:3128"
+        );
+        assert_eq!(
+            crate::settings::get_bool(&db, "proxy.bypass_local")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+    }
 }

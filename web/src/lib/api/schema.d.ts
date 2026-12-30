@@ -1512,8 +1512,9 @@ export interface paths {
          *     one missing or out-of-scope id refuses the whole request and changes
          *     nothing. The movies are deleted one by one, so a movie with active
          *     downloads is refused and named in the result while the others are
-         *     deleted. Each deleted movie records a `movie.deleted` audit event and
-         *     publishes a change event.
+         *     deleted; a movie deleted or moved to another library during the run is
+         *     refused and named too. Each deleted movie records a `movie.deleted` audit
+         *     event and publishes a change event.
          */
         post: operations["bulk_delete_movies"];
         delete?: never;
@@ -1962,12 +1963,17 @@ export interface paths {
         /**
          * Deletes a proxy. A proxy that indexers use needs a replacement in the JSON
          *     body, either another proxy id or `null` to clear the assignment; without a
-         *     body the delete is refused with 409 `proxy_in_use`.
+         *     body, or with `{}`, the delete is refused with 409 `proxy_in_use`. The
+         *     `Default` proxy set by the environment cannot be deleted.
          */
         delete: operations["delete_proxy"];
         options?: never;
         head?: never;
-        /** Changes a proxy. An absent URL keeps the stored one. */
+        /**
+         * Changes a proxy. An absent URL keeps the stored one. A field set by the
+         *     legacy environment variables on the `Default` proxy, and renaming that
+         *     proxy, are refused with 409 `setting_overridden`.
+         */
         patch: operations["update_proxy"];
         trace?: never;
     };
@@ -2929,8 +2935,9 @@ export interface paths {
          *     one missing or out-of-scope id refuses the whole request and changes
          *     nothing. The shows are deleted one by one, so a show with active
          *     downloads is refused and named in the result while the others are
-         *     deleted. Each deleted show records a `show.deleted` audit event and
-         *     publishes a change event.
+         *     deleted; a show deleted or moved to another library during the run is
+         *     refused and named too. Each deleted show records a `show.deleted` audit
+         *     event and publishes a change event.
          */
         post: operations["bulk_delete_shows"];
         delete?: never;
@@ -5972,6 +5979,18 @@ export interface components {
              */
             indexerCount: number;
             name: string;
+            /**
+             * @description Fields set by the legacy environment variables (`url` for
+             *     `UNSEENARR_SETTING_PROXY_URL`, `bypassLocal` for
+             *     `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`) on the `Default` proxy. They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /**
+             * @description A URL is stored and readable but is not a valid proxy address: enter it
+             *     again.
+             */
+            urlInvalid: boolean;
             /** @description A URL is stored but cannot be decrypted: enter it again. */
             urlMustBeReentered: boolean;
         };
@@ -5979,7 +5998,7 @@ export interface components {
             /**
              * Format: int32
              * @description The proxy to assign to the indexers that use the deleted proxy, or
-             *     `null` to clear their proxy.
+             *     `null` to clear their proxy. Absent: no replacement.
              */
             replacementProxyId?: number | null;
         };
@@ -13828,9 +13847,9 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["ProxyDelete"];
+                "application/json": components["schemas"]["ProxyDelete"] | null;
             };
         };
         responses: {
@@ -13859,7 +13878,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The proxy is in use */
+            /** @description The proxy is in use or set by the environment */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13922,7 +13941,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The name is taken */
+            /** @description The name is taken or the proxy is set by the environment */
             409: {
                 headers: {
                     [name: string]: unknown;

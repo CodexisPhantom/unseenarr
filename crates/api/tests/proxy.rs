@@ -6,11 +6,14 @@ use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, Q
 
 use db::entities::{quality_profiles, role_permissions, roles, root_folders, user_roles};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -47,13 +50,12 @@ impl App {
         app
     }
 
-    async fn send(
-        &self,
+    fn build_request(
         method: Method,
         path: &str,
         cookie: Option<&str>,
         body: Option<Value>,
-    ) -> (StatusCode, Option<String>, Value) {
+    ) -> Request<Body> {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -69,12 +71,10 @@ impl App {
             }
             None => Body::empty(),
         };
-        let response = self
-            .router
-            .clone()
-            .oneshot(request.body(body).unwrap())
-            .await
-            .unwrap();
+        request.body(body).unwrap()
+    }
+
+    async fn reply(response: axum::response::Response) -> (StatusCode, Option<String>, Value) {
         let status = response.status();
         let cookie = response
             .headers()
@@ -89,6 +89,40 @@ impl App {
             cookie,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let request = Self::build_request(method, path, cookie, body);
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        Self::reply(response).await
+    }
+
+    async fn send_traced<S>(
+        &self,
+        subscriber: S,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value)
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        let request = Self::build_request(method, path, cookie, body);
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        Self::reply(response).await
     }
 
     async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -170,6 +204,104 @@ async fn indexer_proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         }
     });
     (addr, seen)
+}
+
+/// A SOCKS4 proxy that answers the Torznab caps and movie feed requests made
+/// through it and records the tunnel target and request line.
+async fn socks4_indexer_proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut header = [0u8; 8];
+                if socket.read_exact(&mut header).await.is_err() {
+                    return;
+                }
+                let port = u16::from_be_bytes([header[2], header[3]]);
+                let ip = std::net::Ipv4Addr::new(header[4], header[5], header[6], header[7]);
+                loop {
+                    let mut byte = [0u8; 1];
+                    if socket.read_exact(&mut byte).await.is_err() || byte[0] == 0 {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(format!("tunnel {ip}:{port}"));
+                if socket
+                    .write_all(&[0x00, 0x5a, 0x00, 0x00, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buffer[..read]);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let body = if line.contains("t=caps") { CAPS } else { FEED };
+                log.lock().unwrap().push(line);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[derive(Clone, Default)]
+struct CaptureLayer {
+    fields: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+impl CaptureLayer {
+    fn warnings(&self) -> Vec<String> {
+        self.fields
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+}
+
+struct FieldVisitor(BTreeMap<String, String>);
+
+impl tracing::field::Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut visitor = FieldVisitor(BTreeMap::new());
+        event.record(&mut visitor);
+        self.fields.lock().unwrap().push(visitor.0);
+    }
 }
 
 async fn create_proxy(app: &App, name: &str, url: &str, bypass_local: bool) -> Value {
@@ -281,8 +413,10 @@ async fn proxies_are_listed_created_updated_and_deleted_without_returning_creden
     assert_eq!(created["address"], "socks5h://proxy.example:1080");
     assert_eq!(created["hasCredentials"], true);
     assert_eq!(created["urlMustBeReentered"], false);
+    assert_eq!(created["urlInvalid"], false);
     assert_eq!(created["bypassLocal"], false);
     assert_eq!(created["indexerCount"], 0);
+    assert_eq!(created["overridden"], json!([]));
     assert!(!created.to_string().contains(SECRET));
 
     let stored = db::proxies::find(&app.state.db, id as i32)
@@ -442,6 +576,9 @@ async fn a_proxy_in_use_cannot_be_deleted_without_choosing_a_replacement() {
         reply["detail"].as_str().unwrap().contains("1 indexer"),
         "{reply}"
     );
+    let (status, reply) = app.owner(Method::DELETE, &path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "proxy_in_use");
     assert!(
         db::proxies::find(&app.state.db, first_id as i32)
             .await
@@ -620,6 +757,7 @@ async fn a_proxy_that_cannot_be_used_stops_its_indexers_instead_of_going_direct(
     assert!(server.received_requests().await.unwrap().is_empty());
     let (_, list) = app.owner(Method::GET, PROXIES, None).await;
     assert_eq!(list[0]["urlMustBeReentered"], true);
+    assert_eq!(list[0]["urlInvalid"], false);
     assert!(list[0]["address"].is_null());
 
     // A readable row whose stored URL is not a valid proxy.
@@ -641,6 +779,16 @@ async fn a_proxy_that_cannot_be_used_stops_its_indexers_instead_of_going_direct(
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "proxy_invalid");
     assert!(server.received_requests().await.unwrap().is_empty());
+    let (_, list) = app.owner(Method::GET, PROXIES, None).await;
+    let invalid_row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|proxy| proxy["name"] == "Invalid")
+        .expect("the invalid proxy");
+    assert_eq!(invalid_row["urlMustBeReentered"], false);
+    assert_eq!(invalid_row["urlInvalid"], true);
+    assert!(invalid_row["address"].is_null());
 
     // A dead proxy fails the request; the local indexer is not contacted.
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -873,4 +1021,184 @@ async fn paged_rss_requests_use_the_proxy_and_history_stores_no_proxy_credential
         let stored = format!("{row:?}");
         assert!(!stored.contains(SECRET), "{stored}");
     }
+}
+
+#[tokio::test]
+async fn environment_managed_default_proxy_fields_are_read_only() {
+    let mut app = App::new().await;
+    let environment = db::settings::Overrides::from_vars([
+        (
+            "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+            "http://env.example:3128".to_owned(),
+        ),
+        (
+            "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+            "false".to_owned(),
+        ),
+    ]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &environment)
+        .await
+        .unwrap();
+    app.state.settings_overrides = environment;
+    app.router = router(app.state.clone());
+
+    let (status, list) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let default = &list[0];
+    assert_eq!(default["name"], "Default");
+    assert_eq!(default["overridden"], json!(["url", "bypassLocal"]));
+    assert_eq!(default["urlInvalid"], false);
+    let id = default["id"].as_i64().unwrap();
+    let path = format!("{PROXIES}/{id}");
+
+    for (patch, variable) in [
+        (
+            json!({ "url": "http://other.example:3128" }),
+            "UNSEENARR_SETTING_PROXY_URL",
+        ),
+        (
+            json!({ "bypassLocal": true }),
+            "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL",
+        ),
+        (json!({ "name": "Renamed" }), "UNSEENARR_SETTING_PROXY_URL"),
+    ] {
+        let (status, reply) = app.owner(Method::PATCH, &path, Some(patch.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{patch}: {reply}");
+        assert_eq!(reply["code"], "setting_overridden");
+        assert!(
+            reply["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(variable),
+            "{reply}"
+        );
+    }
+
+    // The same name after trimming is not a rename.
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": " Default " })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["name"], "Default");
+    assert_eq!(reply["overridden"], json!(["url", "bypassLocal"]));
+
+    let (status, reply) = app
+        .owner(
+            Method::DELETE,
+            &path,
+            Some(json!({ "replacementProxyId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+    assert!(
+        db::proxies::find(&app.state.db, id as i32)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Other proxies stay editable and deletable while the environment sets
+    // the Default proxy.
+    let other = create_proxy(&app, "Work", "http://work.example:3128", true).await;
+    let other_id = other["id"].as_i64().unwrap();
+    assert_eq!(other["overridden"], json!([]));
+    let other_path = format!("{PROXIES}/{other_id}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &other_path,
+            Some(json!({ "name": "Work 2", "bypassLocal": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["name"], "Work 2");
+    assert!(!reply["bypassLocal"].as_bool().unwrap());
+    let (status, _) = app.owner(Method::DELETE, &other_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // With only the URL variable set, the local bypass stays editable.
+    let url_only = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+        "http://env.example:3128".to_owned(),
+    )]);
+    app.state.settings_overrides = url_only;
+    app.router = router(app.state.clone());
+    let (_, list) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(list[0]["overridden"], json!(["url"]));
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "url": "http://still.example:3128" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "bypassLocal": true })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["bypassLocal"].as_bool().unwrap());
+    let (status, reply) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+}
+
+#[tokio::test]
+async fn a_failed_proxy_test_redacts_the_target_url_from_the_error_and_log() {
+    let app = App::new().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let created = create_proxy(
+        &app,
+        "Dead",
+        &format!("http://user:{SECRET}@{dead_addr}"),
+        true,
+    )
+    .await;
+    let id = created["id"].as_i64().unwrap();
+    let target = format!("http://indexer.example/api?apikey={SECRET}");
+    let capture = CaptureLayer::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let (status, _, reply) = app
+        .send_traced(
+            subscriber,
+            Method::POST,
+            &format!("{PROXIES}/{id}/test"),
+            Some(&app.owner),
+            Some(json!({ "url": target })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "proxy_unavailable");
+    assert!(!reply.to_string().contains(SECRET), "{reply}");
+    assert!(!reply.to_string().contains("indexer.example"), "{reply}");
+    let warnings = capture.warnings();
+    assert!(!warnings.is_empty(), "the failure is logged");
+    for warning in &warnings {
+        assert!(!warning.contains(SECRET), "{warning}");
+        assert!(!warning.contains("indexer.example"), "{warning}");
+    }
+}
+
+#[tokio::test]
+async fn a_socks4_proxy_routes_indexer_requests() {
+    let app = App::new().await;
+    let (proxy_addr, seen) = socks4_indexer_proxy().await;
+    let created = create_proxy(&app, "Socks4", &format!("socks4://{proxy_addr}"), false).await;
+    assert_eq!(created["address"], format!("socks4://{proxy_addr}"));
+    let proxy_id = created["id"].as_i64().unwrap();
+    let indexer_id = indexer(&app, "http://127.0.0.1:8080/api", Some(proxy_id)).await;
+
+    let (status, reply) = test_indexer(&app, indexer_id).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.contains(&"tunnel 127.0.0.1:8080".to_owned()),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|line| line.contains("t=caps")), "{seen:?}");
+    assert!(seen.iter().any(|line| line.contains("t=movie")), "{seen:?}");
 }

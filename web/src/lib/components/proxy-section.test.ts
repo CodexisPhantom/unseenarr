@@ -18,21 +18,25 @@ const del = vi.mocked(api.DELETE);
 const work: Proxy = {
 	id: 1,
 	name: 'Work',
-	address: 'socks5h://proxy.example:1080',
-	hasCredentials: true,
-	urlMustBeReentered: false,
-	bypassLocal: true,
-	indexerCount: 1
+  address: 'socks5h://proxy.example:1080',
+  hasCredentials: true,
+  urlMustBeReentered: false,
+  urlInvalid: false,
+  bypassLocal: true,
+  indexerCount: 1,
+  overridden: []
 };
 
 const home: Proxy = {
 	id: 2,
 	name: 'Home',
-	address: 'http://proxy.home:3128',
-	hasCredentials: false,
-	urlMustBeReentered: false,
-	bypassLocal: false,
-	indexerCount: 0
+  address: 'http://proxy.home:3128',
+  hasCredentials: false,
+  urlMustBeReentered: false,
+  urlInvalid: false,
+  bypassLocal: false,
+  indexerCount: 0,
+  overridden: []
 };
 
 beforeEach(async () => {
@@ -97,5 +101,53 @@ describe('proxy-section', () => {
 				})
 			)
 		);
+	});
+
+	it('shows invalid and environment-managed proxies and makes their fields read-only', async () => {
+		const managed: Proxy = {
+			...work,
+			id: 3,
+			name: 'Default',
+			overridden: ['url', 'bypassLocal']
+		};
+		const broken: Proxy = {
+			...home,
+			address: null,
+			urlInvalid: true
+		};
+		get.mockResolvedValue({ data: [managed, broken], error: undefined } as never);
+		render(ProxySection, {}, { wrapper: QueryWrapper });
+
+		const managedRow = (await screen.findByText('Default')).closest('tr');
+		if (!managedRow) throw new Error('The managed proxy row did not render.');
+		expect(within(managedRow).getByText('Set by environment')).toBeTruthy();
+		const remove = within(managedRow).getByRole('button', { name: 'Remove' }) as HTMLButtonElement;
+		expect(remove.disabled).toBe(true);
+
+		const brokenRow = screen.getByText('Home').closest('tr');
+		if (!brokenRow) throw new Error('The invalid proxy row did not render.');
+		expect(within(brokenRow).getByText('Invalid URL')).toBeTruthy();
+		expect(within(brokenRow).getByText('—')).toBeTruthy();
+
+		await fireEvent.click(within(managedRow).getByRole('button', { name: 'Edit' }));
+		const dialog = await screen.findByRole('dialog');
+		expect((within(dialog).getByLabelText('Name') as HTMLInputElement).readOnly).toBe(true);
+		expect((within(dialog).getByLabelText('Proxy URL') as HTMLInputElement).readOnly).toBe(true);
+		expect(
+			(within(dialog).getByLabelText('Skip the proxy for local addresses') as HTMLButtonElement)
+				.disabled
+		).toBe(true);
+		expect(within(dialog).getByText('UNSEENARR_SETTING_PROXY_URL')).toBeTruthy();
+		expect(
+			(within(dialog).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+		).toBe(true);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+		await fireEvent.click(within(brokenRow).getByRole('button', { name: 'Edit' }));
+		const brokenDialog = await screen.findByRole('dialog');
+		expect(within(brokenDialog).getByText('The stored URL is not valid.')).toBeTruthy();
+		expect(
+			(within(brokenDialog).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+		).toBe(false);
 	});
 });

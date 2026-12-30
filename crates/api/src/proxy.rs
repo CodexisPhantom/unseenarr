@@ -6,7 +6,10 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::entities::proxies::Model as ProxyModel;
-use db::proxies::{Proxy as StoredProxy, ProxyError, Values};
+use db::proxies::{
+    LEGACY_BYPASS_LOCAL_KEY, LEGACY_URL_KEY, Proxy as StoredProxy, ProxyError, Values,
+    overridden_fields,
+};
 use db::secret::{Secret, decrypt, encrypt};
 use serde::{Deserialize, Deserializer, Serialize};
 use unseenarr_core::http::{OutboundClient, Proxy as CoreProxy, check_url_text};
@@ -96,10 +99,18 @@ pub struct Proxy {
     has_credentials: bool,
     /// A URL is stored but cannot be decrypted: enter it again.
     url_must_be_reentered: bool,
+    /// A URL is stored and readable but is not a valid proxy address: enter it
+    /// again.
+    url_invalid: bool,
     /// Requests to local addresses skip the proxy.
     bypass_local: bool,
     /// Indexers assigned to this proxy.
     indexer_count: i64,
+    /// Fields set by the legacy environment variables (`url` for
+    /// `UNSEENARR_SETTING_PROXY_URL`, `bypassLocal` for
+    /// `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`) on the `Default` proxy. They are
+    /// read-only: a change is refused with 409 `setting_overridden`.
+    overridden: Vec<&'static str>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -129,8 +140,8 @@ pub struct ProxyPatch {
 #[serde(rename_all = "camelCase")]
 pub struct ProxyDelete {
     /// The proxy to assign to the indexers that use the deleted proxy, or
-    /// `null` to clear their proxy.
-    #[serde(deserialize_with = "nullable")]
+    /// `null` to clear their proxy. Absent: no replacement.
+    #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i32>, nullable = true)]
     replacement_proxy_id: Option<Option<i32>>,
 }
@@ -164,14 +175,17 @@ fn view(state: &AppState, stored: StoredProxy) -> Proxy {
         .as_ref()
         .ok()
         .and_then(|url| CoreProxy::parse(url.expose(), model.bypass_local).ok());
+    let overridden = overridden_fields(&state.settings_overrides, &model.name);
     Proxy {
         id: model.id,
         name: model.name,
         address: proxy.as_ref().map(CoreProxy::display),
         has_credentials: proxy.as_ref().is_some_and(CoreProxy::has_credentials),
         url_must_be_reentered: secret.is_err(),
+        url_invalid: secret.is_ok() && proxy.is_none(),
         bypass_local: model.bypass_local,
         indexer_count: stored.indexer_count,
+        overridden,
     }
 }
 
@@ -202,6 +216,16 @@ fn checked_url(state: &AppState, url: &str) -> Result<String, Problem> {
         return Err(Problem::validation("url", &error.to_string()));
     }
     Ok(encrypt(&state.secrets, &Secret::new(url)))
+}
+
+/// The legacy setting key named by the refusal of an environment-managed
+/// `Default` proxy change.
+fn overridden_key(overridden: &[&'static str]) -> &'static str {
+    if overridden.contains(&"url") {
+        LEGACY_URL_KEY
+    } else {
+        LEGACY_BYPASS_LOCAL_KEY
+    }
 }
 
 /// Every proxy, ordered by name, without credentials.
@@ -262,7 +286,9 @@ pub async fn create_proxy(
     Ok((StatusCode::CREATED, Json(view_of(&state, created, 0))))
 }
 
-/// Changes a proxy. An absent URL keeps the stored one.
+/// Changes a proxy. An absent URL keeps the stored one. A field set by the
+/// legacy environment variables on the `Default` proxy, and renaming that
+/// proxy, are refused with 409 `setting_overridden`.
 #[utoipa::path(
     patch,
     path = "/api/v1/proxies/{id}",
@@ -273,7 +299,7 @@ pub async fn create_proxy(
         (status = 200, description = "The changed proxy", body = Proxy),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such proxy", body = Problem),
-        (status = 409, description = "The name is taken", body = Problem),
+        (status = 409, description = "The name is taken or the proxy is set by the environment", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -288,8 +314,21 @@ pub async fn update_proxy(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
+    let overridden = overridden_fields(&state.settings_overrides, &current.name);
+    if body.url.is_some() && overridden.contains(&"url") {
+        return Err(Problem::setting_overridden(LEGACY_URL_KEY));
+    }
+    if body.bypass_local.is_some() && overridden.contains(&"bypassLocal") {
+        return Err(Problem::setting_overridden(LEGACY_BYPASS_LOCAL_KEY));
+    }
     let name = match body.name {
-        Some(name) => checked_name(&name)?,
+        Some(name) => {
+            let name = checked_name(&name)?;
+            if !overridden.is_empty() && name != current.name {
+                return Err(Problem::setting_overridden(overridden_key(&overridden)));
+            }
+            name
+        }
         None => current.name.clone(),
     };
     let url_changed = body.url.is_some();
@@ -327,18 +366,19 @@ pub async fn update_proxy(
 
 /// Deletes a proxy. A proxy that indexers use needs a replacement in the JSON
 /// body, either another proxy id or `null` to clear the assignment; without a
-/// body the delete is refused with 409 `proxy_in_use`.
+/// body, or with `{}`, the delete is refused with 409 `proxy_in_use`. The
+/// `Default` proxy set by the environment cannot be deleted.
 #[utoipa::path(
     delete,
     path = "/api/v1/proxies/{id}",
     tag = "proxies",
     params(("id" = i32, Path, description = "Proxy id")),
-    request_body = ProxyDelete,
+    request_body = Option<ProxyDelete>,
     responses(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such proxy", body = Problem),
-        (status = 409, description = "The proxy is in use", body = Problem),
+        (status = 409, description = "The proxy is in use or set by the environment", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -353,7 +393,11 @@ pub async fn delete_proxy(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    let replacement = body.map(|Json(body)| body.replacement_proxy_id.unwrap_or(None));
+    let overridden = overridden_fields(&state.settings_overrides, &current.name);
+    if !overridden.is_empty() {
+        return Err(Problem::setting_overridden(overridden_key(&overridden)));
+    }
+    let replacement = body.and_then(|Json(body)| body.replacement_proxy_id);
     db::proxies::delete(&state.db, id, replacement)
         .await
         .map_err(proxy_error)?;
@@ -406,13 +450,14 @@ pub async fn test_proxy(
             status: response.status().as_u16(),
         })),
         Err(error) => {
+            let error = error.without_url();
             tracing::warn!(%error, "proxy test");
             let mut problem = Problem::new(
                 StatusCode::BAD_GATEWAY,
                 "proxy_unavailable",
                 "The request through the proxy failed",
             );
-            problem.detail = Some(error.without_url().to_string());
+            problem.detail = Some(error.to_string());
             Err(problem)
         }
     }

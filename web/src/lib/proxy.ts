@@ -3,6 +3,7 @@ import type { components } from './api/schema.js';
 export type Proxy = components['schemas']['Proxy'];
 export type NewProxy = components['schemas']['NewProxy'];
 export type ProxyPatch = components['schemas']['ProxyPatch'];
+export type ProxyField = 'url' | 'bypassLocal';
 
 export interface Draft {
   name: string;
@@ -34,12 +35,13 @@ export function createBody(draft: Draft): NewProxy {
   };
 }
 
-export function patchBody(draft: Draft): ProxyPatch {
+export function patchBody(draft: Draft, proxy?: Proxy): ProxyPatch {
   const url = draft.url.trim();
+  const overridden = proxy?.overridden ?? [];
   return {
-    name: draft.name.trim(),
-    ...(url ? { url } : {}),
-    bypassLocal: draft.bypassLocal
+    ...(overridden.length === 0 ? { name: draft.name.trim() } : {}),
+    ...(url && !overridden.includes('url') ? { url } : {}),
+    ...(!overridden.includes('bypassLocal') ? { bypassLocal: draft.bypassLocal } : {})
   };
 }
 
@@ -48,6 +50,16 @@ export function summary(proxy: Proxy): string {
   if (proxy.urlMustBeReentered) {
     return 'The stored proxy URL cannot be read. Enter it again.';
   }
+  if (proxy.urlInvalid) {
+    return 'The stored proxy URL is not valid. Enter it again.';
+  }
   if (!proxy.address) return '';
   return proxy.hasCredentials ? `${proxy.address} (with credentials)` : proxy.address;
+}
+
+/** The environment variable that sets the field, if any. */
+export function overrideVariable(field: ProxyField): string {
+  return field === 'url'
+    ? 'UNSEENARR_SETTING_PROXY_URL'
+    : 'UNSEENARR_SETTING_PROXY_BYPASS_LOCAL';
 }

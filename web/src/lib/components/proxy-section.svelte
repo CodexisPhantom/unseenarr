@@ -148,6 +148,12 @@
 							{#if proxy.urlMustBeReentered}
 								<Badge variant="destructive" class="ms-2">URL must be re-entered</Badge>
 							{/if}
+							{#if proxy.urlInvalid}
+								<Badge variant="destructive" class="ms-2">Invalid URL</Badge>
+							{/if}
+							{#if proxy.overridden.length > 0}
+								<Badge variant="secondary" class="ms-2">Set by environment</Badge>
+							{/if}
 							{#if results[proxy.id]}
 								<p
 									role="status"
@@ -180,7 +186,15 @@
 									<Button variant="outline" size="sm" onclick={() => openForm(proxy)}>
 										Edit
 									</Button>
-									<Button variant="outline" size="sm" onclick={() => openRemove(proxy)}>
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={proxy.overridden.length > 0}
+										title={proxy.overridden.length > 0
+											? 'Set by the environment; remove the environment variables first.'
+											: undefined}
+										onclick={() => openRemove(proxy)}
+									>
 										Remove
 									</Button>
 								</div>

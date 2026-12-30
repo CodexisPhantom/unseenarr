@@ -190,7 +190,10 @@ environment variables are read at startup and applied to the proxy named
 `Default` when the row is missing. `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`,
 when set, wins over the stored bypass; without the URL it updates a stored
 `Default` row. The URL is stored encrypted in the row, so the API shows the
-address without credentials and never returns them. On upgrade from the old
+address without credentials and never returns them. While a variable is set,
+the `Default` proxy response lists the field it controls in `overridden`.
+Changing that field, renaming `Default` and deleting `Default` are refused
+with 409 `setting_overridden` naming the variable. On upgrade from the old
 schema, `m0064_proxies` keeps the indexers whose use switch was on assigned
 to `Default` and startup fills the placeholder from the environment; an old
 stored proxy URL is replaced by the environment URL. With no environment URL

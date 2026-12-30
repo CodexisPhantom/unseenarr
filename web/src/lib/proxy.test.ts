@@ -3,6 +3,7 @@ import {
   createBody,
   draftOf,
   draftProblem,
+  overrideVariable,
   patchBody,
   summary,
   type Proxy
@@ -14,8 +15,10 @@ const base: Proxy = {
   address: 'socks5h://proxy.example:1080',
   hasCredentials: true,
   urlMustBeReentered: false,
+  urlInvalid: false,
   bypassLocal: true,
-  indexerCount: 0
+  indexerCount: 0,
+  overridden: []
 };
 
 describe('draftOf', () => {
@@ -69,6 +72,27 @@ describe('createBody and patchBody', () => {
       }
     );
   });
+
+  it('omits overridden fields and the name of an environment-managed proxy', () => {
+    expect(
+      patchBody(
+        { name: 'Default', url: '', bypassLocal: true },
+        { ...base, name: 'Default', overridden: ['url'] }
+      )
+    ).toEqual({ bypassLocal: true });
+    expect(
+      patchBody(
+        { name: 'Default', url: '', bypassLocal: false },
+        { ...base, name: 'Default', overridden: ['url', 'bypassLocal'] }
+      )
+    ).toEqual({});
+    expect(
+      patchBody(
+        { name: 'Default', url: 'http://proxy:3128', bypassLocal: true },
+        { ...base, name: 'Default', overridden: ['bypassLocal'] }
+      )
+    ).toEqual({ url: 'http://proxy:3128' });
+  });
 });
 
 describe('summary', () => {
@@ -80,5 +104,13 @@ describe('summary', () => {
   it('is empty without an address and asks for the URL when it cannot be read', () => {
     expect(summary({ ...base, address: null })).toBe('');
     expect(summary({ ...base, address: null, urlMustBeReentered: true })).toContain('Enter it again');
+    expect(summary({ ...base, address: null, urlInvalid: true })).toBe(
+      'The stored proxy URL is not valid. Enter it again.'
+    );
+  });
+
+  it('names the environment variable behind an overridden field', () => {
+    expect(overrideVariable('url')).toBe('UNSEENARR_SETTING_PROXY_URL');
+    expect(overrideVariable('bypassLocal')).toBe('UNSEENARR_SETTING_PROXY_BYPASS_LOCAL');
   });
 });

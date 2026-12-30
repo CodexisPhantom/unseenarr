@@ -42,8 +42,10 @@ const proxy: Proxy = {
 	address: 'socks5h://proxy.example:1080',
 	hasCredentials: false,
 	urlMustBeReentered: false,
+	urlInvalid: false,
 	bypassLocal: true,
-	indexerCount: 1
+	indexerCount: 1,
+	overridden: []
 };
 
 async function chooseSelect(id: string, label: string) {

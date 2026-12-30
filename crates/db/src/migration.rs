@@ -4429,7 +4429,7 @@ SELECT
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 FROM proxies
 WHERE url != ''
-ORDER BY id
+ORDER BY CASE WHEN name = 'Default' THEN 0 ELSE 1 END, id
 LIMIT 1
 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
 
@@ -4439,7 +4439,8 @@ SELECT
     json(CASE WHEN bypass_local THEN 'true' ELSE 'false' END),
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 FROM proxies
-ORDER BY id
+WHERE url != ''
+ORDER BY CASE WHEN name = 'Default' THEN 0 ELSE 1 END, id
 LIMIT 1
 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
 "#,
