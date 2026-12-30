@@ -7,6 +7,7 @@
 //! v2 hash as the best hash when a v2 hash exists. The result is lower case
 //! hex and always 40 characters long.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use sha1::Sha1;
@@ -99,6 +100,11 @@ fn inspect_info(bytes: &[u8]) -> Result<InfoVersion, TorrentError> {
     let (mut has_name, mut has_piece_length) = (false, false);
     let (mut has_pieces, mut has_length, mut has_files) = (false, false, false);
     let (mut has_file_tree, mut meta_version) = (false, None);
+    let mut seen_keys = HashSet::new();
+    // Keys may arrive in any order: real-world writers do not always sort
+    // them and qBittorrent accepts them. Unknown keys are skipped. Duplicate
+    // keys are refused, because a viewer and qBittorrent could read
+    // different entries.
     loop {
         match cursor.peek().ok_or(TorrentError::Truncated)? {
             b'e' => {
@@ -107,6 +113,9 @@ fn inspect_info(bytes: &[u8]) -> Result<InfoVersion, TorrentError> {
             }
             _ => {
                 let key = cursor.byte_string()?;
+                if !seen_keys.insert(key) {
+                    return Err(TorrentError::InvalidInfo("duplicate key"));
+                }
                 match key {
                     b"name" => {
                         if cursor.byte_string()?.is_empty() {
@@ -121,8 +130,14 @@ fn inspect_info(bytes: &[u8]) -> Result<InfoVersion, TorrentError> {
                         has_piece_length = true;
                     }
                     b"pieces" => {
-                        if cursor.byte_string()?.is_empty() {
+                        let pieces = cursor.byte_string()?;
+                        if pieces.is_empty() {
                             return Err(TorrentError::InvalidInfo("empty pieces"));
+                        }
+                        if !pieces.len().is_multiple_of(20) {
+                            return Err(TorrentError::InvalidInfo(
+                                "pieces length is not a multiple of 20",
+                            ));
                         }
                         has_pieces = true;
                     }
@@ -169,6 +184,9 @@ fn inspect_info(bytes: &[u8]) -> Result<InfoVersion, TorrentError> {
     }
     match meta_version {
         None => {
+            if has_length && has_files {
+                return Err(TorrentError::InvalidInfo("has both length and files"));
+            }
             if !has_pieces || !(has_length || has_files) {
                 return Err(TorrentError::InvalidInfo(
                     "missing v1 pieces or content length",
@@ -265,6 +283,10 @@ impl<'a> Cursor<'a> {
             return Err(TorrentError::NotBencode);
         }
         let raw = &self.bytes[start..self.pos];
+        let digits = raw.strip_prefix(b"-").unwrap_or(raw);
+        if raw == b"-0" || (digits.len() > 1 && digits[0] == b'0') {
+            return Err(TorrentError::NotBencode);
+        }
         if self.bump() != Some(b'e') {
             return Err(TorrentError::Truncated);
         }
@@ -380,6 +402,61 @@ mod tests {
         }
         deep.extend(std::iter::repeat_n(b'e', MAX_DEPTH + 2));
         assert_eq!(info_hash(&deep).unwrap_err(), TorrentError::TooDeep);
+    }
+
+    fn torrent_with_info(info: &[u8]) -> Vec<u8> {
+        let mut out = b"d4:info".to_vec();
+        out.extend_from_slice(info);
+        out.push(b'e');
+        out
+    }
+
+    #[test]
+    fn lenient_bencode_refuses_ambiguous_and_non_canonical_info() {
+        let pieces = "01234567890123456789";
+        let valid = format!("d6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces20:{pieces}e");
+        assert!(info_hash(&torrent_with_info(valid.as_bytes())).is_ok());
+
+        let duplicate = format!(
+            "d6:lengthi1e6:lengthi2e4:name4:test12:piece lengthi16384e6:pieces20:{pieces}e"
+        );
+        assert_eq!(
+            info_hash(&torrent_with_info(duplicate.as_bytes())).unwrap_err(),
+            TorrentError::InvalidInfo("duplicate key")
+        );
+        let duplicate_unknown = format!(
+            "d3:foo1:a3:foo1:b6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces20:{pieces}e"
+        );
+        assert_eq!(
+            info_hash(&torrent_with_info(duplicate_unknown.as_bytes())).unwrap_err(),
+            TorrentError::InvalidInfo("duplicate key")
+        );
+        let short_pieces =
+            "d6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces19:0123456789012345678e";
+        assert_eq!(
+            info_hash(&torrent_with_info(short_pieces.as_bytes())).unwrap_err(),
+            TorrentError::InvalidInfo("pieces length is not a multiple of 20")
+        );
+        let both =
+            format!("d6:lengthi1e5:filesle4:name4:test12:piece lengthi16384e6:pieces20:{pieces}e");
+        assert_eq!(
+            info_hash(&torrent_with_info(both.as_bytes())).unwrap_err(),
+            TorrentError::InvalidInfo("has both length and files")
+        );
+        for bad_integer in ["-0", "00", "01", "-01"] {
+            let info = format!(
+                "d6:lengthi{bad_integer}e4:name4:test12:piece lengthi16384e6:pieces20:{pieces}e"
+            );
+            assert_eq!(
+                info_hash(&torrent_with_info(info.as_bytes())).unwrap_err(),
+                TorrentError::NotBencode,
+                "{bad_integer}"
+            );
+        }
+        // Unsorted keys stay accepted, as real-world writers emit them.
+        let unsorted =
+            format!("d6:pieces20:{pieces}4:name4:test6:lengthi1e12:piece lengthi16384ee");
+        assert!(info_hash(&torrent_with_info(unsorted.as_bytes())).is_ok());
     }
 
     #[test]
