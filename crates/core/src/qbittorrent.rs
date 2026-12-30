@@ -608,38 +608,42 @@ fn check_category(category: &str) -> Result<(), QbError> {
     Ok(())
 }
 
-/// The info hash of a magnet link, lower case hex. The `btih` topic is 40 hex
+/// The info hash of a magnet link, lower case hex. A v2 `btmh` topic is
+/// preferred over `btih` whatever their order, because qBittorrent reports
+/// the truncated v2 hash for hybrid torrents. The `btih` topic is 40 hex
 /// digits or 32 base32 characters.
 pub fn magnet_hash(link: &str) -> Option<String> {
     let link = Url::parse(link)
         .ok()
         .filter(|url| url.scheme() == "magnet")?;
+    let mut btih = None;
     for (key, value) in link.query_pairs() {
         if key != "xt" {
             continue;
         }
-        if let Some(topic) = prefixed(&value, "urn:btih:") {
-            let hash = match topic.len() {
+        if let Some(topic) = prefixed(&value, "urn:btmh:") {
+            if let Some(hash) = topic
+                .strip_prefix("1220")
+                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                // qBittorrent reports the first 20 bytes of a v2 info hash.
+                return Some(hash[..40].to_ascii_lowercase());
+            }
+            continue;
+        }
+        if btih.is_none()
+            && let Some(topic) = prefixed(&value, "urn:btih:")
+        {
+            btih = match topic.len() {
                 40 if topic.bytes().all(|b| b.is_ascii_hexdigit()) => {
                     Some(topic.to_ascii_lowercase())
                 }
                 32 => base32_to_hex(topic),
                 _ => None,
             };
-            if hash.is_some() {
-                return hash;
-            }
-        }
-        if let Some(topic) = prefixed(&value, "urn:btmh:")
-            && let Some(hash) = topic
-                .strip_prefix("1220")
-                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            // qBittorrent reports the first 20 bytes of a v2 info hash.
-            return Some(hash[..40].to_ascii_lowercase());
         }
     }
-    None
+    btih
 }
 
 fn prefixed<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1509,6 +1513,25 @@ Found",
         assert_eq!(
             magnet_hash(&format!("magnet:?xt=urn:btmh:1220{v2}")).as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+
+    #[test]
+    fn a_hybrid_magnet_prefers_the_btmh_hash_in_either_order() {
+        let btih = "0123456789abcdef0123456789abcdef01234567";
+        let v2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let expected = "fedcba9876543210fedcba9876543210fedcba98";
+        for link in [
+            format!("magnet:?xt=urn:btih:{btih}&xt=urn:btmh:1220{v2}"),
+            format!("magnet:?xt=urn:btmh:1220{v2}&xt=urn:btih:{btih}"),
+            format!("magnet:?xt=urn:BTIH:{btih}&xt=urn:BTMH:1220{v2}"),
+        ] {
+            assert_eq!(magnet_hash(&link).as_deref(), Some(expected), "{link}");
+        }
+        // A malformed btmh does not hide a valid btih.
+        assert_eq!(
+            magnet_hash(&format!("magnet:?xt=urn:btmh:1220abcd&xt=urn:btih:{btih}")).as_deref(),
+            Some(btih)
         );
     }
 
