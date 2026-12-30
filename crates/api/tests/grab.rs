@@ -10,8 +10,12 @@ use db::entities::{
     quality_profile_custom_formats, quality_profiles, root_folders, tags,
 };
 use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 use unseenarr_core::search::{CachedRelease, CachedTarget, SearchCache};
 use wiremock::matchers::{body_string_contains, method, path, query_param};
@@ -23,6 +27,7 @@ const PASSWORD: &str = "correct horse";
 const GRAB: &str = "/api/v1/releases/grab";
 const CATEGORY: &str = "unseenarr";
 const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const HASH2: &str = "bbbbccccddddeeeeffff00001111222233334444";
 const V1_HASH: &str = "a805d0e7b651acc7a53443c25e96ca80e1c41e30";
 const V2_HASH: &str = "253c54923f326448bacb450c7a25186ce9c61053";
 const HYBRID_HASH: &str = "0267a6e3f54e7f5b82c9807d772a779fbbfab32a";
@@ -188,7 +193,22 @@ impl App {
         self.add_indexer_kind(server, api_key, "torznab").await
     }
 
+    async fn add_proxied_indexer(&self, server: &MockServer, api_key: &str) -> i32 {
+        self.add_indexer_values(server, api_key, "torznab", true)
+            .await
+    }
+
     async fn add_indexer_kind(&self, server: &MockServer, api_key: &str, kind: &str) -> i32 {
+        self.add_indexer_values(server, api_key, kind, false).await
+    }
+
+    async fn add_indexer_values(
+        &self,
+        server: &MockServer,
+        api_key: &str,
+        kind: &str,
+        use_proxy: bool,
+    ) -> i32 {
         db::indexers::create(
             &self.state.db,
             db::indexers::Values {
@@ -202,7 +222,7 @@ impl App {
                 categories: json!([]),
                 tv_categories: json!([]),
                 priority: 25,
-                use_proxy: false,
+                use_proxy,
                 minimum_delay_seconds: 0,
                 enabled: true,
                 enable_rss: true,
@@ -322,6 +342,44 @@ async fn mount_tracker_file(server: &MockServer, route: &str, body: &[u8]) {
         .expect(1)
         .mount(server)
         .await;
+}
+
+/// An HTTP proxy that records the first request line and answers every GET
+/// with `body`.
+async fn recording_proxy(body: Vec<u8>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let text = String::from_utf8_lossy(&request);
+                if let Some(line) = text.lines().next() {
+                    log.lock().unwrap().push(line.to_owned());
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+    (addr, seen)
 }
 
 fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> CachedRelease {
@@ -1414,6 +1472,283 @@ async fn an_html_answer_for_an_nzb_fails_the_grab_and_adds_nothing_to_sab() {
     assert!(sab.received_requests().await.unwrap().is_empty());
     tracker.verify().await;
     sab.verify().await;
+}
+
+#[tokio::test]
+async fn a_torrent_file_grab_downloads_through_the_configured_proxy() {
+    let tracker = MockServer::start().await;
+    let (proxy_addr, seen) = recording_proxy(V1_TORRENT.to_vec()).await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_proxied_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/proxy",
+            Some(json!({
+                "url": format!("http://{proxy_addr}"),
+                "bypassLocal": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?session=tracker-session", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with("GET http://")
+            && seen[0].contains(&format!(
+                "{}/dl/1.torrent?session=tracker-session",
+                tracker.uri()
+            )),
+        "{}",
+        seen[0]
+    );
+    assert!(
+        tracker.received_requests().await.unwrap().is_empty(),
+        "the tracker was called directly"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_grab_follows_a_benign_cross_host_redirect() {
+    let cdn = MockServer::start().await;
+    mount_tracker_file(&cdn, "/files/1.torrent", V1_TORRENT).await;
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/files/1.torrent", cdn.uri())),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?session=tracker-session", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    let requests = cdn.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/files/1.torrent");
+    assert_eq!(requests[0].url.query(), None);
+    assert!(requests[0].headers.get("referer").is_none());
+    assert!(requests[0].headers.get("cookie").is_none());
+    tracker.verify().await;
+    cdn.verify().await;
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_usenet_redirect_to_a_magnet_fails_the_grab() {
+    let tracker = MockServer::start().await;
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    Mock::given(method("GET"))
+        .and(path("/dl/1.nzb"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet.as_str()))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let sab = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app
+        .add_indexer_kind(&tracker, "tracker-key", "newznab")
+        .await;
+    app.add_sab_client(&sab).await;
+    let mut release = cached_release(movie_id, profile_id, true);
+    release.indexer_id = indexer_id;
+    release.protocol = "usenet".into();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!("{}/dl/1.nzb", tracker.uri()));
+    app.state.search_cache.insert("rel".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_file_invalid", "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("redirected the NZB download to a magnet link"),
+        "{reply}"
+    );
+    assert!(sab.received_requests().await.unwrap().is_empty());
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_an_invalid_magnet_fails_the_grab() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "magnet:?xt=urn:btih:not-a-hash"),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_file_invalid", "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("invalid magnet link"),
+        "{reply}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_redirected_magnet_uses_its_own_hash_for_duplicate_detection() {
+    let tracker = MockServer::start().await;
+    let magnet = format!("magnet:?xt=urn:btih:{HASH2}");
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet.as_str()))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let client_id = app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id as i32),
+            client_download_id: HASH2.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut release = torrent_url_release(
+        movie_id,
+        profile_id,
+        indexer_id,
+        &format!("{}/dl/1.torrent", tracker.uri()),
+    );
+    release.info_hash = Some(HASH.to_owned());
+    app.state.search_cache.insert("rel".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists", "{reply}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "the redirected magnet hash was not checked before the add"
+    );
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_download_error_scrubs_the_passkey_and_api_key_from_the_detail() {
+    let tracker = MockServer::start().await;
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("k", "tracker-key")
+        .finish();
+    let encoded = encoded.strip_prefix("k=").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(format!(
+            "passkey tracker-passkey api tracker-key encoded {encoded}"
+        )))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?passkey=tracker-passkey", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(detail.contains("[redacted]"), "{detail}");
+    for secret in ["tracker-passkey", "tracker-key", encoded] {
+        assert!(!detail.contains(secret), "{detail}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    tracker.verify().await;
 }
 
 #[tokio::test]

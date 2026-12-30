@@ -486,10 +486,10 @@ pub(crate) async fn send_to_client(
             .map_err(failed)?,
         Resolved::Movie(_) => Vec::new(),
     };
-    let indexer_id = db::indexers::find(&state.db, release.indexer_id)
+    let indexer = db::indexers::find(&state.db, release.indexer_id)
         .await
-        .map_err(failed)?
-        .map(|indexer| indexer.model.id);
+        .map_err(failed)?;
+    let indexer_id = indexer.as_ref().map(|indexer| indexer.model.id);
     let usenet = release.protocol == USENET;
     let clients = db::download_clients::list(&state.db)
         .await
@@ -505,17 +505,33 @@ pub(crate) async fn send_to_client(
         };
         Problem::conflict("no_download_client", message)
     })?;
-    let delivery = fetch_delivery(state, release).await?;
+    // The title and profile (or show) locks stay held across the release-file
+    // fetch below. Narrowing them to the client add would let another grab
+    // pass the active-download recheck while the file is in flight and let a
+    // delete of the same title remove the row this grab later inserts.
+    let delivery = fetch_delivery(state, release, indexer.as_ref()).await?;
     let category = client.model.category.clone();
     let expected_hash = match &delivery {
         Delivery::TorrentFile { info_hash, .. } => {
             Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
         }
-        Delivery::Magnet(magnet) => release
-            .info_hash
-            .as_deref()
-            .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
-            .or_else(|| unseenarr_core::qbittorrent::magnet_hash(magnet)),
+        Delivery::Magnet { link, redirected } => {
+            let from_magnet = || {
+                unseenarr_core::qbittorrent::magnet_hash(link)
+                    .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
+            };
+            let from_release = || {
+                release
+                    .info_hash
+                    .as_deref()
+                    .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
+            };
+            if *redirected {
+                from_magnet().or_else(from_release)
+            } else {
+                from_release().or_else(from_magnet)
+            }
+        }
         Delivery::NzbFile { .. } => None,
     };
     let connected = connect(state, &client.model)?;
@@ -569,7 +585,7 @@ pub(crate) async fn send_to_client(
                         Err(error) => return Err(qb_error(error)),
                     }
                 }
-                Delivery::Magnet(magnet) => match qbittorrent.add(&category, magnet).await {
+                Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
                     Ok(Some(hash)) => hash,
                     // A magnet without a usable btih hash gives no hash, so
                     // the torrent is found again in the list of the category.
@@ -793,7 +809,7 @@ pub(crate) async fn send_to_client(
 
 /// What a grab sends to a download client.
 enum Delivery {
-    Magnet(String),
+    Magnet { link: String, redirected: bool },
     TorrentFile { bytes: Vec<u8>, info_hash: String },
     NzbFile { bytes: Vec<u8> },
 }
@@ -801,22 +817,27 @@ enum Delivery {
 /// Fetches a release file through its indexer's own client, proxy and pacer.
 /// A torrent download may be answered with a redirect to a magnet link. A
 /// body that is not a torrent or NZB is refused before a client is asked.
-async fn fetch_delivery(state: &AppState, release: &CachedRelease) -> Result<Delivery, Problem> {
+async fn fetch_delivery(
+    state: &AppState,
+    release: &CachedRelease,
+    indexer: Option<&db::indexers::Indexer>,
+) -> Result<Delivery, Problem> {
     if let Some(magnet) = release
         .magnet_url
         .as_deref()
         .filter(|magnet| !magnet.trim().is_empty())
     {
-        return Ok(Delivery::Magnet(magnet.to_owned()));
+        return Ok(Delivery::Magnet {
+            link: magnet.to_owned(),
+            redirected: false,
+        });
     }
     let url = release
         .download_url
         .as_deref()
         .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
-    let indexer = db::indexers::find(&state.db, release.indexer_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| release_download_problem("the indexer is no longer configured"))?;
+    let indexer =
+        indexer.ok_or_else(|| release_download_problem("the indexer is no longer configured"))?;
     let api_key = decrypt(&state.secrets, &indexer.model.api_key).map_err(|_| {
         release_download_problem("the stored API key cannot be read; enter it again")
     })?;
@@ -852,7 +873,8 @@ async fn fetch_delivery(state: &AppState, release: &CachedRelease) -> Result<Del
         indexer_flags: release.indexer_flags.clone(),
     };
     let downloaded = client.download_release(&item).await.map_err(|error| {
-        let detail = error.to_string();
+        let detail =
+            unseenarr_core::indexer::scrub_download_text(&error.to_string(), url, api_key.expose());
         tracing::warn!(
             indexer_id = indexer.model.id,
             error = %detail,
@@ -872,16 +894,31 @@ async fn fetch_delivery(state: &AppState, release: &CachedRelease) -> Result<Del
                     "the indexer redirected the download to an invalid magnet link",
                 ));
             }
-            Ok(Delivery::Magnet(link))
+            Ok(Delivery::Magnet {
+                link,
+                redirected: true,
+            })
         }
         DownloadedRelease::File(bytes) => {
+            let html = looks_like_html(&bytes);
             if usenet {
-                nzb::validate(&bytes)
-                    .map_err(|error| invalid_release_file(nzb_invalid_detail(&bytes, &error)))?;
+                nzb::validate(&bytes).map_err(|error| {
+                    let detail = nzb_invalid_detail(&bytes, &error);
+                    if html {
+                        invalid_release_file(detail)
+                    } else {
+                        malformed_release_file(detail)
+                    }
+                })?;
                 Ok(Delivery::NzbFile { bytes })
             } else {
                 let info_hash = torrent::info_hash(&bytes).map_err(|error| {
-                    invalid_release_file(torrent_invalid_detail(&bytes, &error))
+                    let detail = torrent_invalid_detail(&bytes, &error);
+                    if html {
+                        invalid_release_file(detail)
+                    } else {
+                        malformed_release_file(detail)
+                    }
                 })?;
                 Ok(Delivery::TorrentFile { bytes, info_hash })
             }
@@ -909,6 +946,16 @@ fn invalid_release_file(detail: impl Into<String>) -> Problem {
     problem
 }
 
+fn malformed_release_file(detail: impl Into<String>) -> Problem {
+    let mut problem = Problem::new(
+        StatusCode::BAD_GATEWAY,
+        "release_file_malformed",
+        "The indexer did not return a valid release file",
+    );
+    problem.detail = Some(detail.into());
+    problem
+}
+
 fn looks_like_html(bytes: &[u8]) -> bool {
     let prefix: Vec<u8> = bytes
         .iter()
@@ -924,7 +971,6 @@ fn looks_like_html(bytes: &[u8]) -> bool {
         "<body",
         "<form",
         "<title",
-        "<!--",
     ]
     .iter()
     .any(|marker| text.contains(marker))
@@ -1344,10 +1390,27 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        AddedByGrab, choose_client, find_added_torrent, folder_lock_keys, settle_insert_failure,
+        AddedByGrab, choose_client, find_added_torrent, folder_lock_keys, looks_like_html,
+        settle_insert_failure,
     };
     use crate::download_clients::ConnectedClient;
     use sea_orm::ConnectionTrait as _;
+
+    #[test]
+    fn an_xml_comment_is_not_an_html_page() {
+        assert!(!looks_like_html(b"<!-- comment --><nzb></nzb>"));
+        assert!(!looks_like_html(b"  <!-- comment -->"));
+        for marker in [
+            "<!DOCTYPE html>",
+            "<html>",
+            "<head>",
+            "<body>",
+            "<form>",
+            "<title>",
+        ] {
+            assert!(looks_like_html(marker.as_bytes()), "{marker}");
+        }
+    }
 
     #[test]
     fn folder_lock_keys_ignore_case_and_separators() {
