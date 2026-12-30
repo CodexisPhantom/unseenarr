@@ -85,6 +85,13 @@ Implementation notes (`torznab.rs`):
   to `categories` when it is empty. When a TV search falls back to a title
   query, it queries the show title and up to three unambiguous alternative
   titles, deduplicated by normalized title, and merges the results by GUID.
+  For an anime show, a TV search also sends plain `t=search` queries when the
+  indexer advertises `q` in its `search` mode. An episode search sends
+  `{title} {absolute}` with the absolute number padded to at least two digits.
+  A season search sends `{title}` alone, so a batch release without a season
+  token still matches. Both use the same capped title list and merge results
+  by GUID, so one indexer receives at most four extra title searches and
+  three alternative-title TV queries per search.
   RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and
@@ -265,9 +272,9 @@ Implementation notes (`newznab.rs`):
   so indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
   without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
-  when the advertised `tv-search` mode supports them, and uses the same
-  title fallback and alternative-title queries as Torznab when no id or TV
-  mode is available.
+  when the advertised `tv-search` mode supports them, uses the same title
+  fallback and alternative-title queries as Torznab when no id or TV mode is
+  available, and sends the same anime title searches as Torznab.
 - Picks the `application/x-nzb` `<enclosure>` (falling back to an untyped
   enclosure, then `<link>`) and ignores non-NZB attachments such as cover
   images. Items without an NZB address are skipped.

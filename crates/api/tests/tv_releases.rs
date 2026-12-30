@@ -1,6 +1,8 @@
 //! Episode and season-pack search, grab, missing search, RSS sync and
 //! season-pack import (issue #91, docs/07-release-scoring.md,
 //! docs/09-filesystem.md).
+use std::time::{Duration, Instant};
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -314,6 +316,17 @@ async fn seed_custom_show(
     (show.id, episode_ids)
 }
 
+async fn set_series_type(state: &AppState, show_id: i32, series_type: &str) {
+    let show = shows::Entity::find_by_id(show_id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .expect("seeded show");
+    let mut model: shows::ActiveModel = show.into();
+    model.series_type = Set(series_type.into());
+    model.update(&state.db).await.unwrap();
+}
+
 async fn add_indexer(state: &AppState, server: &MockServer) {
     add_indexer_kind(state, server, "torznab", json!([]), json!([])).await;
 }
@@ -361,6 +374,30 @@ async fn add_indexer_kind(
             priority: 25,
             use_proxy: false,
             minimum_delay_seconds: 0,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn add_spaced_indexer(state: &AppState, server: &MockServer, seconds: i32) {
+    db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: "Spaced Torznab".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", server.uri()),
+            api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            minimum_delay_seconds: seconds,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -732,6 +769,14 @@ async fn an_episode_search_scores_the_release_and_the_grab_links_the_episode() {
     assert_eq!(releases[0]["qualityName"], "WEBDL-1080p");
     assert_eq!(releases[0]["episodeIds"], json!([episode_id]));
     assert_eq!(releases[0]["releaseType"], "episode");
+    let requests = torznab.received_requests().await.unwrap();
+    assert!(
+        !requests.iter().any(|request| request
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "t" && value == "search")),
+        "a standard show sends no extra title search"
+    );
 
     let release_id = releases[0]["id"].as_str().unwrap().to_owned();
     let (status, grabbed) = app
@@ -901,6 +946,371 @@ async fn tv_title_search_merges_alias_queries_and_dedupes_titles() {
     let lower: std::collections::HashSet<String> =
         queries.iter().map(|query| query.to_lowercase()).collect();
     assert_eq!(lower.len(), queries.len(), "queries are deduplicated");
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn an_anime_episode_search_sends_a_title_and_absolute_number_query() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param("ep", "5"))
+        .and(query_param("cat", "5000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "Example.Show.S01E05.1080p.WEBDL.x264-GRP",
+            "guid-season",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Example Show 05"))
+        .and(query_param("cat", "5000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[
+            (
+                "Example.Show.S01E05.1080p.WEBDL.x264-GRP",
+                "guid-season",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "[SubsPlease] Example Show - 05 (1080p)",
+                "guid-absolute",
+                5_000_000_000,
+                HASH2,
+            ),
+        ])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &app.state,
+        "/shows-anime-episode",
+        "Example Show",
+        78804,
+        &[(1, 5, Some(5))],
+    )
+    .await;
+    set_series_type(&app.state, show_id, "anime").await;
+    add_indexer_kind(
+        &app.state,
+        &torznab,
+        "torznab",
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[0]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 2, "{reply}");
+    let guids: Vec<&str> = releases
+        .iter()
+        .map(|release| release["guid"].as_str().unwrap())
+        .collect();
+    assert!(guids.contains(&"guid-season"), "{reply}");
+    assert!(guids.contains(&"guid-absolute"), "{reply}");
+    assert!(
+        releases.iter().all(|release| release["accepted"] == true),
+        "{reply}"
+    );
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn an_anime_title_search_uses_alternative_titles() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param("ep", "12"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Example Show 12"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Example Alias 12"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "[SubsPlease] Example Alias - 12 (1080p)",
+            "guid-alias",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &app.state,
+        "/shows-anime-alias-search",
+        "Example Show",
+        78804,
+        &[(1, 12, Some(12))],
+    )
+    .await;
+    set_series_type(&app.state, show_id, "anime").await;
+    show_aliases::ActiveModel {
+        show_id: Set(show_id),
+        title: Set("Example Alias".into()),
+        source: Set("metadata".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    add_indexer(&app.state, &torznab).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[0]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["guid"], "guid-alias");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn an_anime_season_search_finds_a_batch_release_by_title() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param_is_missing("ep"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Example Show"))
+        .and(query_param_is_missing("season"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "[Group] Example Show (01-03) [BD 1080p] [Batch]",
+            "guid-batch",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &app.state,
+        "/shows-anime-batch",
+        "Example Show",
+        78804,
+        &[(1, 1, Some(1)), (1, 2, Some(2)), (1, 3, Some(3))],
+    )
+    .await;
+    set_series_type(&app.state, show_id, "anime").await;
+    add_indexer(&app.state, &torznab).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["guid"], "guid-batch");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    assert_eq!(releases[0]["releaseType"], "season_pack");
+    assert_eq!(releases[0]["episodeIds"], json!(episode_ids));
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn anime_title_search_requests_are_limited_per_indexer() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(TEXT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &app.state,
+        "/shows-anime-limited",
+        "Example Show",
+        78804,
+        &[(1, 1, Some(1))],
+    )
+    .await;
+    set_series_type(&app.state, show_id, "anime").await;
+    for index in 1..=8 {
+        show_aliases::ActiveModel {
+            show_id: Set(show_id),
+            title: Set(format!("Alias {index}")),
+            source: Set("metadata".into()),
+            ..Default::default()
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    add_indexer(&app.state, &torznab).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[0]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let requests = torznab.received_requests().await.unwrap();
+    let mut tvsearch = 0;
+    let mut text_queries = Vec::new();
+    for request in &requests {
+        let pairs: Vec<(String, String)> = request
+            .url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let Some((_, kind)) = pairs.iter().find(|(key, _)| key == "t") else {
+            continue;
+        };
+        match kind.as_str() {
+            "tvsearch" => tvsearch += 1,
+            "search" => {
+                if let Some((_, query)) = pairs.iter().find(|(key, _)| key == "q") {
+                    text_queries.push(query.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tvsearch, 4, "the title plus three aliases");
+    assert_eq!(text_queries.len(), 4, "{text_queries:?}");
+    assert_eq!(text_queries[0], "Example Show 01");
+    assert!(
+        text_queries.iter().all(|query| query != "Alias 4 01"),
+        "{text_queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_anime_title_search_waits_for_the_indexer_delay() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Example Show 01"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &app.state,
+        "/shows-anime-delay",
+        "Example Show",
+        78804,
+        &[(1, 1, Some(1))],
+    )
+    .await;
+    set_series_type(&app.state, show_id, "anime").await;
+    add_spaced_indexer(&app.state, &torznab, 1).await;
+
+    let started = Instant::now();
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[0]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1700),
+        "the extra title search waits for the indexer delay: {:?}",
+        started.elapsed()
+    );
     torznab.verify().await;
 }
 
@@ -3466,6 +3876,79 @@ async fn a_newznab_tv_search_uses_tv_categories_and_grabs_the_nzb() {
     assert_eq!(download.show_id, Some(show_id));
     assert_eq!(download.movie_id, None);
     sab.verify().await;
+}
+
+#[tokio::test]
+async fn an_anime_episode_search_sends_a_title_and_absolute_number_query_to_newznab() {
+    let newznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(NEWZNAB_CAPS))
+        .mount(&newznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param("ep", "5"))
+        .and(query_param("extended", "1"))
+        .and(query_param("cat", "5000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[])))
+        .expect(1)
+        .mount(&newznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Example Show 05"))
+        .and(query_param("extended", "1"))
+        .and(query_param("cat", "5000"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nzb_feed(
+            "[SubsPlease] Example Show - 05 (1080p)",
+            "guid-abs-nzb",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&newznab)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_custom_show(
+        &app.state,
+        "/shows-anime-nzb",
+        "Example Show",
+        78804,
+        &[(1, 5, Some(5))],
+    )
+    .await;
+    set_series_type(&app.state, show_id, "anime").await;
+    add_indexer_kind(
+        &app.state,
+        &newznab,
+        "newznab",
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[0]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["guid"], "guid-abs-nzb");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    assert_eq!(releases[0]["protocol"], "usenet");
+    newznab.verify().await;
 }
 
 #[tokio::test]
