@@ -1,9 +1,33 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+
+/// Answers every request with `head` and `body`, without Content-Length, so
+/// the client must read a streaming body.
+async fn serve_without_content_length(head: &'static str, body: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 1024];
+                let _ = socket.read(&mut request).await;
+                let head = format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
 
 fn fixed_now() -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000, 0).unwrap()
@@ -307,6 +331,218 @@ async fn a_download_follows_a_same_host_redirect_and_caps_the_body() {
             assert!(reason.contains("larger than"), "{reason}");
         }
         other => panic!("expected a size error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_download_follows_a_cross_host_redirect_and_a_multi_hop_chain() {
+    let cdn = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/files/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(vec![4, 5, 6], "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&cdn)
+        .await;
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/files/1.torrent", cdn.uri())),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &tracker.uri(), "key");
+    assert_eq!(
+        http.download_file(&format!("{}/dl.torrent", tracker.uri()))
+            .await
+            .unwrap(),
+        DownloadedRelease::File(vec![4, 5, 6])
+    );
+    tracker.verify().await;
+    cdn.verify().await;
+
+    let chain = MockServer::start().await;
+    for (from, to) in [("/one", "/two"), ("/two", "/three")] {
+        Mock::given(method("GET"))
+            .and(path(from))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+            .expect(1)
+            .mount(&chain)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/three"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(vec![7, 8], "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&chain)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &chain.uri(), "key");
+    assert_eq!(
+        http.download_file(&format!("{}/one", chain.uri()))
+            .await
+            .unwrap(),
+        DownloadedRelease::File(vec![7, 8])
+    );
+    chain.verify().await;
+}
+
+#[tokio::test]
+async fn a_streaming_download_caps_at_the_exact_limit() {
+    let exact = serve_without_content_length(
+        "200 OK\r\nContent-Type: application/x-bittorrent",
+        vec![b'a'; MAX_RESPONSE_BYTES],
+    )
+    .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &exact, "key");
+    match http
+        .download_file(&format!("{exact}/exact.torrent"))
+        .await
+        .unwrap()
+    {
+        DownloadedRelease::File(body) => assert_eq!(body.len(), MAX_RESPONSE_BYTES),
+        other => panic!("expected the exact-limit body, got {other:?}"),
+    }
+    drop(http);
+
+    let over = serve_without_content_length(
+        "200 OK\r\nContent-Type: application/x-bittorrent",
+        vec![b'a'; MAX_RESPONSE_BYTES + 1],
+    )
+    .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &over, "key");
+    match http.download_file(&format!("{over}/over.torrent")).await {
+        Err(HttpFailure::Unavailable(reason)) => {
+            assert!(reason.contains("larger than"), "{reason}");
+        }
+        other => panic!("expected a size error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_download_error_element_is_classified_and_a_large_500_stays_http_500() {
+    let error_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/limited.torrent"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(r#"<error code="429" description="slow down download-secret" />"#),
+        )
+        .mount(&error_server)
+        .await;
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        &error_server.uri(),
+        "download-secret",
+    );
+    match http
+        .download_file(&format!("{}/limited.torrent", error_server.uri()))
+        .await
+    {
+        Err(HttpFailure::ErrorElement {
+            code,
+            description,
+            status,
+            ..
+        }) => {
+            assert_eq!(code, 429);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(description.contains("[redacted]"), "{description}");
+            assert!(!description.contains("download-secret"));
+        }
+        other => panic!("expected an error element, got {other:?}"),
+    }
+
+    let big = serve_without_content_length(
+        "500 Internal Server Error\r\nContent-Type: text/plain",
+        vec![b'x'; MAX_RESPONSE_BYTES + 1],
+    )
+    .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &big, "key");
+    match http.download_file(&format!("{big}/big.torrent")).await {
+        Err(HttpFailure::HttpStatus { status, .. }) => assert_eq!(status, 500),
+        other => panic!("expected HTTP 500, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_download_error_scrubs_the_url_query_and_encoded_api_key() {
+    let server = MockServer::start().await;
+    let api_key = "key/with+symbols";
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("k", api_key)
+        .finish();
+    let encoded = encoded.strip_prefix("k=").unwrap();
+    let percent = "key%2Fwith%2Bsymbols";
+    let body = format!(
+        r#"<error code="202" description="bad passkey tracker-passkey key {api_key} {encoded} {percent}" />"#
+    );
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &server.uri(), api_key);
+    match http
+        .download_file(&format!(
+            "{}/release.torrent?passkey=tracker-passkey",
+            server.uri()
+        ))
+        .await
+    {
+        Err(HttpFailure::ErrorElement { description, .. }) => {
+            assert!(description.contains("[redacted]"), "{description}");
+            assert!(!description.contains("tracker-passkey"), "{description}");
+            assert!(!description.contains(api_key), "{description}");
+            assert!(!description.contains(encoded), "{description}");
+            assert!(!description.contains(percent), "{description}");
+        }
+        other => panic!("expected an error element, got {other:?}"),
+    }
+
+    let failed = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string("bad passkey tracker-passkey and key key/with+symbols"),
+        )
+        .mount(&failed)
+        .await;
+    let http = IndexerHttp::new(OutboundClient::new().unwrap(), &failed.uri(), api_key);
+    match http
+        .download_file(&format!(
+            "{}/release.torrent?passkey=tracker-passkey",
+            failed.uri()
+        ))
+        .await
+    {
+        Err(HttpFailure::HttpStatus { description, .. }) => {
+            assert!(!description.contains("tracker-passkey"), "{description}");
+            assert!(!description.contains(api_key), "{description}");
+        }
+        other => panic!("expected an HTTP status error, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_error_element_keeps_api_key_and_rate_limit_classes_on_server_errors() {
+    for (code, expected) in [
+        (100, IndexerError::ApiKey),
+        (429, IndexerError::RateLimited { retry_after: None }),
+    ] {
+        let failure = HttpFailure::ErrorElement {
+            code,
+            description: "classified".to_owned(),
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            retry_after: None,
+        };
+        assert_eq!(IndexerError::from_http(failure, false), expected);
     }
 }
 

@@ -333,7 +333,23 @@ local network, so private addresses cannot be blocked. The check is:
 - The blocked classes are link-local
   (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast and multicast,
   literal and resolved, for our own requests and for forwarded URLs.
-- Redirects are followed only to the same scheme, host and port, or from HTTP to HTTPS on the same host with default ports, at most 5.
+- Redirects on ordinary outbound requests are followed only to the same
+  scheme, host and port, or from HTTP to HTTPS on the same host with default
+  ports, at most 5.
+- Release-file downloads use a separate redirect policy. A redirect may cross
+  hosts, as Prowlarr or Jackett redirects to a tracker or a CDN, at most 5
+  hops. Every hop passes the checks above, including the resolved-address
+  guard at connect time, and an HTTPS download never redirects to HTTP. The
+  download request sets no credential or cookie headers, reqwest drops
+  Authorization and Cookie when the host or port changes, and Referer is
+  disabled so the query string of the download URL, which can hold an indexer
+  key or tracker passkey, never reaches another host. A redirect hop cannot
+  reach any address that a direct download URL from the indexer could not
+  reach: the same scheme, literal-address and resolved-address rules apply on
+  every hop. Through the indexer proxy the same limit as for a direct proxied
+  URL applies, because the proxy resolves the target name. The body cap stays
+  4 MiB, and a non-2xx download answer is read only as an 8 KiB prefix for an
+  indexer error element.
 - "Test" endpoints return a status and a short message, never the raw
   response body.
 

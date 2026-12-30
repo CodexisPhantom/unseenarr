@@ -124,7 +124,9 @@ impl IndexerError {
             } => {
                 let error =
                     Self::from_error_element(code, description, retry_after, newznab_limits);
-                if status.is_server_error() && !matches!(error, Self::RateLimited { .. }) {
+                if status.is_server_error()
+                    && !matches!(error, Self::RateLimited { .. } | Self::ApiKey)
+                {
                     Self::HttpStatus {
                         status: status.as_u16(),
                         description: error.to_string(),
@@ -615,11 +617,12 @@ impl IndexerHttp {
         &self.base_url
     }
 
-    fn scrub(&self, mut text: String) -> String {
-        if !self.api_key.is_empty() {
-            text = text.replace(self.api_key.as_str(), "[redacted]");
-        }
-        text
+    fn scrub(&self, text: String) -> String {
+        scrub_download_text(&text, "", &self.api_key)
+    }
+
+    fn scrub_download(&self, text: String, url: &str) -> String {
+        scrub_download_text(&text, url, &self.api_key)
     }
 
     fn unavailable(&self, error: reqwest::Error) -> String {
@@ -640,6 +643,7 @@ impl IndexerHttp {
         body: &str,
         status: StatusCode,
         retry_after: Option<Duration>,
+        url: Option<&str>,
     ) -> Option<HttpFailure> {
         let document = Document::parse(body).ok()?;
         let root = document.root_element();
@@ -650,7 +654,11 @@ impl IndexerHttp {
             .attribute("code")
             .and_then(|code| code.parse().ok())
             .unwrap_or(900);
-        let description = self.scrub(root.attribute("description").unwrap_or_default().to_owned());
+        let raw = root.attribute("description").unwrap_or_default().to_owned();
+        let description = match url {
+            Some(url) => self.scrub_download(raw, url),
+            None => self.scrub(raw),
+        };
         Some(HttpFailure::ErrorElement {
             code,
             description,
@@ -677,7 +685,7 @@ impl IndexerHttp {
             .await
             .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
         // Indexers put the error element on 200 and on 4xx/5xx alike.
-        if let Some(failure) = self.error_element(&body, status, retry_after) {
+        if let Some(failure) = self.error_element(&body, status, retry_after, None) {
             return Err(failure);
         }
         match status {
@@ -703,11 +711,13 @@ impl IndexerHttp {
 
     /// Fetches a release file through this client's proxy and pacer. A
     /// redirect to a magnet link is returned as [`DownloadedRelease::Magnet`].
-    /// Bodies are capped at [`MAX_RESPONSE_BYTES`] before buffering.
+    /// Redirects may cross hosts under the download policy in
+    /// [`crate::http::OutboundClient::download_request`]. Bodies are capped at
+    /// [`MAX_RESPONSE_BYTES`] before buffering.
     pub(crate) async fn download_file(&self, url: &str) -> Result<DownloadedRelease, HttpFailure> {
         let request = self
             .http
-            .request(Method::GET, url)
+            .download_request(Method::GET, url)
             .map_err(HttpFailure::Url)?;
         let response = self.send(request).await?;
         let status = response.status();
@@ -728,22 +738,49 @@ impl IndexerHttp {
             status if status.is_success() => {
                 let body = self.read_capped(response).await?;
                 if let Ok(text) = std::str::from_utf8(&body)
-                    && let Some(failure) = self.error_element(text, status, retry_after)
+                    && let Some(failure) = self.error_element(text, status, retry_after, Some(url))
                 {
                     return Err(failure);
                 }
                 Ok(DownloadedRelease::File(body))
             }
             status => {
-                let body = self.read_capped(response).await?;
-                let body = String::from_utf8_lossy(&body);
+                // Only a small prefix is needed to classify an error element.
+                // The rest of a large error body is dropped, and a huge 5xx
+                // answer still reports its HTTP status.
+                let prefix = self.read_prefix(response, ERROR_PREFIX_BYTES).await?;
+                let text = String::from_utf8_lossy(&prefix);
+                if let Some(failure) = self.error_element(&text, status, retry_after, Some(url)) {
+                    return Err(failure);
+                }
+                let scrubbed = self.scrub_download(text.into_owned(), url);
                 Err(HttpFailure::HttpStatus {
                     status: status.as_u16(),
-                    description: self.scrub(snippet(&body)),
+                    description: snippet(&scrubbed),
                     retry_after,
                 })
             }
         }
+    }
+
+    async fn read_prefix(
+        &self,
+        mut response: Response,
+        limit: usize,
+    ) -> Result<Vec<u8>, HttpFailure> {
+        let mut body = Vec::new();
+        while body.len() < limit {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|error| HttpFailure::Unavailable(self.unavailable(error)))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            let take = chunk.len().min(limit - body.len());
+            body.extend_from_slice(&chunk[..take]);
+        }
+        Ok(body)
     }
 
     async fn read_capped(&self, mut response: Response) -> Result<Vec<u8>, HttpFailure> {
@@ -778,6 +815,75 @@ impl IndexerHttp {
             body.extend_from_slice(&chunk);
         }
     }
+}
+
+/// The bytes of a non-2xx download body inspected for an error element.
+const ERROR_PREFIX_BYTES: usize = 8 * 1024;
+
+/// Replaces the API key, its form-encoded form and every query value of
+/// `url` with `[redacted]`. Error bodies and descriptions can echo any of
+/// them, and a tracker passkey in the download address must not reach logs or
+/// a 502 detail.
+pub fn scrub_download_text(text: &str, url: &str, api_key: &str) -> String {
+    let mut secrets: Vec<String> = Vec::new();
+    let mut add = |secret: &str| {
+        if !secret.is_empty() {
+            secrets.push(secret.to_owned());
+        }
+    };
+    add(api_key);
+    if !api_key.is_empty() {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("k", api_key)
+            .finish();
+        if let Some(encoded) = encoded.strip_prefix("k=") {
+            add(encoded);
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(api_key.as_bytes()).collect();
+        add(&encoded);
+        add(&percent_encode(api_key, true));
+        add(&percent_encode(api_key, false));
+    }
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(query) = parsed.query() {
+            for pair in query.split('&') {
+                let value = pair.split_once('=').map_or(pair, |(_, value)| value);
+                add(value);
+            }
+        }
+        for (_, value) in parsed.query_pairs() {
+            add(&value);
+        }
+    }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    let mut redacted = text.to_owned();
+    for secret in &secrets {
+        redacted = redacted.replace(secret.as_str(), "[redacted]");
+    }
+    redacted
+}
+
+fn percent_encode(text: &str, upper: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let high = char::from(HEX[usize::from(byte >> 4)]);
+            let low = char::from(HEX[usize::from(byte & 0x0f)]);
+            encoded.push('%');
+            if upper {
+                encoded.push(high.to_ascii_uppercase());
+                encoded.push(low.to_ascii_uppercase());
+            } else {
+                encoded.push(high);
+                encoded.push(low);
+            }
+        }
+    }
+    encoded
 }
 
 fn redirect_magnet(response: &Response) -> Option<String> {

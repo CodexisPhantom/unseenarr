@@ -221,13 +221,41 @@ fn redirect_policy() -> Policy {
             .previous()
             .last()
             .is_some_and(|from| keeps_credentials_safe(from, attempt.url()));
-        if attempt.previous().len() >= MAX_REDIRECTS {
+        if attempt.previous().len() > MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else if !safe || check_url(attempt.url()).is_err() {
             attempt.stop()
         } else {
             attempt.follow()
         }
+    })
+}
+
+/// Redirect policy for release-file downloads. Indexers such as Prowlarr and
+/// Jackett redirect a download to the tracker or a CDN on another host, so a
+/// hop may change host, but every hop still passes [`check_url`], keeps the
+/// client's resolved-address guard, refuses an HTTPS to HTTP downgrade, stops
+/// after [`MAX_REDIRECTS`] redirects, and returns a non-http(s) Location such
+/// as a magnet link to the caller instead of following it.
+fn download_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let Some(previous) = attempt.previous().last() else {
+            return attempt.stop();
+        };
+        let next = attempt.url();
+        if !matches!(next.scheme(), "http" | "https") {
+            return attempt.stop();
+        }
+        if previous.scheme() == "https" && next.scheme() != "https" {
+            return attempt.stop();
+        }
+        if check_url(next).is_err() {
+            return attempt.stop();
+        }
+        attempt.follow()
     })
 }
 
@@ -342,6 +370,7 @@ impl fmt::Debug for Proxy {
 pub struct OutboundClient {
     client: Client,
     streaming: Client,
+    download: Client,
 }
 
 impl OutboundClient {
@@ -362,26 +391,33 @@ impl OutboundClient {
         proxy: Option<&Proxy>,
         total_timeout: Option<Duration>,
     ) -> Result<Self, reqwest::Error> {
-        let builder = || {
-            let builder = Client::builder()
+        let builder = |policy: Policy, timeout: Option<Duration>, referer: bool| {
+            let mut builder = Client::builder()
                 // No system proxy: `HTTP_PROXY` and the other proxy variables are
                 // ignored, so the only proxy an indexer can use is the one in
                 // settings and a plain client never goes through one by surprise.
                 .no_proxy()
                 .dns_resolver(Arc::new(GuardedResolver))
-                .redirect(redirect_policy())
+                .redirect(policy)
                 .connect_timeout(Duration::from_secs(10));
-            match proxy {
-                Some(proxy) => builder.proxy(proxy.to_reqwest()),
-                None => builder,
+            if !referer {
+                builder = builder.referer(false);
             }
+            if let Some(proxy) = proxy {
+                builder = builder.proxy(proxy.to_reqwest());
+            }
+            if let Some(timeout) = timeout {
+                builder = builder.timeout(timeout);
+            }
+            builder.build()
         };
         Ok(Self {
-            client: match total_timeout {
-                Some(timeout) => builder().timeout(timeout).build()?,
-                None => builder().build()?,
-            },
-            streaming: builder().build()?,
+            client: builder(redirect_policy(), total_timeout, true)?,
+            streaming: builder(redirect_policy(), None, true)?,
+            // Downloads carry the indexer's URL key in the query string, so
+            // never let reqwest put the previous URL in a Referer header on a
+            // redirect to another host, and never keep cookies.
+            download: builder(download_redirect_policy(), total_timeout, false)?,
         })
     }
 
@@ -404,6 +440,13 @@ impl OutboundClient {
     /// total timeout. The caller must bound each read.
     pub fn streaming_request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
         self.request_with(&self.streaming, method, url)
+    }
+
+    /// Starts a release-file download. Redirects may cross hosts, unlike
+    /// [`Self::request`], with [`check_url`] on every hop and no referer or
+    /// cookie forwarding.
+    pub fn download_request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
+        self.request_with(&self.download, method, url)
     }
 
     fn request_with(
@@ -1167,6 +1210,149 @@ mod tests {
                 "{from} -> {to}"
             );
         }
+    }
+
+    /// A chain of `hops` redirects on one origin, ending with a 200 answer.
+    async fn redirect_chain(hops: usize) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0; 1024];
+                    let _ = socket.read(&mut buffer).await;
+                    let count = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reply = if count < hops {
+                        "HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn follows_exactly_five_redirects_and_refuses_a_sixth() {
+        let client = OutboundClient::new().unwrap();
+        let five = redirect_chain(5).await;
+        let response = client
+            .request(Method::GET, &format!("http://127.0.0.1:{}/", five.port()))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let six = redirect_chain(6).await;
+        let error = client
+            .request(Method::GET, &format!("http://127.0.0.1:{}/", six.port()))
+            .unwrap()
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_redirect());
+    }
+
+    #[tokio::test]
+    async fn a_download_redirect_may_cross_hosts_without_forwarding_credentials() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/file.torrent"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(b"torrent".to_vec(), "application/x-bittorrent"),
+            )
+            .expect(1)
+            .mount(&target)
+            .await;
+        let redirect = MockServer::start().await;
+        let location = format!("{}/file.torrent", target.uri());
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", location.as_str()))
+            .mount(&redirect)
+            .await;
+
+        let client = OutboundClient::new().unwrap();
+        let response = client
+            .download_request(
+                Method::GET,
+                &format!(
+                    "{}/download?apikey=secret&passkey=tracker-secret",
+                    redirect.uri()
+                ),
+            )
+            .unwrap()
+            .header("authorization", "Bearer secret")
+            .header("cookie", "session=secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"torrent");
+
+        let requests = target.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.url.path(), "/file.torrent");
+        assert_eq!(request.url.query(), None);
+        for name in ["authorization", "cookie", "referer"] {
+            assert!(
+                request.headers.get(name).is_none(),
+                "{name} reached the redirect target"
+            );
+        }
+        // The same request without the download policy does not leave the host.
+        let blocked = client
+            .request(
+                Method::GET,
+                &format!("{}/download?apikey=secret", redirect.uri()),
+            )
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 302);
+    }
+
+    #[tokio::test]
+    async fn a_download_redirect_to_a_magnet_stays_a_redirect_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let magnet = "magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223333";
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", magnet))
+            .mount(&server)
+            .await;
+        let client = OutboundClient::new().unwrap();
+        let response = client
+            .download_request(Method::GET, &format!("{}/download", server.uri()))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            magnet
+        );
     }
 
     #[tokio::test]
