@@ -560,6 +560,163 @@ c: &c [*b, *b]
 }
 
 #[test]
+fn yaml_anchors_after_libyaml_line_breaks_are_rejected() {
+    for line_break in ["\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+        let yaml = minimal().replacen("id: test", &format!("# comment{line_break}id: &a test"), 1);
+        let error = parse_definition("break.yml", SchemaVersion::V11, &yaml).unwrap_err();
+        assert_eq!(error.file, "break.yml");
+        assert!(
+            error.reason.starts_with("YAML anchors are not supported"),
+            "{line_break:?}: {}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("on line 2"),
+            "{line_break:?}: {}",
+            error.reason
+        );
+    }
+}
+
+#[test]
+fn yaml_anchors_in_crlf_files_are_rejected() {
+    let anchored = minimal()
+        .replacen("id: test", "id: &a test", 1)
+        .replace('\n', "\r\n");
+    let error = parse_definition("crlf.yml", SchemaVersion::V11, &anchored).unwrap_err();
+    assert_eq!(error.file, "crlf.yml");
+    assert!(
+        error.reason.starts_with("YAML anchors are not supported"),
+        "{}",
+        error.reason
+    );
+    assert!(error.reason.contains("on line 1"), "{}", error.reason);
+
+    let valid = minimal().replace('\n', "\r\n");
+    assert_eq!(parse_ok(&valid).id, "test");
+}
+
+#[test]
+fn yaml_libyaml_line_breaks_parse_without_anchors() {
+    for line_break in ["\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+        let yaml = minimal().replace('\n', line_break);
+        assert_eq!(parse_ok(&yaml).id, "test", "{line_break:?}");
+    }
+}
+
+#[test]
+fn yaml_line_break_anchor_bomb_is_rejected_before_expansion() {
+    let mut repeated = format!("# comment\rx: &a {}\rrefs:\r", "a".repeat(128 * 1024));
+    for _ in 0..26_000 {
+        repeated.push_str("- *a\r");
+    }
+    repeated.push('\n');
+    assert!(repeated.len() <= MAX_DEFINITION_BYTES);
+    let error = parse_definition("bomb.yml", SchemaVersion::V11, &repeated).unwrap_err();
+    assert_eq!(error.file, "bomb.yml");
+    assert!(
+        error.reason.starts_with("YAML anchors are not supported"),
+        "{}",
+        error.reason
+    );
+    assert!(error.reason.contains("on line 2"), "{}", error.reason);
+}
+
+#[test]
+fn yaml_anchors_are_rejected_at_every_node_position() {
+    let cases = [
+        (
+            "flow sequence node",
+            minimal().replace("search: [q]", "search: &a [q]"),
+        ),
+        (
+            "flow sequence entry",
+            minimal().replace("search: [q]", "search: [&a q]"),
+        ),
+        (
+            "flow mapping node",
+            minimal().replace(
+                "  categories:\n    '1': Movies",
+                "  categories: &a {'1': Movies}",
+            ),
+        ),
+        (
+            "flow mapping entry",
+            minimal().replace("'1': Movies", "'1': &a Movies"),
+        ),
+        (
+            "after a tag",
+            minimal().replace("id: test", "id: !!str &a test"),
+        ),
+        (
+            "before a tag",
+            minimal().replace("id: test", "id: &a !!str test"),
+        ),
+        ("on a key", minimal().replace("id: test", "&a id: test")),
+        (
+            "flow mapping key",
+            minimal().replace(
+                "  categories:\n    '1': Movies",
+                "  categories: {&a '1': Movies}",
+            ),
+        ),
+        (
+            "on a block scalar",
+            minimal().replace(
+                "description: A test definition",
+                "description: &a |-\n  A test definition",
+            ),
+        ),
+        (
+            "after a document marker",
+            format!("---\n{}", minimal().replace("id: test", "id: &a test")),
+        ),
+        ("after a tab", minimal().replace("id: test", "id:\t&a test")),
+    ];
+    for (name, yaml) in cases {
+        let error = parse_definition("anchors.yml", SchemaVersion::V11, &yaml).unwrap_err();
+        assert_eq!(error.file, "anchors.yml", "{name}");
+        assert!(
+            error.reason.starts_with("YAML anchors are not supported"),
+            "{name}: {}",
+            error.reason
+        );
+        assert!(error.reason.contains("on line"), "{name}: {}", error.reason);
+    }
+}
+
+#[test]
+fn yaml_anchors_and_aliases_in_later_documents_are_rejected() {
+    let anchored = format!("{}---\nid: &a second\n", minimal());
+    let error = parse_definition("second.yml", SchemaVersion::V11, &anchored).unwrap_err();
+    assert_eq!(error.file, "second.yml");
+    assert!(
+        error.reason.starts_with("YAML anchors are not supported"),
+        "{}",
+        error.reason
+    );
+    assert!(error.reason.contains("on line"), "{}", error.reason);
+
+    let aliased = format!("{}---\nrefs: [*a]\n", minimal());
+    let error = parse_definition("second.yml", SchemaVersion::V11, &aliased).unwrap_err();
+    assert_eq!(error.file, "second.yml");
+    assert!(
+        error.reason.starts_with("YAML aliases are not supported"),
+        "{}",
+        error.reason
+    );
+    assert!(error.reason.contains("on line"), "{}", error.reason);
+}
+
+#[test]
+fn yaml_syntax_errors_fail_closed_with_a_line_number() {
+    let error = parse_definition("broken.yml", SchemaVersion::V11, "id: [unclosed").unwrap_err();
+    assert_eq!(error.file, "broken.yml");
+    assert!(error.reason.contains("invalid YAML"), "{}", error.reason);
+    assert!(error.reason.contains("on line"), "{}", error.reason);
+}
+
+#[test]
 fn ampersands_and_stars_in_scalars_are_allowed() {
     let yaml = minimal()
         .replacen(
@@ -570,7 +727,7 @@ fn ampersands_and_stars_in_scalars_are_allowed() {
         .replace("name: Test", "name: Test & *")
         .replace(
             "description: A test definition",
-            "description: |-\n  A & B\n  * not an alias",
+            "description: |-\n  A & B\n  * not an alias\n  &a is text",
         )
         .replace("encoding: UTF-8", "encoding: \"UTF-8 & *\"")
         .replace("selector: a.title", "selector: a[href*=\"x\"]");
@@ -580,6 +737,7 @@ fn ampersands_and_stars_in_scalars_are_allowed() {
     assert_eq!(definition.encoding, "UTF-8 & *");
     assert!(definition.description.contains("A & B"));
     assert!(definition.description.contains("* not an alias"));
+    assert!(definition.description.contains("&a is text"));
 }
 
 #[test]

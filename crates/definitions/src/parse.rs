@@ -1,10 +1,13 @@
 //! Entry points that turn definition bytes into a validated model.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+
+use saphyr_parser::{Event, Parser, ScanError};
 
 use crate::model::{Definition, Filter, SelectorBlock, SelectorField};
 use crate::schema::SchemaVersion;
@@ -140,349 +143,90 @@ pub fn parse_definition_file(
 
 // serde_yaml 0.9.34+deprecated caps repetition but not alias expansion, so a
 // small file can allocate gigabytes. The pinned Prowlarr definitions use no
-// anchors or aliases, so reject them before deserializing. A parser migration
-// must keep this memory bound.
+// anchors or aliases, so reject them before deserializing. Walk parser events
+// without building a document tree so this check stays bounded by the input
+// size. A parser migration must keep this memory bound.
 fn reject_yaml_anchors_and_aliases(file: &str, text: &str) -> Result<(), DefinitionError> {
-    YamlScan::new(text).run(file)
-}
-
-struct YamlScan<'a> {
-    bytes: &'a [u8],
-    index: usize,
-    line: usize,
-    flow_depth: usize,
-    node_start: bool,
-    at_line_start: bool,
-    line_indent: usize,
-    plain_continuation: Option<usize>,
-}
-
-impl<'a> YamlScan<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            bytes: text.as_bytes(),
-            index: 0,
-            line: 1,
-            flow_depth: 0,
-            node_start: true,
-            at_line_start: true,
-            line_indent: 0,
-            plain_continuation: None,
-        }
-    }
-
-    fn run(mut self, file: &str) -> Result<(), DefinitionError> {
-        while self.index < self.bytes.len() {
-            let byte = self.bytes[self.index];
-            if byte == b'\r' {
-                self.index += 1;
-                continue;
-            }
-            if byte == b'\n' {
-                self.line += 1;
-                self.index += 1;
-                self.at_line_start = true;
-                self.node_start = true;
-                continue;
-            }
-            if self.at_line_start {
-                self.at_line_start = false;
-                let line_start = self.index;
-                let mut cursor = line_start;
-                while cursor < self.bytes.len() && self.bytes[cursor] == b' ' {
-                    cursor += 1;
-                }
-                let indent = cursor - line_start;
-                self.line_indent = indent;
-                let next = self.bytes.get(cursor).copied();
-                if matches!(next, None | Some(b'\n' | b'\r' | b'#')) {
-                    self.index = cursor;
-                    if next == Some(b'#') {
-                        self.plain_continuation = None;
-                    }
-                    self.node_start = false;
-                    continue;
-                }
-                if indent == 0 && next == Some(b'%') {
-                    self.plain_continuation = None;
-                    self.skip_to_line_end();
-                    continue;
-                }
-                if indent == 0 && self.is_document_marker(cursor) {
-                    self.plain_continuation = None;
-                    self.index = cursor + 3;
-                    self.node_start = true;
-                    continue;
-                }
-                if let Some(base) = self.plain_continuation
-                    && indent > base
-                {
-                    self.index = cursor;
-                    self.node_start = false;
-                    self.scan_plain_scalar();
-                    continue;
-                }
-                self.plain_continuation = None;
-                self.index = cursor;
-                self.node_start = true;
-                continue;
-            }
-            if matches!(byte, b' ' | b'\t') {
-                self.index += 1;
-                continue;
-            }
-            if byte == b'#' {
-                self.plain_continuation = None;
-                self.skip_to_line_end();
-                continue;
-            }
-            if matches!(byte, b'&' | b'*') && self.node_start {
-                return Err(self.indicator_error(file, byte));
-            }
-            match byte {
-                b'"' if self.node_start => {
-                    self.index += 1;
-                    self.scan_double_quoted();
-                    self.node_start = false;
-                }
-                b'\'' if self.node_start => {
-                    self.index += 1;
-                    self.scan_single_quoted();
-                    self.node_start = false;
-                }
-                b'|' | b'>' if self.node_start => {
-                    self.scan_block_scalar();
-                }
-                b'!' if self.node_start => {
-                    self.index += 1;
-                    while self.index < self.bytes.len()
-                        && !matches!(
-                            self.bytes[self.index],
-                            b' ' | b'\t' | b'\n' | b'\r' | b',' | b'[' | b']' | b'{' | b'}'
-                        )
-                    {
-                        self.index += 1;
-                    }
-                    self.node_start = true;
-                }
-                b'[' | b'{' => {
-                    self.flow_depth += 1;
-                    self.node_start = true;
-                    self.index += 1;
-                }
-                b']' | b'}' => {
-                    self.flow_depth = self.flow_depth.saturating_sub(1);
-                    self.node_start = false;
-                    self.index += 1;
-                }
-                b',' if self.flow_depth > 0 => {
-                    self.node_start = true;
-                    self.index += 1;
-                }
-                b':' => {
-                    self.index += 1;
-                    let next = self.bytes.get(self.index).copied();
-                    let separator = next
-                        .is_none_or(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
-                        || (self.flow_depth > 0 && matches!(next, Some(b',' | b']' | b'}')));
-                    self.node_start = separator;
-                    if separator {
-                        self.plain_continuation = None;
-                    }
-                }
-                b'-' | b'?' if self.node_start => {
-                    let next = self.bytes.get(self.index + 1).copied();
-                    if next.is_none_or(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r')) {
-                        self.index += 1;
-                        self.node_start = true;
-                        self.plain_continuation = None;
-                    } else {
-                        self.scan_plain_scalar();
-                        self.node_start = false;
-                    }
-                }
-                _ if self.node_start => {
-                    self.scan_plain_scalar();
-                    self.node_start = false;
-                }
-                _ => {
-                    self.index += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn indicator_error(&self, file: &str, indicator: u8) -> DefinitionError {
-        let kind = if indicator == b'&' {
-            "anchors"
-        } else {
-            "aliases"
+    // libyaml ends lines and comments at CR, U+0085, U+2028 and U+2029, while
+    // saphyr follows YAML 1.2 and ends them only at CR and LF. Normalize the
+    // guard input to libyaml's line structure so neither parser can hide an
+    // anchor from the other. serde_yaml still receives the original text.
+    let normalized = normalize_line_breaks(text);
+    let mut parser = Parser::new_from_str(&normalized);
+    while let Some(event) = parser.next_event() {
+        let (event, span) = match event {
+            Ok(event) => event,
+            Err(error) => return Err(parser_error(file, &error)),
         };
-        DefinitionError::new(
-            file,
-            "",
-            format!(
-                "YAML {kind} are not supported; found `{}` on line {}",
-                indicator as char, self.line
-            ),
-        )
+        let line = span.start.line();
+        match event {
+            Event::Alias(_) => return Err(alias_error(file, line)),
+            Event::Scalar(_, _, anchor_id, _)
+            | Event::SequenceStart(anchor_id, _)
+            | Event::MappingStart(anchor_id, _)
+                if anchor_id != 0 =>
+            {
+                return Err(anchor_error(file, line));
+            }
+            _ => {}
+        }
     }
+    Ok(())
+}
 
-    fn skip_to_line_end(&mut self) {
-        while self.index < self.bytes.len() && self.bytes[self.index] != b'\n' {
-            self.index += 1;
+fn normalize_line_breaks(text: &str) -> Cow<'_, str> {
+    if !text
+        .chars()
+        .any(|ch| matches!(ch, '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push('\n');
+            }
+            '\u{85}' | '\u{2028}' | '\u{2029}' => normalized.push('\n'),
+            _ => normalized.push(ch),
         }
     }
+    Cow::Owned(normalized)
+}
 
-    fn is_document_marker(&self, cursor: usize) -> bool {
-        if cursor + 3 > self.bytes.len() {
-            return false;
-        }
-        let marker = &self.bytes[cursor..cursor + 3];
-        if marker != b"---" && marker != b"..." {
-            return false;
-        }
-        matches!(
-            self.bytes.get(cursor + 3).copied(),
-            None | Some(b' ' | b'\t' | b'\n' | b'\r')
-        )
-    }
+fn anchor_error(file: &str, line: usize) -> DefinitionError {
+    DefinitionError::new(
+        file,
+        "",
+        format!("YAML anchors are not supported; found `&` on line {line}"),
+    )
+}
 
-    fn scan_double_quoted(&mut self) {
-        while self.index < self.bytes.len() {
-            match self.bytes[self.index] {
-                b'\\' => {
-                    self.index += 1;
-                    if self.index < self.bytes.len() {
-                        if self.bytes[self.index] == b'\n' {
-                            self.line += 1;
-                        }
-                        self.index += 1;
-                    }
-                }
-                b'"' => {
-                    self.index += 1;
-                    break;
-                }
-                b'\n' => {
-                    self.line += 1;
-                    self.index += 1;
-                }
-                _ => self.index += 1,
-            }
-        }
-    }
+fn alias_error(file: &str, line: usize) -> DefinitionError {
+    DefinitionError::new(
+        file,
+        "",
+        format!("YAML aliases are not supported; found `*` on line {line}"),
+    )
+}
 
-    fn scan_single_quoted(&mut self) {
-        while self.index < self.bytes.len() {
-            match self.bytes[self.index] {
-                b'\'' => {
-                    if self.bytes.get(self.index + 1) == Some(&b'\'') {
-                        self.index += 2;
-                    } else {
-                        self.index += 1;
-                        break;
-                    }
-                }
-                b'\n' => {
-                    self.line += 1;
-                    self.index += 1;
-                }
-                _ => self.index += 1,
-            }
-        }
+fn parser_error(file: &str, error: &ScanError) -> DefinitionError {
+    let line = error.marker().line();
+    // saphyr resolves aliases as it parses, so an alias that names no anchor
+    // in the current document is reported as this scan error instead of an
+    // Event::Alias.
+    if error.info() == "while parsing node, found unknown anchor" {
+        return alias_error(file, line);
     }
-
-    fn scan_plain_scalar(&mut self) {
-        let mut previous_was_space = false;
-        let mut ended_at_line_end = false;
-        while self.index < self.bytes.len() {
-            let byte = self.bytes[self.index];
-            if matches!(byte, b'\n' | b'\r') {
-                ended_at_line_end = true;
-                break;
-            }
-            if self.flow_depth > 0 && matches!(byte, b',' | b'[' | b']' | b'{' | b'}') {
-                break;
-            }
-            if byte == b':' {
-                let next = self.bytes.get(self.index + 1).copied();
-                let separator = next
-                    .is_none_or(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
-                    || (self.flow_depth > 0 && matches!(next, Some(b',' | b']' | b'}')));
-                if separator {
-                    break;
-                }
-                previous_was_space = false;
-                self.index += 1;
-                continue;
-            }
-            if byte == b'#' && previous_was_space {
-                break;
-            }
-            previous_was_space = matches!(byte, b' ' | b'\t');
-            self.index += 1;
-        }
-        if ended_at_line_end {
-            self.plain_continuation.get_or_insert(self.line_indent);
-        } else {
-            self.plain_continuation = None;
-        }
-    }
-
-    fn scan_block_scalar(&mut self) {
-        let header_indent = self.line_indent;
-        self.plain_continuation = None;
-        self.skip_to_line_end();
-        if self.index >= self.bytes.len() {
-            self.at_line_start = true;
-            self.node_start = true;
-            return;
-        }
-        self.line += 1;
-        self.index += 1;
-        loop {
-            if self.index >= self.bytes.len() {
-                break;
-            }
-            let line_start = self.index;
-            let mut cursor = line_start;
-            while cursor < self.bytes.len() && self.bytes[cursor] == b' ' {
-                cursor += 1;
-            }
-            let indent = cursor - line_start;
-            if cursor >= self.bytes.len() {
-                self.index = cursor;
-                break;
-            }
-            if self.bytes[cursor] == b'\n' {
-                self.line += 1;
-                self.index = cursor + 1;
-                continue;
-            }
-            if self.bytes[cursor] == b'\r' && self.bytes.get(cursor + 1) == Some(&b'\n') {
-                self.line += 1;
-                self.index = cursor + 2;
-                continue;
-            }
-            if indent <= header_indent {
-                self.index = line_start;
-                self.at_line_start = true;
-                self.node_start = true;
-                return;
-            }
-            self.index = cursor;
-            self.skip_to_line_end();
-            if self.index >= self.bytes.len() {
-                break;
-            }
-            self.line += 1;
-            self.index += 1;
-        }
-        self.at_line_start = true;
-        self.node_start = true;
-    }
+    DefinitionError::new(
+        file,
+        "",
+        format!("invalid YAML: {} on line {line}", error.info()),
+    )
 }
 
 fn serde_error(
