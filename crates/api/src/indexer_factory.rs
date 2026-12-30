@@ -19,6 +19,7 @@ pub(crate) fn is_supported_kind(kind: &str) -> bool {
     SUPPORTED_KINDS.contains(&kind)
 }
 
+#[derive(Debug)]
 pub(crate) enum BuildError {
     Unsupported(String),
     Proxy(Problem),
@@ -110,5 +111,39 @@ impl IndexerFactory {
                 model.kind
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unseenarr_core::indexer::{NEWZNAB, TORZNAB};
+
+    #[test]
+    fn supported_kinds_are_torznab_and_newznab() {
+        assert!(is_supported_kind(TORZNAB));
+        assert!(is_supported_kind(NEWZNAB));
+        assert!(!is_supported_kind("cardigann"));
+        assert!(!is_supported_kind(""));
+    }
+
+    #[test]
+    fn check_kind_accepts_supported_and_rejects_unknown_kinds() {
+        assert!(IndexerFactory::check_kind(TORZNAB).is_ok());
+        assert!(IndexerFactory::check_kind(NEWZNAB).is_ok());
+        let error = IndexerFactory::check_kind("other").expect_err("an unknown kind is rejected");
+        assert!(matches!(error, BuildError::Unsupported(_)));
+        assert_eq!(error.message(), "unsupported indexer kind `other`");
+    }
+
+    #[test]
+    fn unsupported_build_error_message_names_the_kind() {
+        let error = BuildError::Unsupported("unsupported indexer kind `cardigann`".to_owned());
+        assert!(matches!(error, BuildError::Unsupported(_)));
+        assert_eq!(error.message(), "unsupported indexer kind `cardigann`");
+        assert_eq!(
+            BuildError::NotPrepared.message(),
+            "the indexer client was not prepared for this traffic mode"
+        );
     }
 }
