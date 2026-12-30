@@ -729,7 +729,14 @@ pub async fn create_request(
             .await;
         }
         TargetKind::Show => {
-            notify(&state, "request_created", notification_payload(&created)).await;
+            crate::events::emit(
+                &state,
+                "show.requested",
+                notification_payload(&created),
+                &actor.event_actor(),
+                Some(&format!("request:{}", created.id)),
+            )
+            .await;
         }
     }
     publish_updated(&state, &created);
@@ -904,7 +911,20 @@ pub async fn deny_request(
     let event = Event::new("request.denied")
         .target("request", id)
         .data(data);
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    let actor = Actor::of(&state, &caller).await;
+    record(&state, &actor, &ip, event).await;
+    let mut payload = notification_payload(&updated);
+    if let Some(reason) = reason {
+        payload["reason"] = json!(reason);
+    }
+    crate::events::emit(
+        &state,
+        "request.denied",
+        payload,
+        &actor.event_actor(),
+        Some(&format!("request:{}", updated.id)),
+    )
+    .await;
     notify(&state, "request_denied", notification_payload(&updated)).await;
     publish_updated(&state, &updated);
     Ok(Json(updated.into()))
@@ -1255,6 +1275,22 @@ async fn add_show(
                 .target("show", created.id)
                 .data(json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }));
             record(state, actor, ip, event).await;
+            crate::events::emit(
+                state,
+                "show.added",
+                json!({
+                    "showId": created.id,
+                    "tmdbId": created.tmdb_id,
+                    "tvdbId": created.tvdb_id,
+                    "title": created.title,
+                    "year": created.year,
+                    "rootFolderId": root_folder_id,
+                    "libraryId": row.library_id,
+                }),
+                &actor.event_actor(),
+                Some(&format!("show:{}", created.id)),
+            )
+            .await;
             state.publish_show_changed_in_library(created.id, row.library_id);
             AddResult::Created(created.id)
         }
@@ -1408,6 +1444,19 @@ async fn decide_and_fulfil(
         .target("request", approved.id)
         .data(approved_data);
     record(state, &actor, ip, event).await;
+    let mut approved_payload = notification_payload(&approved);
+    approved_payload["selfApproval"] = json!(self_approval);
+    if retry {
+        approved_payload["retry"] = json!(true);
+    }
+    crate::events::emit(
+        state,
+        "request.approved",
+        approved_payload,
+        &actor.event_actor(),
+        Some(&format!("request:{}", approved.id)),
+    )
+    .await;
     notify(state, "request_approved", notification_payload(&approved)).await;
     publish_updated(state, &approved);
 

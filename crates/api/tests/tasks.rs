@@ -980,3 +980,37 @@ async fn a_reschedule_during_a_run_resolves_the_interval_once() {
     assert_eq!(writes().await, 1, "a pending reschedule resolved twice");
     scheduler.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_task_emits_a_task_failed_event() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.fail_event",
+        Interval::Fixed(3600),
+        handler(|| async { Err("boom".to_owned()) }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    scheduler.trigger("test.fail_event").await.unwrap();
+    let row = wait_for_status(&state, "test.fail_event", "failed").await;
+    assert_eq!(row.last_error.as_deref(), Some("boom"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = db::events::list(&state.db).await.unwrap();
+        if let Some(event) = events
+            .iter()
+            .find(|event| event.kind == "task.failed" && event.payload["name"] == "test.fail_event")
+        {
+            assert_eq!(event.payload["error"], "boom");
+            assert_eq!(event.actor, "system");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for task.failed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    scheduler.shutdown().await;
+}

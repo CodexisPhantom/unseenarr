@@ -483,13 +483,16 @@ Created by migration `m0042_domain_events` (ADR 0015).
 
 Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
 `download.completed`, `download.failed`, `import.completed`, `import.failed`
-and `search.empty`. `db::events::emit` stores the row. An emit whose kind and
+`search.empty`, `show.added`, `show.requested`, `request.approved`,
+`request.denied`, `subtitle.downloaded` and `task.failed`. `db::events::emit`
+stores the row. An emit whose kind and
 dedupe key already exist returns the stored row and does not write a second
 one; events without a natural identity leave `dedupe_key` null. The API
 wrapper `events::emit` also queues the notification events a domain event
 maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
 `download.failed` and `import.failed` to `failed`, and `movie.requested` to
-`request_created`. The other kinds store only the event row. An actor caused
+`request_created` and `show.requested` to `request_created`. The other kinds
+store only the event row. An actor caused
 by an AI agent starts with `agent:`; such events never trigger rules.
 
 The daily `events.prune` task deletes events whose `created_at` is older than

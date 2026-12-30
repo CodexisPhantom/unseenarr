@@ -1013,6 +1013,19 @@ async fn run_task(
         tracing::warn!(%write_error, task = %task.name, "store task result failed");
     }
     state.publish_task_status(&task.name, status);
+    if status == "failed" {
+        crate::events::emit(
+            &state,
+            "task.failed",
+            serde_json::json!({
+                "name": task.name,
+                "error": error.unwrap_or_default(),
+            }),
+            crate::events::SYSTEM_ACTOR,
+            None,
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

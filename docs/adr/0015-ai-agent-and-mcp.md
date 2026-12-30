@@ -6,7 +6,8 @@ Implementation: #519 to #529 (listed under Consequences). Built so far: #519
 loop), #524 (approval flow), #525 (events), #526 (rules), #527 (MCP read tools,
 resources and prompts), #528 (MCP write and destructive tools with
 confirmation), #662 (configuration, profile and TRaSH guide tools) and #663
-(scheduled rules, rule approvals and the Automations page).
+(scheduled rules, rule approvals and the Automations page). #665 adds library
+tools and more rule events.
 
 Amendment (2026-12-26, #663). A rule may use the reserved event kind
 `schedule` with a 5-field UTC cron expression instead of an event. One run is
@@ -48,7 +49,7 @@ names and provider text are written by strangers.
 - A caller sees only the tools its permissions allow. A tool it lacks is not
   listed, and a call to it is refused on the server.
 - Not exposed through either feature: users, roles, API keys, ownership,
-  backups, proxy settings, AI providers, AI rules, libraries, root folder
+  backups, proxy settings, AI providers, AI rules, library writes, root folder
   writes, and secrets, connection URLs, usernames or host paths.
 - Change (2026-12-26, #662): the assistant and MCP expose tools for selected
   settings sections, quality profiles, custom formats, quality sizes,
@@ -61,6 +62,16 @@ names and provider text are written by strangers.
   auto-approve and MCP clients must confirm them. Quality profile, custom
   format, quality size, language profile, tag and TRaSH apply and sync writes
   are mutate. This changes the earlier exclusion of settings writes.
+- Change (2026-12-27, #665): the assistant and MCP expose tools for movie and
+  show lookup, adding a show, searching releases for a movie, episode or
+  season, starting the automatic search for a movie or show, setting season
+  and episode monitoring, approving, denying and cancelling requests, listing
+  and removing blocklist entries, scanning and downloading subtitles, listing
+  and changing collections, and listing libraries. Removing a blocklist entry
+  is destructive; the other writes are mutate. New rule events:
+  `show.added`, `show.requested`, `request.approved`, `request.denied`,
+  `subtitle.downloaded` and `task.failed`. Events caused by an agent action
+  keep an `agent:` actor and never trigger rules.
 
 ### AI agent
 
@@ -94,7 +105,9 @@ names and provider text are written by strangers.
 - **Events.** A new `events` table records domain events: `movie.added`,
   `movie.requested` (from the request flow of ADR 0013), `release.grabbed`,
   `download.completed`, `download.failed`, `import.completed`, `import.failed`,
-  `search.empty`. Code that now calls notifications directly calls
+  `search.empty`, `show.added`, `show.requested`, `request.approved`,
+  `request.denied`, `subtitle.downloaded` and `task.failed`. Code that now
+  calls notifications directly calls
   `events::emit`, which stores the event, queues notifications and wakes
   matching rules. The SSE bus stays UI-only.
 - **Loop prevention.** An event caused by an agent action carries an `agent:`

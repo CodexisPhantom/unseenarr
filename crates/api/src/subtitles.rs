@@ -1808,7 +1808,24 @@ pub async fn download_movie_subtitle(
             "providerId": candidate.id,
             "score": score,
         }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    let actor = Actor::of(&state, &caller).await;
+    record(&state, &actor, &ip, event).await;
+    crate::events::emit(
+        &state,
+        "subtitle.downloaded",
+        json!({
+            "subtitleId": row.id,
+            "movieId": id,
+            "movieFileId": file.id,
+            "language": candidate.language,
+            "kind": kind.as_str(),
+            "providerId": candidate.id,
+            "score": score,
+        }),
+        &actor.event_actor(),
+        Some(&format!("subtitle:{}", row.id)),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(Subtitle::from(row))))
 }
 
@@ -2247,7 +2264,24 @@ pub async fn download_episode_subtitle(
             "providerId": candidate.id,
             "score": score,
         }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    let actor = Actor::of(&state, &caller).await;
+    record(&state, &actor, &ip, event).await;
+    crate::events::emit(
+        &state,
+        "subtitle.downloaded",
+        json!({
+            "subtitleId": row.id,
+            "showId": id,
+            "episodeFileId": file.id,
+            "language": candidate.language,
+            "kind": kind.as_str(),
+            "providerId": candidate.id,
+            "score": score,
+        }),
+        &actor.event_actor(),
+        Some(&format!("subtitle:{}", row.id)),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(Subtitle::from(row))))
 }
 
@@ -2661,6 +2695,8 @@ pub struct Fetch {
 /// so the loop never asks which kind of media it holds.
 struct FetchOne {
     target: db::subtitles::Target,
+    movie_id: Option<i32>,
+    show_id: Option<i32>,
     title: String,
     tmdb_id: Option<i32>,
     imdb_id: Option<String>,
@@ -2685,6 +2721,8 @@ async fn movie_fetch_items(
         };
         items.push(FetchOne {
             target: db::subtitles::Target::MovieFile(wanted.file.id),
+            movie_id: Some(wanted.movie.id),
+            show_id: None,
             title: wanted.movie.title.clone(),
             tmdb_id: Some(wanted.movie.tmdb_id),
             imdb_id: wanted.movie.imdb_id.clone(),
@@ -2714,6 +2752,8 @@ async fn episode_fetch_items(
         };
         items.push(FetchOne {
             target: db::subtitles::Target::EpisodeFile(wanted.file.id),
+            movie_id: None,
+            show_id: Some(wanted.show.id),
             title: wanted.show.title.clone(),
             tmdb_id: wanted.show.tmdb_id,
             imdb_id: wanted.show.imdb_id.clone(),
@@ -2928,6 +2968,56 @@ async fn fetch(state: &AppState, wanted: Vec<FetchOne>) -> Result<Fetch, String>
         };
         if recorded {
             summary.downloaded += 1;
+            let row = match item.target {
+                db::subtitles::Target::MovieFile(file_id) => {
+                    db::subtitles::find_for_movie_file(
+                        &state.db,
+                        file_id,
+                        &item.language,
+                        item.kind,
+                    )
+                    .await
+                }
+                db::subtitles::Target::EpisodeFile(file_id) => {
+                    db::subtitles::find_for_episode_file(
+                        &state.db,
+                        file_id,
+                        &item.language,
+                        item.kind,
+                    )
+                    .await
+                }
+            };
+            if let Ok(Some(row)) = row {
+                let payload = match item.target {
+                    db::subtitles::Target::MovieFile(file_id) => json!({
+                        "subtitleId": row.id,
+                        "movieId": item.movie_id,
+                        "movieFileId": file_id,
+                        "language": item.language,
+                        "kind": item.kind.as_str(),
+                        "providerId": candidate.id,
+                        "score": score,
+                    }),
+                    db::subtitles::Target::EpisodeFile(file_id) => json!({
+                        "subtitleId": row.id,
+                        "showId": item.show_id,
+                        "episodeFileId": file_id,
+                        "language": item.language,
+                        "kind": item.kind.as_str(),
+                        "providerId": candidate.id,
+                        "score": score,
+                    }),
+                };
+                crate::events::emit(
+                    state,
+                    "subtitle.downloaded",
+                    payload,
+                    crate::events::SYSTEM_ACTOR,
+                    Some(&format!("subtitle:{}", row.id)),
+                )
+                .await;
+            }
         }
     }
     if summary.failed > 0 {

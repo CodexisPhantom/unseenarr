@@ -738,21 +738,28 @@ are treated as untrusted and cannot widen the offered tools or approve a call.
 The assistant can read and change selected settings sections, quality
 profiles, custom formats, quality sizes, language profiles, tags, TRaSH
 guides, indexers, download clients, notification targets, tasks and subtitle
-settings. Users, roles, API keys, ownership, backups, proxy settings, AI
-providers, AI rules, libraries and root folder writes stay out. No tool asks
-for or returns a secret, connection URL, username or host path; enter those
-in the web interface. Root folders show only the id, media kind, library id
-and last path component. Settings writes, task runs, indexer, download client
-and notification writes, and every delete are destructive or security
-relevant: a person approves each call and rules cannot auto-approve it.
-Quality profiles, custom formats, quality sizes, language profiles, tags and
-TRaSH apply and sync are mutate, so they can be listed in `autoApprove`.
+settings. It can also look up movies and shows, add a show, search releases,
+start the automatic search for a movie or show, set season and episode
+monitoring, decide requests, manage the blocklist, scan and download
+subtitles, change collections and list libraries. Users, roles, API keys,
+ownership, backups, proxy settings, AI providers, AI rules and root folder
+writes stay out. No tool asks for or returns a secret, connection URL, username
+or host path; enter those in the web interface. Root folders show only the id,
+media kind, library id and last path component. Settings writes, task runs,
+indexer, download client and notification writes, blocklist removals and every
+delete are destructive or security relevant: a person approves each call and
+rules cannot auto-approve it. Quality profiles, custom formats, quality sizes,
+language profiles, tags, TRaSH apply and sync, title monitoring, show adds,
+automatic searches, request decisions, subtitle scans and downloads and
+collection changes are mutate, so they can be listed in `autoApprove`.
 
 Open Automations (`ai:manage`) to create, edit, enable, delete and run AI
 rules, and to read their runs. A rule fires on a persisted domain event
 (`movie.added`, `movie.requested`, `release.grabbed`, `download.completed`,
-`download.failed`, `import.completed`, `import.failed` and `search.empty`)
-when its filters match, or on a 5-field UTC cron schedule. Scheduled rules
+`download.failed`, `import.completed`, `import.failed`, `search.empty`,
+`show.added`, `show.requested`, `request.approved`, `request.denied`,
+`subtitle.downloaded` and `task.failed`) when its filters match, or on a
+5-field UTC cron schedule. Scheduled rules
 run once per slot, do not catch up on missed slots, and can be queued with
 Run now. The form edits the name, trigger, prompt template, provider, tools,
 auto-approval, debounce (events only), cooldown, runs per hour and tokens per

@@ -235,10 +235,12 @@ In order:
   and last path component. People enter connection details in the web
   interface.
 - Settings writes, task runs, indexer, download client and notification
-  writes, and every delete are destructive or security relevant. They wait for
-  a person, never auto-approve and MCP clients must confirm them. Quality
-  profile, custom format, quality size, language profile, tag and TRaSH apply
-  and sync writes are mutate.
+  writes, blocklist removals, and every delete are destructive or security
+  relevant. They wait for a person, never auto-approve and MCP clients must
+  confirm them. Quality profile, custom format, quality size, language
+  profile, tag and TRaSH apply and sync writes, title adds and monitoring,
+  automatic searches, request decisions, subtitle scans and downloads, and
+  collection changes are mutate.
 - Mutating calls are stored in `ai_approvals` with the exact arguments and
   wait for a person to approve them. The approval flow reloads the approver's
   live permissions and library scope. Destructive tools are never

@@ -724,14 +724,19 @@ During a chat turn the model receives the catalog tools the caller may use,
 with their input schemas. Read tools cover movies, shows, queue, history,
 indexers, requests, language profiles, quality profiles, custom formats,
 quality definitions, settings sections, tags, TRaSH guides, download clients,
-notification targets, root folders and tasks. Mutating tools include
-`add_movie`, `set_monitored`, `request_media`, `grab_release`,
-`retry_queue_item`, `match_queue_item`, `create_quality_profile`,
+notification targets, root folders, tasks, collections, libraries, movie and
+show lookups, release searches, blocklist entries and subtitle candidates.
+Mutating tools include `add_movie`, `add_show`, `set_monitored`,
+`set_season_monitored`, `set_episode_monitored`, `request_media`,
+`approve_request`, `deny_request`, `cancel_request`, `grab_release`,
+`search_movie_now`, `search_show_now`, `retry_queue_item`, `match_queue_item`,
+`scan_movie_subtitles`, `scan_show_subtitles`, `download_movie_subtitle`,
+`download_episode_subtitle`, `update_collection`, `create_quality_profile`,
 `update_quality_profile`, `create_custom_format`, `update_custom_format`,
 `update_quality_definition`, `create_language_profile`,
 `update_language_profile`, `create_tag`, `update_tag`,
 `apply_trash_guides` and `sync_trash_guides`. Destructive or
-security relevant tools include `run_task`,
+security relevant tools include `run_task`, `remove_blocklist_item`,
 `remove_queue_item`, `delete_movie`, `delete_show`, `delete_file`,
 `delete_quality_profile`, `delete_custom_format`, `delete_language_profile`,
 `delete_tag`,

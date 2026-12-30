@@ -1499,6 +1499,21 @@ async fn a_chosen_candidate_is_downloaded_once_and_never_overwrites() {
         SUBTITLE_FILE
     );
     assert_eq!(downloads_requested(&server).await, 1);
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let downloaded = events
+        .iter()
+        .find(|event| event.kind == "subtitle.downloaded")
+        .expect("subtitle.downloaded event");
+    assert_eq!(downloaded.payload["subtitleId"], reply["id"]);
+    assert_eq!(downloaded.payload["movieId"], json!(id));
+    assert_eq!(downloaded.payload["movieFileId"], json!(fid));
+    assert_eq!(downloaded.payload["language"], "en");
+    assert_eq!(downloaded.payload["kind"], "normal");
+    assert_eq!(downloaded.payload["providerId"], "90001");
+    assert_eq!(
+        downloaded.dedupe_key,
+        Some(format!("subtitle:{}", reply["id"]))
+    );
 
     // The same language and kind again: refused before quota is spent.
     let (status, reply) = lib

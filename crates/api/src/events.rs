@@ -89,6 +89,7 @@ fn notification_event(kind: &str) -> Option<&'static str> {
         "import.completed" => Some("imported"),
         "download.failed" | "import.failed" => Some("failed"),
         "movie.requested" => Some("request_created"),
+        "show.requested" => Some("request_created"),
         _ => None,
     }
 }

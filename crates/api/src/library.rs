@@ -1420,6 +1420,22 @@ pub async fn adopt_shows(
                 "folderName": item.folder_name,
             }));
         record(&state, &actor, &ip, event).await;
+        crate::events::emit(
+            &state,
+            "show.added",
+            json!({
+                "showId": show.id,
+                "tmdbId": show.tmdb_id,
+                "tvdbId": show.tvdb_id,
+                "title": show.title,
+                "year": show.year,
+                "rootFolderId": body.root_folder_id,
+                "libraryId": library_id,
+            }),
+            &actor.event_actor(),
+            Some(&format!("show:{}", show.id)),
+        )
+        .await;
         // Subtitle files next to the episode files are recorded too, as
         // for an adopted movie.
         let _ = crate::subtitles::scan_show(&state, &show).await;

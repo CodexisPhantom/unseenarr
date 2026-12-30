@@ -361,6 +361,210 @@ pub struct MatchQueueItemInput {
     pub movie_id: i32,
 }
 
+/// Input of `lookup_movies` and `lookup_shows`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LookupInput {
+    /// Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.
+    pub term: String,
+}
+
+fn default_all() -> String {
+    "all".to_owned()
+}
+
+/// Input of `add_show`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddShowInput {
+    /// TMDB id of the show. Required unless `tvdbId` is given.
+    #[serde(default)]
+    pub tmdb_id: Option<i32>,
+    /// TVDB id of the show. Required unless `tmdbId` is given.
+    #[serde(default)]
+    pub tvdb_id: Option<i32>,
+    pub root_folder_id: i32,
+    /// Episode files sit in season folders. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub season_folder: bool,
+    /// `standard`, `daily` or `anime`. Defaults to the type proposed from the
+    /// show's metadata.
+    #[serde(default)]
+    pub series_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    /// `all` or `none`. Defaults to `all`.
+    #[serde(default = "default_all")]
+    pub monitor_new_items: String,
+    /// `all`, `future`, `missing` or `none`. Defaults to `all`.
+    #[serde(default = "default_all")]
+    pub monitor_option: String,
+    /// One or more show quality profiles. The first is the primary profile.
+    #[serde(default)]
+    pub quality_profile_ids: Vec<i32>,
+    #[serde(default)]
+    pub tags: Vec<i32>,
+    /// Search for missing episodes at once after adding the show.
+    #[serde(default)]
+    pub search_on_add: bool,
+}
+
+/// Input of `search_movie_releases`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchMovieReleasesInput {
+    /// Movie id.
+    #[serde(alias = "movieId")]
+    pub id: i32,
+    /// Movie profile attachment id. Defaults to the movie's primary profile.
+    #[serde(default)]
+    pub profile_id: Option<i32>,
+}
+
+/// Input of `search_episode_releases`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchEpisodeReleasesInput {
+    /// Episode id.
+    #[serde(alias = "id")]
+    pub episode_id: i32,
+    /// Show quality profile id. Defaults to the show's primary profile.
+    #[serde(default)]
+    pub profile_id: Option<i32>,
+}
+
+/// Input of `search_season_releases`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchSeasonReleasesInput {
+    /// Show id.
+    #[serde(alias = "id")]
+    pub show_id: i32,
+    pub season_number: i32,
+    /// Show quality profile id. Defaults to the show's primary profile.
+    #[serde(default)]
+    pub profile_id: Option<i32>,
+}
+
+/// Input of `set_season_monitored`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetSeasonMonitoredInput {
+    /// Show id.
+    #[serde(alias = "id")]
+    pub show_id: i32,
+    pub season_number: i32,
+    pub monitored: bool,
+}
+
+/// Input of `set_episode_monitored`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetEpisodeMonitoredInput {
+    /// Show id.
+    #[serde(alias = "id")]
+    pub show_id: i32,
+    pub episode_id: i32,
+    pub monitored: bool,
+}
+
+/// Input of `deny_request`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DenyRequestInput {
+    /// Request id.
+    pub id: i32,
+    /// Optional reason the requester can read on the request.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Input of `search_movie_subtitles`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchMovieSubtitlesInput {
+    /// Movie id.
+    #[serde(alias = "id")]
+    pub movie_id: i32,
+    /// Movie file id.
+    pub file_id: i32,
+    /// A language code such as `en` or `pt-BR`.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub kind: Option<SubtitleKind>,
+}
+
+/// Input of `search_episode_subtitles`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchEpisodeSubtitlesInput {
+    /// Show id.
+    #[serde(alias = "id")]
+    pub show_id: i32,
+    /// Episode file id.
+    pub file_id: i32,
+    /// A language code such as `en` or `pt-BR`.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub kind: Option<SubtitleKind>,
+}
+
+/// Input of `download_movie_subtitle`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DownloadMovieSubtitleInput {
+    /// Movie id.
+    #[serde(alias = "id")]
+    pub movie_id: i32,
+    /// Movie file id.
+    pub file_id: i32,
+    /// The candidate's provider id from a search.
+    pub provider_id: String,
+    /// A language code such as `en` or `pt-BR`.
+    pub language: String,
+    pub kind: SubtitleKind,
+}
+
+/// Input of `download_episode_subtitle`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DownloadEpisodeSubtitleInput {
+    /// Show id.
+    #[serde(alias = "id")]
+    pub show_id: i32,
+    /// Episode file id.
+    pub file_id: i32,
+    /// The candidate's provider id from a search.
+    pub provider_id: String,
+    /// A language code such as `en` or `pt-BR`.
+    pub language: String,
+    pub kind: SubtitleKind,
+}
+
+/// Input of `update_collection`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateCollectionInput {
+    pub id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitored: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_folder_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_profile_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_availability: Option<MinimumAvailability>,
+}
+
+impl UpdateCollectionInput {
+    /// The request body for the backing route.
+    pub fn body(&self) -> Result<Value, ToolError> {
+        body_without(self, &["id"])
+    }
+}
+
 /// An input without fields.
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1718,6 +1922,174 @@ impl Catalog {
                     risk: Risk::Destructive,
                     input_schema: schema_of::<RunTaskInput>(),
                 },
+                ToolDef {
+                    name: "lookup_movies",
+                    description: "Find movies on TMDB by title, TMDB id (`tmdb:603`) or IMDb id (`imdb:tt0133093`).",
+                    permission: Some(Permission::LibraryAdd),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<LookupInput>(),
+                },
+                ToolDef {
+                    name: "lookup_shows",
+                    description: "Find shows on the configured metadata providers by title, TMDB id (`tmdb:1396`), IMDb id (`imdb:tt0903747`) or TVDB id (`tvdb:81189`).",
+                    permission: Some(Permission::LibraryAdd),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<LookupInput>(),
+                },
+                ToolDef {
+                    name: "add_show",
+                    description: "Add a show to the library by its TMDB or TVDB id. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryAdd),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<AddShowInput>(),
+                },
+                ToolDef {
+                    name: "search_movie_releases",
+                    description: "Search the indexers for releases of a movie and score them against its quality profile.",
+                    permission: Some(Permission::SearchRun),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<SearchMovieReleasesInput>(),
+                },
+                ToolDef {
+                    name: "search_episode_releases",
+                    description: "Search the indexers for releases of an episode and score them against its quality profile.",
+                    permission: Some(Permission::SearchRun),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<SearchEpisodeReleasesInput>(),
+                },
+                ToolDef {
+                    name: "search_season_releases",
+                    description: "Search the indexers for releases of a season and score them against its quality profile.",
+                    permission: Some(Permission::SearchRun),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<SearchSeasonReleasesInput>(),
+                },
+                ToolDef {
+                    name: "search_movie_now",
+                    description: "Start the automatic missing search for a movie now, which can grab releases. Needs approval before it runs.",
+                    permission: Some(Permission::SearchRun),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "search_show_now",
+                    description: "Start the automatic missing search for a show now, which can grab releases. Needs approval before it runs.",
+                    permission: Some(Permission::SearchRun),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "set_season_monitored",
+                    description: "Change whether a season and all its episodes are monitored. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<SetSeasonMonitoredInput>(),
+                },
+                ToolDef {
+                    name: "set_episode_monitored",
+                    description: "Change whether an episode is monitored. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<SetEpisodeMonitoredInput>(),
+                },
+                ToolDef {
+                    name: "approve_request",
+                    description: "Approve a pending request and fulfil it through the normal add under the approver's `library:add`. Needs approval before it runs.",
+                    permission: Some(Permission::RequestsApprove),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "deny_request",
+                    description: "Deny a pending request, with an optional reason for the requester. Needs approval before it runs.",
+                    permission: Some(Permission::RequestsApprove),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<DenyRequestInput>(),
+                },
+                ToolDef {
+                    name: "cancel_request",
+                    description: "Cancel one of the caller's own pending requests. Needs approval before it runs.",
+                    permission: Some(Permission::RequestsCreate),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "list_blocklist",
+                    description: "List the blocklisted releases visible to the caller, newest first.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "remove_blocklist_item",
+                    description: "Remove a blocklist entry so its release can be grabbed again. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Destructive,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "scan_movie_subtitles",
+                    description: "Scan the movie's files for subtitle files next to them and record what is found. Needs approval before it runs.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "scan_show_subtitles",
+                    description: "Scan the show's episode files for subtitle files next to them and record what is found. Needs approval before it runs.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<IdInput>(),
+                },
+                ToolDef {
+                    name: "search_movie_subtitles",
+                    description: "Search the subtitle provider for candidates of one movie file, best score first.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<SearchMovieSubtitlesInput>(),
+                },
+                ToolDef {
+                    name: "search_episode_subtitles",
+                    description: "Search the subtitle provider for candidates of one episode file, best score first.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<SearchEpisodeSubtitlesInput>(),
+                },
+                ToolDef {
+                    name: "download_movie_subtitle",
+                    description: "Download one searched subtitle candidate for a movie file. Needs approval before it runs.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<DownloadMovieSubtitleInput>(),
+                },
+                ToolDef {
+                    name: "download_episode_subtitle",
+                    description: "Download one searched subtitle candidate for an episode file. Needs approval before it runs.",
+                    permission: Some(Permission::SubtitlesManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<DownloadEpisodeSubtitleInput>(),
+                },
+                ToolDef {
+                    name: "list_collections",
+                    description: "List the movie collections visible to the caller.",
+                    permission: Some(Permission::LibraryRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
+                ToolDef {
+                    name: "update_collection",
+                    description: "Change a collection's monitoring, defaults or minimum availability. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<UpdateCollectionInput>(),
+                },
+                ToolDef {
+                    name: "list_libraries",
+                    description: "List the libraries visible to the caller.",
+                    permission: Some(Permission::SettingsRead),
+                    risk: Risk::Read,
+                    input_schema: schema_of::<EmptyInput>(),
+                },
             ],
         }
     }
@@ -1821,6 +2193,17 @@ pub fn effective_arguments(name: &str, args: &Value) -> Option<Value> {
         "update_notification" => effective::<UpdateNotificationInput>(args),
         "delete_notification" => effective::<IdInput>(args),
         "run_task" => effective::<RunTaskInput>(args),
+        "add_show" => effective::<AddShowInput>(args),
+        "search_movie_now" | "search_show_now" => effective::<IdInput>(args),
+        "set_season_monitored" => effective::<SetSeasonMonitoredInput>(args),
+        "set_episode_monitored" => effective::<SetEpisodeMonitoredInput>(args),
+        "approve_request" | "cancel_request" => effective::<IdInput>(args),
+        "deny_request" => effective::<DenyRequestInput>(args),
+        "remove_blocklist_item" => effective::<IdInput>(args),
+        "scan_movie_subtitles" | "scan_show_subtitles" => effective::<IdInput>(args),
+        "download_movie_subtitle" => effective::<DownloadMovieSubtitleInput>(args),
+        "download_episode_subtitle" => effective::<DownloadEpisodeSubtitleInput>(args),
+        "update_collection" => effective::<UpdateCollectionInput>(args),
         _ => None,
     }
 }
@@ -1873,6 +2256,7 @@ mod tests {
                 "get_health",
                 "get_subtitle_settings",
                 "list_tags",
+                "list_collections",
             ]
         );
     }
@@ -1941,6 +2325,19 @@ mod tests {
             ("grab_release", Permission::ReleaseGrab),
             ("retry_queue_item", Permission::QueueManage),
             ("match_queue_item", Permission::QueueManage),
+            ("add_show", Permission::LibraryAdd),
+            ("search_movie_now", Permission::SearchRun),
+            ("search_show_now", Permission::SearchRun),
+            ("set_season_monitored", Permission::LibraryEdit),
+            ("set_episode_monitored", Permission::LibraryEdit),
+            ("approve_request", Permission::RequestsApprove),
+            ("deny_request", Permission::RequestsApprove),
+            ("cancel_request", Permission::RequestsCreate),
+            ("scan_movie_subtitles", Permission::SubtitlesManage),
+            ("scan_show_subtitles", Permission::SubtitlesManage),
+            ("download_movie_subtitle", Permission::SubtitlesManage),
+            ("download_episode_subtitle", Permission::SubtitlesManage),
+            ("update_collection", Permission::LibraryEdit),
         ];
         for (name, permission) in expected {
             let tool = catalog()
@@ -1972,6 +2369,7 @@ mod tests {
             ("delete_movie", Permission::LibraryDelete),
             ("delete_show", Permission::LibraryDelete),
             ("delete_file", Permission::LibraryDelete),
+            ("remove_blocklist_item", Permission::QueueManage),
         ] {
             let tool = catalog()
                 .get(name)
@@ -2005,6 +2403,7 @@ mod tests {
             "update_notification",
             "delete_notification",
             "run_task",
+            "remove_blocklist_item",
         ] {
             let schema = &catalog().get(name).unwrap().input_schema;
             let properties = schema["properties"].as_object().expect("properties");
@@ -2081,6 +2480,43 @@ mod tests {
                 "qualityProfileId": null,
                 "message": null,
             }))
+        );
+        assert_eq!(
+            effective_arguments(
+                "add_show",
+                &json!({
+                    "tmdbId": 1396,
+                    "rootFolderId": 1,
+                })
+            ),
+            Some(json!({
+                "tmdbId": 1396,
+                "tvdbId": null,
+                "rootFolderId": 1,
+                "seasonFolder": true,
+                "seriesType": null,
+                "monitored": true,
+                "monitorNewItems": "all",
+                "monitorOption": "all",
+                "qualityProfileIds": [],
+                "tags": [],
+                "searchOnAdd": false,
+            }))
+        );
+        assert_eq!(
+            effective_arguments(
+                "set_season_monitored",
+                &json!({ "showId": 1, "seasonNumber": 2, "monitored": false })
+            ),
+            Some(json!({ "showId": 1, "seasonNumber": 2, "monitored": false }))
+        );
+        assert_eq!(
+            effective_arguments("deny_request", &json!({ "id": 4 })),
+            Some(json!({ "id": 4, "reason": null }))
+        );
+        assert_eq!(
+            effective_arguments("update_collection", &json!({ "id": 5, "monitored": true })),
+            Some(json!({ "id": 5, "monitored": true }))
         );
     }
 
@@ -2349,6 +2785,66 @@ mod tests {
             ("list_root_folders", Permission::SettingsRead, Risk::Read),
             ("list_tasks", Permission::SystemTasks, Risk::Read),
             ("run_task", Permission::SystemTasks, Risk::Destructive),
+            ("lookup_movies", Permission::LibraryAdd, Risk::Read),
+            ("lookup_shows", Permission::LibraryAdd, Risk::Read),
+            ("add_show", Permission::LibraryAdd, Risk::Mutate),
+            ("search_movie_releases", Permission::SearchRun, Risk::Read),
+            ("search_episode_releases", Permission::SearchRun, Risk::Read),
+            ("search_season_releases", Permission::SearchRun, Risk::Read),
+            ("search_movie_now", Permission::SearchRun, Risk::Mutate),
+            ("search_show_now", Permission::SearchRun, Risk::Mutate),
+            (
+                "set_season_monitored",
+                Permission::LibraryEdit,
+                Risk::Mutate,
+            ),
+            (
+                "set_episode_monitored",
+                Permission::LibraryEdit,
+                Risk::Mutate,
+            ),
+            ("approve_request", Permission::RequestsApprove, Risk::Mutate),
+            ("deny_request", Permission::RequestsApprove, Risk::Mutate),
+            ("cancel_request", Permission::RequestsCreate, Risk::Mutate),
+            ("list_blocklist", Permission::QueueManage, Risk::Read),
+            (
+                "remove_blocklist_item",
+                Permission::QueueManage,
+                Risk::Destructive,
+            ),
+            (
+                "scan_movie_subtitles",
+                Permission::SubtitlesManage,
+                Risk::Mutate,
+            ),
+            (
+                "scan_show_subtitles",
+                Permission::SubtitlesManage,
+                Risk::Mutate,
+            ),
+            (
+                "search_movie_subtitles",
+                Permission::SubtitlesManage,
+                Risk::Read,
+            ),
+            (
+                "search_episode_subtitles",
+                Permission::SubtitlesManage,
+                Risk::Read,
+            ),
+            (
+                "download_movie_subtitle",
+                Permission::SubtitlesManage,
+                Risk::Mutate,
+            ),
+            (
+                "download_episode_subtitle",
+                Permission::SubtitlesManage,
+                Risk::Mutate,
+            ),
+            ("list_collections", Permission::LibraryRead, Risk::Read),
+            ("update_collection", Permission::LibraryEdit, Risk::Mutate),
+            ("list_libraries", Permission::SettingsRead, Risk::Read),
         ];
         for (name, permission, risk) in expected {
             let tool = catalog()
