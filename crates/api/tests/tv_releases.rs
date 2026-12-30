@@ -3924,6 +3924,7 @@ async fn an_anime_episode_search_sends_a_title_and_absolute_number_query_to_newz
             "[SubsPlease] Example Show - 05 (1080p)",
             "guid-abs-nzb",
             5_000_000_000,
+            &newznab.uri(),
         )))
         .expect(1)
         .mount(&newznab)
