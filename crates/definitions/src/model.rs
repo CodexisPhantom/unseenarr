@@ -1,12 +1,114 @@
 //! Typed model of the Prowlarr Cardigann definition schema versions 11 and 12.
 
 use std::fmt;
+use std::hash::Hash;
+use std::marker::PhantomData;
 
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
 use crate::schema::{CATEGORIES, LANGUAGES, SchemaVersion};
+
+fn deserialize_unique_map<'de, D, K, V>(deserializer: D) -> Result<IndexMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Eq + Hash + fmt::Display,
+    V: Deserialize<'de>,
+{
+    deserializer.deserialize_map(UniqueMapVisitor::<K, V>(PhantomData))
+}
+
+fn deserialize_optional_unique_map<'de, D, K, V>(
+    deserializer: D,
+) -> Result<Option<IndexMap<K, V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Eq + Hash + fmt::Display,
+    V: Deserialize<'de>,
+{
+    deserializer.deserialize_option(OptionalUniqueMapVisitor::<K, V>(PhantomData))
+}
+
+struct UniqueMapVisitor<K, V>(PhantomData<(K, V)>);
+
+impl<'de, K, V> Visitor<'de> for UniqueMapVisitor<K, V>
+where
+    K: Deserialize<'de> + Eq + Hash + fmt::Display,
+    V: Deserialize<'de>,
+{
+    type Value = IndexMap<K, V>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a mapping with unique keys")
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        collect_unique_map(map)
+    }
+}
+
+struct OptionalUniqueMapVisitor<K, V>(PhantomData<(K, V)>);
+
+impl<'de, K, V> Visitor<'de> for OptionalUniqueMapVisitor<K, V>
+where
+    K: Deserialize<'de> + Eq + Hash + fmt::Display,
+    V: Deserialize<'de>,
+{
+    type Value = Option<IndexMap<K, V>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a mapping or null")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_unique_map(deserializer).map(Some)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        collect_unique_map(map).map(Some)
+    }
+}
+
+fn collect_unique_map<'de, K, V, A>(mut map: A) -> Result<IndexMap<K, V>, A::Error>
+where
+    K: Deserialize<'de> + Eq + Hash + fmt::Display,
+    V: Deserialize<'de>,
+    A: MapAccess<'de>,
+{
+    let mut values = IndexMap::new();
+    while let Some(key) = map.next_key::<K>()? {
+        if values.contains_key(&key) {
+            return Err(de::Error::custom(format!("duplicate key `{key}`")));
+        }
+        let value = map.next_value::<V>()?;
+        values.insert(key, value);
+    }
+    Ok(values)
+}
 
 macro_rules! name_enum {
     (
@@ -351,12 +453,14 @@ fn valid_field_name(name: &str) -> bool {
         return true;
     }
     if let Some(rest) = name.strip_prefix('_') {
-        return rest.chars().all(|character| {
-            character.is_ascii_alphanumeric() || character == '_' || character == '-'
-        });
+        return !rest.is_empty()
+            && rest.chars().all(|character| {
+                character.is_ascii_alphanumeric() || character == '_' || character == '-'
+            });
     }
     if let Some((base, rest)) = name.split_once('_') {
-        return BASE_FIELD_NAMES.contains(&base)
+        return !rest.is_empty()
+            && BASE_FIELD_NAMES.contains(&base)
             && rest
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || character == '_');
@@ -671,7 +775,7 @@ struct SelectorBlockWire {
     #[serde(default)]
     optional: bool,
     default: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     case: IndexMap<String, String>,
     remove: Option<String>,
     text: Option<String>,
@@ -774,16 +878,24 @@ pub struct Login {
     /// The CAPTCHA form.
     pub captcha: Option<Captcha>,
     /// Fixed or templated form inputs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub inputs: IndexMap<String, String>,
     /// Whether `inputs` keys are selectors.
     #[serde(default)]
     pub selectors: bool,
     /// Values read from the login page and posted as form inputs.
-    #[serde(rename = "selectorinputs", default)]
+    #[serde(
+        rename = "selectorinputs",
+        default,
+        deserialize_with = "deserialize_unique_map"
+    )]
     pub selector_inputs: IndexMap<String, SelectorBlock>,
     /// Values read from the login page and appended to the query string.
-    #[serde(rename = "getselectorinputs", default)]
+    #[serde(
+        rename = "getselectorinputs",
+        default,
+        deserialize_with = "deserialize_unique_map"
+    )]
     pub get_selector_inputs: IndexMap<String, SelectorBlock>,
     /// Error message rules for a failed login.
     #[serde(default)]
@@ -791,7 +903,7 @@ pub struct Login {
     /// The page test for an existing session.
     pub test: Option<PageTest>,
     /// Headers sent with login requests.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub headers: IndexMap<String, Vec<String>>,
 }
 
@@ -813,7 +925,7 @@ pub struct SettingField {
     /// The default value as scalar text.
     pub default: Option<String>,
     /// Select options as value and label, in file order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub options: IndexMap<String, String>,
     /// Other accepted defaults.
     #[serde(default)]
@@ -835,7 +947,7 @@ pub struct CategoryMapping {
     pub is_default: bool,
 }
 
-/// The `caps.categories` map or `caps.categoriesmappings` list.
+/// The `caps.categories` map or `caps.categorymappings` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Categories {
     /// Tracker category ids mapped directly to standard categories.
@@ -880,6 +992,7 @@ pub struct Caps {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CapsWire {
+    #[serde(default, deserialize_with = "deserialize_optional_unique_map")]
     categories: Option<IndexMap<String, IndexerCategory>>,
     #[serde(rename = "categorymappings")]
     category_mappings: Option<Vec<CategoryMapping>>,
@@ -929,7 +1042,25 @@ pub struct Field {
 }
 
 fn validate_fields(fields: &[Field]) -> Result<(), String> {
-    let has = |name: &str| fields.iter().any(|field| field.name.as_str() == name);
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for field in fields {
+        *counts.entry(field.name.as_str()).or_default() += 1;
+    }
+    for name in [
+        "seeders",
+        "size",
+        "title",
+        "category",
+        "categorydesc",
+        "download",
+        "infohash",
+        "magnet",
+    ] {
+        if counts.get(name).is_some_and(|count| *count > 1) {
+            return Err(format!("fields must not contain duplicate `{name}`"));
+        }
+    }
+    let has = |name: &str| counts.contains_key(name);
     let missing: Vec<String> = ["seeders", "size", "title"]
         .into_iter()
         .filter(|name| !has(name))
@@ -1001,7 +1132,7 @@ pub struct Rows {
     #[serde(rename = "missingAttributeEqualsNoResults", default)]
     pub missing_attribute_equals_no_results: bool,
     /// Case branches applied to the row.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub case: IndexMap<String, String>,
     /// A selector whose matching elements are removed from each row.
     pub remove: Option<String>,
@@ -1049,7 +1180,7 @@ pub struct SearchPath {
     #[serde(default)]
     pub categories: Vec<String>,
     /// Query or form inputs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub inputs: IndexMap<String, String>,
     /// Whether top-level search inputs are added to this path.
     #[serde(rename = "inheritinputs", default = "default_true")]
@@ -1092,9 +1223,9 @@ struct SearchWire {
     paths: Option<Vec<SearchPath>>,
     #[serde(rename = "allowEmptyInputs", default)]
     allow_empty_inputs: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     inputs: IndexMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     headers: IndexMap<String, Vec<String>>,
     #[serde(rename = "keywordsfilters", default)]
     keywords_filters: Vec<Filter>,
@@ -1170,7 +1301,7 @@ struct BeforeWire {
     #[serde(rename = "pathselector")]
     path_selector: Option<SelectorField>,
     method: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     inputs: IndexMap<String, String>,
     #[serde(rename = "queryseparator", default = "default_query_separator")]
     query_separator: String,
@@ -1232,7 +1363,7 @@ pub struct Download {
     /// Reads an info hash and title to build a magnet link.
     pub infohash: Option<InfoHash>,
     /// Headers sent with download requests.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub headers: IndexMap<String, Vec<String>>,
 }
 

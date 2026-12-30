@@ -27,6 +27,7 @@
 	}));
 
 	let removing = $state<ImportExclusion | null>(null);
+	let confirmOpen = $state(false);
 	let failure = $state('');
 
 	const queryClient = useQueryClient();
@@ -39,7 +40,7 @@
 				throw new Error(error.detail ?? error.title ?? 'The exclusion could not be removed.');
 			}
 		},
-		onSuccess: () => (failure = ''),
+		onMutate: () => (failure = ''),
 		onError: (error) => (failure = error.message),
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['import-exclusions'] })
 	}));
@@ -101,7 +102,10 @@
 									variant="outline"
 									size="sm"
 									disabled={removeExclusion.isPending}
-									onclick={() => (removing = item)}
+									onclick={() => {
+										removing = item;
+										confirmOpen = true;
+									}}
 								>
 									Remove
 								</Button>
@@ -114,7 +118,7 @@
 	{/if}
 
 	{#if canRemove}
-		<AlertDialog.Root open={removing !== null} onOpenChange={(open) => !open && (removing = null)}>
+		<AlertDialog.Root bind:open={confirmOpen}>
 			<AlertDialog.Content>
 				<AlertDialog.Header>
 					<AlertDialog.Title>Remove this exclusion?</AlertDialog.Title>
@@ -127,7 +131,7 @@
 					<AlertDialog.Action
 						onclick={() => {
 							if (removing) removeExclusion.mutate(removing);
-							removing = null;
+							confirmOpen = false;
 						}}
 					>
 						Remove

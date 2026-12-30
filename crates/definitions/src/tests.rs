@@ -533,6 +533,175 @@ fn field_order_is_kept() {
 }
 
 #[test]
+fn yaml_anchors_and_aliases_are_rejected_before_expansion() {
+    let mut repeated = format!("x: &a {}\nrefs:\n", "a".repeat(128 * 1024));
+    for _ in 0..26_000 {
+        repeated.push_str("- *a\n");
+    }
+    assert!(repeated.len() <= MAX_DEFINITION_BYTES);
+    let error = parse_definition("repeated.yml", SchemaVersion::V11, &repeated).unwrap_err();
+    assert_eq!(error.file, "repeated.yml");
+    assert!(error.reason.contains("anchor"), "{}", error.reason);
+
+    let nested = r#"
+a: &a [x, x]
+b: &b [*a, *a]
+c: &c [*b, *b]
+"#;
+    let error = parse_definition("nested.yml", SchemaVersion::V11, nested).unwrap_err();
+    assert_eq!(error.file, "nested.yml");
+    assert!(error.reason.contains("anchor"), "{}", error.reason);
+    assert!(error.reason.contains("line"));
+
+    let alias = "refs: [*a, *a]\n";
+    let error = parse_definition("alias.yml", SchemaVersion::V11, alias).unwrap_err();
+    assert_eq!(error.file, "alias.yml");
+    assert!(error.reason.contains("alias"), "{}", error.reason);
+}
+
+#[test]
+fn ampersands_and_stars_in_scalars_are_allowed() {
+    let yaml = minimal()
+        .replacen(
+            "id: test",
+            "# & not-an-anchor * not-an-alias\nid: 'test & *'",
+            1,
+        )
+        .replace("name: Test", "name: Test & *")
+        .replace(
+            "description: A test definition",
+            "description: |-\n  A & B\n  * not an alias",
+        )
+        .replace("encoding: UTF-8", "encoding: \"UTF-8 & *\"")
+        .replace("selector: a.title", "selector: a[href*=\"x\"]");
+    let definition = parse_ok(&yaml);
+    assert_eq!(definition.id, "test & *");
+    assert_eq!(definition.name, "Test & *");
+    assert_eq!(definition.encoding, "UTF-8 & *");
+    assert!(definition.description.contains("A & B"));
+    assert!(definition.description.contains("* not an alias"));
+}
+
+#[test]
+fn duplicate_map_keys_are_rejected() {
+    let categories = minimal().replace(
+        "  categories:\n    '1': Movies",
+        "  categories:\n    '1': Movies\n    '1': Movies/HD",
+    );
+    let error = parse_err(&categories);
+    assert_eq!(error.path, "caps.categories");
+    assert!(
+        error.reason.contains("duplicate key `1`"),
+        "{}",
+        error.reason
+    );
+
+    let case = minimal().replace(
+        "      selector: a.title",
+        "      selector: a.title\n      case:\n        a: one\n        a: two",
+    );
+    let error = parse_err(&case);
+    assert_eq!(error.path, "search.fields.title.case");
+    assert!(
+        error.reason.contains("duplicate key `a`"),
+        "{}",
+        error.reason
+    );
+
+    let inputs = minimal().replace(
+        "  rows:",
+        "  inputs:\n    query: one\n    query: two\n  rows:",
+    );
+    let error = parse_err(&inputs);
+    assert_eq!(error.path, "search.inputs");
+    assert!(
+        error.reason.contains("duplicate key `query`"),
+        "{}",
+        error.reason
+    );
+
+    let login = minimal().replace(
+        "settings: []",
+        "settings: []\nlogin:\n  inputs:\n    user: one\n    user: two",
+    );
+    let error = parse_err(&login);
+    assert_eq!(error.path, "login.inputs");
+    assert!(
+        error.reason.contains("duplicate key `user`"),
+        "{}",
+        error.reason
+    );
+}
+
+#[test]
+fn field_names_require_a_suffix_after_underscore() {
+    for name in ["_", "title_"] {
+        let yaml = minimal().replace(
+            "    download:",
+            &format!("    {name}:\n      selector: .x\n    download:"),
+        );
+        let error = parse_err(&yaml);
+        assert!(error.path.starts_with("search.fields"), "{}", error.path);
+        assert!(
+            error
+                .reason
+                .contains(&format!("unsupported field `{name}`")),
+            "{}",
+            error.reason
+        );
+    }
+}
+
+#[test]
+fn duplicate_required_fields_are_rejected() {
+    for (field, selector) in [
+        ("category", "a.category"),
+        ("title", "a.title"),
+        ("size", "td.size"),
+        ("seeders", "td.seeders"),
+    ] {
+        let duplicate = minimal().replace(
+            &format!("    {field}:\n      selector: {selector}"),
+            &format!(
+                "    {field}:\n      selector: {selector}\n    {field}:\n      selector: .other"
+            ),
+        );
+        let error = parse_err(&duplicate);
+        assert_eq!(error.path, "search.fields");
+        assert!(
+            error.reason.contains(&format!("duplicate `{field}`")),
+            "{}",
+            error.reason
+        );
+    }
+    let duplicate_categorydesc = minimal().replace(
+        "    category:\n      selector: a.category",
+        "    categorydesc:\n      selector: a.category\n    categorydesc:\n      selector: .other",
+    );
+    let error = parse_err(&duplicate_categorydesc);
+    assert_eq!(error.path, "search.fields");
+    assert!(
+        error.reason.contains("duplicate `categorydesc`"),
+        "{}",
+        error.reason
+    );
+}
+
+#[test]
+fn v11_filter_error_path_identifies_repeated_field_occurrence() {
+    let yaml = minimal().replace(
+        "    title:\n      selector: a.title",
+        "    title:\n      selector: a.title\n    title_platform:\n      selector: .first\n    title_platform:\n      selector: .second\n      filters:\n        - name: base64encode",
+    );
+    let error = parse_definition("v11.yml", SchemaVersion::V11, &yaml).unwrap_err();
+    assert_eq!(
+        error.path,
+        "search.fields.title_platform[1].filters[0].name"
+    );
+    assert!(error.reason.contains("base64encode"));
+}
+
+#[test]
 fn raw_scalar_keys_and_values_are_preserved() {
     let yaml = minimal()
         .replace(

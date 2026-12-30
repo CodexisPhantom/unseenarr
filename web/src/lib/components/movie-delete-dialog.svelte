@@ -35,9 +35,13 @@
 			if (error) throw new Error(error.detail ?? error.title);
 		},
 		onSuccess: async () => {
+			const excluded = addImportExclusion;
 			open = false;
 			queryClient.removeQueries({ queryKey: ['movie', movie.id] });
 			await queryClient.invalidateQueries({ queryKey: ['movies'] });
+			if (excluded) {
+				await queryClient.invalidateQueries({ queryKey: ['import-exclusions'] });
+			}
 			await goto(resolve('library'));
 		},
 		onError: (error) => (failure = error.message)
@@ -65,12 +69,16 @@
 			</Label>
 			<div class="flex flex-col gap-1">
 				<Label class="gap-2 font-normal">
-					<Checkbox bind:checked={addImportExclusion} disabled={remove.isPending} />
+					<Checkbox
+						bind:checked={addImportExclusion}
+						disabled={remove.isPending}
+						aria-describedby="movie-import-exclusion-help"
+					/>
 					Exclude from imports
 				</Label>
-				<p class="ps-6 text-sm text-muted-foreground">
-					Keeps the movie out of imports until you remove the exclusion on the Import exclusions
-					page.
+				<p id="movie-import-exclusion-help" class="ps-6 text-sm text-muted-foreground">
+					The movie is not added again from any source, including manual adds and request
+					fulfilment, until you remove the exclusion on the Import exclusions page.
 				</p>
 			</div>
 		</div>
