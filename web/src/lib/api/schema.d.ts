@@ -1480,6 +1480,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deletes many movies at once, with the options of the single delete.
+         *     Every id must name a movie in a library where the caller may delete;
+         *     one missing or out-of-scope id refuses the whole request and changes
+         *     nothing. The movies are deleted one by one, so a movie with active
+         *     downloads is refused and named in the result while the others are
+         *     deleted. Each deleted movie records a `movie.deleted` audit event and
+         *     publishes a change event.
+         */
+        post: operations["bulk_delete_movies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/bulk-edit": {
         parameters: {
             query?: never;
@@ -2849,6 +2874,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/shows/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deletes many shows at once, with the options of the single delete.
+         *     Every id must name a show in a library where the caller may delete;
+         *     one missing or out-of-scope id refuses the whole request and changes
+         *     nothing. The shows are deleted one by one, so a show with active
+         *     downloads is refused and named in the result while the others are
+         *     deleted. Each deleted show records a `show.deleted` audit event and
+         *     publishes a change event.
+         */
+        post: operations["bulk_delete_shows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/bulk-edit": {
         parameters: {
             query?: never;
@@ -3954,6 +4004,41 @@ export interface components {
         BrowserFolder: {
             name: string;
             path: string;
+        };
+        /** @description One title left in the library by a bulk delete, with the reason. */
+        BulkDeleteRefused: {
+            /** @description Stable problem code, for example `active_downloads`. */
+            code: string;
+            /** Format: int32 */
+            id: number;
+            /**
+             * @description Problem detail or title. An active downloads problem names each
+             *     release and its state.
+             */
+            message: string;
+            title: string;
+        };
+        /** @description A bulk delete request for movies or shows. */
+        BulkDeleteRequest: {
+            /** @description Put each deleted title on the import exclusion list. Default `false`. */
+            addImportExclusion?: boolean;
+            /** @description Also delete each title's folder on disk. Default `false`. */
+            deleteFiles?: boolean;
+            /** @description Ids of the titles to delete. Duplicates are ignored. */
+            ids: number[];
+        };
+        /** @description What a bulk delete removed and what it refused. */
+        BulkDeleteResult: {
+            /** @description The deleted titles, in the order of `ids`. */
+            deleted: components["schemas"]["BulkDeleted"][];
+            /** @description The titles left in the library, in the order of `ids`. */
+            refused: components["schemas"]["BulkDeleteRefused"][];
+        };
+        /** @description One title deleted by a bulk delete. */
+        BulkDeleted: {
+            /** Format: int32 */
+            id: number;
+            title: string;
         };
         BulkSeasonPatch: {
             monitored: boolean;
@@ -12254,6 +12339,57 @@ export interface operations {
             };
         };
     };
+    bulk_delete_movies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description The deleted movies and the movies that were refused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkDeleteResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie, or a movie outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     bulk_update_movies: {
         parameters: {
             query?: never;
@@ -16858,6 +16994,57 @@ export interface operations {
             };
             /** @description Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`) */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    bulk_delete_shows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description The deleted shows and the shows that were refused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkDeleteResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show, or a show outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

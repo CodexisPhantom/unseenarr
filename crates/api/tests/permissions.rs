@@ -585,6 +585,11 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::POST,
+                "/api/v1/movies/bulk-delete",
+                Permission::LibraryDelete
+            ),
+            profiles(
+                Method::POST,
                 "/api/v1/movies/{id}/profiles",
                 Permission::LibraryAdd
             ),
@@ -650,6 +655,11 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::DELETE,
                 "/api/v1/shows/{id}",
+                Permission::LibraryDelete
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/bulk-delete",
                 Permission::LibraryDelete
             ),
             profiles(

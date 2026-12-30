@@ -6155,6 +6155,68 @@
         "x-permission": "library:add"
       }
     },
+    "/api/v1/movies/bulk-delete": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Deletes many movies at once, with the options of the single delete.\nEvery id must name a movie in a library where the caller may delete;\none missing or out-of-scope id refuses the whole request and changes\nnothing. The movies are deleted one by one, so a movie with active\ndownloads is refused and named in the result while the others are\ndeleted. Each deleted movie records a `movie.deleted` audit event and\npublishes a change event.",
+        "operationId": "bulk_delete_movies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The deleted movies and the movies that were refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkDeleteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie, or a movie outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      }
+    },
     "/api/v1/movies/bulk-edit": {
       "post": {
         "tags": [
@@ -7669,8 +7731,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -11902,6 +11964,68 @@
         "x-permission": "library:add"
       }
     },
+    "/api/v1/shows/bulk-delete": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Deletes many shows at once, with the options of the single delete.\nEvery id must name a show in a library where the caller may delete;\none missing or out-of-scope id refuses the whole request and changes\nnothing. The shows are deleted one by one, so a show with active\ndownloads is refused and named in the result while the others are\ndeleted. Each deleted show records a `show.deleted` audit event and\npublishes a change event.",
+        "operationId": "bulk_delete_shows",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The deleted shows and the shows that were refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkDeleteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show, or a show outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      }
+    },
     "/api/v1/shows/bulk-edit": {
       "post": {
         "tags": [
@@ -15967,6 +16091,99 @@
             "type": "string"
           },
           "path": {
+            "type": "string"
+          }
+        }
+      },
+      "BulkDeleteRefused": {
+        "type": "object",
+        "description": "One title left in the library by a bulk delete, with the reason.",
+        "required": [
+          "id",
+          "title",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable problem code, for example `active_downloads`."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "message": {
+            "type": "string",
+            "description": "Problem detail or title. An active downloads problem names each\nrelease and its state."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "BulkDeleteRequest": {
+        "type": "object",
+        "description": "A bulk delete request for movies or shows.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "addImportExclusion": {
+            "type": "boolean",
+            "description": "Put each deleted title on the import exclusion list. Default `false`."
+          },
+          "deleteFiles": {
+            "type": "boolean",
+            "description": "Also delete each title's folder on disk. Default `false`."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the titles to delete. Duplicates are ignored."
+          }
+        }
+      },
+      "BulkDeleteResult": {
+        "type": "object",
+        "description": "What a bulk delete removed and what it refused.",
+        "required": [
+          "deleted",
+          "refused"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BulkDeleted"
+            },
+            "description": "The deleted titles, in the order of `ids`."
+          },
+          "refused": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BulkDeleteRefused"
+            },
+            "description": "The titles left in the library, in the order of `ids`."
+          }
+        }
+      },
+      "BulkDeleted": {
+        "type": "object",
+        "description": "One title deleted by a bulk delete.",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "title": {
             "type": "string"
           }
         }

@@ -744,6 +744,10 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryEdit, routes!(movies::update_movie))
         .require(Permission::LibraryEdit, routes!(movies::bulk_update_movies))
         .require(Permission::LibraryDelete, routes!(movies::delete_movie))
+        .require(
+            Permission::LibraryDelete,
+            routes!(movies::bulk_delete_movies),
+        )
         .require(Permission::LibraryAdd, routes!(movies::add_profile))
         .require(
             Permission::LibraryEdit,
@@ -770,6 +774,7 @@ pub fn routes() -> ApiRouter {
             routes!(shows::set_episode_monitored),
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
+        .require(Permission::LibraryDelete, routes!(shows::bulk_delete_shows))
         .require(
             Permission::LibraryEdit,
             routes!(shows::add_show_alias, shows::remove_show_alias),
