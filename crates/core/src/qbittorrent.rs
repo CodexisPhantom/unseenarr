@@ -1,12 +1,14 @@
 //! The qBittorrent WebUI API v2 client (docs/08-integrations.md): the
 //! session, the version call that the test button uses, and the torrent
-//! calls (add, list, properties, delete).
+//! calls (add, add on existing files, list, properties, delete).
 //!
 //! The torrent calls follow Radarr's category convention. Each call names the
 //! category of the download client, and a torrent in another category (or in
 //! none) is never listed and never touched, even when its info hash is given.
-//! The client keeps the save path: Unseenarr reads `content_path` from the
-//! torrent and never sets a path.
+//! Normal adds leave the save path to qBittorrent: Unseenarr reads
+//! `content_path` from the torrent. Adding a torrent on top of files that
+//! already exist sets the save path, category, tags and content layout, adds
+//! the torrent stopped and rechecks it.
 //!
 //! Two ways to authenticate. With a username and a password the client logs
 //! in and keeps the session cookie (`SID` before 5.2, `QBT_SID_<port>` in
@@ -18,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
+use std::time::Duration;
 
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, REFERER, SET_COOKIE,
@@ -80,6 +83,75 @@ pub enum QbAuth {
     ApiKey(String),
 }
 
+/// How qBittorrent lays out the files of an added torrent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentLayout {
+    /// Keep the layout of the torrent.
+    Original,
+    /// Put every file in a folder named after the torrent.
+    Subfolder,
+    /// Put every file directly in the save path.
+    NoSubfolder,
+}
+
+impl ContentLayout {
+    /// The value of the `contentLayout` add parameter.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Subfolder => "Subfolder",
+            Self::NoSubfolder => "NoSubfolder",
+        }
+    }
+}
+
+/// Where and how a torrent is added on top of files that already exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExistingTorrent<'a> {
+    /// The folder that already holds the files, as qBittorrent sees it. Must
+    /// not be empty.
+    pub save_path: &'a str,
+    /// The category of the download client.
+    pub category: &'a str,
+    /// Tags to set on the torrent. qBittorrent receives them comma
+    /// separated.
+    pub tags: &'a [String],
+    /// How qBittorrent arranges the files.
+    pub content_layout: ContentLayout,
+    /// Start the torrent when the recheck finds every file. A torrent under
+    /// 100% stays stopped whatever this says.
+    pub start: bool,
+}
+
+/// The result of the recheck after a torrent was added on top of existing
+/// files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecheckResult {
+    /// The recheck found every file. `started` is true when the caller asked
+    /// to start the torrent and the start call was made.
+    Complete { started: bool },
+    /// The recheck found missing or different files. The torrent stays
+    /// stopped and is never started.
+    Incomplete { progress: f64 },
+}
+
+/// How many times the client lists the category while it waits for an added
+/// torrent or its recheck, and the delay between listings.
+#[derive(Debug, Clone, Copy)]
+struct RecheckPoll {
+    attempts: usize,
+    delay: Duration,
+}
+
+impl Default for RecheckPoll {
+    fn default() -> Self {
+        Self {
+            attempts: 600,
+            delay: Duration::from_secs(1),
+        }
+    }
+}
+
 pub struct QbClient {
     http: OutboundClient,
     base_url: String,
@@ -88,6 +160,9 @@ pub struct QbClient {
     /// empty when qBittorrent let this address in without one). Shared by
     /// every call, so a poll and an add do not each log in.
     session: Mutex<Option<String>>,
+    /// The major version of qBittorrent, read once from `app/version` when a
+    /// call needs the parameter names of version 4 or version 5.
+    major: Mutex<Option<u32>>,
 }
 
 /// A torrent of the category, as `torrents/info` lists it. A field the client
@@ -145,6 +220,14 @@ pub struct TorrentProperties {
 }
 
 impl Torrent {
+    /// True while qBittorrent is checking the files of the torrent.
+    pub fn is_checking(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "checkingUP" | "checkingDL" | "checkingResumeData"
+        )
+    }
+
     /// True when the download is done and a seeding limit is reached. A limit
     /// of -1 or missing means no limit, which never finishes on its own; -2
     /// on a per-torrent field means the global max_* value.
@@ -241,6 +324,7 @@ impl QbClient {
             base_url: base_url.trim_end_matches('/').to_owned(),
             auth,
             session: Mutex::new(None),
+            major: Mutex::new(None),
         }
     }
 
@@ -288,9 +372,8 @@ impl QbClient {
         }
     }
 
-    /// Authenticates and returns the qBittorrent version, for example
-    /// `v4.6.2`.
-    pub async fn test(&self) -> Result<String, QbError> {
+    /// The qBittorrent version, for example `v4.6.2`.
+    async fn version_text(&self) -> Result<String, QbError> {
         let response = self
             .call(
                 "the version call",
@@ -305,6 +388,29 @@ impl QbClient {
             .map_err(unavailable)?
             .trim()
             .to_owned())
+    }
+
+    /// Authenticates and returns the qBittorrent version, for example
+    /// `v4.6.2`.
+    pub async fn test(&self) -> Result<String, QbError> {
+        self.version_text().await
+    }
+
+    /// The major version of qBittorrent, cached after the first read. The
+    /// parameter names of the add and start calls differ between version 4
+    /// and version 5.
+    async fn major_version(&self) -> Result<u32, QbError> {
+        if let Some(major) = *self.major.lock().await {
+            return Ok(major);
+        }
+        let version = self.version_text().await?;
+        let major = parse_major_version(&version).ok_or_else(|| {
+            QbError::Unavailable(format!(
+                "the version call answered with an unknown version: {version}"
+            ))
+        })?;
+        *self.major.lock().await = Some(major);
+        Ok(major)
     }
 
     /// The session cookie to use. `stale` is the cookie that qBittorrent just
@@ -486,18 +592,8 @@ impl QbClient {
                 Method::POST,
                 "/api/v2/torrents/add",
                 |r| {
-                    let mut headers = HeaderMap::new();
-                    headers.insert(
-                        CONTENT_TYPE,
-                        HeaderValue::from_static("application/x-bittorrent"),
-                    );
-                    let part = Part::bytes(torrent.to_vec())
-                        .file_name(filename.to_owned())
-                        .headers(headers);
                     r.multipart(
-                        Form::new()
-                            .part("torrents", part)
-                            .text("category", category.to_owned()),
+                        torrent_form(filename, torrent).text("category", category.to_owned()),
                     )
                 },
                 true,
@@ -509,6 +605,163 @@ impl QbClient {
             return Err(QbError::Rejected);
         }
         Ok(())
+    }
+
+    /// Uploads a `.torrent` file stopped on top of files that already exist
+    /// and rechecks it. `info_hash` is the hash read from the file. The
+    /// torrent is added under the category with `save_path`, `tags` and
+    /// `content_layout`, and with the stopped parameter of the client's
+    /// version: `paused` on qBittorrent 4 and `stopped` on qBittorrent 5.
+    /// The client then calls `torrents/recheck` for the hash the category
+    /// listing returns and waits until the check finishes.
+    ///
+    /// A torrent under 100% after the recheck stays stopped. A complete
+    /// torrent is started only when `existing.start` is set, with
+    /// `torrents/resume` on qBittorrent 4 and `torrents/start` on
+    /// qBittorrent 5. No call starts a torrent that is not complete, so this
+    /// flow never downloads data.
+    pub async fn add_existing(
+        &self,
+        filename: &str,
+        torrent: &[u8],
+        info_hash: &str,
+        existing: &ExistingTorrent<'_>,
+    ) -> Result<RecheckResult, QbError> {
+        self.add_existing_with(
+            filename,
+            torrent,
+            info_hash,
+            existing,
+            RecheckPoll::default(),
+        )
+        .await
+    }
+
+    async fn add_existing_with(
+        &self,
+        filename: &str,
+        torrent: &[u8],
+        info_hash: &str,
+        existing: &ExistingTorrent<'_>,
+        poll: RecheckPoll,
+    ) -> Result<RecheckResult, QbError> {
+        check_category(existing.category)?;
+        check_save_path(existing.save_path)?;
+        let major = self.major_version().await?;
+        self.ensure_category(existing.category).await?;
+        let stopped_field: &'static str = if major >= 5 { "stopped" } else { "paused" };
+        self.upload_stopped(filename, torrent, existing, stopped_field)
+            .await?;
+        let wanted = info_hash.to_ascii_lowercase();
+        let listed = self
+            .wait_for_torrent(
+                existing.category,
+                &wanted,
+                poll,
+                "the added torrent did not appear in the category",
+                |_| true,
+            )
+            .await?;
+        self.recheck(&listed.hash).await?;
+        let checked = self
+            .wait_for_torrent(
+                existing.category,
+                &listed.hash,
+                poll,
+                "the recheck did not finish",
+                |torrent| !torrent.is_checking(),
+            )
+            .await?;
+        if checked.progress < 1.0 {
+            return Ok(RecheckResult::Incomplete {
+                progress: checked.progress,
+            });
+        }
+        if existing.start {
+            self.start(major, &checked.hash).await?;
+            return Ok(RecheckResult::Complete { started: true });
+        }
+        Ok(RecheckResult::Complete { started: false })
+    }
+
+    async fn upload_stopped(
+        &self,
+        filename: &str,
+        torrent: &[u8],
+        existing: &ExistingTorrent<'_>,
+        stopped_field: &'static str,
+    ) -> Result<(), QbError> {
+        let response = self
+            .call_with(
+                "the add call",
+                Method::POST,
+                "/api/v2/torrents/add",
+                |r| {
+                    r.multipart(
+                        torrent_form(filename, torrent)
+                            .text("category", existing.category.to_owned())
+                            .text("savepath", existing.save_path.to_owned())
+                            .text("tags", existing.tags.join(","))
+                            .text("contentLayout", existing.content_layout.as_str().to_owned())
+                            .text(stopped_field, "true".to_owned()),
+                    )
+                },
+                true,
+            )
+            .await?;
+        if response.text().await.map_err(unavailable)?.trim() == "Fails." {
+            return Err(QbError::Rejected);
+        }
+        Ok(())
+    }
+
+    async fn recheck(&self, hash: &str) -> Result<(), QbError> {
+        self.call(
+            "the recheck call",
+            Method::POST,
+            "/api/v2/torrents/recheck",
+            |r| r.form(&[("hashes", hash)]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn start(&self, major: u32, hash: &str) -> Result<(), QbError> {
+        let path = if major >= 5 {
+            "/api/v2/torrents/start"
+        } else {
+            "/api/v2/torrents/resume"
+        };
+        self.call("the start call", Method::POST, path, |r| {
+            r.form(&[("hashes", hash)])
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Lists `category` until the torrent with `hash` is listed and `ready`
+    /// accepts it. `hash` is lower case, as qBittorrent reports it. Returns
+    /// `waiting_for` as an unavailable error when the attempts run out.
+    async fn wait_for_torrent(
+        &self,
+        category: &str,
+        hash: &str,
+        poll: RecheckPoll,
+        waiting_for: &str,
+        ready: impl Fn(&Torrent) -> bool,
+    ) -> Result<Torrent, QbError> {
+        for attempt in 0..poll.attempts {
+            let listed = self.torrents(category).await?;
+            if let Some(torrent) = listed.into_iter().find(|torrent| torrent.hash == hash)
+                && ready(&torrent)
+            {
+                return Ok(torrent);
+            }
+            if attempt + 1 < poll.attempts {
+                tokio::time::sleep(poll.delay).await;
+            }
+        }
+        Err(QbError::Unavailable(waiting_for.to_owned()))
     }
 
     /// The torrents of `category`, and no others.
@@ -606,6 +859,41 @@ fn check_category(category: &str) -> Result<(), QbError> {
         return Err(QbError::Unavailable("the category is empty".to_owned()));
     }
     Ok(())
+}
+
+/// An empty save path would let qBittorrent pick its own folder, not the
+/// folder that already holds the files.
+fn check_save_path(save_path: &str) -> Result<(), QbError> {
+    if save_path.trim().is_empty() {
+        return Err(QbError::Unavailable("the save path is empty".to_owned()));
+    }
+    Ok(())
+}
+
+fn torrent_form(filename: &str, torrent: &[u8]) -> Form {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-bittorrent"),
+    );
+    let part = Part::bytes(torrent.to_vec())
+        .file_name(filename.to_owned())
+        .headers(headers);
+    Form::new().part("torrents", part)
+}
+
+/// The major version in a qBittorrent version answer, such as `4` for
+/// `v4.6.2` or `5` for `5.3.1`. A leading `v` is optional.
+fn parse_major_version(version: &str) -> Option<u32> {
+    let version = version.trim();
+    let version = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    let end = version
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(version.len());
+    version[..end].parse().ok()
 }
 
 /// The info hash of a magnet link, lower case hex. A v2 `btmh` topic is
@@ -995,6 +1283,14 @@ Found",
     const INFO: &str = include_str!("../../../fixtures/qbittorrent/torrents_info.json");
     const PROPERTIES: &str = include_str!("../../../fixtures/qbittorrent/torrent_properties.json");
     const CATEGORIES: &str = include_str!("../../../fixtures/qbittorrent/categories.json");
+    const VERSION_V4: &str = include_str!("../../../fixtures/qbittorrent/version_v4.txt");
+    const VERSION_V5: &str = include_str!("../../../fixtures/qbittorrent/version_v5.txt");
+    const RECHECK_V4: &str =
+        include_str!("../../../fixtures/qbittorrent/torrents_info_recheck_v4.json");
+    const RECHECK_V5: &str =
+        include_str!("../../../fixtures/qbittorrent/torrents_info_recheck_v5.json");
+    const CHECKING: &str =
+        include_str!("../../../fixtures/qbittorrent/torrents_info_checking.json");
 
     const OURS: &str = "8c212779b4abde7c6bc608063a0d008b7e40ce32";
     const OURS_TOO: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
@@ -1033,6 +1329,68 @@ Found",
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(server)
             .await;
+    }
+
+    async fn version_answer(server: &MockServer, body: &str) {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn add_answer(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/add"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn recheck_answer(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/recheck"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Answers the `torrents/info` calls of one category in order. The last
+    /// answer repeats for any remaining call.
+    async fn info_responses(server: &MockServer, responses: &[&str]) {
+        for (index, body) in responses.iter().enumerate() {
+            let mock = Mock::given(method("GET"))
+                .and(path("/api/v2/torrents/info"))
+                .and(query_param("category", "unseenarr"))
+                .and(header("cookie", "SID=abc123"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(*body));
+            let mock = if index + 1 < responses.len() {
+                mock.up_to_n_times(1)
+            } else {
+                mock
+            };
+            mock.mount(server).await;
+        }
+    }
+
+    fn existing<'a>(
+        category: &'a str,
+        save_path: &'a str,
+        tags: &'a [String],
+        content_layout: ContentLayout,
+        start: bool,
+    ) -> ExistingTorrent<'a> {
+        ExistingTorrent {
+            save_path,
+            category,
+            tags,
+            content_layout,
+            start,
+        }
     }
 
     async fn requests_to(server: &MockServer, url_path: &str) -> Vec<String> {
@@ -1725,6 +2083,439 @@ Found",
         assert_eq!(
             requests_to(&server, "/api/v2/torrents/delete").await,
             [format!("hashes={OURS}&deleteFiles=true")]
+        );
+    }
+
+    #[test]
+    fn the_qbittorrent_major_version_is_read_from_the_version_text() {
+        assert_eq!(parse_major_version("v4.6.7"), Some(4));
+        assert_eq!(parse_major_version("5.3.1"), Some(5));
+        assert_eq!(parse_major_version("V5.0.0beta1"), Some(5));
+        assert_eq!(parse_major_version("  v4.6.2\n"), Some(4));
+        assert_eq!(parse_major_version("unknown"), None);
+        assert_eq!(parse_major_version(""), None);
+    }
+
+    #[test]
+    fn the_content_layout_names_match_qbittorrent() {
+        assert_eq!(ContentLayout::Original.as_str(), "Original");
+        assert_eq!(ContentLayout::Subfolder.as_str(), "Subfolder");
+        assert_eq!(ContentLayout::NoSubfolder.as_str(), "NoSubfolder");
+    }
+
+    #[test]
+    fn the_checking_states_are_not_finished() {
+        for state in ["checkingUP", "checkingDL", "checkingResumeData"] {
+            assert!(finished_torrent(state, 0.0).is_checking(), "{state}");
+        }
+        for state in [
+            "pausedUP",
+            "pausedDL",
+            "stoppedUP",
+            "stoppedDL",
+            "downloading",
+            "uploading",
+            "moving",
+        ] {
+            assert!(!finished_torrent(state, 1.0).is_checking(), "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recorded_recheck_flow_covers_qbittorrent_4_and_5() {
+        let cases = [
+            (
+                VERSION_V4,
+                RECHECK_V4,
+                "paused",
+                "/api/v2/torrents/resume",
+                "/api/v2/torrents/start",
+            ),
+            (
+                VERSION_V5,
+                RECHECK_V5,
+                "stopped",
+                "/api/v2/torrents/start",
+                "/api/v2/torrents/resume",
+            ),
+        ];
+        for (version, info, stopped_field, start_path, other_path) in cases {
+            let server = MockServer::start().await;
+            let client = logged_in(&server).await;
+            version_answer(&server, version).await;
+            categories_answer(&server, CATEGORIES).await;
+            Mock::given(method("POST"))
+                .and(path("/api/v2/torrents/add"))
+                .and(body_string_contains("name=\"torrents\""))
+                .and(body_string_contains("filename=\"Movie.torrent\""))
+                .and(body_string_contains("d4:infod4:name4:testee"))
+                .and(body_string_contains("name=\"category\""))
+                .and(body_string_contains("unseenarr"))
+                .and(body_string_contains("name=\"savepath\""))
+                .and(body_string_contains(
+                    "/downloads/Movie.2024.1080p.BluRay.x264-GRP",
+                ))
+                .and(body_string_contains("name=\"tags\""))
+                .and(body_string_contains("cross-seed,tracker"))
+                .and(body_string_contains("name=\"contentLayout\""))
+                .and(body_string_contains("Subfolder"))
+                .and(body_string_contains(format!("name=\"{stopped_field}\"")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/v2/torrents/recheck"))
+                .and(body_string_contains(format!("hashes={OURS}")))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(start_path))
+                .and(body_string_contains(format!("hashes={OURS}")))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            info_responses(&server, &[info, CHECKING, info]).await;
+            let tags = vec!["cross-seed".to_owned(), "tracker".to_owned()];
+            let result = client
+                .add_existing(
+                    "Movie.torrent",
+                    b"d4:infod4:name4:testee",
+                    OURS,
+                    &existing(
+                        "unseenarr",
+                        "/downloads/Movie.2024.1080p.BluRay.x264-GRP",
+                        &tags,
+                        ContentLayout::Subfolder,
+                        true,
+                    ),
+                )
+                .await;
+            assert_eq!(
+                result,
+                Ok(RecheckResult::Complete { started: true }),
+                "{version}"
+            );
+            let added = requests_to(&server, "/api/v2/torrents/add").await;
+            assert_eq!(added.len(), 1);
+            let other_field = if stopped_field == "paused" {
+                "stopped"
+            } else {
+                "paused"
+            };
+            assert!(
+                !added[0].contains(&format!("name=\"{other_field}\"")),
+                "{version}"
+            );
+            assert!(
+                requests_to(&server, other_path).await.is_empty(),
+                "{version}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_torrent_under_full_progress_after_the_recheck_stays_stopped() {
+        let cases = [
+            (VERSION_V4, RECHECK_V4, "/api/v2/torrents/resume"),
+            (VERSION_V5, RECHECK_V5, "/api/v2/torrents/start"),
+        ];
+        for (version, info, start_path) in cases {
+            let server = MockServer::start().await;
+            let client = logged_in(&server).await;
+            version_answer(&server, version).await;
+            categories_answer(&server, CATEGORIES).await;
+            add_answer(&server).await;
+            recheck_answer(&server).await;
+            Mock::given(method("POST"))
+                .and(path(start_path))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            info_responses(&server, &[info, CHECKING, info]).await;
+            let tags = vec!["cross-seed".to_owned(), "tracker".to_owned()];
+            let result = client
+                .add_existing_with(
+                    "Movie.torrent",
+                    b"d4:infod4:name4:testee",
+                    OURS_TOO,
+                    &existing(
+                        "unseenarr",
+                        "/downloads/Other.Movie.2023.2160p.WEB-DL-GRP",
+                        &tags,
+                        ContentLayout::NoSubfolder,
+                        true,
+                    ),
+                    RecheckPoll {
+                        attempts: 2,
+                        delay: Duration::ZERO,
+                    },
+                )
+                .await;
+            assert_eq!(
+                result,
+                Ok(RecheckResult::Incomplete { progress: 0.75 }),
+                "{version}"
+            );
+            assert!(
+                requests_to(&server, start_path).await.is_empty(),
+                "{version}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_torrent_starts_only_when_the_caller_asks() {
+        let cases = [
+            (VERSION_V4, RECHECK_V4, "/api/v2/torrents/resume"),
+            (VERSION_V5, RECHECK_V5, "/api/v2/torrents/start"),
+        ];
+        for (version, info, start_path) in cases {
+            let server = MockServer::start().await;
+            let client = logged_in(&server).await;
+            version_answer(&server, version).await;
+            categories_answer(&server, CATEGORIES).await;
+            add_answer(&server).await;
+            recheck_answer(&server).await;
+            Mock::given(method("POST"))
+                .and(path(start_path))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            info_responses(&server, &[info, info]).await;
+            let tags = vec!["cross-seed".to_owned()];
+            let result = client
+                .add_existing(
+                    "Movie.torrent",
+                    b"d4:infod4:name4:testee",
+                    OURS,
+                    &existing(
+                        "unseenarr",
+                        "/downloads/Movie.2024.1080p.BluRay.x264-GRP",
+                        &tags,
+                        ContentLayout::Original,
+                        false,
+                    ),
+                )
+                .await;
+            assert_eq!(
+                result,
+                Ok(RecheckResult::Complete { started: false }),
+                "{version}"
+            );
+            assert!(
+                requests_to(&server, start_path).await.is_empty(),
+                "{version}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_torrent_not_in_the_category_is_never_rechecked() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        version_answer(&server, VERSION_V4).await;
+        categories_answer(&server, CATEGORIES).await;
+        add_answer(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/recheck"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        info_responses(&server, &[INFO]).await;
+        let tags = vec!["cross-seed".to_owned()];
+        let result = client
+            .add_existing_with(
+                "Show.torrent",
+                b"d4:infod4:name4:testee",
+                SONARR,
+                &existing(
+                    "unseenarr",
+                    "/downloads/Show.S01E01",
+                    &tags,
+                    ContentLayout::Original,
+                    true,
+                ),
+                RecheckPoll {
+                    attempts: 2,
+                    delay: Duration::ZERO,
+                },
+            )
+            .await;
+        assert_eq!(
+            result,
+            Err(QbError::Unavailable(
+                "the added torrent did not appear in the category".to_owned()
+            ))
+        );
+        assert!(
+            requests_to(&server, "/api/v2/torrents/recheck")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recheck_that_does_not_finish_is_an_error_and_never_starts() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        version_answer(&server, VERSION_V4).await;
+        categories_answer(&server, CATEGORIES).await;
+        add_answer(&server).await;
+        recheck_answer(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/resume"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        info_responses(&server, &[RECHECK_V4, CHECKING]).await;
+        let tags = vec!["cross-seed".to_owned()];
+        let result = client
+            .add_existing_with(
+                "Movie.torrent",
+                b"d4:infod4:name4:testee",
+                OURS,
+                &existing(
+                    "unseenarr",
+                    "/downloads/Movie.2024.1080p.BluRay.x264-GRP",
+                    &tags,
+                    ContentLayout::Original,
+                    true,
+                ),
+                RecheckPoll {
+                    attempts: 2,
+                    delay: Duration::ZERO,
+                },
+            )
+            .await;
+        assert_eq!(
+            result,
+            Err(QbError::Unavailable(
+                "the recheck did not finish".to_owned()
+            ))
+        );
+        assert!(
+            requests_to(&server, "/api/v2/torrents/resume")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn add_existing_refuses_an_empty_category_or_save_path_before_any_call() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        let tags = vec!["cross-seed".to_owned()];
+        for (category, save_path) in [
+            ("", "/downloads"),
+            (" ", "/downloads"),
+            ("unseenarr", ""),
+            ("unseenarr", "  "),
+        ] {
+            let result = client
+                .add_existing_with(
+                    "Movie.torrent",
+                    b"d4:infod4:name4:testee",
+                    OURS,
+                    &existing(category, save_path, &tags, ContentLayout::Original, false),
+                    RecheckPoll {
+                        attempts: 1,
+                        delay: Duration::ZERO,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(result, Err(QbError::Unavailable(_))),
+                "{category:?} {save_path:?}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_add_on_existing_files_stops_before_the_recheck() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        version_answer(&server, VERSION_V4).await;
+        categories_answer(&server, CATEGORIES).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/add"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/recheck"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tags = vec!["cross-seed".to_owned()];
+        let result = client
+            .add_existing_with(
+                "Movie.torrent",
+                b"d4:infod4:name4:testee",
+                OURS,
+                &existing(
+                    "unseenarr",
+                    "/downloads/Movie.2024.1080p.BluRay.x264-GRP",
+                    &tags,
+                    ContentLayout::Original,
+                    true,
+                ),
+                RecheckPoll {
+                    attempts: 1,
+                    delay: Duration::ZERO,
+                },
+            )
+            .await;
+        assert_eq!(result, Err(QbError::Rejected));
+        assert!(
+            requests_to(&server, "/api/v2/torrents/recheck")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_qbittorrent_version_is_an_error() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        version_answer(&server, "unknown").await;
+        let tags = vec!["cross-seed".to_owned()];
+        let result = client
+            .add_existing_with(
+                "Movie.torrent",
+                b"d4:infod4:name4:testee",
+                OURS,
+                &existing(
+                    "unseenarr",
+                    "/downloads/Movie.2024.1080p.BluRay.x264-GRP",
+                    &tags,
+                    ContentLayout::Original,
+                    true,
+                ),
+                RecheckPoll {
+                    attempts: 1,
+                    delay: Duration::ZERO,
+                },
+            )
+            .await;
+        let Err(QbError::Unavailable(reason)) = result else {
+            panic!("expected an unavailable error");
+        };
+        assert!(reason.contains("unknown version"), "{reason}");
+        assert!(
+            requests_to(&server, "/api/v2/torrents/add")
+                .await
+                .is_empty()
         );
     }
 }
