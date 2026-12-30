@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
-use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -31,6 +31,17 @@ const CATEGORY: &str = "unseenarr";
 const OLD: &str = "2020-01-01T00:00:00.000Z";
 const CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
 const REJECTED: &str = include_str!("../../../fixtures/torznab/error_credentials.xml");
+const PAGED_CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits max="2" default="2" />
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <movie-search available="yes" supportedParams="q"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies"/>
+  </categories>
+</caps>"#;
 
 struct App {
     router: Router,
@@ -204,6 +215,16 @@ impl App {
     }
 
     async fn add_named_indexer(&self, server: &MockServer, key: &str, name: &str) -> i32 {
+        self.add_indexer_with_priority(server, key, name, 25).await
+    }
+
+    async fn add_indexer_with_priority(
+        &self,
+        server: &MockServer,
+        key: &str,
+        name: &str,
+        priority: i32,
+    ) -> i32 {
         let (status, reply) = self
             .owner(
                 Method::POST,
@@ -212,7 +233,8 @@ impl App {
                     "name": name,
                     "url": server.uri(),
                     "apiKey": key,
-                    "useProxy": false,
+                    "proxyId": null,
+                    "priority": priority,
                 })),
             )
             .await;
@@ -1071,4 +1093,132 @@ async fn a_blocked_history_write_does_not_slow_a_search() {
     txn.rollback().await.unwrap();
     let rows = wait_for_rows(&app, 2).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+#[tokio::test]
+async fn rss_sync_records_each_paged_request() {
+    let server = MockServer::start().await;
+    mount_caps(&server, API_KEY, PAGED_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(xml(&feed(
+            "Other.Movie.2020.1080p.BluRay.x264-GRP",
+            "guid-page-one",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(xml(&feed(
+            "Other.Movie.2020.1080p.BluRay.x264-GRP",
+            "guid-page-two",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let app = App::new().await;
+    let _ = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&server, API_KEY).await;
+    db::indexers::set_rss_last_seen(&app.state.db, indexer_id, "guid-page-two", None)
+        .await
+        .unwrap();
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = wait_for_rows(&app, 3).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        rows.iter().filter(|row| row.kind == "rss").count(),
+        2,
+        "{rows:?}"
+    );
+    assert_eq!(rows.iter().filter(|row| row.kind == "caps").count(), 1);
+    for row in rows.iter().filter(|row| row.kind == "rss") {
+        assert_eq!(row.indexer_id, Some(indexer_id));
+        assert_eq!(row.source, "rss");
+        assert_eq!(row.result_count, Some(1));
+        assert_eq!(row.outcome, "ok");
+    }
+    server.verify().await;
+    let text = app.history("").await.to_string();
+    assert!(!text.contains(API_KEY), "{text}");
+    assert!(!text.contains(DOWNLOAD_URL), "{text}");
+}
+
+#[tokio::test]
+async fn grabbing_a_grouped_source_records_that_sources_indexer() {
+    let alpha = MockServer::start().await;
+    mount_indexer(
+        &alpha,
+        API_KEY,
+        feed("The.Matrix.1999.1080p.BluRay.x264-GRP", "guid-alpha-source"),
+    )
+    .await;
+    let beta = MockServer::start().await;
+    mount_indexer(
+        &beta,
+        API_KEY,
+        feed("The.Matrix.1999.1080p.BluRay.x264-GRP", "guid-beta-source"),
+    )
+    .await;
+    let app = App::new().await;
+    let (movie_id, _) = app.seed_movie().await;
+    let alpha_id = app.add_named_indexer(&alpha, API_KEY, "Alpha").await;
+    let beta_id = app
+        .add_indexer_with_priority(&beta, API_KEY, "Beta", 10)
+        .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    let release = &releases[0];
+    assert_eq!(release["indexerId"], beta_id, "{release}");
+    let sources = release["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{release}");
+    let alpha_source_id = sources
+        .iter()
+        .find(|source| source["indexerId"] == alpha_id)
+        .expect("Alpha source")["id"]
+        .as_str()
+        .expect("source id")
+        .to_owned();
+
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    app.add_client(&client).await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": alpha_source_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    client.verify().await;
+
+    let rows = wait_for_rows(&app, 5).await;
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    let grab = rows
+        .iter()
+        .find(|row| row.kind == "grab")
+        .expect("grab history row");
+    assert_eq!(grab.indexer_id, Some(alpha_id));
+    assert_eq!(grab.indexer_name, "Alpha");
+    assert_eq!(grab.source, "interactive");
+    assert_eq!(grab.outcome, "ok");
+    let text = app.history("?kind=grab").await.to_string();
+    assert!(!text.contains(DOWNLOAD_URL), "{text}");
+    assert!(!text.contains("magnet:"), "{text}");
 }

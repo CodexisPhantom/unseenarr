@@ -1024,7 +1024,7 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
             categories: json!([]),
             tv_categories: json!([]),
             priority: 10,
-            use_proxy: false,
+            proxy_id: None,
             minimum_delay_seconds: 0,
             enabled: true,
             enable_rss: true,

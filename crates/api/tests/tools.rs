@@ -19,7 +19,7 @@ use tools::{ToolError, ToolExecutor, effective_arguments};
 use unseenarr_core::permission::{EffectivePermissions, LibraryScope, Permission};
 use unseenarr_core::quality::Quality;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn state() -> (AppState, TempDir) {
@@ -910,6 +910,106 @@ async fn grab_release_runs_through_its_backing_route() {
         .unwrap();
     assert_eq!(grabbed["clientDownloadId"], GRAB_HASH);
     assert!(grabbed["downloadId"].as_i64().is_some());
+}
+
+#[tokio::test]
+async fn search_and_grab_tools_work_with_grouped_release_sources() {
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    for (server, guid) in [(&first, "guid-first"), (&second, "guid-second")] {
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .respond_with(xml_response(GROUPED_SEARCH_CAPS))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "movie"))
+            .and(query_param("limit", "1"))
+            .respond_with(xml_response(&grouped_release_feed(guid)))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent).await;
+    let (state, _dir) = state().await;
+    let root_id = seed_movie_root(&state, "/movies-grouped-tools").await;
+    let (movie_id, _) = seed_movie_with_profile(&state, 603, "The Matrix", root_id).await;
+    db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: qbittorrent.uri(),
+            username: Some("admin".into()),
+            password: Some(db::secret::encrypt(
+                &state.secrets,
+                &db::secret::Secret::new("pw"),
+            )),
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    for (server, name, priority) in [(&first, "First", 25), (&second, "Second", 10)] {
+        db::indexers::create(
+            &state.db,
+            db::indexers::Values {
+                name: name.into(),
+                kind: "torznab".into(),
+                url: server.uri(),
+                api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+                categories: json!([]),
+                tv_categories: json!([]),
+                priority,
+                proxy_id: None,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                minimum_delay_seconds: 0,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let executor = ApiToolExecutor::new(state);
+
+    let found = executor
+        .execute(
+            "search_movie_releases",
+            json!({ "id": movie_id }),
+            &caller(&["search:run"]),
+        )
+        .await
+        .unwrap();
+    let releases = found["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{found}");
+    let release = &releases[0];
+    let sources = release["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{release}");
+    assert_eq!(sources[0]["id"], release["id"]);
+    assert_eq!(sources[0]["indexerName"], "Second");
+    let other_source_id = sources[1]["id"].as_str().expect("source id").to_owned();
+
+    let grabbed = executor
+        .execute(
+            "grab_release",
+            json!({ "id": other_source_id }),
+            &caller(&["release:grab"]),
+        )
+        .await
+        .unwrap();
+    assert!(grabbed["downloadId"].as_i64().is_some(), "{grabbed}");
+    qbittorrent.verify().await;
 }
 
 #[tokio::test]
@@ -2545,6 +2645,44 @@ async fn seed_show_with_episode(state: &AppState, tmdb_id: i32, title: &str) -> 
 
 fn json_response(body: &str, status: u16) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+fn xml_response(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/xml")
+}
+
+const GROUPED_SEARCH_CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits max="1" default="1" />
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <movie-search available="yes" supportedParams="q,imdbid,tmdbid"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies"/>
+  </categories>
+</caps>"#;
+
+fn grouped_release_feed(guid: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-GRP</title>
+      <guid>{guid}</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>8589934592</size>
+      <enclosure url="http://tracker.example/dl/{guid}.torrent" length="8589934592" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="peers" value="45" />
+      <torznab:attr name="infohash" value="aaaabbbbccccddddeeeeffff0000111122223333" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223333" />
+    </item>
+  </channel>
+</rss>"#
+    )
 }
 
 #[tokio::test]

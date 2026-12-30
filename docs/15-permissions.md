@@ -302,7 +302,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /libraries/{id}/request-limits`, `PUT /libraries/{id}/request-limits` | `settings:manage` in that library; 404 outside it |
 | `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `POST /proxies`, `PATCH /proxies/{id}`, `DELETE /proxies/{id}`, `POST /proxies/{id}/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/ai`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
 | `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `POST /import/manual/scan`, `POST /import/manual`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
-| `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |
+| `GET /indexers`, `GET /indexers/{id}`, `GET /indexers/history` | `indexers:read` |
 | `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test` (including assigning a proxy with `proxyId`) | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search`, `POST /wanted/search` | `search:run` |
 | `POST /releases/grab` | `release:grab` |

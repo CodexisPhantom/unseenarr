@@ -2,12 +2,13 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{quality_profiles, role_permissions, roles, root_folders, user_roles};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -199,6 +200,71 @@ async fn indexer(app: &App, url: &str, proxy_id: Option<i64>) -> i64 {
 async fn test_indexer(app: &App, id: i64) -> (StatusCode, Value) {
     app.owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
         .await
+}
+
+async fn seed_movie(app: &App) {
+    let folder = root_folders::ActiveModel {
+        path: Set("/movies-proxy-paged".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let profile = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq("movie"))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    db::movies::create(
+        &app.state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id: 603,
+                imdb_id: Some("tt0133093".into()),
+                title: "The Matrix".into(),
+                original_title: None,
+                original_language: None,
+                sort_title: "matrix".into(),
+                year: 1999,
+                overview: None,
+                runtime: Some(136),
+                status: "released".into(),
+                in_cinemas: None,
+                digital_release: Some("1999-03-31".into()),
+                physical_release: None,
+                poster_path: None,
+                genres: Vec::new(),
+            },
+            collection_id: None,
+            root_folder_id: folder.id,
+            folder_name: "The Matrix (1999)".into(),
+            monitored: true,
+            minimum_availability: "released".into(),
+        },
+        &[profile.id],
+        &[],
+    )
+    .await
+    .unwrap();
+}
+
+async fn wait_for_history(app: &App, expected: u64) -> Vec<db::entities::indexer_history::Model> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (rows, total) =
+            db::indexer_history::list_page(&app.state.db, &Default::default(), 1, 100)
+                .await
+                .unwrap();
+        if total >= expected {
+            return rows;
+        }
+        if Instant::now() >= deadline {
+            panic!("expected {expected} indexer history rows, got {total}: {rows:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -750,4 +816,61 @@ async fn an_environment_proxy_updates_default_and_routes_indexers() {
     let (status, reply) = test_indexer(&app, indexer_id).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "proxy_invalid");
+}
+
+#[tokio::test]
+async fn paged_rss_requests_use_the_proxy_and_history_stores_no_proxy_credentials() {
+    let app = App::new().await;
+    seed_movie(&app).await;
+    let (proxy_addr, seen) = indexer_proxy().await;
+    let proxy = create_proxy(
+        &app,
+        "Paged",
+        &format!("http://user:{SECRET}@{proxy_addr}"),
+        false,
+    )
+    .await;
+    let proxy_id = proxy["id"].as_i64().unwrap();
+    let indexer_id = indexer(&app, "http://indexer.example/api", Some(proxy_id)).await;
+    db::indexers::set_rss_last_seen(&app.state.db, indexer_id as i32, "missing", None)
+        .await
+        .unwrap();
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let lines = seen.lock().unwrap().clone();
+    let movie_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("t=movie"))
+        .collect();
+    assert_eq!(movie_lines.len(), 2, "{lines:?}");
+    assert!(
+        movie_lines.iter().all(|line| line.contains("limit=100")),
+        "{lines:?}"
+    );
+    assert!(
+        movie_lines.iter().any(|line| line.contains("offset=100")),
+        "{lines:?}"
+    );
+
+    let rows = wait_for_history(&app, 3).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.iter().filter(|row| row.kind == "rss").count(), 2);
+    assert_eq!(rows.iter().filter(|row| row.kind == "caps").count(), 1);
+    for row in rows.iter().filter(|row| row.kind == "rss") {
+        assert_eq!(row.indexer_id, Some(indexer_id as i32));
+        assert_eq!(row.source, "rss");
+        assert_eq!(row.outcome, "ok");
+    }
+    let (status, history) = app
+        .owner(Method::GET, "/api/v1/indexers/history", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let text = history.to_string();
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!text.contains(&proxy_addr.to_string()), "{text}");
+    for row in &rows {
+        let stored = format!("{row:?}");
+        assert!(!stored.contains(SECRET), "{stored}");
+    }
 }

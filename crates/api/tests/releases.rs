@@ -659,6 +659,81 @@ async fn groups_the_same_release_from_two_indexers_by_info_hash() {
 }
 
 #[tokio::test]
+async fn grouping_groups_sources_when_indexer_caps_limit_search_results() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let paged_caps = JACKETT_CAPS.replace(
+        r#"<limits max="100" default="100" />"#,
+        r#"<limits max="1" default="1" />"#,
+    );
+    assert!(paged_caps.contains(r#"max="1""#));
+
+    let mut servers = Vec::new();
+    for (key, guid, url) in [
+        ("alpha-key", "alpha-paged", "http://alpha.test/paged"),
+        ("beta-key", "beta-paged", "http://beta.test/paged"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .and(query_param("apikey", key))
+            .respond_with(xml(&paged_caps))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "movie"))
+            .and(query_param("limit", "1"))
+            .and(query_param("apikey", key))
+            .respond_with(xml(&torznab_feed(&[MockItem {
+                title: "The.Matrix.1999.1080p.BluRay.x264-PAGED",
+                guid,
+                size: 10_000 * MIB,
+                seeders: 20,
+                peers: 25,
+                download_url: Some(url),
+                magnet_url: None,
+                info_hash: Some(hash),
+                pub_date: None,
+            }])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        servers.push(server);
+    }
+    fx.add_indexer(json!({
+        "name": "Alpha",
+        "url": servers[0].uri(),
+        "apiKey": "alpha-key",
+    }))
+    .await;
+    fx.add_indexer(json!({
+        "name": "Beta",
+        "url": servers[1].uri(),
+        "apiKey": "beta-key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    let sources = releases[0]["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{reply}");
+    assert_eq!(sources[0]["id"], releases[0]["id"]);
+    assert_ne!(sources[0]["indexerId"], sources[1]["indexerId"]);
+}
+
+#[tokio::test]
 async fn grouping_respects_size_margin_revision_and_protocol() {
     let tmdb = MockServer::start().await;
     let fx = Fixture::new(&tmdb).await;

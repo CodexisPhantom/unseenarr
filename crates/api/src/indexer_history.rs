@@ -177,9 +177,10 @@ impl Indexer for RecordingIndexer {
         &self,
         caps: &Caps,
         category_ids: &[i32],
+        offset: u32,
     ) -> Result<Vec<IndexerRelease>, IndexerError> {
         let started = Instant::now();
-        let result = self.inner.latest(caps, category_ids).await;
+        let result = self.inner.latest(caps, category_ids, offset).await;
         self.record_list(Kind::Rss, started, &result);
         result
     }

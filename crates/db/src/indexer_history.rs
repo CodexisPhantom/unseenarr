@@ -210,7 +210,7 @@ mod tests {
             categories: Set(json!([])),
             tv_categories: Set(json!([])),
             priority: Set(25),
-            use_proxy: Set(false),
+            proxy_id: Set(None),
             enabled: Set(true),
             enable_rss: Set(true),
             enable_automatic_search: Set(true),
