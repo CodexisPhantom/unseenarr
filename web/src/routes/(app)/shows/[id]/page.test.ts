@@ -200,11 +200,28 @@ describe('ShowPage', () => {
 		del.mockResolvedValue({ data: undefined, error: undefined } as never);
 		const dialog = await openDelete();
 		expect(del).not.toHaveBeenCalled();
-		if (deleteFiles) await fireEvent.click(within(dialog).getByRole('checkbox'));
+		if (deleteFiles) {
+			await fireEvent.click(
+				within(dialog).getByRole('checkbox', { name: /Also delete the show folder/ })
+			);
+		}
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/shows'));
 		expect(del).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}', {
-			params: { path: { id: 7 }, query: { deleteFiles } }
+			params: { path: { id: 7 }, query: { deleteFiles, addImportExclusion: false } }
+		});
+	});
+
+	it('sends addImportExclusion=true when Exclude from imports is ticked', async () => {
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		const dialog = await openDelete();
+		await fireEvent.click(
+			within(dialog).getByRole('checkbox', { name: /Exclude from imports/ })
+		);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/shows'));
+		expect(del).toHaveBeenCalledExactlyOnceWith('/api/v1/shows/{id}', {
+			params: { path: { id: 7 }, query: { deleteFiles: false, addImportExclusion: true } }
 		});
 	});
 
@@ -246,21 +263,34 @@ describe('ShowPage', () => {
 		expect(del).not.toHaveBeenCalled();
 	});
 
-	it('resets the checkbox and error when reopened', async () => {
+	it('resets the checkboxes and error when reopened', async () => {
 		del.mockResolvedValue({
 			data: undefined,
 			error: { title: 'Conflict', detail: 'Still in use.' }
 		} as never);
 		const dialog = await openDelete();
-		await fireEvent.click(within(dialog).getByRole('checkbox'));
-		expect(within(dialog).getByRole('checkbox').getAttribute('aria-checked')).toBe('true');
+		const folder = within(dialog).getByRole('checkbox', { name: /Also delete the show folder/ });
+		const exclude = within(dialog).getByRole('checkbox', { name: /Exclude from imports/ });
+		await fireEvent.click(folder);
+		await fireEvent.click(exclude);
+		expect(folder.getAttribute('aria-checked')).toBe('true');
+		expect(exclude.getAttribute('aria-checked')).toBe('true');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 		expect(await within(dialog).findByText('Still in use.')).toBeTruthy();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 		await vi.waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
 		const reopened = await screen.findByRole('alertdialog');
-		expect(within(reopened).getByRole('checkbox').getAttribute('aria-checked')).toBe('false');
+		expect(
+			within(reopened)
+				.getByRole('checkbox', { name: /Also delete the show folder/ })
+				.getAttribute('aria-checked')
+		).toBe('false');
+		expect(
+			within(reopened)
+				.getByRole('checkbox', { name: /Exclude from imports/ })
+				.getAttribute('aria-checked')
+		).toBe('false');
 		expect(within(reopened).queryByText('Still in use.')).toBeNull();
 	});
 
@@ -270,12 +300,12 @@ describe('ShowPage', () => {
 		const dialog = await openDelete();
 		const action = within(dialog).getByRole('button', { name: 'Delete' });
 		const cancel = within(dialog).getByRole('button', { name: 'Cancel' });
-		const checkbox = within(dialog).getByRole('checkbox');
+		const checkboxes = within(dialog).getAllByRole('checkbox');
 		await fireEvent.click(action);
 		await vi.waitFor(() => expect(action.hasAttribute('disabled')).toBe(true));
 		expect(del).toHaveBeenCalledTimes(1);
 		expect(cancel.hasAttribute('disabled')).toBe(true);
-		expect(checkbox.hasAttribute('disabled')).toBe(true);
+		expect(checkboxes.every((checkbox) => checkbox.hasAttribute('disabled'))).toBe(true);
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		expect(dialog.getAttribute('data-state')).toBe('open');
 		expect(screen.getByRole('alertdialog')).toBe(dialog);
