@@ -78,7 +78,9 @@ function tvRelease(overrides: Partial<TvRelease> = {}): TvRelease {
 				guid,
 				indexerId,
 				indexerName,
-				freeleech: false
+				freeleech: false,
+				accepted: true,
+				rejections: []
 			}
 		],
 		qualityId: 7,
@@ -451,14 +453,36 @@ describe('TvSearchDialog', () => {
 					guid: 'alpha-guid',
 					indexerId: 1,
 					indexerName: 'Alpha',
-					freeleech: true
+					freeleech: true,
+					accepted: true,
+					rejections: []
 				},
 				{
 					id: 'beta-source',
 					guid: 'beta-guid',
 					indexerId: 2,
 					indexerName: 'Beta',
-					freeleech: false
+					freeleech: false,
+					accepted: true,
+					rejections: []
+				},
+				{
+					id: 'gamma-source',
+					guid: 'gamma-guid',
+					indexerId: 3,
+					indexerName: 'Gamma',
+					freeleech: false,
+					accepted: false,
+					rejections: [{ code: 'too_small', reason: 'Smaller than the minimum' }]
+				},
+				{
+					id: 'delta-source',
+					guid: 'delta-guid',
+					indexerId: 4,
+					indexerName: 'Delta',
+					freeleech: false,
+					accepted: false,
+					rejections: [{ code: 'indexer_tags_mismatch', reason: 'Tags do not match' }]
 				}
 			]
 		});
@@ -480,6 +504,11 @@ describe('TvSearchDialog', () => {
 			{ wrapper: QueryWrapper }
 		);
 		expect(await screen.findByText('Also on Beta')).toBeTruthy();
+		expect(screen.getByText('Also on Gamma')).toBeTruthy();
+		expect(screen.getByText('Also on Delta')).toBeTruthy();
+		expect(screen.getAllByText('Rejected')).toHaveLength(2);
+		expect(screen.getByText('Smaller than the minimum')).toBeTruthy();
+		expect(screen.getByText('Tags do not match')).toBeTruthy();
 		expect(screen.queryByText(/Also on Alpha/)).toBeNull();
 	});
 

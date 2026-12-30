@@ -2,7 +2,6 @@
 //! The rules live in docs/07-release-scoring.md, "Grouping sources".
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use crate::indexer::INDEXER_FLAG_FREELEECH;
 use crate::scoring::{Protocol, normalize_release_title};
@@ -17,6 +16,13 @@ const SIZE_MARGIN_PERCENT: u128 = 5;
 pub struct SourceFacts<'a> {
     /// Whether scoring accepted the source.
     pub accepted: bool,
+    /// Position of the quality in the profile, higher is better.
+    pub quality_rank: Option<usize>,
+    /// Total custom format score for the profile.
+    pub custom_format_score: i32,
+    /// Higher wins: covered episode count for a season search, negated
+    /// covered count for an episode search, and `0` for a movie.
+    pub coverage: i64,
     /// Id of the indexer that returned the source.
     pub indexer_id: i32,
     /// Indexer priority; a lower number ranks first.
@@ -64,34 +70,61 @@ pub fn group_sources(sources: &[SourceFacts<'_>]) -> Vec<Vec<usize>> {
         })
         .collect();
 
-    let mut parent: Vec<usize> = (0..sources.len()).collect();
-    for left in 0..sources.len() {
-        for right in (left + 1)..sources.len() {
-            if same_release(
-                &sources[left],
-                &sources[right],
-                titles[left].as_deref(),
-                titles[right].as_deref(),
-                hashes[left],
-                hashes[right],
-            ) {
-                union(&mut parent, left, right);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for index in 0..sources.len() {
+        let mut placed = false;
+        for group in &mut groups {
+            if can_join_group(group, index, sources, &titles, &hashes) {
+                group.push(index);
+                placed = true;
+                break;
             }
         }
+        if !placed {
+            groups.push(vec![index]);
+        }
     }
-
-    let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for index in 0..sources.len() {
-        let root = find(&mut parent, index);
-        by_root.entry(root).or_default().push(index);
-    }
-
-    let mut groups: Vec<Vec<usize>> = by_root.into_values().collect();
     for group in &mut groups {
         group.sort_by(|left, right| compare_sources(sources[*left], sources[*right]));
     }
     groups.sort_by_key(|group| group[0]);
     groups
+}
+
+/// Whether `index` matches every member of `group`, comes from an indexer the
+/// group does not hold yet and adds no second info hash.
+fn can_join_group(
+    group: &[usize],
+    index: usize,
+    sources: &[SourceFacts<'_>],
+    titles: &[Option<String>],
+    hashes: &[Option<&str>],
+) -> bool {
+    let source = &sources[index];
+    if group
+        .iter()
+        .any(|&member| sources[member].indexer_id == source.indexer_id)
+    {
+        return false;
+    }
+    if let Some(hash) = hashes[index]
+        && group
+            .iter()
+            .filter_map(|&member| hashes[member])
+            .any(|existing| !existing.eq_ignore_ascii_case(hash))
+    {
+        return false;
+    }
+    group.iter().all(|&member| {
+        same_release(
+            &sources[member],
+            source,
+            titles[member].as_deref(),
+            titles[index].as_deref(),
+            hashes[member],
+            hashes[index],
+        )
+    })
 }
 
 fn same_release(
@@ -124,7 +157,7 @@ fn sizes_within_margin(left: Option<u64>, right: Option<u64>) -> bool {
     };
     let larger = left.max(right);
     if larger == 0 {
-        return left == right;
+        return false;
     }
     let difference = larger - left.min(right);
     u128::from(difference) * 100 <= u128::from(larger) * SIZE_MARGIN_PERCENT
@@ -134,33 +167,12 @@ fn compare_sources(left: SourceFacts<'_>, right: SourceFacts<'_>) -> Ordering {
     right
         .accepted
         .cmp(&left.accepted)
+        .then_with(|| right.quality_rank.cmp(&left.quality_rank))
+        .then_with(|| right.custom_format_score.cmp(&left.custom_format_score))
+        .then_with(|| right.coverage.cmp(&left.coverage))
         .then_with(|| left.indexer_priority.cmp(&right.indexer_priority))
         .then_with(|| right.seeders.unwrap_or(0).cmp(&left.seeders.unwrap_or(0)))
         .then_with(|| right.is_freeleech().cmp(&left.is_freeleech()))
-}
-
-fn find(parent: &mut [usize], index: usize) -> usize {
-    let mut root = index;
-    while parent[root] != root {
-        root = parent[root];
-    }
-    let mut current = index;
-    while parent[current] != current {
-        let next = parent[current];
-        parent[current] = root;
-        current = next;
-    }
-    root
-}
-
-fn union(parent: &mut [usize], left: usize, right: usize) {
-    let left_root = find(parent, left);
-    let right_root = find(parent, right);
-    if left_root == right_root {
-        return;
-    }
-    let (low, high) = (left_root.min(right_root), left_root.max(right_root));
-    parent[high] = low;
 }
 
 #[cfg(test)]
@@ -177,6 +189,9 @@ mod tests {
     ) -> SourceFacts<'a> {
         SourceFacts {
             accepted: true,
+            quality_rank: Some(1),
+            custom_format_score: 0,
+            coverage: 0,
             indexer_id,
             indexer_priority: 25,
             protocol: Protocol::Torrent,
@@ -242,6 +257,65 @@ mod tests {
                 Some(10_600),
                 None,
             ),
+        ];
+        assert_eq!(group_sources(&sources), vec![vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn size_chains_do_not_group_the_ends() {
+        let sources = [
+            source(
+                1,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(1_000),
+                None,
+            ),
+            source(
+                2,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(1_050),
+                None,
+            ),
+            source(
+                3,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(1_100),
+                None,
+            ),
+        ];
+        assert_eq!(group_sources(&sources), vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn a_missing_hash_does_not_bridge_two_different_hashes() {
+        let sources = [
+            source(
+                1,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(10_000),
+                None,
+            ),
+            source(
+                2,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(10_000),
+                Some("aaaaaaaa"),
+            ),
+            source(
+                3,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(10_000),
+                Some("bbbbbbbb"),
+            ),
+        ];
+        assert_eq!(group_sources(&sources), vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn zero_sizes_do_not_group_without_a_hash() {
+        let sources = [
+            source(1, "The.Matrix.1999.1080p.BluRay.x264-GROUP", Some(0), None),
+            source(2, "The.Matrix.1999.1080p.BluRay.x264-GROUP", Some(0), None),
         ];
         assert_eq!(group_sources(&sources), vec![vec![0], vec![1]]);
     }
@@ -348,6 +422,31 @@ mod tests {
     }
 
     #[test]
+    fn a_matching_source_from_an_indexers_own_group_stays_apart() {
+        let sources = [
+            source(
+                1,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(10_000),
+                Some("aaaaaaaa"),
+            ),
+            source(
+                2,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(10_000),
+                Some("aaaaaaaa"),
+            ),
+            source(
+                1,
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                Some(10_000),
+                Some("aaaaaaaa"),
+            ),
+        ];
+        assert_eq!(group_sources(&sources), vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
     fn accepted_source_never_loses_to_a_rejected_source() {
         let accepted = source(
             1,
@@ -403,6 +502,46 @@ mod tests {
         assert_eq!(
             group_sources(&[low_priority_lose, fewer_seeders, more_seeders, freeleech]),
             vec![vec![3, 2, 1, 0]]
+        );
+    }
+
+    #[test]
+    fn source_order_prefers_quality_format_score_and_coverage_before_priority() {
+        let base = source(
+            1,
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            Some(10_000),
+            Some("aaaaaaaa"),
+        );
+        let high_quality = SourceFacts {
+            indexer_id: 2,
+            indexer_priority: 50,
+            quality_rank: Some(3),
+            ..base
+        };
+        let high_score = SourceFacts {
+            indexer_id: 3,
+            indexer_priority: 50,
+            custom_format_score: 500,
+            ..base
+        };
+        let low_quality = SourceFacts {
+            indexer_id: 4,
+            indexer_priority: 1,
+            quality_rank: Some(1),
+            ..base
+        };
+        let high = SourceFacts {
+            indexer_id: 5,
+            indexer_priority: 50,
+            quality_rank: Some(3),
+            custom_format_score: 500,
+            coverage: 7,
+            ..base
+        };
+        assert_eq!(
+            group_sources(&[low_quality, high_quality, high_score, high, base]),
+            vec![vec![3, 1, 2, 0, 4]]
         );
     }
 }

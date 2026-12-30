@@ -40,8 +40,8 @@ use crate::error::Problem;
 use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
 use crate::indexer_factory::IndexerFactory;
 use crate::releases::{
-    IndexerSearchError, ReleaseRejection, ReleaseScore, ReleaseSource, release_source,
-    scored_formats_for_profile, stored_indexer_flags,
+    IndexerSearchError, ReleaseRejection, ReleaseScore, ReleaseSource, release_rejections,
+    release_source, scored_formats_for_profile, stored_indexer_flags,
 };
 
 /// Query of the TV release searches.
@@ -871,17 +871,27 @@ pub(crate) async fn search_tv(
 
     let facts: Vec<SourceFacts<'_>> = ranked
         .iter()
-        .map(|(item, decision)| SourceFacts {
-            accepted: decision.accepted(),
-            indexer_id: item.indexer_id,
-            indexer_priority: item.indexer_priority,
-            protocol: item.payload.protocol,
-            title: &item.payload.title,
-            size: item.payload.size,
-            info_hash: item.payload.info_hash.as_deref(),
-            version: decision.parsed.version,
-            seeders: item.payload.seeders,
-            indexer_flags: &item.payload.indexer_flags,
+        .map(|(item, decision)| {
+            let covered = i64::try_from(decision.covered_episode_ids.len()).unwrap_or(i64::MAX);
+            let coverage = match target {
+                TvTarget::Season(_) => covered,
+                TvTarget::Episode(_) => -covered,
+            };
+            SourceFacts {
+                accepted: decision.accepted(),
+                quality_rank: decision.quality_rank(),
+                custom_format_score: decision.custom_format_score(),
+                coverage,
+                indexer_id: item.indexer_id,
+                indexer_priority: item.indexer_priority,
+                protocol: item.payload.protocol,
+                title: &item.payload.title,
+                size: item.payload.size,
+                info_hash: item.payload.info_hash.as_deref(),
+                version: decision.parsed.version,
+                seeders: item.payload.seeders,
+                indexer_flags: &item.payload.indexer_flags,
+            }
         })
         .collect();
     let mut groups = grouping::group_sources(&facts);
@@ -928,6 +938,8 @@ pub(crate) async fn search_tv(
                 release,
                 fetched_item.indexer_id,
                 fetched_item.indexer_name.as_str(),
+                decision.accepted(),
+                release_rejections(&decision.rejections),
             ));
         }
 
@@ -949,14 +961,7 @@ pub(crate) async fn search_tv(
             .iter()
             .map(|language| language.code().to_owned())
             .collect();
-        let rejections = decision
-            .rejections
-            .iter()
-            .map(|rejection| ReleaseRejection {
-                code: rejection.code().to_owned(),
-                reason: rejection.reason().to_owned(),
-            })
-            .collect();
+        let rejections = release_rejections(&decision.rejections);
         let score = ReleaseScore {
             rank: u32::try_from(group_index + 1).unwrap_or(u32::MAX),
             quality_rank: decision

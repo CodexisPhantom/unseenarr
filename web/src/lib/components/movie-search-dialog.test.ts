@@ -71,7 +71,9 @@ function release(id: string, overrides: Partial<Release> = {}): Release {
 				guid: id,
 				indexerId: 1,
 				indexerName: 'Alpha',
-				freeleech: false
+				freeleech: false,
+				accepted: true,
+				rejections: []
 			}
 		],
 		qualityId: 7,
@@ -123,14 +125,36 @@ describe('MovieSearchDialog', () => {
 					guid: 'alpha-guid',
 					indexerId: 1,
 					indexerName: 'Alpha',
-					freeleech: true
+					freeleech: true,
+					accepted: true,
+					rejections: []
 				},
 				{
 					id: 'beta-source',
 					guid: 'beta-guid',
 					indexerId: 2,
 					indexerName: 'Beta',
-					freeleech: false
+					freeleech: false,
+					accepted: true,
+					rejections: []
+				},
+				{
+					id: 'gamma-source',
+					guid: 'gamma-guid',
+					indexerId: 3,
+					indexerName: 'Gamma',
+					freeleech: false,
+					accepted: false,
+					rejections: [{ code: 'quality_not_allowed', reason: 'Quality is not allowed' }]
+				},
+				{
+					id: 'delta-source',
+					guid: 'delta-guid',
+					indexerId: 4,
+					indexerName: 'Delta',
+					freeleech: false,
+					accepted: false,
+					rejections: [{ code: 'too_large', reason: 'Larger than the maximum' }]
 				}
 			]
 		});
@@ -158,6 +182,11 @@ describe('MovieSearchDialog', () => {
 		);
 
 		expect(await screen.findByText('Also on Beta')).toBeTruthy();
+		expect(screen.getByText('Also on Gamma')).toBeTruthy();
+		expect(screen.getByText('Also on Delta')).toBeTruthy();
+		expect(screen.getAllByText('Rejected')).toHaveLength(2);
+		expect(screen.getByText('Quality is not allowed')).toBeTruthy();
+		expect(screen.getByText('Larger than the maximum')).toBeTruthy();
 		expect(screen.queryByText(/Also on Alpha/)).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: /^Grab / }));
 		await vi.waitFor(() =>

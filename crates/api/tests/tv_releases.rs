@@ -1084,8 +1084,12 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
     assert_eq!(sources[0]["id"], release["id"]);
     assert_eq!(sources[0]["guid"], "guid-beta");
     assert_eq!(sources[0]["indexerId"], beta_id);
+    assert_eq!(sources[0]["accepted"], true);
+    assert_eq!(sources[0]["rejections"], json!([]));
     assert_eq!(sources[1]["guid"], "guid-alpha");
     assert_eq!(sources[1]["indexerName"], "Alpha torznab");
+    assert_eq!(sources[1]["accepted"], true);
+    assert_eq!(sources[1]["rejections"], json!([]));
 
     let selected = app
         .state
@@ -1100,6 +1104,217 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
         .get(sources[1]["id"].as_str().unwrap())
         .expect("other source cached");
     assert_eq!(other.guid, "guid-alpha");
+}
+
+#[tokio::test]
+async fn manual_season_search_groups_same_pack_and_grabs_the_alternate_source() {
+    let alpha = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &alpha,
+        feed(
+            "Example.Show.S01.1080p.WEBDL.x264-SAME",
+            "guid-alpha-pack",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let beta = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &beta,
+        feed(
+            "Example.Show.S01.1080p.WEBDL.x264-SAME",
+            "guid-beta-pack",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-season-grouped").await;
+    add_indexer(&app.state, &alpha).await;
+    db::indexers::create(
+        &app.state.db,
+        db::indexers::Values {
+            name: "Beta Torznab".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", beta.uri()),
+            api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 10,
+            proxy_id: None,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let alpha_id = db::indexers::list(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|indexer| indexer.model.name == "Alpha torznab")
+        .expect("Alpha indexer")
+        .model
+        .id;
+    add_client(&app.state, &qbittorrent).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    let release = &releases[0];
+    assert_eq!(release["releaseType"], "season_pack");
+    assert_eq!(release["episodeIds"], json!(episode_ids));
+    assert_eq!(release["indexerName"], "Beta Torznab");
+    let sources = release["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{release}");
+    assert_eq!(sources[0]["id"], release["id"]);
+    assert_eq!(sources[0]["guid"], "guid-beta-pack");
+    assert_eq!(sources[0]["accepted"], true);
+    assert_eq!(sources[0]["rejections"], json!([]));
+    assert_eq!(sources[1]["guid"], "guid-alpha-pack");
+    assert_eq!(sources[1]["indexerName"], "Alpha torznab");
+    assert_eq!(sources[1]["accepted"], true);
+    assert_eq!(sources[1]["rejections"], json!([]));
+
+    let alternate_id = sources[1]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": alternate_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.indexer_id, Some(alpha_id));
+    let linked = db::shows::episodes_of_download(&app.state.db, download_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+        episode_ids
+    );
+    assert!(
+        app.state.search_cache.get(&alternate_id).is_none(),
+        "the grabbed source id is spent"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn tv_proper_and_v2_do_not_group_with_the_original() {
+    let alpha = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &alpha,
+        feed_many(&[
+            (
+                "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+                "alpha-original",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E02.1080p.WEBDL.x264-GRP2",
+                "alpha-original-other",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+        1,
+    )
+    .await;
+    let beta = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &beta,
+        feed_many(&[
+            (
+                "Example.Show.S01E02.PROPER.1080p.WEBDL.x264-GRP",
+                "beta-proper",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E02.v2.1080p.WEBDL.x264-GRP2",
+                "beta-v2",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_show_id, episode_ids) = seed_show(&app.state, "/shows-revisions").await;
+    add_indexer(&app.state, &alpha).await;
+    db::indexers::create(
+        &app.state.db,
+        db::indexers::Values {
+            name: "Beta Torznab".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", beta.uri()),
+            api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            proxy_id: None,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[1]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 4, "{reply}");
+    for guid in [
+        "alpha-original",
+        "alpha-original-other",
+        "beta-proper",
+        "beta-v2",
+    ] {
+        let release = releases
+            .iter()
+            .find(|release| release["guid"] == guid)
+            .unwrap_or_else(|| panic!("missing {guid}: {reply}"));
+        assert_eq!(
+            release["sources"].as_array().unwrap().len(),
+            1,
+            "{guid} must not group across the revision: {release}"
+        );
+    }
 }
 
 #[tokio::test]

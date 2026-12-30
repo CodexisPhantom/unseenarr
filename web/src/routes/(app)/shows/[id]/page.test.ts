@@ -542,7 +542,9 @@ describe('ShowPage', () => {
 						guid: 'rel-1',
 						indexerId: 1,
 						indexerName: 'Indexer',
-						freeleech: false
+						freeleech: false,
+						accepted: true,
+						rejections: []
 					}
 				],
 				qualityId: 7,

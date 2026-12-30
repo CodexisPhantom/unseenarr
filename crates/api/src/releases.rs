@@ -128,6 +128,10 @@ pub struct ReleaseSource {
     pub leechers: Option<u32>,
     /// Whether the indexer marks this source freeleech.
     pub freeleech: bool,
+    /// Whether scoring accepted this source.
+    pub accepted: bool,
+    /// Empty when `accepted` is true; otherwise every broken rule in order.
+    pub rejections: Vec<ReleaseRejection>,
 }
 
 /// One parsed and scored release returned from a manual search.
@@ -212,6 +216,8 @@ pub(crate) fn release_source(
     payload: &IndexerRelease,
     indexer_id: i32,
     indexer_name: &str,
+    accepted: bool,
+    rejections: Vec<ReleaseRejection>,
 ) -> ReleaseSource {
     ReleaseSource {
         id,
@@ -222,7 +228,21 @@ pub(crate) fn release_source(
         seeders: payload.seeders,
         leechers: payload.leechers(),
         freeleech: payload.indexer_flags.contains(&INDEXER_FLAG_FREELEECH),
+        accepted,
+        rejections,
     }
+}
+
+/// Maps scoring rejections into the API form, in the order scoring broke the
+/// rules.
+pub(crate) fn release_rejections(rejections: &[scoring::Rejection]) -> Vec<ReleaseRejection> {
+    rejections
+        .iter()
+        .map(|rejection| ReleaseRejection {
+            code: rejection.code().to_owned(),
+            reason: rejection.reason().to_owned(),
+        })
+        .collect()
 }
 
 /// Result of a manual release search for one movie and one movie profile.
@@ -896,6 +916,9 @@ pub(crate) async fn search_movie_profile(
         .iter()
         .map(|(item, decision)| SourceFacts {
             accepted: decision.accepted(),
+            quality_rank: decision.quality_rank(),
+            custom_format_score: decision.custom_format_score(),
+            coverage: 0,
             indexer_id: item.indexer_id,
             indexer_priority: item.indexer_priority,
             protocol: item.payload.protocol,
@@ -947,6 +970,8 @@ pub(crate) async fn search_movie_profile(
                 release,
                 fetched_item.indexer_id,
                 fetched_item.indexer_name.as_str(),
+                decision.accepted(),
+                release_rejections(&decision.rejections),
             ));
         }
 
@@ -967,14 +992,7 @@ pub(crate) async fn search_movie_profile(
             .iter()
             .map(|language| language.code().to_owned())
             .collect();
-        let rejections = decision
-            .rejections
-            .iter()
-            .map(|rejection| ReleaseRejection {
-                code: rejection.code().to_owned(),
-                reason: rejection.reason().to_owned(),
-            })
-            .collect();
+        let rejections = release_rejections(&decision.rejections);
         let custom_formats = decision
             .matched_formats()
             .iter()

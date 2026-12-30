@@ -6350,6 +6350,8 @@ export interface components {
         };
         /** @description One indexer source of a grouped release. */
         ReleaseSource: {
+            /** @description Whether scoring accepted this source. */
+            accepted: boolean;
             /** @description Whether the indexer marks this source freeleech. */
             freeleech: boolean;
             guid: string;
@@ -6360,6 +6362,8 @@ export interface components {
             indexerName: string;
             /** Format: int32 */
             leechers?: number | null;
+            /** @description Empty when `accepted` is true; otherwise every broken rule in order. */
+            rejections: components["schemas"]["ReleaseRejection"][];
             /** Format: int32 */
             seeders?: number | null;
             /**

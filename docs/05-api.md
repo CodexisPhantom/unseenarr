@@ -557,8 +557,9 @@ in size, so a grab can refer to a result by id without asking an indexer
 again or exposing indexer download URLs to clients. A cache id is spent
 by a successful grab; a failed grab leaves it usable until it expires.
 The same release from several indexers is one result with a `sources` list,
-the chosen source first. The result's `id` and the chosen source id match.
-Every source is cached under its own id.
+the chosen source first. Each source carries its own `accepted` flag and
+`rejections`. The result's `id` and the chosen source id match. Every source
+is cached under its own id, so any source of a group can be grabbed.
 
 Acceptance is judged at search time. A later grab rechecks only the facts
 that can change while the cache entry lives: the profile must still have

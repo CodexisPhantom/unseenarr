@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::search::SearchCache;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -310,6 +310,33 @@ async fn mount_torznab(server: &MockServer, api_key: &str, feed: String) {
         .await;
 }
 
+async fn mount_qbittorrent(server: &MockServer, adds: u64) {
+    const CATEGORY: &str = "unseenarr";
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
 const MIB: u64 = 1024 * 1024;
 
 #[tokio::test]
@@ -553,6 +580,7 @@ async fn groups_the_same_release_from_two_indexers_by_info_hash() {
     let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
     let movie_id = movie["id"].as_i64().unwrap();
     let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
 
     let alpha_server = MockServer::start().await;
     let alpha_feed = torznab_feed(&[MockItem {
@@ -562,7 +590,7 @@ async fn groups_the_same_release_from_two_indexers_by_info_hash() {
         seeders: 30,
         peers: 35,
         download_url: Some("http://alpha.test/same"),
-        magnet_url: None,
+        magnet_url: Some(&magnet),
         info_hash: Some(hash),
         pub_date: None,
     }])
@@ -582,7 +610,7 @@ async fn groups_the_same_release_from_two_indexers_by_info_hash() {
             seeders: 30,
             peers: 35,
             download_url: Some("http://beta.test/same"),
-            magnet_url: None,
+            magnet_url: Some(&magnet),
             info_hash: Some(hash),
             pub_date: None,
         }]),
@@ -627,12 +655,16 @@ async fn groups_the_same_release_from_two_indexers_by_info_hash() {
     assert_eq!(sources[0]["guid"], "alpha-same");
     assert_eq!(sources[0]["indexerId"], alpha_id);
     assert_eq!(sources[0]["freeleech"], true);
+    assert_eq!(sources[0]["accepted"], true);
+    assert_eq!(sources[0]["rejections"], json!([]));
     assert_eq!(sources[1]["guid"], "beta-same");
     assert_eq!(sources[1]["indexerId"], beta_id);
     assert_eq!(sources[1]["indexerName"], "Beta");
     assert_eq!(sources[1]["seeders"], 30);
     assert_eq!(sources[1]["leechers"], 5);
     assert_eq!(sources[1]["freeleech"], false);
+    assert_eq!(sources[1]["accepted"], true);
+    assert_eq!(sources[1]["rejections"], json!([]));
     assert_ne!(sources[0]["id"], sources[1]["id"]);
 
     let selected = fx
@@ -656,6 +688,160 @@ async fn groups_the_same_release_from_two_indexers_by_info_hash() {
     assert_eq!(other.indexer_id, beta_id as i32);
     assert_eq!(other.guid, "beta-same");
     assert_eq!(other.download_url.as_deref(), Some("http://beta.test/same"));
+
+    // The alternate source has its own cache id and can be grabbed.
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": qbittorrent.uri(),
+                "password": "good",
+                "category": "unseenarr",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let alternate_id = sources[1]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": alternate_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&fx.app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.indexer_id, Some(beta_id as i32));
+    assert!(
+        fx.app.state.search_cache.get(&alternate_id).is_none(),
+        "the grabbed source id is spent"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn grouped_source_choice_prefers_quality_and_reranks_the_group() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let other_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let other_magnet = format!("magnet:?xt=urn:btih:{other_hash}");
+
+    let alpha_server = MockServer::start().await;
+    mount_torznab(
+        &alpha_server,
+        "alpha-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.WEB-DL.x264-SAME",
+            guid: "alpha-webdl",
+            size: 6_000 * MIB,
+            seeders: 10,
+            peers: 12,
+            download_url: Some("http://alpha.test/webdl"),
+            magnet_url: Some(&magnet),
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+    let beta_server = MockServer::start().await;
+    mount_torznab(
+        &beta_server,
+        "beta-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SAME",
+            guid: "beta-bluray",
+            size: 6_000 * MIB,
+            seeders: 10,
+            peers: 12,
+            download_url: Some("http://beta.test/bluray"),
+            magnet_url: Some(&magnet),
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+    let gamma_server = MockServer::start().await;
+    mount_torznab(
+        &gamma_server,
+        "gamma-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.WEB-DL.x264-OTHER",
+            guid: "gamma-webdl",
+            size: 6_000 * MIB,
+            seeders: 100,
+            peers: 120,
+            download_url: Some("http://gamma.test/webdl"),
+            magnet_url: Some(&other_magnet),
+            info_hash: Some(other_hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+
+    fx.add_indexer(json!({
+        "name": "Alpha",
+        "url": alpha_server.uri(),
+        "apiKey": "alpha-key",
+        "priority": 1,
+    }))
+    .await;
+    let beta_id = fx
+        .add_indexer(json!({
+            "name": "Beta",
+            "url": beta_server.uri(),
+            "apiKey": "beta-key",
+            "priority": 50,
+        }))
+        .await;
+    fx.add_indexer(json!({
+        "name": "Gamma",
+        "url": gamma_server.uri(),
+        "apiKey": "gamma-key",
+        "priority": 1,
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 2, "{reply}");
+    let first = &releases[0];
+    assert_eq!(first["guid"], "beta-bluray", "{reply}");
+    assert_eq!(first["indexerId"], beta_id);
+    assert_eq!(first["qualityName"], "Bluray-1080p");
+    assert_eq!(first["score"]["indexerPriority"], 50);
+    assert_eq!(first["score"]["rank"], 1);
+    let sources = first["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{first}");
+    assert_eq!(sources[0]["guid"], "beta-bluray");
+    assert_eq!(sources[1]["guid"], "alpha-webdl");
+    assert!(
+        sources.iter().all(|source| source["accepted"] == true),
+        "{first}"
+    );
+    assert_eq!(releases[1]["guid"], "gamma-webdl", "{reply}");
+    assert_eq!(releases[1]["qualityName"], "WEBDL-1080p");
 }
 
 #[tokio::test]

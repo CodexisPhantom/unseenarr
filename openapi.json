@@ -7834,8 +7834,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -22451,9 +22451,15 @@
           "guid",
           "indexerId",
           "indexerName",
-          "freeleech"
+          "freeleech",
+          "accepted",
+          "rejections"
         ],
         "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Whether scoring accepted this source."
+          },
           "freeleech": {
             "type": "boolean",
             "description": "Whether the indexer marks this source freeleech."
@@ -22479,6 +22485,13 @@
             ],
             "format": "int32",
             "minimum": 0
+          },
+          "rejections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseRejection"
+            },
+            "description": "Empty when `accepted` is true; otherwise every broken rule in order."
           },
           "seeders": {
             "type": [

@@ -8,7 +8,10 @@ export type TvReleases = components['schemas']['TvReleases'];
 export type Problem = components['schemas']['Problem'];
 
 /** The source fields the search dialogs read. */
-export type ReleaseSourceLike = Pick<ReleaseSource, 'id' | 'indexerName'>;
+export type ReleaseSourceLike = Pick<
+	ReleaseSource,
+	'id' | 'indexerName' | 'accepted' | 'rejections'
+>;
 
 /** The fields every scored release of a manual search carries. */
 export interface ReleaseLike {
