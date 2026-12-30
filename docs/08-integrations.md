@@ -376,7 +376,7 @@ SHA-256 (40 hex characters) for a v2 or hybrid torrent.
 
 | | |
 |---|---|
-| Endpoints (WebUI API v2) | `POST /api/v2/auth/login`, `GET /api/v2/app/version`, `POST /api/v2/torrents/add`, `GET /api/v2/torrents/info?category=`, `GET /api/v2/torrents/properties`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/categories`, `POST /api/v2/torrents/createCategory`, `GET /api/v2/app/preferences` |
+| Endpoints (WebUI API v2) | `POST /api/v2/auth/login`, `GET /api/v2/app/version`, `POST /api/v2/torrents/add`, `GET /api/v2/torrents/info?category=`, `GET /api/v2/torrents/properties`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/categories`, `POST /api/v2/torrents/createCategory`, `POST /api/v2/torrents/recheck`, `POST /api/v2/torrents/start` (`resume` before 5), `GET /api/v2/app/preferences` |
 | Auth | API key (qBittorrent 5.2 or later): `Authorization: Bearer qbt_...` on every request, no login. Otherwise a cookie session from username and password (`SID` before 5.2, `QBT_SID_<port>` from 5.2 on, sent back under its own name); log in again on 403. When a client has a key, the key wins |
 | Rate limits | None; poll every 5 s while downloads are active, 60 s when idle |
 | Failure | See retries in [06-state-machines.md](06-state-machines.md) |
@@ -412,6 +412,23 @@ Rules of the client in `core` (`qbittorrent.rs`):
   The `add` helper still accepts an http(s) torrent URL through the
   forwarded URL check in [11-security.md](11-security.md); release grabs do
   not use that path.
+- `add_existing` adds a `.torrent` file on top of files that already exist.
+  It uploads the file as multipart field `torrents` with `savepath`,
+  `category`, `tags`, `contentLayout` (`Original`, `Subfolder` or
+  `NoSubfolder`) and the stopped parameter of the client's version:
+  `paused=true` on qBittorrent 4 and `stopped=true` on qBittorrent 5. The
+  major version comes from `app/version` and is cached on the client. An empty
+  save path is refused before any call, so qBittorrent never picks its own
+  folder or uses automatic torrent management. The client then finds the
+  torrent in the category listing, calls `torrents/recheck` with that hash,
+  and lists the category every second until the torrent leaves `checkingUP`,
+  `checkingDL` and `checkingResumeData`, for up to 10 minutes. A torrent
+  under 100% after the recheck stays stopped. A torrent at 100% is started
+  only when the caller asks for it, with `torrents/resume` on qBittorrent 4
+  and `torrents/start` on qBittorrent 5; otherwise it stays stopped. No call
+  in this flow starts a torrent that is not complete, so it never downloads
+  data. The recheck and start calls use the hash from the category listing,
+  never the caller's text.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.
