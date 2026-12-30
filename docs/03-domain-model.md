@@ -277,10 +277,11 @@ Rules:
   ends in a season marker, such as `Mob Psycho 100 II`, resolves to that
   season. Manual and missing TV searches send the show title and up to three
   unambiguous aliases as text queries when the indexer searches by title, not
-  by id. For an anime show they also send plain title searches: the title and
-  the absolute episode number padded to at least two digits for an episode
-  search, and the title alone for a season search so a batch release still
-  matches. Results of all queries merge by GUID.
+  by id. For an anime show they also send plain title searches when the
+  indexer advertises `q` in its `search` mode: the title and the absolute
+  episode number padded to at least two digits for an episode search with a
+  positive absolute number, and the title alone for a season search above 0
+  so a batch release still matches. Results of all queries merge by GUID.
 - Not for V1: changing the numbering provider of an existing show, TVDB's
   DVD and other orders, TMDB episode groups.
 

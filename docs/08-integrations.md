@@ -88,10 +88,15 @@ Implementation notes (`torznab.rs`):
   For an anime show, a TV search also sends plain `t=search` queries when the
   indexer advertises `q` in its `search` mode. An episode search sends
   `{title} {absolute}` with the absolute number padded to at least two digits.
-  A season search sends `{title}` alone, so a batch release without a season
-  token still matches. Both use the same capped title list and merge results
-  by GUID, so one indexer receives at most four extra title searches and
-  three alternative-title TV queries per search.
+  A season search for season 1 or later sends `{title}` alone, so a batch
+  release without a season token still matches; season 0 and episodes without
+  a positive absolute number send no such extra query. Both use the same
+  capped title list and merge results by GUID, so one indexer receives at
+  most four extra title searches and three alternative-title TV queries per
+  search. A failed extra query stops the remaining extra queries for that
+  indexer and keeps the results already gathered. These plain title searches
+  can match a release of another show with the same title and no year; they
+  do not filter by show identity.
   RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and

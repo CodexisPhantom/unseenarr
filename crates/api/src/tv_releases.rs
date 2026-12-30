@@ -642,7 +642,8 @@ pub(crate) async fn search_tv(
                 .and_then(|number| u32::try_from(number).ok())
                 .filter(|number| *number > 0)
                 .map(AnimeTitleSearch::Absolute),
-            TvTarget::Season(_) => Some(AnimeTitleSearch::Season),
+            TvTarget::Season(season) if season > 0 => Some(AnimeTitleSearch::Season),
+            TvTarget::Season(_) => None,
         }
     } else {
         None
@@ -763,32 +764,46 @@ pub(crate) async fn search_tv(
                         items.push(release);
                     }
                 }
-                if tv_query_uses_title(&caps, &query) {
-                    let mut alias_query = query.clone();
-                    for title in query_titles.iter().skip(1) {
-                        alias_query.title = title.clone();
-                        for release in client.search_tv(&caps, &alias_query).await? {
-                            if seen.insert(release.guid.clone()) {
-                                items.push(release);
+                let extras = async {
+                    if tv_query_uses_title(&caps, &query) {
+                        let mut alias_query = query.clone();
+                        for title in query_titles.iter().skip(1) {
+                            alias_query.title = title.clone();
+                            for release in client.search_tv(&caps, &alias_query).await? {
+                                if seen.insert(release.guid.clone()) {
+                                    items.push(release);
+                                }
                             }
                         }
                     }
+                    // The title list is capped at MAX_TITLE_QUERIES, so the
+                    // extra plain title searches stay limited per indexer.
+                    let supports_text_search =
+                        caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
+                    if let Some(kind) = anime_title_search
+                        && supports_text_search
+                    {
+                        for title in &query_titles {
+                            let text = kind.text(title);
+                            for release in
+                                client.search_text(&caps, &text, &query.categories).await?
+                            {
+                                if seen.insert(release.guid.clone()) {
+                                    items.push(release);
+                                }
+                            }
+                        }
+                    }
+                    Ok::<(), IndexerError>(())
                 }
-                // The title list is capped at MAX_TITLE_QUERIES, so the extra
-                // plain title searches stay limited per indexer.
-                let supports_text_search =
-                    caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
-                if let Some(kind) = anime_title_search
-                    && supports_text_search
-                {
-                    for title in &query_titles {
-                        let text = kind.text(title);
-                        for release in client.search_text(&caps, &text, &query.categories).await? {
-                            if seen.insert(release.guid.clone()) {
-                                items.push(release);
-                            }
-                        }
-                    }
+                .await;
+                if let Err(error) = extras {
+                    tracing::warn!(
+                        indexer_id,
+                        indexer = %indexer_name,
+                        error = %error,
+                        "extra TV title search failed; keeping the TV search results"
+                    );
                 }
                 Ok::<_, IndexerError>((items, retention_days))
             }
