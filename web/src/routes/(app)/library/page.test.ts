@@ -147,6 +147,6 @@ describe('Library bulk delete', () => {
 		session.me = { ...session.me!, permissions: ['library:read'] };
 		render(LibraryPage, {}, { wrapper: QueryWrapper });
 		expect((await screen.findAllByText('Alpha')).length).toBeGreaterThan(0);
-		expect(screen.queryByRole('button', { name: 'Select' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Bulk edit' })).toBeNull();
 	});
 });

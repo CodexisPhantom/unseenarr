@@ -208,8 +208,10 @@ downloads is refused and named, its folder and import exclusion stay as they
 were, and the others are deleted. The response is `{ deleted, refused }`.
 Each entry carries `id` and `title`; a refused entry also carries `code` and
 `message`, where an active downloads message names each release and its
-state. Each deleted title records its `movie.deleted` or `show.deleted` audit
-event and publishes its change event.
+state. A title deleted or moved to another library while the bulk run is in
+progress is reported in `refused` and does not stop the other deletions. Each
+deleted title records its `movie.deleted` or `show.deleted` audit event and
+publishes its change event.
 
 ## Deleting download clients
 

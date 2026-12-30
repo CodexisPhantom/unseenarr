@@ -35,6 +35,13 @@ const show = {
 	seasons: []
 };
 
+const secondShow = {
+	...show,
+	id: 8,
+	title: 'Second Show',
+	sortTitle: 'second show'
+};
+
 beforeEach(async () => {
 	await setup();
 	session.me = {
@@ -96,10 +103,58 @@ describe('Shows bulk delete', () => {
 		expect(screen.queryByRole('button', { name: 'Delete selected' })).toBeNull();
 	});
 
+	it('reports refused shows while deleting the rest and keeps them selected', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/shows') {
+				return { data: [show, secondShow], error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		post.mockResolvedValue({
+			data: {
+				deleted: [{ id: 7, title: 'Example Show' }],
+				refused: [
+					{
+						id: 8,
+						title: 'Second Show',
+						code: 'active_downloads',
+						message: 'The show has active downloads.'
+					}
+				]
+			},
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(ShowsPage, {}, { wrapper: QueryWrapper });
+		expect((await screen.findAllByText('Example Show')).length).toBeGreaterThan(0);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
+		await fireEvent.click(screen.getByLabelText('Select Example Show'));
+		await fireEvent.click(screen.getByLabelText('Select Second Show'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected' }));
+		const dialog = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+		await waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/shows/bulk-delete', {
+				body: { ids: [7, 8], deleteFiles: false }
+			})
+		);
+		expect(
+			await screen.findByText(
+				'Deleted 1 show: Example Show. Not deleted 1 show. Second Show: The show has active downloads.'
+			)
+		).toBeTruthy();
+		expect(screen.getByText('1 selected')).toBeTruthy();
+		expect(
+			screen.getByLabelText('Select Second Show').getAttribute('aria-checked')
+		).toBe('true');
+	});
+
 	it('hides selection without library:edit or library:delete', async () => {
 		session.me = { ...session.me!, permissions: ['library:read'] };
 		render(ShowsPage, {}, { wrapper: QueryWrapper });
 		expect((await screen.findAllByText('Example Show')).length).toBeGreaterThan(0);
-		expect(screen.queryByRole('button', { name: 'Select' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Bulk edit' })).toBeNull();
 	});
 });

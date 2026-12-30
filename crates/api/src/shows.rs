@@ -1251,7 +1251,13 @@ async fn delete_show_now(
         if !active.is_empty() {
             return Err(crate::downloads::active_downloads_problem("show", &active));
         }
-        db::shows::delete(&txn, id).await.map_err(show_error)
+        db::shows::delete(&txn, id).await.map_err(show_error)?;
+        if add_import_exclusion {
+            db::import_exclusions::exclude_show(&txn, show.tmdb_id, show.tvdb_id, &show.title)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
     }
     .await;
     match deleted {
@@ -1260,11 +1266,6 @@ async fn delete_show_now(
             txn.rollback().await.map_err(failed)?;
             return Err(problem);
         }
-    }
-    if add_import_exclusion {
-        db::import_exclusions::exclude_show(&state.db, show.tmdb_id, show.tvdb_id, &show.title)
-            .await
-            .map_err(failed)?;
     }
     let event = Event::new("show.deleted")
         .target("show", id)
@@ -1279,8 +1280,9 @@ async fn delete_show_now(
 /// one missing or out-of-scope id refuses the whole request and changes
 /// nothing. The shows are deleted one by one, so a show with active
 /// downloads is refused and named in the result while the others are
-/// deleted. Each deleted show records a `show.deleted` audit event and
-/// publishes a change event.
+/// deleted; a show deleted or moved to another library during the run is
+/// refused and named too. Each deleted show records a `show.deleted` audit
+/// event and publishes a change event.
 #[utoipa::path(
     post,
     path = "/api/v1/shows/bulk-delete",

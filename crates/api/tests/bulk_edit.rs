@@ -9,8 +9,8 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, user_role_libraries, user_roles};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+use db::entities::{movie_files, movies, role_permissions, roles, user_role_libraries, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -1023,6 +1023,22 @@ async fn bulk_delete_movies_deletes_titles_refuses_active_downloads_and_removes_
             .await
             .unwrap()
     );
+    let (rows, total) = db::audit::list(
+        &lib.app.state.db,
+        &db::audit::Filter {
+            action: Some("movie.deleted".into()),
+            ..Default::default()
+        },
+        1,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 2, "{rows:?}");
+    let targets: Vec<Option<String>> = rows.iter().map(|row| row.target_id.clone()).collect();
+    assert!(targets.contains(&Some(first.to_string())), "{targets:?}");
+    assert!(targets.contains(&Some(third.to_string())), "{targets:?}");
+    assert!(!targets.contains(&Some(active.to_string())), "{targets:?}");
 }
 
 #[tokio::test]
@@ -1274,6 +1290,22 @@ async fn bulk_delete_shows_deletes_titles_refuses_active_downloads_and_removes_f
             .await
             .unwrap()
     );
+    let (rows, total) = db::audit::list(
+        &lib.app.state.db,
+        &db::audit::Filter {
+            action: Some("show.deleted".into()),
+            ..Default::default()
+        },
+        1,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 2, "{rows:?}");
+    let targets: Vec<Option<String>> = rows.iter().map(|row| row.target_id.clone()).collect();
+    assert!(targets.contains(&Some(first.to_string())), "{targets:?}");
+    assert!(targets.contains(&Some(third.to_string())), "{targets:?}");
+    assert!(!targets.contains(&Some(active.to_string())), "{targets:?}");
 }
 
 #[tokio::test]
@@ -1398,4 +1430,204 @@ async fn bulk_delete_shows_validates_ids_scope_and_permissions() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn bulk_delete_shows_keeps_folders_and_exclusions_by_default() {
+    let lib = library().await;
+    let show = seed_show(&lib, 1001, "Alpha Show", &[1]).await;
+    let folder = std::path::Path::new(&lib.root_path).join("Alpha Show (2020)");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Alpha.mkv"), b"video").unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/shows/bulk-delete",
+            Some(json!({ "ids": [show] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["deleted"],
+        json!([{ "id": show, "title": "Alpha Show" }])
+    );
+    assert!(reply["refused"].as_array().unwrap().is_empty());
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(folder.join("Alpha.mkv").exists());
+    assert!(
+        !db::import_exclusions::is_show_excluded(&lib.app.state.db, Some(1001), None)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn bulk_delete_movies_keeps_a_shared_folder_when_another_title_is_refused() {
+    let lib = library().await;
+    let kept = seed_movie(&lib, lib.root, 101, "Kept", &[]).await;
+    let other = seed_movie(&lib, lib.root, 102, "Other", &[]).await;
+    let model = db::movies::find(&lib.app.state.db, other)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    let mut active: movies::ActiveModel = model.into();
+    active.folder_name = Set("Kept (2020)".into());
+    active.update(&lib.app.state.db).await.unwrap();
+    let folder = std::path::Path::new(&lib.root_path).join("Kept (2020)");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Kept.mkv"), b"video").unwrap();
+    db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: kept,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-kept".into(),
+            release_title: "Kept.2020.1080p.BluRay-GRP".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/movies/bulk-delete",
+            Some(json!({ "ids": [kept, other], "deleteFiles": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["deleted"], json!([{ "id": other, "title": "Other" }]));
+    let refused = reply["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{reply}");
+    assert_eq!(refused[0]["id"], kept);
+    assert_eq!(refused[0]["code"], "active_downloads");
+    assert!(folder.join("Kept.mkv").exists());
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{kept}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bulk_delete_movies_checks_delete_files_scope_before_deleting_anything() {
+    let lib = library().await;
+    let safe = seed_movie(&lib, lib.root, 101, "Safe", &[]).await;
+    let exposed = seed_movie(&lib, lib.root, 102, "Exposed", &[]).await;
+    let safe_dir = std::path::Path::new(&lib.root_path).join("Safe (2020)");
+    let exposed_dir = std::path::Path::new(&lib.root_path).join("Exposed (2020)");
+    for folder in [&safe_dir, &exposed_dir] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("video.mkv"), b"video").unwrap();
+    }
+    let (_kids_lib, _kids_root) = add_library(&lib, "Kids", "kids-scope").await;
+    let kids_dir = lib.app._dir.path().join("kids-scope");
+    let outside = kids_dir.join("outside.mkv");
+    std::fs::write(&outside, b"video").unwrap();
+    movie_files::ActiveModel {
+        movie_id: Set(exposed),
+        relative_path: Set(outside.to_string_lossy().into_owned()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let deleter = lib
+        .app
+        .member("deleter@example.com", &["library:delete"], &[default_lib])
+        .await;
+
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            "/api/v1/movies/bulk-delete",
+            Some(&deleter),
+            Some(json!({ "ids": [safe, exposed], "deleteFiles": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    for id in [safe, exposed] {
+        let (status, _) = lib
+            .app
+            .owner(Method::GET, &format!("/api/v1/movies/{id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{id}");
+    }
+    assert!(safe_dir.join("video.mkv").exists());
+    assert!(exposed_dir.join("video.mkv").exists());
+    assert!(outside.exists());
+}
+
+#[tokio::test]
+async fn bulk_delete_keeps_a_title_when_its_exclusion_insert_fails() {
+    let lib = library().await;
+    let movie = seed_movie(&lib, lib.root, 101, "Alpha", &[]).await;
+    let show = seed_show(&lib, 1001, "Alpha Show", &[1]).await;
+    lib.app
+        .state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER refuse_exclusion BEFORE INSERT ON import_exclusions \
+             BEGIN SELECT RAISE(ABORT, 'no exclusion'); END;",
+        )
+        .await
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/movies/bulk-delete",
+            Some(json!({ "ids": [movie], "addImportExclusion": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let refused = reply["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{reply}");
+    assert_eq!(refused[0]["id"], movie);
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{movie}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/shows/bulk-delete",
+            Some(json!({ "ids": [show], "addImportExclusion": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let refused = reply["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{reply}");
+    assert_eq!(refused[0]["id"], show);
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
 }

@@ -1415,7 +1415,13 @@ async fn delete_movie_now(
         if !active.is_empty() {
             return Err(crate::downloads::active_downloads_problem("movie", &active));
         }
-        db::movies::delete(&txn, id).await.map_err(movie_error)
+        db::movies::delete(&txn, id).await.map_err(movie_error)?;
+        if add_import_exclusion {
+            db::import_exclusions::exclude_movie(&txn, movie.tmdb_id, &movie.title)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
     }
     .await;
     match deleted {
@@ -1433,11 +1439,6 @@ async fn delete_movie_now(
             let problem = reconcile_after_discards(state, &movie, &partial, problem).await;
             return Err(problem);
         }
-    }
-    if add_import_exclusion {
-        db::import_exclusions::exclude_movie(&state.db, movie.tmdb_id, &movie.title)
-            .await
-            .map_err(failed)?;
     }
     let event = Event::new("movie.deleted")
         .target("movie", id)
@@ -1534,13 +1535,42 @@ pub(crate) fn checked_bulk_delete_ids(ids: &[i32], kind: &str) -> Result<Vec<i32
     Ok(unique)
 }
 
+/// Checks every root folder a movie delete with files would touch: the movie
+/// root, outside movie files and their subtitles.
+async fn check_movie_delete_files_scope(
+    state: &AppState,
+    caller: &Caller,
+    movie: &db::entities::movies::Model,
+) -> Result<(), Problem> {
+    let root = root_path(state, movie).await?;
+    let dir = movie_dir(&root, &movie.folder_name)
+        .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+    let outside =
+        outside_movie_files_to_discard(state, &root, movie.root_folder_id, Some(&dir), movie.id)
+            .await?;
+    let root_ids: std::collections::BTreeSet<i32> =
+        outside.iter().map(|file| file.root_folder_id).collect();
+    for folder_id in root_ids {
+        if folder_id != movie.root_folder_id {
+            ensure_root_folder_access(state, caller, Permission::LibraryDelete, folder_id).await?;
+        }
+    }
+    for file in &outside {
+        if let Some(subtitles) = &file.subtitles {
+            subtitles.ensure_delete_roots(state, caller).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes many movies at once, with the options of the single delete.
 /// Every id must name a movie in a library where the caller may delete;
 /// one missing or out-of-scope id refuses the whole request and changes
 /// nothing. The movies are deleted one by one, so a movie with active
 /// downloads is refused and named in the result while the others are
-/// deleted. Each deleted movie records a `movie.deleted` audit event and
-/// publishes a change event.
+/// deleted; a movie deleted or moved to another library during the run is
+/// refused and named too. Each deleted movie records a `movie.deleted` audit
+/// event and publishes a change event.
 #[utoipa::path(
     post,
     path = "/api/v1/movies/bulk-delete",
@@ -1580,6 +1610,9 @@ pub async fn bulk_delete_movies(
             movie.model.root_folder_id,
         )
         .await?;
+        if body.delete_files {
+            check_movie_delete_files_scope(&state, &caller, &movie.model).await?;
+        }
         targets.push((*id, movie.model.title));
     }
     let mut result = BulkDeleteResult::default();
