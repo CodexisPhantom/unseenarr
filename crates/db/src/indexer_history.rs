@@ -175,10 +175,7 @@ pub async fn list_page(
 ) -> Result<(Vec<indexer_history::Model>, u64), DbErr> {
     let query = || filter.apply(indexer_history::Entity::find());
     let total = query().count(db).await?;
-    let offset = page
-        .saturating_sub(1)
-        .checked_mul(page_size)
-        .unwrap_or(u64::MAX);
+    let offset = page.saturating_sub(1).saturating_mul(page_size);
     if offset >= total {
         return Ok((Vec::new(), total));
     }
