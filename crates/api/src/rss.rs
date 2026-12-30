@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use db::entities::movies;
 use db::secret::decrypt;
 use unseenarr_core::availability::is_available;
-use unseenarr_core::indexer::IndexerRelease;
+use unseenarr_core::indexer::{IndexerRelease, latest_pages};
 use unseenarr_core::naming::normalize_title;
 use unseenarr_core::release;
 use unseenarr_core::scoring::{
@@ -34,6 +34,8 @@ use crate::tv_releases::{existing_episode_files, tv_episode_refs, tv_scoring_inp
 pub const RSS_SYNC_KEY: &str = "tasks.rss_sync_interval_minutes";
 /// Default RSS sync interval, in minutes.
 pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
+/// The most pages of one indexer's feed an RSS sync reads (issue #726).
+pub const RSS_MAX_PAGES: usize = 10;
 
 /// One item of an indexer's latest-releases feed.
 type Payload = IndexerRelease;
@@ -251,10 +253,15 @@ async fn fetch_feed(
         .await
         .map_err(|error| IndexerFailure::from_indexer(&error))?;
     let retention_days = caps.retention_days;
-    let items = client
-        .latest(&caps, &categories)
-        .await
-        .map_err(|error| IndexerFailure::from_indexer(&error))?;
+    let items = latest_pages(
+        client.as_ref(),
+        &caps,
+        &categories,
+        model.rss_last_seen_guid.as_deref(),
+        RSS_MAX_PAGES,
+    )
+    .await
+    .map_err(|error| IndexerFailure::from_indexer(&error))?;
     Ok((items, retention_days))
 }
 

@@ -5,6 +5,7 @@
 //! Pacing and the proxy live in the HTTP transport every implementation
 //! shares.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -181,6 +182,23 @@ pub struct Caps {
     pub categories: Vec<Category>,
 }
 
+impl Caps {
+    /// The page size an indexer allows for paged requests, when its caps
+    /// describe result limits. A positive default is clamped to the maximum
+    /// when both are present; either one alone is used as given. A missing or
+    /// zero limit means the caps do not describe paging.
+    pub fn page_size(&self) -> Option<u32> {
+        let max = self.limits_max.filter(|limit| *limit > 0);
+        let default = self.limits_default.filter(|limit| *limit > 0);
+        match (default, max) {
+            (Some(default), Some(max)) => Some(default.min(max)),
+            (Some(default), None) => Some(default),
+            (None, Some(max)) => Some(max),
+            (None, None) => None,
+        }
+    }
+}
+
 /// What to look for in a movie search.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MovieQuery {
@@ -335,17 +353,74 @@ pub trait Indexer: Send + Sync {
         query: &str,
         category_ids: &[i32],
     ) -> Result<Vec<IndexerRelease>, IndexerError>;
-    /// The newest releases, for RSS sync.
+    /// The newest releases, for RSS sync, starting `offset` results into the
+    /// feed when the caps describe a page size. Without limits `offset` is
+    /// ignored and the first page is returned.
     async fn latest(
         &self,
         caps: &Caps,
         category_ids: &[i32],
+        offset: u32,
     ) -> Result<Vec<IndexerRelease>, IndexerError>;
     /// Downloads the release file, or the release's HTTP download address.
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError>;
     /// Reads `caps` and asks for one item, so a key refused only by search is
     /// found too.
     async fn test(&self) -> Result<Caps, IndexerError>;
+}
+
+/// Adds `limit` and `offset` to a query when `caps` describe a page size. The
+/// first page sends no `offset`.
+pub(crate) fn append_page(params: &mut Vec<(&'static str, String)>, caps: &Caps, offset: u32) {
+    let Some(limit) = caps.page_size() else {
+        return;
+    };
+    params.push(("limit", limit.to_string()));
+    if offset > 0 {
+        params.push(("offset", offset.to_string()));
+    }
+}
+
+/// Reads the newest releases of one indexer page by page for RSS sync. It
+/// stops at an empty page, a page whose items were all seen on earlier pages,
+/// the page that holds `last_guid`, or after `max_pages` pages. Without a
+/// last seen item, or with caps that give no page size, it reads one page.
+pub async fn latest_pages(
+    client: &dyn Indexer,
+    caps: &Caps,
+    category_ids: &[i32],
+    last_guid: Option<&str>,
+    max_pages: usize,
+) -> Result<Vec<IndexerRelease>, IndexerError> {
+    let Some(last_guid) = last_guid else {
+        return client.latest(caps, category_ids, 0).await;
+    };
+    let Some(page_size) = caps.page_size() else {
+        return client.latest(caps, category_ids, 0).await;
+    };
+    let mut releases = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0u32;
+    for _ in 0..max_pages {
+        let page = client.latest(caps, category_ids, offset).await?;
+        if page.is_empty() {
+            break;
+        }
+        if page.iter().all(|release| seen.contains(&release.guid)) {
+            break;
+        }
+        let reached_last = page.iter().any(|release| release.guid == last_guid);
+        for release in page {
+            if seen.insert(release.guid.clone()) {
+                releases.push(release);
+            }
+        }
+        if reached_last {
+            break;
+        }
+        offset = offset.saturating_add(page_size);
+    }
+    Ok(releases)
 }
 
 /// The stored kinds with an implementation.
@@ -456,9 +531,10 @@ impl Indexer for TorznabIndexer {
         &self,
         caps: &Caps,
         category_ids: &[i32],
+        offset: u32,
     ) -> Result<Vec<IndexerRelease>, IndexerError> {
         self.client
-            .latest(caps, category_ids)
+            .latest(caps, category_ids, offset)
             .await
             .map(releases_from_torznab)
     }
@@ -536,9 +612,10 @@ impl Indexer for NewznabIndexer {
         &self,
         caps: &Caps,
         category_ids: &[i32],
+        offset: u32,
     ) -> Result<Vec<IndexerRelease>, IndexerError> {
         self.client
-            .rss(caps, category_ids)
+            .rss(caps, category_ids, offset)
             .await
             .map(releases_from_newznab)
     }

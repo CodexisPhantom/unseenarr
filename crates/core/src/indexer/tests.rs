@@ -1,6 +1,10 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
@@ -59,6 +63,7 @@ impl Indexer for TestIndexer {
         &self,
         _caps: &Caps,
         _category_ids: &[i32],
+        _offset: u32,
     ) -> Result<Vec<IndexerRelease>, IndexerError> {
         Ok(vec![self.release("Latest")])
     }
@@ -97,6 +102,260 @@ impl TestIndexer {
             indexer_flags: vec![1],
         }
     }
+}
+
+struct PagedIndexer {
+    pages: Mutex<VecDeque<Vec<IndexerRelease>>>,
+    offsets: Mutex<Vec<u32>>,
+}
+
+impl PagedIndexer {
+    fn new(pages: Vec<Vec<IndexerRelease>>) -> Self {
+        Self {
+            pages: Mutex::new(pages.into()),
+            offsets: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn offsets(&self) -> Vec<u32> {
+        self.offsets.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Indexer for PagedIndexer {
+    async fn caps(&self) -> Result<Caps, IndexerError> {
+        Err(IndexerError::Unsupported(
+            "not used in this test".to_owned(),
+        ))
+    }
+
+    async fn search_movie(
+        &self,
+        _caps: &Caps,
+        _query: &MovieQuery,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        Err(IndexerError::Unsupported(
+            "not used in this test".to_owned(),
+        ))
+    }
+
+    async fn search_tv(
+        &self,
+        _caps: &Caps,
+        _query: &TvQuery,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        Err(IndexerError::Unsupported(
+            "not used in this test".to_owned(),
+        ))
+    }
+
+    async fn search_text(
+        &self,
+        _caps: &Caps,
+        _query: &str,
+        _category_ids: &[i32],
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        Err(IndexerError::Unsupported(
+            "not used in this test".to_owned(),
+        ))
+    }
+
+    async fn latest(
+        &self,
+        _caps: &Caps,
+        _category_ids: &[i32],
+        offset: u32,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.offsets.lock().unwrap().push(offset);
+        Ok(self.pages.lock().unwrap().pop_front().unwrap_or_default())
+    }
+
+    async fn download(&self, _release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
+        Err(IndexerError::Unsupported(
+            "not used in this test".to_owned(),
+        ))
+    }
+
+    async fn test(&self) -> Result<Caps, IndexerError> {
+        self.caps().await
+    }
+}
+
+fn paged_caps(page_size: u32) -> Caps {
+    Caps {
+        limits_max: Some(page_size),
+        limits_default: Some(page_size),
+        ..Caps::default()
+    }
+}
+
+fn guids(releases: &[IndexerRelease]) -> Vec<&str> {
+    releases
+        .iter()
+        .map(|release| release.guid.as_str())
+        .collect()
+}
+
+fn single_item_feed(guid: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><item>
+  <title>{guid}</title>
+  <guid>{guid}</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aabb"/>
+</item></channel></rss>"#
+    )
+}
+
+#[test]
+fn caps_page_size_uses_limits_within_bounds() {
+    let caps = |max, default| Caps {
+        limits_max: max,
+        limits_default: default,
+        ..Caps::default()
+    };
+    assert_eq!(caps(Some(100), Some(50)).page_size(), Some(50));
+    assert_eq!(caps(Some(30), Some(100)).page_size(), Some(30));
+    assert_eq!(caps(Some(100), None).page_size(), Some(100));
+    assert_eq!(caps(None, Some(50)).page_size(), Some(50));
+    assert_eq!(caps(Some(0), Some(0)).page_size(), None);
+    assert_eq!(caps(None, None).page_size(), None);
+}
+
+#[tokio::test]
+async fn latest_pages_stops_at_a_repeated_page() {
+    let indexer = PagedIndexer::new(vec![
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        vec![TestIndexer.release("c")],
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(2), &[], Some("missing"), 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b"]);
+    assert_eq!(indexer.offsets(), [0, 2]);
+}
+
+#[tokio::test]
+async fn latest_pages_stops_at_an_empty_page() {
+    let indexer = PagedIndexer::new(vec![
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        Vec::new(),
+        vec![TestIndexer.release("c")],
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(2), &[], Some("missing"), 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b"]);
+    assert_eq!(indexer.offsets(), [0, 2]);
+}
+
+#[tokio::test]
+async fn latest_pages_stops_at_the_last_seen_item() {
+    let indexer = PagedIndexer::new(vec![
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        vec![TestIndexer.release("c"), TestIndexer.release("marker")],
+        vec![TestIndexer.release("older")],
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(2), &[], Some("marker"), 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b", "c", "marker"]);
+    assert_eq!(indexer.offsets(), [0, 2]);
+}
+
+#[tokio::test]
+async fn latest_pages_respects_the_page_limit() {
+    let indexer = PagedIndexer::new(vec![
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        vec![TestIndexer.release("c"), TestIndexer.release("d")],
+        vec![TestIndexer.release("e"), TestIndexer.release("f")],
+        vec![TestIndexer.release("g"), TestIndexer.release("h")],
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(2), &[], Some("missing"), 3)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b", "c", "d", "e", "f"]);
+    assert_eq!(indexer.offsets(), [0, 2, 4]);
+}
+
+#[tokio::test]
+async fn latest_pages_reads_one_page_without_caps_limits() {
+    let indexer = PagedIndexer::new(vec![
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        vec![TestIndexer.release("c")],
+    ]);
+    let releases = latest_pages(&indexer, &Caps::default(), &[], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b"]);
+    assert_eq!(indexer.offsets(), [0]);
+}
+
+#[tokio::test]
+async fn latest_pages_reads_one_page_without_a_last_seen_item() {
+    let indexer = PagedIndexer::new(vec![
+        vec![TestIndexer.release("a"), TestIndexer.release("b")],
+        vec![TestIndexer.release("c")],
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(2), &[], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b"]);
+    assert_eq!(indexer.offsets(), [0]);
+}
+
+#[tokio::test]
+async fn latest_pages_spaces_requests_with_the_client_delay() {
+    let server = MockServer::start().await;
+    for (offset, guid) in [(None, "first"), (Some("1"), "second"), (Some("2"), "third")] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("t", "movie"))
+            .and(query_param("limit", "1"));
+        mock = match offset {
+            Some(offset) => mock.and(query_param("offset", offset)),
+            None => mock.and(query_param_is_missing("offset")),
+        };
+        mock.respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(single_item_feed(guid)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    let caps = Caps {
+        movie_search: Some(SearchMode {
+            params: vec!["q".to_owned()],
+        }),
+        limits_max: Some(1),
+        limits_default: Some(1),
+        ..Caps::default()
+    };
+    let client = build(
+        TORZNAB,
+        OutboundClient::new().unwrap(),
+        &format!("{}/api", server.uri()),
+        "key",
+        Duration::from_millis(80),
+        RequestPacer::default(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let releases = latest_pages(client.as_ref(), &caps, &[], Some("third"), 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["first", "second", "third"]);
+    assert!(
+        started.elapsed() >= Duration::from_millis(140),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
