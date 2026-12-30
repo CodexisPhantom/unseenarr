@@ -864,6 +864,113 @@ async fn a_grab_refused_for_the_release_does_not_hold_the_marker() {
     assert!(sabnzbd.received_requests().await.unwrap().is_empty());
 }
 
+fn enclosure_feed(download_url: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><title>Test</title><item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-GROUP</title>
+  <guid>guid-matrix</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <enclosure url="{}" length="1000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH}"/>
+</item></channel></rss>"#,
+        xml_escape(download_url)
+    )
+}
+
+async fn rss_indexer_with_file_response(body: Vec<u8>, calls: u64) -> (MockServer, Fixture) {
+    let torznab = MockServer::start().await;
+    mount_torznab(
+        &torznab,
+        enclosure_feed(&format!("{}/dl/1.torrent", torznab.uri())),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/octet-stream"))
+        .expect(calls)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    (torznab, fixture)
+}
+
+async fn marker(fixture: &Fixture) -> Option<String> {
+    db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0)
+        .model
+        .rss_last_seen_guid
+}
+
+#[tokio::test]
+async fn a_malformed_release_file_does_not_hold_the_rss_marker() {
+    let (torznab, fixture) =
+        rss_indexer_with_file_response(b"this is not a torrent file".to_vec(), 1).await;
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    assert_eq!(marker(&fixture).await.as_deref(), Some("guid-matrix"));
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn an_html_login_answer_keeps_the_rss_marker_and_is_retried() {
+    let (torznab, fixture) = rss_indexer_with_file_response(
+        b"<!DOCTYPE html><html><body><form>Sign in</form></body></html>".to_vec(),
+        2,
+    )
+    .await;
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    assert_eq!(marker(&fixture).await, None);
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    assert_eq!(marker(&fixture).await, None);
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn a_release_download_failure_keeps_the_rss_marker() {
+    let torznab = MockServer::start().await;
+    mount_torznab(
+        &torznab,
+        enclosure_feed(&format!("{}/dl/1.torrent", torznab.uri())),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("temporary failure"))
+        .expect(2)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    assert_eq!(marker(&fixture).await, None);
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    assert_eq!(marker(&fixture).await, None);
+    torznab.verify().await;
+}
+
 #[tokio::test]
 async fn unmonitored_movies_and_movies_before_minimum_availability_are_ignored() {
     let torznab = MockServer::start().await;

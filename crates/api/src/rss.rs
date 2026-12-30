@@ -1361,6 +1361,11 @@ mod tests {
         assert!(client_failure(&Problem::internal()));
         assert!(!client_failure(&Problem::new(
             StatusCode::BAD_GATEWAY,
+            "release_file_malformed",
+            "The indexer did not return a valid release file",
+        )));
+        assert!(!client_failure(&Problem::new(
+            StatusCode::BAD_GATEWAY,
             "release_rejected",
             "The download client refused the release",
         )));

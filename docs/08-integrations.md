@@ -303,15 +303,22 @@ NZB file itself through the indexer client, with the indexer's proxy, pacer
 and error scrubbing, instead of sending the address to qBittorrent or
 SABnzbd. The address from the feed is fetched as given; no API key is added
 to it. The request URL and every redirect pass the outbound URL check in
-[11-security.md](11-security.md), redirects stay on the same host and stop
-after 5, and the body is capped at 4 MiB (`MAX_RESPONSE_BYTES`) before
-buffering. A redirect to a `magnet:` link returns that link, and a torrent
-grab sends the magnet to qBittorrent. A body that is not a bencoded torrent
-(v1, v2 or hybrid) or an `<nzb>` document, such as an HTML login page, fails
-the grab with 502 `release_file_invalid` before any download client is
-called. A transport, URL or size failure answers 502 `release_download_failed`
-and also adds nothing to a client. A failed grab keeps the cached release
-usable until it expires.
+[11-security.md](11-security.md). A download may follow a redirect to another
+host, for example from Prowlarr or Jackett to a tracker or CDN, at most 5
+hops. It never downgrades HTTPS to HTTP, keeps the resolved-address guard on
+every hop, and does not forward indexer credentials, cookies or a Referer
+header to another host. The body is capped at 4 MiB (`MAX_RESPONSE_BYTES`)
+before buffering, and a non-2xx answer is read only as an 8 KiB prefix to
+classify an indexer error element. A redirect to a `magnet:` link returns
+that link, and a torrent grab sends the magnet to qBittorrent. A body that is
+not a bencoded torrent (v1, v2 or hybrid) or an `<nzb>` document fails the
+grab before any download client is called: an HTML login or error page
+answers 502 `release_file_invalid`, and any other invalid body answers 502
+`release_file_malformed`. A transport, URL or size failure answers 502
+`release_download_failed` and also adds nothing to a client. A failed grab
+keeps the cached release usable until it expires. RSS sync keeps its feed
+marker for `release_download_failed` and `release_file_invalid` answers, so a
+transient login page is retried, but not for a malformed release file.
 
 The info hash read from a `.torrent` is qBittorrent's TorrentID: the SHA-1 of
 the bencoded `info` dictionary for a v1 torrent, and the first 20 bytes of its
