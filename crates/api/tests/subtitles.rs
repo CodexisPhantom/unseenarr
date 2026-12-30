@@ -1319,11 +1319,18 @@ async fn an_imported_movie_gets_a_subtitle_in_each_wanted_language() {
         .await
         .unwrap()
         .unwrap();
-    let events = db::events::list(&lib.app.state.db).await.unwrap();
-    let downloaded: Vec<_> = events
-        .iter()
-        .filter(|event| event.kind == "subtitle.downloaded")
-        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let downloaded = loop {
+        let events = db::events::list(&lib.app.state.db).await.unwrap();
+        let downloaded: Vec<_> = events
+            .into_iter()
+            .filter(|event| event.kind == "subtitle.downloaded")
+            .collect();
+        if downloaded.len() >= 2 || tokio::time::Instant::now() >= deadline {
+            break downloaded;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(downloaded.len(), 2, "{downloaded:?}");
     assert!(
         downloaded.iter().all(|event| {
