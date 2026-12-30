@@ -2,6 +2,7 @@ pub mod availability;
 pub mod backfill;
 pub mod custom_format;
 pub mod download;
+pub mod grouping;
 pub mod http;
 pub mod indexer;
 pub mod library;

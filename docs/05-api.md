@@ -14,8 +14,8 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688 |
-| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #693 |
+| Movies | `/movies`, `/movies/bulk-edit`, `/movies/bulk-delete`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/rename`, `/movies/{id}/move`, `/movies/{id}/search` | M2, M5, #354, #688, #690 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/bulk-delete`, `/shows/lookup`, `/shows/{id}/aliases`, `/shows/{id}/aliases/{title}`, `/shows/{id}/profiles`, `/shows/{id}/files`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/rename`, `/shows/{id}/move`, `/shows/{id}/search` | M7, #354, #683, #688, #690, #693 |
 | Wanted | `/wanted`, `/wanted/search` | #684 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/root-folders/move-targets`, `/tags` | M2, #688 |
@@ -28,7 +28,8 @@ This document explains the conventions. The compat APIs are in
 | Metrics | `/metrics` (Prometheus text, `system:metrics`) | #382 |
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
-| Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
+| Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/history` | M3 |
+| Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
@@ -38,7 +39,7 @@ This document explains the conventions. The compat APIs are in
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -195,6 +196,22 @@ folder or a folder inside it in the same root folder. A new movie or show
 whose folder name equals, contains or sits inside another title's folder in
 the same root folder, ignoring case and path separator, is refused with 409
 `folder_taken`.
+
+`POST /api/v1/movies/bulk-delete` and `POST /api/v1/shows/bulk-delete`
+(`library:delete`) remove several titles at once with the options of the
+single delete. The body carries `ids`, `deleteFiles` and
+`addImportExclusion`; the last two default to false. Every id must name a
+title in a library where the caller holds `library:delete`. One missing or
+out-of-scope id, or a non-positive or empty `ids`, answers 404 or 422 and
+deletes nothing. The titles are deleted one by one. A title with active
+downloads is refused and named, its folder and import exclusion stay as they
+were, and the others are deleted. The response is `{ deleted, refused }`.
+Each entry carries `id` and `title`; a refused entry also carries `code` and
+`message`, where an active downloads message names each release and its
+state. A title deleted or moved to another library while the bulk run is in
+progress is reported in `refused` and does not stop the other deletions. Each
+deleted title records its `movie.deleted` or `show.deleted` audit event and
+publishes its change event.
 
 ## Deleting download clients
 
@@ -382,6 +399,23 @@ deleted (that default is set null, see [04-database.md](04-database.md)) adds
 nothing and fails the refresh with an error naming the collection until
 the defaults are set again; the other collections still refresh.
 
+## Proxies (#719)
+
+`GET /api/v1/proxies` lists named proxies, `POST /api/v1/proxies` creates one,
+`PATCH /api/v1/proxies/{id}` changes it and `DELETE /api/v1/proxies/{id}`
+removes it. `POST /api/v1/proxies/{id}/test` sends one request through the
+saved proxy. Responses never carry the URL or its credentials; they show the
+address without credentials and `hasCredentials`. `urlMustBeReentered` says
+the stored URL cannot be decrypted and `urlInvalid` says it decrypts to an
+invalid address. `overridden` lists the fields on the `Default` proxy set by
+`UNSEENARR_SETTING_PROXY_URL` or `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`
+(`url` and `bypassLocal`); changing those fields, renaming `Default` or
+deleting it answers 409 `setting_overridden`. Indexers choose a proxy with
+`proxyId`; `null` connects directly. When a proxy is in use, its delete
+request must carry `{"replacementProxyId": id}` to move its indexers to
+another proxy, or `{"replacementProxyId": null}` to connect them directly;
+no body or `{}` answers 409 `proxy_in_use`.
+
 ## Calendar
 
 `GET /api/v1/calendar` (`library:read`) lists movie release dates and episode
@@ -522,6 +556,10 @@ results in a short-lived in-memory cache: 15 minutes by default, bounded
 in size, so a grab can refer to a result by id without asking an indexer
 again or exposing indexer download URLs to clients. A cache id is spent
 by a successful grab; a failed grab leaves it usable until it expires.
+The same release from several indexers is one result with a `sources` list,
+the chosen source first. Each source carries its own `accepted` flag and
+`rejections`. The result's `id` and the chosen source id match. Every source
+is cached under its own id, so any source of a group can be grabbed.
 
 Acceptance is judged at search time. A later grab rechecks only the facts
 that can change while the cache entry lives: the profile must still have
@@ -551,6 +589,28 @@ the new title's library. Without it the
 title is still added and no search runs. Adding a show searches its monitored,
 aired episodes in the background, up to `search.missing_run_limit` searches
 spaced by `search.missing_search_delay_ms`.
+
+## Indexer history
+
+`GET /api/v1/indexers/history` (`indexers:read`) returns one page of indexer
+request rows, newest first: `{ items, page, pageSize, total }` with the
+paging of the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
+`?indexerId=` narrows to one indexer, `?kind=` to `search`, `rss`, `grab`,
+`login` or `caps`, `?source=` to `interactive`, `automatic`, `rss` or `test`,
+and `?outcome=` to `ok` or `failed`; an unknown value answers 422. Each item
+carries `id`, `indexerId` (null after the indexer is deleted), `indexerName`,
+`kind`, `source`, `resultCount` (releases a search or RSS request returned;
+null for the other kinds), `durationMs`, `outcome` (`ok` or `failed`) and
+`createdAt`. No key, cookie, passkey or download URL is stored or returned.
+One row is written per caps fetch, search request, RSS fetch, client add
+attempt and indexer test (`caps` with source `test`, after the test's caps
+request and one-item feed request). Indexers make no login request. A refused
+grab that never reaches the download client add, including a release file
+fetch that fails before the add, writes no row. A failed history write, or a
+full history queue, never fails or slows the search or grab. A page past the
+last returns an empty `items` list and the full `total`. The daily
+`indexer_history.prune` task prunes rows older than
+`indexer_history.retention_days`.
 
 ## Requests (ADR 0013)
 
@@ -628,7 +688,7 @@ Routes need `settings:read` to read and `settings:manage` to change.
 `GET /api/v1/settings/ai` returns `dailyTokenCap` (default 1,000,000, zero is
 unlimited), `providerTimeoutSeconds` (default 60), `maxToolIterations`
 (default 8), `maxToolCallsPerTurn` (default 16), `maxTokensPerTurn` (default
-100,000) and `overridden`, the fields fixed by `UNSEENARR_SETTING_...`
+250,000) and `overridden`, the fields fixed by `UNSEENARR_SETTING_...`
 variables. `PUT` changes any present field and audits `setting.updated` with
 target `ai`. Out of range values answer 422; an overridden field answers 409
 `setting_overridden`. The same limits apply to chat turns and rule runs.
@@ -649,6 +709,7 @@ call, and writes `ai.budget_exceeded` with `limit` `rule` or `global`.
 
 `GET /api/v1/settings/retention` and `PUT /api/v1/settings/retention` manage
 `auditLogRetentionDays` (default 0), `historyRetentionDays` (default 0),
+`indexerHistoryRetentionDays` (`indexer_history.retention_days`, default 0),
 `chatRetentionDays` (`ai.chat_retention_days`, default 90),
 `eventsRetentionDays` (`events.retention_days`, default 0) and
 `ruleRunRetentionDays` (`ai.rule_run_retention_days`, default 0). Zero keeps
@@ -719,14 +780,19 @@ During a chat turn the model receives the catalog tools the caller may use,
 with their input schemas. Read tools cover movies, shows, queue, history,
 indexers, requests, language profiles, quality profiles, custom formats,
 quality definitions, settings sections, tags, TRaSH guides, download clients,
-notification targets, root folders and tasks. Mutating tools include
-`add_movie`, `set_monitored`, `request_media`, `grab_release`,
-`retry_queue_item`, `match_queue_item`, `create_quality_profile`,
+notification targets, root folders, tasks, collections, libraries, movie and
+show lookups, release searches, blocklist entries and subtitle candidates.
+Mutating tools include `add_movie`, `add_show`, `set_monitored`,
+`set_season_monitored`, `set_episode_monitored`, `request_media`,
+`approve_request`, `deny_request`, `cancel_request`, `grab_release`,
+`search_movie_now`, `search_show_now`, `retry_queue_item`, `match_queue_item`,
+`scan_movie_subtitles`, `scan_show_subtitles`, `download_movie_subtitle`,
+`download_episode_subtitle`, `update_collection`, `create_quality_profile`,
 `update_quality_profile`, `create_custom_format`, `update_custom_format`,
 `update_quality_definition`, `create_language_profile`,
 `update_language_profile`, `create_tag`, `update_tag`,
 `apply_trash_guides` and `sync_trash_guides`. Destructive or
-security relevant tools include `run_task`,
+security relevant tools include `run_task`, `remove_blocklist_item`,
 `remove_queue_item`, `delete_movie`, `delete_show`, `delete_file`,
 `delete_quality_profile`, `delete_custom_format`, `delete_language_profile`,
 `delete_tag`,
@@ -761,7 +827,7 @@ separated by a blank line. A turn runs at most `maxToolIterations` tool rounds
 (default 8); the request after that many offers no tools, and an identical
 repeated call is refused in the turn. It stops before the next tool call after
 `maxToolCallsPerTurn` tool calls (default 16) and before the next provider
-call after `maxTokensPerTurn` tokens (default 100,000), when the rule's
+call after `maxTokensPerTurn` tokens (default 250,000), when the rule's
 `maxTokensPerDay` cap (default 100,000, zero unlimited) or the global
 `dailyTokenCap` is reached. A provider call is limited by
 `providerTimeoutSeconds` (default 60). Destructive tools never auto-approve.

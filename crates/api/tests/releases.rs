@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::search::SearchCache;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -21,6 +21,7 @@ const TMDB_KEY: &str = "fixture-tmdb-key-0123456789";
 const MOVIE_603: &str = include_str!("../../../fixtures/tmdb/movie_603.json");
 const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
 const ERROR_CREDENTIALS: &str = include_str!("../../../fixtures/torznab/error_credentials.xml");
+const V1_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/v1.torrent");
 
 struct App {
     router: Router,
@@ -310,6 +311,33 @@ async fn mount_torznab(server: &MockServer, api_key: &str, feed: String) {
         .await;
 }
 
+async fn mount_qbittorrent(server: &MockServer, adds: u64) {
+    const CATEGORY: &str = "unseenarr";
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
 const MIB: u64 = 1024 * 1024;
 
 #[tokio::test]
@@ -547,6 +575,648 @@ async fn merges_and_ranks_results_from_two_indexers_and_skips_disabled() {
 }
 
 #[tokio::test]
+async fn groups_the_same_release_from_two_indexers_by_info_hash() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+
+    let alpha_server = MockServer::start().await;
+    let alpha_feed = torznab_feed(&[MockItem {
+        title: "The.Matrix.1999.1080p.BluRay.x264-SAME",
+        guid: "alpha-same",
+        size: 10_000 * MIB,
+        seeders: 30,
+        peers: 35,
+        download_url: Some("http://alpha.test/same"),
+        magnet_url: Some(&magnet),
+        info_hash: Some(hash),
+        pub_date: None,
+    }])
+    .replace(
+        "<torznab:attr name=\"category\" value=\"2000\" />",
+        "<torznab:attr name=\"downloadvolumefactor\" value=\"0\" />\n      <torznab:attr name=\"category\" value=\"2000\" />",
+    );
+    mount_torznab(&alpha_server, "alpha-key", alpha_feed).await;
+    let beta_server = MockServer::start().await;
+    mount_torznab(
+        &beta_server,
+        "beta-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SAME",
+            guid: "beta-same",
+            size: 10_000 * MIB,
+            seeders: 30,
+            peers: 35,
+            download_url: Some("http://beta.test/same"),
+            magnet_url: Some(&magnet),
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+
+    let alpha_id = fx
+        .add_indexer(json!({
+            "name": "Alpha",
+            "url": alpha_server.uri(),
+            "apiKey": "alpha-key",
+            "priority": 10,
+        }))
+        .await;
+    let beta_id = fx
+        .add_indexer(json!({
+            "name": "Beta",
+            "url": beta_server.uri(),
+            "apiKey": "beta-key",
+            "priority": 10,
+        }))
+        .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    let release = &releases[0];
+    assert_eq!(release["guid"], "alpha-same");
+    assert_eq!(release["indexerId"], alpha_id);
+    assert_eq!(release["indexerName"], "Alpha");
+    let sources = release["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{release}");
+    assert_eq!(sources[0]["id"], release["id"]);
+    assert_eq!(sources[0]["guid"], "alpha-same");
+    assert_eq!(sources[0]["indexerId"], alpha_id);
+    assert_eq!(sources[0]["freeleech"], true);
+    assert_eq!(sources[0]["accepted"], true);
+    assert_eq!(sources[0]["rejections"], json!([]));
+    assert_eq!(sources[1]["guid"], "beta-same");
+    assert_eq!(sources[1]["indexerId"], beta_id);
+    assert_eq!(sources[1]["indexerName"], "Beta");
+    assert_eq!(sources[1]["seeders"], 30);
+    assert_eq!(sources[1]["leechers"], 5);
+    assert_eq!(sources[1]["freeleech"], false);
+    assert_eq!(sources[1]["accepted"], true);
+    assert_eq!(sources[1]["rejections"], json!([]));
+    assert_ne!(sources[0]["id"], sources[1]["id"]);
+
+    let selected = fx
+        .app
+        .state
+        .search_cache
+        .get(release["id"].as_str().unwrap())
+        .expect("selected source cached");
+    assert_eq!(selected.indexer_id, alpha_id as i32);
+    assert_eq!(selected.guid, "alpha-same");
+    assert_eq!(
+        selected.download_url.as_deref(),
+        Some("http://alpha.test/same")
+    );
+    let other = fx
+        .app
+        .state
+        .search_cache
+        .get(sources[1]["id"].as_str().unwrap())
+        .expect("other source cached");
+    assert_eq!(other.indexer_id, beta_id as i32);
+    assert_eq!(other.guid, "beta-same");
+    assert_eq!(other.download_url.as_deref(), Some("http://beta.test/same"));
+
+    // The alternate source has its own cache id and can be grabbed.
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": qbittorrent.uri(),
+                "password": "good",
+                "category": "unseenarr",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let alternate_id = sources[1]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": alternate_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&fx.app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.indexer_id, Some(beta_id as i32));
+    assert!(
+        fx.app.state.search_cache.get(&alternate_id).is_none(),
+        "the grabbed source id is spent"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn grouped_source_choice_prefers_quality_and_reranks_the_group() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let other_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let other_magnet = format!("magnet:?xt=urn:btih:{other_hash}");
+
+    let alpha_server = MockServer::start().await;
+    mount_torznab(
+        &alpha_server,
+        "alpha-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.WEB-DL.x264-SAME",
+            guid: "alpha-webdl",
+            size: 6_000 * MIB,
+            seeders: 10,
+            peers: 12,
+            download_url: Some("http://alpha.test/webdl"),
+            magnet_url: Some(&magnet),
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+    let beta_server = MockServer::start().await;
+    mount_torznab(
+        &beta_server,
+        "beta-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SAME",
+            guid: "beta-bluray",
+            size: 6_000 * MIB,
+            seeders: 10,
+            peers: 12,
+            download_url: Some("http://beta.test/bluray"),
+            magnet_url: Some(&magnet),
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+    let gamma_server = MockServer::start().await;
+    mount_torznab(
+        &gamma_server,
+        "gamma-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.WEB-DL.x264-OTHER",
+            guid: "gamma-webdl",
+            size: 6_000 * MIB,
+            seeders: 100,
+            peers: 120,
+            download_url: Some("http://gamma.test/webdl"),
+            magnet_url: Some(&other_magnet),
+            info_hash: Some(other_hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+
+    fx.add_indexer(json!({
+        "name": "Alpha",
+        "url": alpha_server.uri(),
+        "apiKey": "alpha-key",
+        "priority": 1,
+    }))
+    .await;
+    let beta_id = fx
+        .add_indexer(json!({
+            "name": "Beta",
+            "url": beta_server.uri(),
+            "apiKey": "beta-key",
+            "priority": 50,
+        }))
+        .await;
+    fx.add_indexer(json!({
+        "name": "Gamma",
+        "url": gamma_server.uri(),
+        "apiKey": "gamma-key",
+        "priority": 1,
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 2, "{reply}");
+    let first = &releases[0];
+    assert_eq!(first["guid"], "beta-bluray", "{reply}");
+    assert_eq!(first["indexerId"], beta_id);
+    assert_eq!(first["qualityName"], "Bluray-1080p");
+    assert_eq!(first["score"]["indexerPriority"], 50);
+    assert_eq!(first["score"]["rank"], 1);
+    let sources = first["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{first}");
+    assert_eq!(sources[0]["guid"], "beta-bluray");
+    assert_eq!(sources[1]["guid"], "alpha-webdl");
+    assert!(
+        sources.iter().all(|source| source["accepted"] == true),
+        "{first}"
+    );
+    assert_eq!(releases[1]["guid"], "gamma-webdl", "{reply}");
+    assert_eq!(releases[1]["qualityName"], "WEBDL-1080p");
+}
+
+#[tokio::test]
+async fn grouped_alternate_source_fetches_and_uploads_its_torrent() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let alpha_server = MockServer::start().await;
+    let beta_server = MockServer::start().await;
+    let alpha_url = format!("{}/dl/alpha.torrent", alpha_server.uri());
+    let beta_url = format!("{}/dl/beta.torrent", beta_server.uri());
+    mount_torznab(
+        &alpha_server,
+        "alpha-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SAME",
+            guid: "alpha-same",
+            size: 10_000 * MIB,
+            seeders: 30,
+            peers: 35,
+            download_url: Some(&alpha_url),
+            magnet_url: None,
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+    mount_torznab(
+        &beta_server,
+        "beta-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SAME",
+            guid: "beta-same",
+            size: 10_000 * MIB,
+            seeders: 30,
+            peers: 35,
+            download_url: Some(&beta_url),
+            magnet_url: None,
+            info_hash: Some(hash),
+            pub_date: None,
+        }]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/beta.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&beta_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/alpha.torrent"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&alpha_server)
+        .await;
+
+    fx.add_indexer(json!({
+        "name": "Alpha",
+        "url": alpha_server.uri(),
+        "apiKey": "alpha-key",
+        "priority": 10,
+    }))
+    .await;
+    let beta_id = fx
+        .add_indexer(json!({
+            "name": "Beta",
+            "url": beta_server.uri(),
+            "apiKey": "beta-key",
+            "priority": 25,
+        }))
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": qbittorrent.uri(),
+                "password": "good",
+                "category": "unseenarr",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    let sources = releases[0]["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{reply}");
+    assert_eq!(sources[0]["indexerName"], "Alpha");
+    assert_eq!(sources[1]["indexerName"], "Beta");
+    let alternate_id = sources[1]["id"].as_str().unwrap().to_owned();
+
+    let (status, grabbed) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": alternate_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&fx.app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.indexer_id, Some(beta_id as i32));
+    qbittorrent.verify().await;
+    beta_server.verify().await;
+    alpha_server.verify().await;
+}
+
+#[tokio::test]
+async fn grouping_groups_sources_when_indexer_caps_limit_search_results() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let paged_caps = JACKETT_CAPS.replace(
+        r#"<limits max="100" default="100" />"#,
+        r#"<limits max="1" default="1" />"#,
+    );
+    assert!(paged_caps.contains(r#"max="1""#));
+
+    let mut servers = Vec::new();
+    for (key, guid, url) in [
+        ("alpha-key", "alpha-paged", "http://alpha.test/paged"),
+        ("beta-key", "beta-paged", "http://beta.test/paged"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .and(query_param("apikey", key))
+            .respond_with(xml(&paged_caps))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "movie"))
+            .and(query_param("limit", "1"))
+            .and(query_param("apikey", key))
+            .respond_with(xml(&torznab_feed(&[MockItem {
+                title: "The.Matrix.1999.1080p.BluRay.x264-PAGED",
+                guid,
+                size: 10_000 * MIB,
+                seeders: 20,
+                peers: 25,
+                download_url: Some(url),
+                magnet_url: None,
+                info_hash: Some(hash),
+                pub_date: None,
+            }])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        servers.push(server);
+    }
+    fx.add_indexer(json!({
+        "name": "Alpha",
+        "url": servers[0].uri(),
+        "apiKey": "alpha-key",
+    }))
+    .await;
+    fx.add_indexer(json!({
+        "name": "Beta",
+        "url": servers[1].uri(),
+        "apiKey": "beta-key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    let sources = releases[0]["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{reply}");
+    assert_eq!(sources[0]["id"], releases[0]["id"]);
+    assert_ne!(sources[0]["indexerId"], sources[1]["indexerId"]);
+}
+
+#[tokio::test]
+async fn grouping_respects_size_margin_revision_and_protocol() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let alpha_server = MockServer::start().await;
+    mount_torznab(
+        &alpha_server,
+        "alpha-key",
+        torznab_feed(&[
+            MockItem {
+                title: "The.Matrix.1999.1080p.WEB-DL.x264-SAME",
+                guid: "alpha-same",
+                size: 6000 * MIB,
+                seeders: 10,
+                peers: 12,
+                download_url: Some("http://alpha.test/same"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+            MockItem {
+                title: "The.Matrix.1999.720p.BluRay.x264-SIZE",
+                guid: "alpha-size",
+                size: 5000 * MIB,
+                seeders: 10,
+                peers: 12,
+                download_url: Some("http://alpha.test/size"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+            MockItem {
+                title: "The.Matrix.1999.PROPER.720p.BluRay.x264-REV",
+                guid: "alpha-proper",
+                size: 4000 * MIB,
+                seeders: 10,
+                peers: 12,
+                download_url: Some("http://alpha.test/proper"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+            MockItem {
+                title: "The.Matrix.1999.1080p.BluRay.x264-NZB",
+                guid: "alpha-nzb",
+                size: 10_000 * MIB,
+                seeders: 10,
+                peers: 12,
+                download_url: Some("http://alpha.test/nzb"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+        ]),
+    )
+    .await;
+    let beta_server = MockServer::start().await;
+    mount_torznab(
+        &beta_server,
+        "beta-key",
+        torznab_feed(&[
+            MockItem {
+                title: "The.Matrix.1999.1080p.WEB-DL.x264-SAME",
+                guid: "beta-same",
+                size: 6100 * MIB,
+                seeders: 100,
+                peers: 120,
+                download_url: Some("http://beta.test/same"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+            MockItem {
+                title: "The.Matrix.1999.720p.BluRay.x264-SIZE",
+                guid: "beta-size",
+                size: 5600 * MIB,
+                seeders: 100,
+                peers: 120,
+                download_url: Some("http://beta.test/size"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+            MockItem {
+                title: "The.Matrix.1999.720p.BluRay.x264-REV",
+                guid: "beta-original",
+                size: 4000 * MIB,
+                seeders: 100,
+                peers: 120,
+                download_url: Some("http://beta.test/original"),
+                magnet_url: None,
+                info_hash: None,
+                pub_date: None,
+            },
+        ]),
+    )
+    .await;
+    let usenet_server = MockServer::start().await;
+    mount_newznab(
+        &usenet_server,
+        NZBGEEK_CAPS,
+        &nzb_feed("Sun, 22 Nov 2026 18:30:00 +0000"),
+    )
+    .await;
+
+    fx.add_indexer(json!({
+        "name": "Alpha",
+        "url": alpha_server.uri(),
+        "apiKey": "alpha-key",
+        "priority": 25,
+    }))
+    .await;
+    fx.add_indexer(json!({
+        "name": "Beta",
+        "url": beta_server.uri(),
+        "apiKey": "beta-key",
+        "priority": 25,
+    }))
+    .await;
+    fx.add_indexer(json!({
+        "name": "Usenet",
+        "kind": "newznab",
+        "url": usenet_server.uri(),
+        "apiKey": "nzb-key",
+        "priority": 25,
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 7, "{reply}");
+    let find = |guid: &str| -> &Value {
+        releases
+            .iter()
+            .find(|release| release["guid"] == guid)
+            .unwrap_or_else(|| panic!("missing release {guid}: {reply}"))
+    };
+
+    let same = find("beta-same");
+    assert_eq!(same["sources"].as_array().unwrap().len(), 2, "{same}");
+    assert_eq!(same["sources"][0]["guid"], "beta-same");
+    assert_eq!(same["sources"][1]["guid"], "alpha-same");
+
+    assert_eq!(find("alpha-size")["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(find("beta-size")["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(find("alpha-proper")["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        find("beta-original")["sources"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(find("alpha-nzb")["protocol"], "torrent");
+    assert_eq!(find("alpha-nzb")["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(find("nzb-bluray")["protocol"], "usenet");
+    assert_eq!(find("nzb-bluray")["sources"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn one_failing_indexer_does_not_fail_the_request() {
     let tmdb = MockServer::start().await;
     let fx = Fixture::new(&tmdb).await;
@@ -661,13 +1331,18 @@ async fn misconfigured_proxy_fails_only_proxied_indexers() {
     let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
     let movie_id = movie["id"].as_i64().unwrap();
 
-    // Store an unreadable proxy URL encrypted with a different key.
+    // Store a proxy whose URL is encrypted with a different key.
     let other_secret = db::secret::SecretKey::derive("wrong secret");
-    db::settings::set_secret(
+    let proxy = db::proxies::create(
         &fx.app.state.db,
-        &other_secret,
-        "proxy.url",
-        &db::secret::Secret::new("http://user:pass@proxy.example:8080"),
+        db::proxies::Values {
+            name: "Unreadable".into(),
+            url: db::secret::encrypt(
+                &other_secret,
+                &db::secret::Secret::new("http://user:pass@proxy.example:8080"),
+            ),
+            bypass_local: false,
+        },
     )
     .await
     .unwrap();
@@ -694,7 +1369,6 @@ async fn misconfigured_proxy_fails_only_proxied_indexers() {
         "name": "Direct",
         "url": direct_server.uri(),
         "apiKey": "direct-key",
-        "useProxy": false,
     }))
     .await;
     let proxied_id = fx
@@ -702,7 +1376,7 @@ async fn misconfigured_proxy_fails_only_proxied_indexers() {
             "name": "Proxied",
             "url": direct_server.uri(),
             "apiKey": "proxied-key",
-            "useProxy": true,
+            "proxyId": proxy.id,
         }))
         .await;
 

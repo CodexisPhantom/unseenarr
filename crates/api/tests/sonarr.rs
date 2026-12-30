@@ -1633,7 +1633,7 @@ async fn mount_tv_indexer_and_client(
             categories: json!([]),
             tv_categories: json!([]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             minimum_delay_seconds: 0,
             enabled: true,
             enable_rss: true,
@@ -2105,7 +2105,7 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
             categories: json!([]),
             tv_categories: json!([]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             minimum_delay_seconds: 0,
             enabled: true,
             enable_rss: true,
@@ -3704,7 +3704,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    create_show_root(&app.state.db, root_path.clone())
+    let root = create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -3782,6 +3782,18 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(show.quality_profile_id, profile);
     assert!(show.tags.is_empty());
     assert_eq!(show.language_profile_id, 0);
+    let events = db::events::list(&app.state.db).await.unwrap();
+    let added = events
+        .iter()
+        .find(|event| event.kind == "show.added")
+        .expect("show.added event from compat create");
+    assert_eq!(added.payload["showId"], json!(show.id));
+    assert_eq!(added.payload["tmdbId"], json!(1001));
+    assert_eq!(added.payload["tvdbId"], json!(2001));
+    assert_eq!(added.payload["title"], "Test Show");
+    assert_eq!(added.payload["rootFolderId"], json!(root.id));
+    assert_eq!(added.payload["libraryId"], json!(root.library_id));
+    assert_eq!(added.dedupe_key, Some(format!("show:{}", show.id)));
     // The series type and season folder from the request are stored.
     assert_eq!(
         show.series_type,

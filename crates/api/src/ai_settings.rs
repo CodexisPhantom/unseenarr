@@ -46,8 +46,9 @@ pub const MAX_TOOL_ITERATIONS_LIMIT: i64 = 32;
 pub const DEFAULT_MAX_TOOL_CALLS_PER_TURN: i64 = 16;
 /// Largest tool call limit of one turn.
 pub const MAX_TOOL_CALLS_PER_TURN_LIMIT: i64 = 64;
-/// Default token limit of one turn.
-pub const DEFAULT_MAX_TOKENS_PER_TURN: i64 = 100_000;
+/// Default token limit of one turn, enough for the 8 default tool iterations
+/// with the full tool catalog.
+pub const DEFAULT_MAX_TOKENS_PER_TURN: i64 = 250_000;
 /// Largest token limit of one turn.
 pub const MAX_TOKENS_PER_TURN_LIMIT: i64 = 10_000_000;
 

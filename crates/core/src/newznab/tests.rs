@@ -703,6 +703,7 @@ async fn caps_movie_search_text_search_and_rss_send_expected_params() {
         .and(query_param("imdbid", "0133093"))
         .and(query_param("extended", "1"))
         .and(query_param("cat", "2000,2040"))
+        .and(query_param("limit", "100"))
         .and(query_param("apikey", fixture_key))
         .respond_with(xml(NZBGEEK_MOVIE))
         .expect(1)
@@ -713,6 +714,7 @@ async fn caps_movie_search_text_search_and_rss_send_expected_params() {
         .and(query_param("q", "Inception"))
         .and(query_param("extended", "1"))
         .and(query_param("cat", "2000"))
+        .and(query_param("limit", "100"))
         .and(query_param("apikey", fixture_key))
         .respond_with(xml(DRUNKENSLUG_MOVIE))
         .expect(1)
@@ -723,6 +725,8 @@ async fn caps_movie_search_text_search_and_rss_send_expected_params() {
         .and(query_param_is_missing("q"))
         .and(query_param_is_missing("imdbid"))
         .and(query_param("extended", "1"))
+        .and(query_param("limit", "100"))
+        .and(query_param_is_missing("offset"))
         .and(query_param("apikey", fixture_key))
         .respond_with(xml(NZBGEEK_MOVIE))
         .expect(1)
@@ -737,8 +741,67 @@ async fn caps_movie_search_text_search_and_rss_send_expected_params() {
     let searched = api.search_text(&caps, "Inception", &[2000]).await.unwrap();
     assert_eq!(searched.len(), 2);
 
-    let latest = api.rss(&caps, &[]).await.unwrap();
-    assert_eq!(latest.len(), 2);
+    let latest = api.rss(&caps, &[], 0).await.unwrap();
+    assert_eq!(latest.releases.len(), 2);
+    assert_eq!(latest.item_count, 3);
+}
+
+#[tokio::test]
+async fn paged_rss_clamps_limit_and_sends_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("extended", "1"))
+        .and(query_param("limit", "30"))
+        .and(query_param("offset", "30"))
+        .respond_with(xml(NZBGEEK_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(
+        r#"<caps>
+        <limits max="30" default="100"/>
+        <searching><movie-search available="yes" supportedParams="q"/></searching>
+        </caps>"#,
+    )
+    .unwrap();
+    assert_eq!(caps.limits_max, Some(30));
+    assert_eq!(caps.limits_default, Some(100));
+    assert_eq!(
+        client(&server, "k")
+            .rss(&caps, &[], 30)
+            .await
+            .unwrap()
+            .releases
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn rss_without_caps_limits_sends_no_limit_or_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("extended", "1"))
+        .and(query_param_is_missing("limit"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(xml(NZBGEEK_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps =
+        parse_caps(r#"<caps><searching><movie-search available="yes" supportedParams="q"/></searching></caps>"#)
+            .unwrap();
+    assert_eq!(
+        client(&server, "k")
+            .rss(&caps, &[], 100)
+            .await
+            .unwrap()
+            .releases
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -751,6 +814,7 @@ async fn search_tv_sends_tvsearch_extended_and_parses_nzb_results() {
         .and(query_param("ep", "2"))
         .and(query_param("extended", "1"))
         .and(query_param("cat", "5000,5030"))
+        .and(query_param("limit", "100"))
         .and(query_param("apikey", "secret"))
         .respond_with(xml(NZBGEEK_MOVIE))
         .expect(1)
@@ -762,6 +826,37 @@ async fn search_tv_sends_tvsearch_extended_and_parses_nzb_results() {
         .await
         .unwrap();
     assert_eq!(releases.len(), 2);
+}
+
+#[test]
+fn parse_feed_page_counts_raw_items_before_filtering_and_deduping() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+      <channel>
+        <item>
+          <title>First.Release</title>
+          <guid>same-guid</guid>
+          <link>https://indexer.example/get/1.nzb</link>
+        </item>
+        <item>
+          <title>Repeated.Release</title>
+          <guid>same-guid</guid>
+          <link>https://indexer.example/get/2.nzb</link>
+        </item>
+        <item>
+          <guid>no-title</guid>
+          <link>https://indexer.example/get/3.nzb</link>
+        </item>
+        <item>
+          <title>No.Link</title>
+          <guid>no-link</guid>
+        </item>
+      </channel>
+    </rss>"#;
+    let page = parse_feed_page(xml).unwrap();
+    assert_eq!(page.item_count, 4);
+    assert_eq!(page.releases.len(), 1);
+    assert_eq!(page.releases[0].title, "First.Release");
 }
 
 #[tokio::test]

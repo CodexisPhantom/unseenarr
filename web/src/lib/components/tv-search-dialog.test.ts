@@ -62,12 +62,27 @@ function signIn(permissions: Permission[]) {
 }
 
 function tvRelease(overrides: Partial<TvRelease> = {}): TvRelease {
+	const id = overrides.id ?? 'release-1';
+	const indexerId = overrides.indexerId ?? 1;
+	const indexerName = overrides.indexerName ?? 'Indexer';
+	const guid = overrides.guid ?? id;
 	return {
-		id: 'release-1',
-		guid: 'release-1',
+		id,
+		guid,
 		title: 'Pilot.S01E01.1080p',
-		indexerId: 1,
-		indexerName: 'Indexer',
+		indexerId,
+		indexerName,
+		sources: [
+			{
+				id,
+				guid,
+				indexerId,
+				indexerName,
+				freeleech: false,
+				accepted: true,
+				rejections: []
+			}
+		],
 		qualityId: 7,
 		qualityName: 'WEBDL-1080p',
 		size: 1000,
@@ -423,6 +438,78 @@ describe('TvSearchDialog', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Grab Pilot.S01E01.1080p' }));
 		const alert = await screen.findByRole('alert');
 		expect(alert.textContent).toContain('Conflict');
+	});
+
+	it('shows the other indexer sources of a grouped release', async () => {
+		signIn(['release:grab']);
+		const grouped = tvRelease({
+			id: 'alpha-source',
+			guid: 'alpha-guid',
+			indexerId: 1,
+			indexerName: 'Alpha',
+			sources: [
+				{
+					id: 'alpha-source',
+					guid: 'alpha-guid',
+					indexerId: 1,
+					indexerName: 'Alpha',
+					freeleech: true,
+					accepted: true,
+					rejections: []
+				},
+				{
+					id: 'beta-source',
+					guid: 'beta-guid',
+					indexerId: 2,
+					indexerName: 'Beta',
+					freeleech: false,
+					accepted: true,
+					rejections: []
+				},
+				{
+					id: 'gamma-source',
+					guid: 'gamma-guid',
+					indexerId: 3,
+					indexerName: 'Gamma',
+					freeleech: false,
+					accepted: false,
+					rejections: [{ code: 'too_small', reason: 'Smaller than the minimum' }]
+				},
+				{
+					id: 'delta-source',
+					guid: 'delta-guid',
+					indexerId: 4,
+					indexerName: 'Delta',
+					freeleech: false,
+					accepted: false,
+					rejections: [{ code: 'indexer_tags_mismatch', reason: 'Tags do not match' }]
+				}
+			]
+		});
+		get.mockResolvedValue({
+			data: tvReleases({ episodeId: 101, releases: [grouped] }),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			TvSearchDialog,
+			{
+				props: {
+					open: true,
+					show,
+					target: { kind: 'episode', episodeId: 101, label: 'S01E01 Pilot' },
+					profileNames
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Also on Beta')).toBeTruthy();
+		expect(screen.getByText('Also on Gamma')).toBeTruthy();
+		expect(screen.getByText('Also on Delta')).toBeTruthy();
+		expect(screen.getAllByText('Rejected')).toHaveLength(2);
+		expect(screen.getByText('Smaller than the minimum')).toBeTruthy();
+		expect(screen.getByText('Tags do not match')).toBeTruthy();
+		expect(screen.queryByText(/Also on Alpha/)).toBeNull();
 	});
 
 	it('ignores a late grab result after the target changes and disables controls while grabbing', async () => {

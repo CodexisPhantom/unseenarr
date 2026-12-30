@@ -2320,7 +2320,7 @@ async fn ai_settings_report_defaults_validate_and_audit() {
             "providerTimeoutSeconds": 60,
             "maxToolIterations": 8,
             "maxToolCallsPerTurn": 16,
-            "maxTokensPerTurn": 100_000,
+            "maxTokensPerTurn": 250_000,
             "overridden": []
         })
     );

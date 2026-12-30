@@ -36,7 +36,7 @@
 		providerTimeoutSeconds: 60,
 		maxToolIterations: 8,
 		maxToolCallsPerTurn: 16,
-		maxTokensPerTurn: 100_000
+		maxTokensPerTurn: 250_000
 	});
 	let loaded: AiSettings | null = null;
 	let failure = $state('');

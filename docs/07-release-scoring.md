@@ -233,6 +233,44 @@ Compare in this order, first difference wins:
 
 Verify this order against Radarr's decision comparer before implementing.
 
+## Grouping sources
+
+One search result can have several indexer sources, as tracked by issue #736.
+Sources share a result when they come from different indexers, use the same
+protocol and revision, and one of these holds:
+
+- both report the same non-empty info hash;
+- at least one reports no info hash, their normalised release titles match,
+  and their sizes lie within 5 percent of the larger size.
+
+Normalisation follows the blocklist title rule: lowercase, with alphanumeric
+runs separated by one space. A missing or zero size on either side prevents
+grouping by title. Two different info hashes never group. A PROPER or REPACK
+never groups with the original because the revision differs. Torrent and
+Usenet sources never share a result.
+
+Grouping is direct, not transitive: a source joins the first result whose
+every source it matches. A result holds at most one source from each indexer
+and at most one distinct info hash. A chain of releases whose neighbouring
+sizes are close, or a source without a hash between two different hashes,
+does not put the ends into one result.
+
+The result carries the facts of its chosen source. An accepted source beats a
+rejected one. Among sources of equal acceptance, the higher quality rank
+wins, then the higher custom format score, then the higher coverage value
+(the covered episode count in a season search, the negated covered count in
+an episode search, and 0 for a movie), then the lower indexer priority, then
+the higher seeder count, then a freeleech source with `G_Freeleech`, flag 1.
+A tie keeps the scored order. Results are ranked again by the chosen source's
+score, so a result's order follows the source that was chosen.
+
+Every source is cached under its own release id. The result's `id` is the
+chosen source's id. Its `sources` list holds every source of the group,
+chosen source first, with the source id, guid, indexer, size, seeders,
+leechers, freeleech flag, accepted flag and rejection reasons. RSS sync does
+not group sources: it scores and grabs each indexer's items as separate
+candidates. Only manual movie and TV release searches group sources.
+
 ## Upgrade rules
 
 A release upgrades the file of a movie profile when `upgradeAllowed` is on

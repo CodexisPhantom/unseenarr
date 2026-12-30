@@ -71,12 +71,11 @@ Settings. A missing row means the default below.
 | `recycle_bin.path` | none (off); an absolute folder; empty turns the bin off | `settings:manage` |
 | `recycle_bin.retention_days` | `7`; expired files are permanently deleted | `settings:manage` |
 | `tasks.recycle_bin_cleanup_interval_hours` | `24` | `settings:manage` |
-| `proxy.url` | none (secret when it holds credentials) | `settings:manage` |
-| `proxy.bypass_local` | `true` | `settings:manage` |
 | `trash.sync_interval_hours` | `24` | `settings:manage` |
 | `logs.retention_days` | `14`; daily files older than this are pruned at startup, once a day after that, and when the setting changes | `settings:manage` |
 | `audit_log.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
+| `indexer_history.retention_days` | `0`; `0` keeps every row. Above zero, indexer history rows older than this many days are deleted once a day in `indexer_history.prune` and when the setting changes | `settings:manage` |
 | `events.retention_days` | `0`; `0` keeps every event. Above zero, events older than this many days are deleted once a day in `events.prune` and when the setting changes, from 0 to 3650, in bounded batches. Events a pending or running AI rule run points to stay. Deleting an event sets a finished run's `ai_rule_runs.event_id` null and leaves its dedupe key, and resets notification dedupe so the same event can notify again | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
@@ -98,7 +97,7 @@ Settings. A missing row means the default below.
 | `ai.provider_timeout_seconds` | `60`; timeout of one AI provider call, from 1 to 300 | `settings:manage` |
 | `ai.max_tool_iterations` | `8`; tool iterations in one AI turn, from 1 to 32 | `settings:manage` |
 | `ai.max_tool_calls_per_turn` | `16`; tool calls in one AI turn, from 1 to 64 | `settings:manage` |
-| `ai.max_tokens_per_turn` | `100000`; tokens in one AI turn, from 1 to 10000000. The turn stops before its next provider call after this many tokens | `settings:manage` |
+| `ai.max_tokens_per_turn` | `250000`; tokens in one AI turn, from 1 to 10000000. The turn stops before its next provider call after this many tokens | `settings:manage` |
 | `ai.chat_retention_days` | `90`; AI chat threads whose `updated_at` is older are deleted at startup, daily in `ai.chats.prune`, and when the setting changes, from 0 to 3650. Zero keeps every chat. The 90-day default deletes existing threads older than 90 days on the first startup after an upgrade. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` before starting the new version, or store 0, to keep them | `settings:manage` |
 | `ai.rule_run_retention_days` | `0`; `0` keeps every rule run. Above zero, finished (`ok`, `failed`, `skipped`) AI rule runs whose `finished_at`, or `created_at` when `finished_at` is null, is older are deleted once a day in `ai.rule_runs.prune` and when the setting changes, from 0 to 3650, in bounded batches. Rule runs are pruned before events. Pending and running runs are never deleted. Deleting a finished run resets its rule dedupe key, so the same event can trigger the rule again | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
@@ -144,7 +143,7 @@ Radarr `GET /movie` and Sonarr `GET /series` answers are streamed one item at a
 time, so memory does not grow with the source library size.
 
 Stored in their own tables, not in `settings`: root folders, quality
-profiles, quality definitions, custom formats, indexers, download clients
+profiles, quality definitions, custom formats, indexers, proxies, download clients
 (including "remove completed downloads"), import sources, import lists
 (design, ADR 0014), users, roles, API keys. One indexer field belongs here
 in spirit: `minimumDelaySeconds` on the indexer (0 to 86400, default 0)
@@ -171,15 +170,36 @@ use `UNSEENARR_SETTING_TASKS_NOTIFICATIONS_DELIVERY_INTERVAL_SECONDS`,
 startup; an empty value does not override.
 
 - The environment value wins over the table. The table is never written for
-  an overridden key, and a secret in the environment is not stored.
+  an overridden key, and a secret in the environment is not stored for a
+  settings key.
 - A request that changes an overridden setting is refused with 409
   `setting_overridden`, naming the variable.
 - The settings response lists the overridden fields in `overridden`, so a UI
   can show them as read-only.
 - Only settings, not tables: indexers, clients, profiles and the rest cannot
-  be declared in the environment.
+  be declared in the environment. The legacy
+  `UNSEENARR_SETTING_PROXY_URL` and `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`
+  pair is the exception and is applied to the `Default` proxy at startup.
 - An invalid or out-of-range `UNSEENARR_SETTING_AI_*` override falls back to
   the default and logs a warning.
+
+The old `proxy.url` and `proxy.bypass_local` settings keys are gone; proxies
+live in the `proxies` table (docs/04-database.md, issue #719). The matching
+environment variables are read at startup and applied to the proxy named
+`Default`. `UNSEENARR_SETTING_PROXY_URL` wins over the stored URL and creates
+`Default` when the row is missing. `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`,
+when set, wins over the stored bypass; without the URL it updates a stored
+`Default` row. The URL is stored encrypted in the row, so the API shows the
+address without credentials and never returns them. While a variable is set,
+the `Default` proxy response lists the field it controls in `overridden`.
+Changing that field, renaming `Default` and deleting `Default` are refused
+with 409 `setting_overridden` naming the variable. On upgrade from the old
+schema, `m0064_proxies` keeps the indexers whose use switch was on assigned
+to `Default` and startup fills the placeholder from the environment; an old
+stored proxy URL is replaced by the environment URL. With no environment URL
+and no stored proxy, startup removes the placeholder and those indexers
+connect directly, as before. Removing an environment variable leaves the
+stored `Default` row as it is; edit or delete it in the UI to change it.
 
 `auth.require_two_factor` decides who must have a second factor (an
 authenticator app or a passkey) before the API answers: nobody (`off`, the

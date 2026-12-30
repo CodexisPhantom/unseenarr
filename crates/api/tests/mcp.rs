@@ -16,8 +16,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PASSWORD: &str = "correct horse";
+const TMDB_TV: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+const TMDB_TV_S1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
+const TMDB_TV_S2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
 
 struct App {
     router: Router,
@@ -2847,4 +2852,110 @@ async fn settings_manage_listing_of_update_settings_needs_elicitation() {
             "elicitation {elicitation}: {names:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn write_tool_events_are_agent_events_and_never_queue_rules() {
+    let server = MockServer::start().await;
+    for (endpoint, body) in [
+        ("/3/tv/1001", TMDB_TV),
+        ("/3/tv/1001/season/1", TMDB_TV_S1),
+        ("/3/tv/1001/season/2", TMDB_TV_S2),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(body.as_bytes().to_vec(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+    }
+    let mut app = App::new(None).await;
+    app.state.tmdb_base_url = server.uri();
+    db::settings::set_secret(
+        &app.state.db,
+        &app.state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let shows_dir = app._dir.path().join("shows");
+    std::fs::create_dir_all(&shows_dir).unwrap();
+    let root = root_folders::ActiveModel {
+        path: Set(shows_dir.to_string_lossy().into_owned()),
+        media_kind: Set("show".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    app.router = router(app.state.clone());
+
+    let rule = json!({
+        "name": "MCP show watcher",
+        "eventKind": "show.added",
+        "filters": {},
+        "promptTemplate": "Event {{kind}}",
+        "tools": [],
+    });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(app.api_path("/api/v1/ai/rules"))
+        .header(header::HOST, &app.host)
+        .header(header::ORIGIN, &app.origin)
+        .header(header::COOKIE, &app.cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(rule.to_string()))
+        .unwrap();
+    let (status, _, reply) = app.send(request).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let (key, _) = app.key(&["library:add"]).await;
+    app.initialize(&key).await;
+    let called = app
+        .call(
+            &key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_show",
+                    "arguments": { "tmdbId": 1001, "rootFolderId": root.id }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(called["result"]["isError"], json!(false), "{called}");
+
+    let events = db::events::list(&app.state.db).await.unwrap();
+    let added = events
+        .iter()
+        .find(|event| event.kind == "show.added")
+        .expect("show.added event");
+    assert_eq!(added.actor, "agent:mcp");
+    assert_eq!(added.payload["tmdbId"], json!(1001));
+    assert_eq!(added.payload["libraryId"], json!(library_id));
+    assert_eq!(
+        added.dedupe_key,
+        Some(format!("show:{}", added.payload["showId"]))
+    );
+    assert!(
+        db::ai_rules::list_pending_runs(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let summary = api::ai_rules::process_pending_at(&app.state, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(summary.ran, 0);
 }

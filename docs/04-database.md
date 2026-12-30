@@ -143,7 +143,8 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `use_proxy` bool default true, `minimum_delay_seconds` int default 0, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
@@ -227,6 +228,18 @@ an indexer with its switch off without a request or a failure record.
 Sonarr, Radarr and Prowlarr imports copy `enableRss`,
 `enableAutomaticSearch` and `enableInteractiveSearch`.
 
+Migration `m0064_proxies` (issue #719) moves the single global proxy into the
+`proxies` table as one row named `Default`, adds `indexers.proxy_id` and
+drops `indexers.use_proxy`. Indexers whose use switch was on point at the
+migrated proxy; the others keep a null `proxy_id` and connect directly. A
+null `proxy_id` means no proxy. The API refuses to delete a proxy that an
+indexer uses unless the request names a replacement proxy or `null`. When no
+proxy URL was stored but indexers had the use switch on or a bypass setting
+existed, the migration creates a `Default` row with an empty URL and assigns
+those indexers to it. Startup fills that placeholder from
+`UNSEENARR_SETTING_PROXY_URL`, or removes it and clears the assignments when
+no environment proxy is set.
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -243,6 +256,44 @@ refused with a 409 `no_download_client` problem and nothing is sent.
 A download client's remote path mapping is `remote_path` (the folder as the
 client sees it) and `local_path` (the same folder as Unseenarr sees it). Both are
 set or both are null.
+
+## Indexer history
+
+Created by migration `m0065_indexer_history` (issue #723).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_history` | `id` int PK, `indexer_id` int null FK indexers set null, `indexer_name` text, `kind` text (`search`, `rss`, `grab`, `login`, `caps`), `source` text (`interactive`, `automatic`, `rss`, `test`), `result_count` int null, `duration_ms` int, `outcome` text (`ok`, `failed`), `created_at` | check `kind in ('search', 'rss', 'grab', 'login', 'caps')`; check `source in ('interactive', 'automatic', 'rss', 'test')`; check `result_count is null or result_count >= 0`; check `duration_ms >= 0`; check `outcome in ('ok', 'failed')`; index(`created_at`); index(`indexer_id`, `created_at`); index(`kind`, `created_at`); index(`outcome`, `created_at`) |
+
+One row records one indexer request or grab attempt: a caps fetch, a search
+request (a TV search with alternative titles writes one row per title
+request), an RSS feed fetch, a client add attempt and a `caps` row for an
+indexer test. The schema allows `login` for definition indexers, but no
+indexer login exists, so no `login` row is written. A grab row is written
+only once a qBittorrent or SABnzbd add is attempted: refusals before the add
+(no client, no download link, a failed release file fetch, a rejected,
+blocklisted or cutoff release, an existing download, or a refused client
+login) write no grab row, while a failed add or a failed download row insert
+records `failed`. `source` names
+the flow that asked: `interactive` for a release list opened by a user or a
+manual grab, `automatic` for a missing search, search on add, retry after a
+failed download, compat search command or wanted selection, `rss` for the
+RSS sync and its grabs, and `test` for the indexer test endpoint. The test
+sends a caps request and then a one-item feed request (`limit=1`), and
+records one `caps` row. `result_count` is the number of releases a search or
+RSS request returned and null for the other kinds. `duration_ms` is the
+milliseconds from the call to its answer. `outcome` is `ok` or `failed` and
+`created_at` is the UTC ISO 8601 completion time.
+
+No API key, cookie, passkey, request URL, download URL or response body is
+stored. `indexer_name` is copied at write time, like `audit_log.actor_name`,
+so a row stays readable after the indexer is deleted; deleting an indexer
+sets `indexer_id` null and keeps its rows. Writes run in a background task
+through a bounded queue, and a full queue or failed write is logged and
+dropped, so recording never slows or fails a search or grab. The daily
+`indexer_history.prune` task deletes rows older than
+`indexer_history.retention_days` in batches of 500 when that setting is
+above zero (default 0 keeps every row).
 
 ## Subtitle tables (M10)
 
@@ -482,14 +533,17 @@ Created by migration `m0042_domain_events` (ADR 0015).
 | `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`); index(`created_at`) |
 
 Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
-`download.completed`, `download.failed`, `import.completed`, `import.failed`
-and `search.empty`. `db::events::emit` stores the row. An emit whose kind and
+`download.completed`, `download.failed`, `import.completed`, `import.failed`,
+`search.empty`, `show.added`, `show.requested`, `request.approved`,
+`request.denied`, `subtitle.downloaded` and `task.failed`. `db::events::emit`
+stores the row. An emit whose kind and
 dedupe key already exist returns the stored row and does not write a second
 one; events without a natural identity leave `dedupe_key` null. The API
 wrapper `events::emit` also queues the notification events a domain event
 maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
 `download.failed` and `import.failed` to `failed`, and `movie.requested` to
-`request_created`. The other kinds store only the event row. An actor caused
+`request_created` and `show.requested` to `request_created`. The other kinds
+store only the event row. An actor caused
 by an AI agent starts with `agent:`; such events never trigger rules.
 
 The daily `events.prune` task deletes events whose `created_at` is older than
@@ -744,6 +798,8 @@ erDiagram
   custom_formats ||--o{ quality_profile_custom_formats : ""
   user ||--o{ user_permissions : ""
   indexers ||--o{ indexer_tags : ""
+  proxies ||--o{ indexers : ""
+  indexers ||--o{ indexer_history : ""
   download_clients ||--o{ download_client_tags : ""
   movies ||--o{ movie_tags : ""
   tags ||--o{ movie_tags : ""
@@ -800,8 +856,8 @@ Not in the diagram, because no foreign key touches them: `verification`,
 
 ## Open questions
 
-None. Retention of `audit_log` and `history` rows is decided (issue
-#372): both default to `0` and keep every row. A value above zero in
-`audit_log.retention_days` or `history.retention_days` prunes rows older
-than that many days, daily and on change. See
-[10-configuration.md](10-configuration.md).
+None. Retention of `audit_log`, `history` and `indexer_history` rows is
+decided (issues #372 and #723): all default to `0` and keep every row. A
+value above zero in `audit_log.retention_days`, `history.retention_days` or
+`indexer_history.retention_days` prunes rows older than that many days,
+daily and on change. See [10-configuration.md](10-configuration.md).

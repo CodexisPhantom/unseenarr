@@ -585,6 +585,11 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::POST,
+                "/api/v1/movies/bulk-delete",
+                Permission::LibraryDelete
+            ),
+            profiles(
+                Method::POST,
                 "/api/v1/movies/{id}/profiles",
                 Permission::LibraryAdd
             ),
@@ -650,6 +655,11 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::DELETE,
                 "/api/v1/shows/{id}",
+                Permission::LibraryDelete
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/bulk-delete",
                 Permission::LibraryDelete
             ),
             profiles(
@@ -1045,19 +1055,21 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/settings/auth",
                 Permission::SettingsManage
             ),
+            profiles(Method::GET, "/api/v1/proxies", Permission::SettingsRead),
+            profiles(Method::POST, "/api/v1/proxies", Permission::SettingsManage),
             profiles(
-                Method::GET,
-                "/api/v1/settings/proxy",
-                Permission::SettingsRead
+                Method::DELETE,
+                "/api/v1/proxies/{id}",
+                Permission::SettingsManage
             ),
             profiles(
-                Method::PUT,
-                "/api/v1/settings/proxy",
+                Method::PATCH,
+                "/api/v1/proxies/{id}",
                 Permission::SettingsManage
             ),
             profiles(
                 Method::POST,
-                "/api/v1/settings/proxy/test",
+                "/api/v1/proxies/{id}/test",
                 Permission::SettingsManage
             ),
             profiles(Method::GET, "/api/v1/libraries", Permission::SettingsRead),
@@ -1137,6 +1149,11 @@ fn app_router_passes_route_coverage() {
                 Permission::SettingsManage
             ),
             profiles(Method::GET, "/api/v1/indexers", Permission::IndexersRead),
+            profiles(
+                Method::GET,
+                "/api/v1/indexers/history",
+                Permission::IndexersRead
+            ),
             profiles(Method::POST, "/api/v1/indexers", Permission::IndexersManage),
             profiles(
                 Method::GET,

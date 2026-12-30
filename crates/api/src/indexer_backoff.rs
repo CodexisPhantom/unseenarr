@@ -280,7 +280,7 @@ mod tests {
             categories: serde_json::json!([]),
             tv_categories: serde_json::json!([]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,

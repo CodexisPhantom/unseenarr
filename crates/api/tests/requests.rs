@@ -613,13 +613,16 @@ async fn a_request_is_created_pending_and_approval_fulfils_it_with_the_chosen_pr
             .iter()
             .map(|event| event.kind.as_str())
             .collect::<Vec<_>>(),
-        ["movie.requested", "movie.added"]
+        ["movie.requested", "request.approved", "movie.added"]
     );
     assert_eq!(stored[0].payload["requestId"], json!(request_id));
     assert_eq!(stored[0].actor, requester_id);
     assert_eq!(stored[0].dedupe_key, Some(format!("request:{request_id}")));
-    assert_eq!(stored[1].payload["movieId"], json!(movie_id));
-    assert_eq!(stored[1].dedupe_key, Some(format!("movie:{movie_id}")));
+    assert_eq!(stored[1].payload["requestId"], json!(request_id));
+    assert_eq!(stored[1].payload["state"], "approved");
+    assert_eq!(stored[1].dedupe_key, Some(format!("request:{request_id}")));
+    assert_eq!(stored[2].payload["movieId"], json!(movie_id));
+    assert_eq!(stored[2].dedupe_key, Some(format!("movie:{movie_id}")));
 
     // Each transition audited once, and the fulfilled row names the movie.
     assert_eq!(lib.app.audit("request.created").await.len(), 1);
@@ -680,7 +683,7 @@ async fn a_show_request_notifies_without_a_movie_requested_event() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
-    let (_, requester) = lib
+    let (requester_id, requester) = lib
         .app
         .member("show-fan@example.com", &["requests:create"])
         .await;
@@ -699,12 +702,13 @@ async fn a_show_request_notifies_without_a_movie_requested_event() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert!(
-        db::events::list(&lib.app.state.db)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let stored = db::events::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].kind, "show.requested");
+    let request_id = created["id"].as_i64().unwrap();
+    assert_eq!(stored[0].payload["requestId"], json!(request_id));
+    assert_eq!(stored[0].actor, requester_id);
+    assert_eq!(stored[0].dedupe_key, Some(format!("request:{request_id}")));
     assert_eq!(api::notifications::deliver_pending(&lib.app.state).await, 1);
     let requests = hook.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -1511,6 +1515,21 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
     // just the title) and episode files in season folders.
     assert_eq!(show["folderName"], "Test Show");
     assert_eq!(show["seasonFolder"], true);
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let added = events
+        .iter()
+        .find(|event| event.kind == "show.added")
+        .expect("show.added event from request fulfilment");
+    assert_eq!(added.payload["showId"], json!(show_id));
+    assert_eq!(added.payload["tmdbId"], json!(1001));
+    assert_eq!(added.payload["tvdbId"], json!(2001));
+    assert_eq!(added.payload["rootFolderId"], json!(lib.show_root));
+    assert_eq!(added.payload["libraryId"], json!(library_id));
+    assert_eq!(added.dedupe_key, Some(format!("show:{show_id}")));
 }
 
 #[tokio::test]

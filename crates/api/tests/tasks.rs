@@ -364,13 +364,14 @@ async fn the_built_in_tasks_are_registered() {
             "logs.prune",
             "audit_log.prune",
             "history.prune",
+            "indexer_history.prune",
             "ai.chats.prune",
             "ai.rule_runs.prune",
             "events.prune"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 18);
+    assert_eq!(rows.len(), 19);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(
         names,
@@ -383,6 +384,7 @@ async fn the_built_in_tasks_are_registered() {
             "downloads.poll",
             "events.prune",
             "history.prune",
+            "indexer_history.prune",
             "library.disk_scan",
             "logs.prune",
             "metadata.refresh",
@@ -406,6 +408,7 @@ async fn the_built_in_tasks_are_registered() {
     assert_eq!(interval_of("logs.prune"), 86400);
     assert_eq!(interval_of("audit_log.prune"), 86400);
     assert_eq!(interval_of("history.prune"), 86400);
+    assert_eq!(interval_of("indexer_history.prune"), 86400);
     assert_eq!(interval_of("ai.chats.prune"), 86400);
     assert_eq!(interval_of("events.prune"), 86400);
     assert_eq!(interval_of("ai.rule_runs.prune"), 86400);
@@ -548,6 +551,14 @@ async fn shutdown_interrupts_a_loop_run_in_flight_and_records_it_failed() {
     assert_eq!(row.last_status.as_deref(), Some("failed"));
     assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the loop ran again");
+    assert!(
+        db::events::list(&state.db)
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "task.failed"),
+        "a shutdown interruption must not emit task.failed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -978,5 +989,39 @@ async fn a_reschedule_during_a_run_resolves_the_interval_once() {
     }
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(writes().await, 1, "a pending reschedule resolved twice");
+    scheduler.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_task_emits_a_task_failed_event() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.fail_event",
+        Interval::Fixed(3600),
+        handler(|| async { Err("boom".to_owned()) }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    scheduler.trigger("test.fail_event").await.unwrap();
+    let row = wait_for_status(&state, "test.fail_event", "failed").await;
+    assert_eq!(row.last_error.as_deref(), Some("boom"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = db::events::list(&state.db).await.unwrap();
+        if let Some(event) = events
+            .iter()
+            .find(|event| event.kind == "task.failed" && event.payload["name"] == "test.fail_event")
+        {
+            assert_eq!(event.payload["error"], "boom");
+            assert_eq!(event.actor, "system");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for task.failed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     scheduler.shutdown().await;
 }

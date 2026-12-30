@@ -241,7 +241,7 @@ impl App {
                 api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("key")),
                 categories: json!([]),
                 priority: 25,
-                use_proxy: false,
+                proxy_id: None,
                 minimum_delay_seconds: 0,
                 enabled: true,
                 enable_rss: true,

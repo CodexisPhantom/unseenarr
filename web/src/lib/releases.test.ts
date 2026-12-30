@@ -6,13 +6,32 @@ import {
 	grabLabel,
 	grabProblemMessage,
 	isGrabDisabled,
+	otherSources,
 	qualityChoices,
 	rejectionText,
 	sortReleases,
 	type Problem,
 	type Release,
+	type ReleaseSource,
 	type TvRelease
 } from './releases.js';
+
+function source(
+	id: string,
+	indexerName = 'Indexer',
+	overrides: Partial<ReleaseSource> = {}
+): ReleaseSource {
+	return {
+		id,
+		guid: id,
+		indexerId: 1,
+		indexerName,
+		freeleech: false,
+		accepted: true,
+		rejections: [],
+		...overrides
+	};
+}
 
 function release(id: string, overrides: Partial<Release> = {}): Release {
 	return {
@@ -21,6 +40,7 @@ function release(id: string, overrides: Partial<Release> = {}): Release {
 		title: id,
 		indexerId: 1,
 		indexerName: 'Indexer',
+		sources: [source(id)],
 		qualityId: 7,
 		qualityName: 'Bluray-1080p',
 		size: 1000,
@@ -102,6 +122,37 @@ describe('quality filter', () => {
 	it('keeps one quality, or everything for null', () => {
 		expect(ids(filterByQuality([hd, uhd, hd2], 7))).toEqual(['hd', 'hd2']);
 		expect(ids(filterByQuality([hd, uhd, hd2], null))).toEqual(['hd', 'uhd', 'hd2']);
+	});
+});
+
+describe('otherSources', () => {
+	it('lists the sources other than the chosen one', () => {
+		const grouped = release('alpha-source', {
+			sources: [
+				source('alpha-source', 'Alpha', { freeleech: true }),
+				source('beta-source', 'Beta'),
+				source('gamma-source', 'Gamma', {
+					accepted: false,
+					rejections: [{ code: 'quality_not_allowed', reason: 'Quality is not allowed' }]
+				}),
+				source('delta-source', 'Delta', {
+					accepted: false,
+					rejections: [
+						{ code: 'too_small', reason: 'Smaller than the minimum' },
+						{ code: 'blocklisted', reason: 'On the blocklist' }
+					]
+				})
+			]
+		});
+		const others = otherSources(grouped);
+		expect(others.map((entry) => entry.indexerName)).toEqual(['Beta', 'Gamma', 'Delta']);
+		expect(others.map((entry) => entry.accepted)).toEqual([true, false, false]);
+		expect(rejectionText(others[1])).toBe('Quality is not allowed');
+		expect(rejectionText(others[2])).toBe('Smaller than the minimum\nOn the blocklist');
+	});
+
+	it('returns no other sources for a single source release', () => {
+		expect(otherSources(release('only'))).toEqual([]);
 	});
 });
 
@@ -215,6 +266,7 @@ describe('TV releases', () => {
 		title: 'Pilot.S01E01',
 		indexerId: 1,
 		indexerName: 'Indexer',
+		sources: [source('first')],
 		qualityId: 7,
 		qualityName: 'WEBDL-1080p',
 		size: 1000,
@@ -244,6 +296,7 @@ describe('TV releases', () => {
 		...first,
 		id: 'rejected',
 		guid: 'rejected',
+		sources: [source('rejected')],
 		title: 'Pilot.S01E01.BAD',
 		accepted: false,
 		rejections: [{ code: 'quality_not_allowed', reason: 'Quality is not allowed' }]

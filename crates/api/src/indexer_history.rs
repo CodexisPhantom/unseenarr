@@ -1,0 +1,361 @@
+//! Indexer request history (issue #723, docs/04-database.md,
+//! docs/05-api.md). One row records one search, RSS, grab or caps request.
+//! Writes are best effort: one background task drains a bounded queue and a
+//! failed or dropped write never slows or fails the search or grab that
+//! produced it.
+
+use std::time::Instant;
+
+use axum::Json;
+use axum::extract::{Query, State};
+use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use unseenarr_core::indexer::{
+    Caps, DownloadedRelease, FeedPage, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery,
+};
+use utoipa::{IntoParams, ToSchema};
+
+use crate::AppState;
+use crate::access::{IndexersRead, Require};
+use crate::error::Problem;
+
+const DEFAULT_PAGE_SIZE: u64 = 50;
+const MAX_PAGE_SIZE: u64 = 500;
+/// Entries queued for the single history writer task.
+const QUEUE_CAPACITY: usize = 1024;
+
+fn failed(error: impl std::fmt::Display) -> Problem {
+    tracing::error!(%error, "indexer history");
+    Problem::internal()
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+fn result_count(len: usize) -> i32 {
+    i32::try_from(len).unwrap_or(i32::MAX)
+}
+
+/// One background writer drains a bounded queue in order. A full or closed
+/// queue drops the row with a warning instead of blocking the caller.
+#[derive(Clone)]
+pub(crate) struct HistoryWriter {
+    sender: mpsc::Sender<Entry>,
+}
+
+impl HistoryWriter {
+    pub(crate) fn start(db: db::DatabaseConnection) -> Self {
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(entry) = receiver.recv().await {
+                if let Err(error) = db::indexer_history::insert(&db, entry).await {
+                    tracing::warn!(%error, "could not record indexer history");
+                }
+            }
+        });
+        Self { sender }
+    }
+
+    pub(crate) fn record(&self, entry: Entry) {
+        match self.sender.try_send(entry) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("indexer history queue is full; dropping a row");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!("indexer history writer is closed; dropping a row");
+            }
+        }
+    }
+}
+
+/// Records one grab attempt under the release's indexer.
+pub(crate) fn record_grab(
+    writer: &HistoryWriter,
+    indexer_id: Option<i32>,
+    indexer_name: &str,
+    source: Source,
+    started: Instant,
+    succeeded: bool,
+) {
+    writer.record(Entry {
+        indexer_id,
+        indexer_name: indexer_name.to_owned(),
+        kind: Kind::Grab,
+        source,
+        result_count: None,
+        duration_ms: elapsed_ms(started),
+        outcome: if succeeded {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        },
+        created_at: db::now(),
+    });
+}
+
+/// Wraps an indexer client so every caps, search and RSS request it makes
+/// writes one history row with its duration, outcome and result count. The
+/// indexer test records one caps row. `download` is not recorded here: the
+/// grab path records the whole grab attempt once.
+pub(crate) fn recorded_client(
+    writer: HistoryWriter,
+    inner: Box<dyn Indexer>,
+    indexer_id: i32,
+    indexer_name: String,
+    source: Source,
+) -> Box<dyn Indexer> {
+    Box::new(RecordingIndexer {
+        inner,
+        writer,
+        indexer_id,
+        indexer_name,
+        source,
+    })
+}
+
+struct RecordingIndexer {
+    inner: Box<dyn Indexer>,
+    writer: HistoryWriter,
+    indexer_id: i32,
+    indexer_name: String,
+    source: Source,
+}
+
+impl RecordingIndexer {
+    fn record(&self, kind: Kind, started: Instant, result_count: Option<i32>, outcome: Outcome) {
+        self.writer.record(Entry {
+            indexer_id: Some(self.indexer_id),
+            indexer_name: self.indexer_name.clone(),
+            kind,
+            source: self.source,
+            result_count,
+            duration_ms: elapsed_ms(started),
+            outcome,
+            created_at: db::now(),
+        });
+    }
+
+    fn record_list<T>(&self, kind: Kind, started: Instant, result: &Result<Vec<T>, IndexerError>) {
+        let (count, outcome) = match result {
+            Ok(items) => (Some(result_count(items.len())), Outcome::Ok),
+            Err(_) => (None, Outcome::Failed),
+        };
+        self.record(kind, started, count, outcome);
+    }
+}
+
+#[async_trait::async_trait]
+impl Indexer for RecordingIndexer {
+    async fn caps(&self) -> Result<Caps, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.caps().await;
+        let outcome = if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        };
+        self.record(Kind::Caps, started, None, outcome);
+        result
+    }
+
+    async fn search_movie(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.search_movie(caps, query).await;
+        self.record_list(Kind::Search, started, &result);
+        result
+    }
+
+    async fn search_tv(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.search_tv(caps, query).await;
+        self.record_list(Kind::Search, started, &result);
+        result
+    }
+
+    async fn search_text(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.search_text(caps, query, category_ids).await;
+        self.record_list(Kind::Search, started, &result);
+        result
+    }
+
+    async fn latest(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        offset: u32,
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.latest(caps, category_ids, offset).await;
+        match &result {
+            Ok(page) => {
+                let count = result_count(page.releases.len());
+                self.record(Kind::Rss, started, Some(count), Outcome::Ok);
+            }
+            Err(_) => self.record(Kind::Rss, started, None, Outcome::Failed),
+        }
+        result
+    }
+
+    async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
+        self.inner.download(release).await
+    }
+
+    async fn download_release(
+        &self,
+        release: &IndexerRelease,
+    ) -> Result<DownloadedRelease, IndexerError> {
+        self.inner.download_release(release).await
+    }
+
+    async fn test(&self) -> Result<Caps, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.test().await;
+        let outcome = if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        };
+        self.record(Kind::Caps, started, None, outcome);
+        result
+    }
+}
+
+/// Query of `GET /api/v1/indexers/history`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerHistoryParams {
+    /// Only rows of this indexer.
+    indexer_id: Option<i32>,
+    /// Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`.
+    kind: Option<String>,
+    /// Only rows from this source: `interactive`, `automatic`, `rss` or `test`.
+    source: Option<String>,
+    /// Only rows with this outcome: `ok` or `failed`.
+    outcome: Option<String>,
+    /// Starts at 1.
+    page: Option<u64>,
+    /// 1 to 500. Default 50.
+    page_size: Option<u64>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerHistoryItem {
+    pub id: i32,
+    /// Null after the indexer is deleted; `indexerName` keeps the name.
+    pub indexer_id: Option<i32>,
+    pub indexer_name: String,
+    /// `search`, `rss`, `grab`, `login` or `caps`.
+    pub kind: String,
+    /// `interactive`, `automatic`, `rss` or `test`.
+    pub source: String,
+    /// Releases a search or RSS request returned; null for the other kinds.
+    pub result_count: Option<i32>,
+    pub duration_ms: i64,
+    /// `ok` or `failed`.
+    pub outcome: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerHistoryPage {
+    pub items: Vec<IndexerHistoryItem>,
+    pub page: u64,
+    pub page_size: u64,
+    pub total: u64,
+}
+
+/// One page of indexer request history, newest first.
+#[utoipa::path(
+    get,
+    path = "/api/v1/indexers/history",
+    operation_id = "list_indexer_history",
+    tag = "indexers",
+    params(IndexerHistoryParams),
+    responses(
+        (status = 200, description = "One page of indexer history rows", body = IndexerHistoryPage),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn list_history(
+    _: Require<IndexersRead>,
+    State(state): State<AppState>,
+    Query(params): Query<IndexerHistoryParams>,
+) -> Result<Json<IndexerHistoryPage>, Problem> {
+    let page = params.page.unwrap_or(1);
+    let page_size = params.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    if page == 0 {
+        return Err(Problem::validation("page", "starts at 1"));
+    }
+    if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
+        return Err(Problem::validation("pageSize", "must be 1 to 500"));
+    }
+    let kind = match params.kind.as_deref() {
+        Some(value) => Some(Kind::parse(value).ok_or_else(|| {
+            Problem::validation("kind", "must be search, rss, grab, login or caps")
+        })?),
+        None => None,
+    };
+    let source = match params.source.as_deref() {
+        Some(value) => Some(Source::parse(value).ok_or_else(|| {
+            Problem::validation("source", "must be interactive, automatic, rss or test")
+        })?),
+        None => None,
+    };
+    let outcome = match params.outcome.as_deref() {
+        Some(value) => Some(
+            Outcome::parse(value)
+                .ok_or_else(|| Problem::validation("outcome", "must be ok or failed"))?,
+        ),
+        None => None,
+    };
+    let filter = Filter {
+        indexer_id: params.indexer_id,
+        kind,
+        source,
+        outcome,
+    };
+    let (rows, total) = db::indexer_history::list_page(&state.db, &filter, page, page_size)
+        .await
+        .map_err(failed)?;
+    let items = rows
+        .into_iter()
+        .map(|row| IndexerHistoryItem {
+            id: row.id,
+            indexer_id: row.indexer_id,
+            indexer_name: row.indexer_name,
+            kind: row.kind,
+            source: row.source,
+            result_count: row.result_count,
+            duration_ms: row.duration_ms,
+            outcome: row.outcome,
+            created_at: row.created_at,
+        })
+        .collect();
+    Ok(Json(IndexerHistoryPage {
+        items,
+        page,
+        page_size,
+        total,
+    }))
+}

@@ -1230,7 +1230,7 @@ async fn add_movie_indexer(app: &App, server: &MockServer) {
             categories: json!([2000]),
             tv_categories: json!([5000]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             minimum_delay_seconds: 0,
             enabled: true,
             enable_rss: true,

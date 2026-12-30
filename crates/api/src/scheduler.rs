@@ -69,7 +69,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const INTERRUPTED_BY_SHUTDOWN: &str = "Interrupted by shutdown.";
 /// Retention prunes run once a day. The window they prune by is a setting
 /// (`logs.retention_days`, `audit_log.retention_days`,
-/// `history.retention_days`, `ai.chat_retention_days`, `events.retention_days`,
+/// `history.retention_days`, `indexer_history.retention_days`,
+/// `ai.chat_retention_days`, `events.retention_days`,
 /// `ai.rule_run_retention_days`); the interval itself is fixed so a prune
 /// setting never needs its own interval setting.
 const RETENTION_PRUNE_SECONDS: u64 = 86_400;
@@ -184,7 +185,7 @@ impl Scheduler {
     /// Registers the built-in work: download polling, metadata refresh, RSS
     /// sync, subtitle search, backups, notification delivery, disk scan and
     /// request expiry and the daily retention prunes for log files, audit
-    /// log, history, AI chat, event and AI rule run rows.
+    /// log, history, indexer history, AI chat, event and AI rule run rows.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let recovered_runs = db::ai_rules::recover_stale_runs(&state.db, &db::now()).await?;
         if recovered_runs > 0 {
@@ -414,6 +415,15 @@ impl Scheduler {
             })
         });
 
+        let indexer_history_prune_state = state.clone();
+        let indexer_history_prune: TaskHandler = Arc::new(move || {
+            let state = indexer_history_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_indexer_history(&state).await?;
+                Ok(None)
+            })
+        });
+
         let chat_prune_state = state.clone();
         let chat_prune: TaskHandler = Arc::new(move || {
             let state = chat_prune_state.clone();
@@ -597,6 +607,11 @@ impl Scheduler {
                     crate::retention::HISTORY_PRUNE_TASK,
                     Interval::Fixed(RETENTION_PRUNE_SECONDS),
                     history_prune,
+                ),
+                Task::new(
+                    crate::retention::INDEXER_HISTORY_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    indexer_history_prune,
                 ),
                 Task::new(
                     crate::retention::CHAT_PRUNE_TASK,
@@ -983,19 +998,19 @@ async fn run_task(
     // A handler has no cancellation point of its own, so shutdown aborts
     // it and the run is recorded as failed below, before this returns.
     // `biased` prefers a result that landed at the same moment.
-    let (status, error, next) = tokio::select! {
+    let (status, error, next, interrupted) = tokio::select! {
         biased;
         result = &mut handle => match result {
-            Ok(Ok(next)) => ("ok", None, next),
-            Ok(Err(message)) => ("failed", Some(message), None),
-            Err(join) => ("failed", Some(format!("task panicked: {join}")), None),
+            Ok(Ok(next)) => ("ok", None, next, false),
+            Ok(Err(message)) => ("failed", Some(message), None, false),
+            Err(join) => ("failed", Some(format!("task panicked: {join}")), None, false),
         },
         _ = shutdown.cancelled() => {
             handle.abort();
             // Wait for the aborted handler to be dropped, so no part of
             // it is still running when the failure is recorded.
             let _ = (&mut handle).await;
-            ("failed", Some(INTERRUPTED_BY_SHUTDOWN.to_owned()), None)
+            ("failed", Some(INTERRUPTED_BY_SHUTDOWN.to_owned()), None, true)
         }
     };
     state
@@ -1013,6 +1028,19 @@ async fn run_task(
         tracing::warn!(%write_error, task = %task.name, "store task result failed");
     }
     state.publish_task_status(&task.name, status);
+    if status == "failed" && !interrupted {
+        crate::events::emit(
+            &state,
+            "task.failed",
+            serde_json::json!({
+                "name": task.name,
+                "error": error.unwrap_or_default(),
+            }),
+            crate::events::SYSTEM_ACTOR,
+            None,
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

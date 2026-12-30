@@ -193,13 +193,8 @@ impl App {
         self.add_indexer_kind(server, api_key, "torznab").await
     }
 
-    async fn add_proxied_indexer(&self, server: &MockServer, api_key: &str) -> i32 {
-        self.add_indexer_values(server, api_key, "torznab", true)
-            .await
-    }
-
     async fn add_indexer_kind(&self, server: &MockServer, api_key: &str, kind: &str) -> i32 {
-        self.add_indexer_values(server, api_key, kind, false).await
+        self.add_indexer_values(server, api_key, kind, None).await
     }
 
     async fn add_indexer_values(
@@ -207,7 +202,7 @@ impl App {
         server: &MockServer,
         api_key: &str,
         kind: &str,
-        use_proxy: bool,
+        proxy_id: Option<i32>,
     ) -> i32 {
         db::indexers::create(
             &self.state.db,
@@ -222,7 +217,7 @@ impl App {
                 categories: json!([]),
                 tv_categories: json!([]),
                 priority: 25,
-                use_proxy,
+                proxy_id,
                 minimum_delay_seconds: 0,
                 enabled: true,
                 enable_rss: true,
@@ -1482,19 +1477,23 @@ async fn a_torrent_file_grab_downloads_through_the_configured_proxy() {
     mount_qbittorrent(&server, 200, 1).await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, profile_id) = app.seed_movie().await;
-    let indexer_id = app.add_proxied_indexer(&tracker, "tracker-key").await;
-    app.add_client(&server).await;
     let (status, reply) = app
         .owner(
-            Method::PUT,
-            "/api/v1/settings/proxy",
+            Method::POST,
+            "/api/v1/proxies",
             Some(json!({
+                "name": "Tracker proxy",
                 "url": format!("http://{proxy_addr}"),
                 "bypassLocal": false,
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let proxy_id = i32::try_from(reply["id"].as_i64().unwrap()).unwrap();
+    let indexer_id = app
+        .add_indexer_values(&tracker, "tracker-key", "torznab", Some(proxy_id))
+        .await;
+    app.add_client(&server).await;
     app.state.search_cache.insert(
         "rel".into(),
         torrent_url_release(

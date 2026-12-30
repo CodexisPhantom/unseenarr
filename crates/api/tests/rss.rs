@@ -4,7 +4,7 @@ use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{downloads, quality_profiles, root_folders};
 use serde_json::json;
 use tempfile::TempDir;
-use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use api::AppState;
@@ -164,7 +164,7 @@ impl Fixture {
                 api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("key")),
                 categories: json!([]),
                 priority: 25,
-                use_proxy: false,
+                proxy_id: None,
                 minimum_delay_seconds: 0,
                 enabled: true,
                 enable_rss,
@@ -247,10 +247,29 @@ impl Fixture {
             .unwrap()
             .len()
     }
+
+    async fn set_rss_last_seen(&self, guid: &str, at: Option<&str>) {
+        let indexer = db::indexers::list(&self.state.db).await.unwrap().remove(0);
+        db::indexers::set_rss_last_seen(&self.state.db, indexer.model.id, guid, at)
+            .await
+            .unwrap();
+    }
 }
 
 const CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <caps>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <movie-search available="yes" supportedParams="q"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies"/>
+  </categories>
+</caps>"#;
+
+const PAGED_CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits max="2" default="2" />
   <searching>
     <search available="yes" supportedParams="q"/>
     <movie-search available="yes" supportedParams="q"/>
@@ -1022,7 +1041,7 @@ impl Fixture {
                 api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("key")),
                 categories: json!([]),
                 priority: 25,
-                use_proxy: false,
+                proxy_id: None,
                 minimum_delay_seconds: 0,
                 enabled: true,
                 enable_rss: true,
@@ -1406,4 +1425,352 @@ async fn two_rss_runs_share_one_caps_request() {
     api::rss::run(&fixture.state).await.unwrap();
     api::rss::run(&fixture.state).await.unwrap();
     assert_eq!(caps_requests(&torznab).await, 1);
+}
+
+async fn movie_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "movie")
+        })
+        .count()
+}
+
+async fn mount_paged_caps(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(PAGED_CAPS))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn rss_sync_finds_a_new_release_on_page_two() {
+    let torznab = MockServer::start().await;
+    mount_paged_caps(&torznab).await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[
+            (
+                "Other.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-page1-a",
+                "Mon, 30 Nov 2026 12:00:00 +0000",
+            ),
+            (
+                "Another.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-page1-b",
+                "Mon, 30 Nov 2026 11:00:00 +0000",
+            ),
+        ])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[
+            (
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                "guid-matrix",
+                "Mon, 30 Nov 2026 10:00:00 +0000",
+            ),
+            (
+                "Old.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-old",
+                "Mon, 30 Nov 2026 09:00:00 +0000",
+            ),
+        ])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("offset", "4"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[])))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    fixture
+        .set_rss_last_seen("guid-old", Some("2026-11-30T09:00:00.000Z"))
+        .await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        1,
+        "the release on page two was grabbed"
+    );
+    qbittorrent.verify().await;
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_stops_paging_when_a_page_repeats() {
+    let torznab = MockServer::start().await;
+    mount_paged_caps(&torznab).await;
+    let page = feed(&[
+        (
+            "Other.Movie.2020.1080p.BluRay.x264-GROUP",
+            "guid-a",
+            "Mon, 30 Nov 2026 12:00:00 +0000",
+        ),
+        (
+            "Another.Movie.2020.1080p.BluRay.x264-GROUP",
+            "guid-b",
+            "Mon, 30 Nov 2026 11:00:00 +0000",
+        ),
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page.clone()))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("offset", "4"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[])))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    fixture.set_rss_last_seen("guid-missing", None).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(movie_requests(&torznab).await, 2);
+    qbittorrent.verify().await;
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_stops_paging_at_an_empty_page() {
+    let torznab = MockServer::start().await;
+    mount_paged_caps(&torznab).await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[
+            (
+                "Other.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-a",
+                "Mon, 30 Nov 2026 12:00:00 +0000",
+            ),
+            (
+                "Another.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-b",
+                "Mon, 30 Nov 2026 11:00:00 +0000",
+            ),
+        ])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("offset", "4"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[])))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    fixture.set_rss_last_seen("guid-missing", None).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(movie_requests(&torznab).await, 2);
+    qbittorrent.verify().await;
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_page_two_failure_keeps_the_last_seen_marker_and_grabs_nothing() {
+    let torznab = MockServer::start().await;
+    mount_paged_caps(&torznab).await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[
+            (
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                "guid-matrix",
+                "Mon, 30 Nov 2026 10:00:00 +0000",
+            ),
+            (
+                "Other.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-other",
+                "Mon, 30 Nov 2026 09:00:00 +0000",
+            ),
+        ])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("page two failed"))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    fixture
+        .set_rss_last_seen("guid-old", Some("2026-11-30T09:00:00.000Z"))
+        .await;
+
+    let error = api::rss::run(&fixture.state).await.unwrap_err();
+    assert!(error.contains("page two failed"), "{error}");
+    assert_eq!(
+        fixture.download_count().await,
+        0,
+        "no release from the partial feed is grabbed"
+    );
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        indexer.model.rss_last_seen_guid.as_deref(),
+        Some("guid-old")
+    );
+    assert_eq!(
+        indexer.model.rss_last_seen_at.as_deref(),
+        Some("2026-11-30T09:00:00.000Z")
+    );
+    qbittorrent.verify().await;
+    torznab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_respects_the_page_limit() {
+    let torznab = MockServer::start().await;
+    mount_paged_caps(&torznab).await;
+    for page in 0..api::rss::RSS_MAX_PAGES {
+        let first_title = format!("Other.Page{page}A.2020.1080p.BluRay.x264-GROUP");
+        let first_guid = format!("guid-{page}-a");
+        let second_title = format!("Other.Page{page}B.2020.1080p.BluRay.x264-GROUP");
+        let second_guid = format!("guid-{page}-b");
+        let body = feed(&[
+            (&first_title, &first_guid, "Mon, 30 Nov 2026 12:00:00 +0000"),
+            (
+                &second_title,
+                &second_guid,
+                "Mon, 30 Nov 2026 11:00:00 +0000",
+            ),
+        ]);
+        let mock = Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("t", "movie"))
+            .and(query_param("limit", "2"));
+        let mock = if page == 0 {
+            mock.and(query_param_is_missing("offset"))
+        } else {
+            mock.and(query_param("offset", (page * 2).to_string()))
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&torznab)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param(
+            "offset",
+            (api::rss::RSS_MAX_PAGES * 2).to_string(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[])))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    fixture.set_rss_last_seen("guid-missing", None).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        movie_requests(&torznab).await,
+        api::rss::RSS_MAX_PAGES,
+        "paging stops after the page limit"
+    );
+    qbittorrent.verify().await;
+    torznab.verify().await;
 }

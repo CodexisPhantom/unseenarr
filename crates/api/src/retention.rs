@@ -1,4 +1,5 @@
-//! Retention for audit log, history, AI chat, event and AI rule run rows
+//! Retention for audit log, history, indexer history, AI chat, event and AI
+//! rule run rows
 //! (issue #372, issue #529, issue #674, docs/10-configuration.md,
 //! docs/11-security.md).
 //!
@@ -21,6 +22,9 @@ use crate::error::Problem;
 pub const AUDIT_RETENTION_KEY: &str = "audit_log.retention_days";
 /// Setting for how long history rows are kept, in days. Zero keeps them all.
 pub const HISTORY_RETENTION_KEY: &str = "history.retention_days";
+/// Setting for how long indexer history rows are kept, in days. Zero keeps
+/// them all.
+pub const INDEXER_HISTORY_RETENTION_KEY: &str = "indexer_history.retention_days";
 /// Setting for how long AI chat threads are kept, in days. Zero keeps them all.
 pub const CHAT_RETENTION_KEY: &str = "ai.chat_retention_days";
 /// Setting for how long events are kept, in days. Zero keeps them all.
@@ -36,6 +40,8 @@ pub const DEFAULT_CHAT_RETENTION_DAYS: i64 = 90;
 pub const AUDIT_PRUNE_TASK: &str = "audit_log.prune";
 /// The name of the history prune task.
 pub const HISTORY_PRUNE_TASK: &str = "history.prune";
+/// The name of the indexer history prune task.
+pub const INDEXER_HISTORY_PRUNE_TASK: &str = "indexer_history.prune";
 /// The name of the AI chat prune task.
 pub const CHAT_PRUNE_TASK: &str = "ai.chats.prune";
 /// The name of the event prune task.
@@ -43,8 +49,8 @@ pub const EVENTS_PRUNE_TASK: &str = "events.prune";
 /// The name of the AI rule run prune task.
 pub const RULE_RUN_PRUNE_TASK: &str = "ai.rule_runs.prune";
 
-/// The retention settings for audit log, history, AI chat, event and AI rule
-/// run rows.
+/// The retention settings for audit log, history, indexer history, AI chat,
+/// event and AI rule run rows.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionSettings {
@@ -52,6 +58,8 @@ pub struct RetentionSettings {
     audit_log_retention_days: i64,
     /// Days history rows are kept. Zero keeps them all.
     history_retention_days: i64,
+    /// Days indexer history rows are kept. Zero keeps them all.
+    indexer_history_retention_days: i64,
     /// Days AI chat threads are kept. Zero keeps them all.
     chat_retention_days: i64,
     /// Days events are kept. Zero keeps them all.
@@ -69,14 +77,16 @@ pub struct RetentionSettings {
 pub struct RetentionPatch {
     audit_log_retention_days: Option<i64>,
     history_retention_days: Option<i64>,
+    indexer_history_retention_days: Option<i64>,
     chat_retention_days: Option<i64>,
     events_retention_days: Option<i64>,
     rule_run_retention_days: Option<i64>,
 }
 
-const FIELDS: [(&str, &str); 5] = [
+const FIELDS: [(&str, &str); 6] = [
     ("auditLogRetentionDays", AUDIT_RETENTION_KEY),
     ("historyRetentionDays", HISTORY_RETENTION_KEY),
+    ("indexerHistoryRetentionDays", INDEXER_HISTORY_RETENTION_KEY),
     ("chatRetentionDays", CHAT_RETENTION_KEY),
     ("eventsRetentionDays", EVENTS_RETENTION_KEY),
     ("ruleRunRetentionDays", RULE_RUN_RETENTION_KEY),
@@ -104,6 +114,11 @@ pub async fn audit_retention_days(state: &AppState) -> i64 {
 /// How long history rows are kept, in days. Zero keeps them all.
 pub async fn history_retention_days(state: &AppState) -> i64 {
     days(state, HISTORY_RETENTION_KEY, DEFAULT_RETENTION_DAYS).await
+}
+
+/// How long indexer history rows are kept, in days. Zero keeps them all.
+pub async fn indexer_history_retention_days(state: &AppState) -> i64 {
+    days(state, INDEXER_HISTORY_RETENTION_KEY, DEFAULT_RETENTION_DAYS).await
 }
 
 /// How long AI chat threads are kept, in days. Zero keeps them all.
@@ -162,6 +177,22 @@ pub async fn prune_history(state: &AppState) -> Result<u64, String> {
         .map_err(|error| error.to_string())?;
     if removed > 0 {
         tracing::info!(removed, retention_days, "pruned history rows");
+    }
+    Ok(removed)
+}
+
+/// Deletes indexer history rows older than `indexer_history.retention_days`
+/// and returns how many rows were removed. A zero setting deletes nothing.
+pub async fn prune_indexer_history(state: &AppState) -> Result<u64, String> {
+    let retention_days = indexer_history_retention_days(state).await;
+    let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
+        return Ok(0);
+    };
+    let removed = db::indexer_history::prune_older_than(&state.db, &cutoff)
+        .await
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(removed, retention_days, "pruned indexer history rows");
     }
     Ok(removed)
 }
@@ -236,6 +267,7 @@ async fn current(state: &AppState) -> RetentionSettings {
     RetentionSettings {
         audit_log_retention_days: audit_retention_days(state).await,
         history_retention_days: history_retention_days(state).await,
+        indexer_history_retention_days: indexer_history_retention_days(state).await,
         chat_retention_days: chat_retention_days(state).await,
         events_retention_days: events_retention_days(state).await,
         rule_run_retention_days: rule_run_retention_days(state).await,
@@ -247,8 +279,8 @@ async fn current(state: &AppState) -> RetentionSettings {
     }
 }
 
-/// The retention settings for audit log rows, history rows, AI chats, events
-/// and AI rule runs.
+/// The retention settings for audit log rows, history rows, indexer history
+/// rows, AI chats, events and AI rule runs.
 #[utoipa::path(
     get,
     path = "/api/v1/settings/retention",
@@ -266,8 +298,9 @@ pub async fn get_settings(
     Json(current(&state).await)
 }
 
-/// Changes the retention settings for audit log rows, history rows, AI chats,
-/// events and AI rule runs, then prunes with the new windows right away.
+/// Changes the retention settings for audit log rows, history rows, indexer
+/// history rows, AI chats, events and AI rule runs, then prunes with the new
+/// windows right away.
 #[utoipa::path(
     put,
     path = "/api/v1/settings/retention",
@@ -290,6 +323,7 @@ pub async fn update_settings(
     for ((field, key), value) in FIELDS.iter().zip([
         body.audit_log_retention_days,
         body.history_retention_days,
+        body.indexer_history_retention_days,
         body.chat_retention_days,
         body.events_retention_days,
         body.rule_run_retention_days,
@@ -311,6 +345,11 @@ pub async fn update_settings(
     }
     if let Some(value) = body.history_retention_days {
         db::settings::set_i64(&state.db, HISTORY_RETENTION_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.indexer_history_retention_days {
+        db::settings::set_i64(&state.db, INDEXER_HISTORY_RETENTION_KEY, value)
             .await
             .map_err(failed)?;
     }
@@ -337,6 +376,9 @@ pub async fn update_settings(
     if let Err(error) = prune_history(&state).await {
         tracing::warn!(%error, "prune history rows after a settings change failed");
     }
+    if let Err(error) = prune_indexer_history(&state).await {
+        tracing::warn!(%error, "prune indexer history rows after a settings change failed");
+    }
     if let Err(error) = prune_chats(&state).await {
         tracing::warn!(%error, "prune AI chat threads after a settings change failed");
     }
@@ -358,6 +400,11 @@ pub async fn update_settings(
             "historyRetentionDays",
             before.history_retention_days,
             after.history_retention_days,
+        )
+        .field(
+            "indexerHistoryRetentionDays",
+            before.indexer_history_retention_days,
+            after.indexer_history_retention_days,
         )
         .field(
             "chatRetentionDays",

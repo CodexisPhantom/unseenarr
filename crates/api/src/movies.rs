@@ -16,7 +16,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::access::{
-    LibraryAdd, LibraryDelete, LibraryEdit, LibraryRead, Require, allowed_root_folders,
+    Caller, LibraryAdd, LibraryDelete, LibraryEdit, LibraryRead, Require, allowed_root_folders,
     ensure_root_folder_access,
 };
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
@@ -1240,14 +1240,36 @@ pub async fn delete_movie(
     Path(id): Path<i32>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, Problem> {
+    delete_movie_now(
+        &state,
+        &caller,
+        &ip,
+        id,
+        params.delete_files.unwrap_or(false),
+        params.add_import_exclusion.unwrap_or(false),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes one movie with the options of [`delete_movie`], for the single
+/// route and each movie of a bulk delete.
+async fn delete_movie_now(
+    state: &AppState,
+    caller: &Caller,
+    ip: &ClientIp,
+    id: i32,
+    delete_files: bool,
+    add_import_exclusion: bool,
+) -> Result<(), Problem> {
     let _title_guard = state
         .grabs
         .acquire(&crate::grab::movie_title_lock_key(id))
         .await;
-    let movie = load(&state, id).await?.model;
+    let movie = load(state, id).await?.model;
     let library_id = ensure_root_folder_access(
-        &state,
-        &caller,
+        state,
+        caller,
         Permission::LibraryDelete,
         movie.root_folder_id,
     )
@@ -1258,7 +1280,6 @@ pub async fn delete_movie(
     if !active.is_empty() {
         return Err(crate::downloads::active_downloads_problem("movie", &active));
     }
-    let delete_files = params.delete_files.unwrap_or(false);
     let _folder_guard = if delete_files {
         Some(
             state
@@ -1271,7 +1292,7 @@ pub async fn delete_movie(
     };
     let mut partial: Option<PartialDelete> = None;
     if delete_files {
-        let root = root_path(&state, &movie).await?;
+        let root = root_path(state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
         if folder_parent_has_symlink(&root, &movie.folder_name) {
@@ -1301,7 +1322,7 @@ pub async fn delete_movie(
             );
         }
         let outside = outside_movie_files_to_discard(
-            &state,
+            state,
             &root,
             movie.root_folder_id,
             Some(&dir),
@@ -1312,7 +1333,7 @@ pub async fn delete_movie(
             outside.iter().map(|file| file.root_folder_id).collect();
         for folder_id in root_ids {
             if folder_id != movie.root_folder_id {
-                ensure_root_folder_access(&state, &caller, Permission::LibraryDelete, folder_id)
+                ensure_root_folder_access(state, caller, Permission::LibraryDelete, folder_id)
                     .await?;
             }
         }
@@ -1324,18 +1345,18 @@ pub async fn delete_movie(
         }
         for file in &outside {
             if let Some(subtitles) = &file.subtitles {
-                subtitles.ensure_delete_roots(&state, &caller).await?;
+                subtitles.ensure_delete_roots(state, caller).await?;
             }
         }
         let folder_was_present = !shared && std::fs::symlink_metadata(&dir).is_ok();
         if !shared {
-            crate::recycle_bin::discard_in_root(&state, &root, dir.clone(), &movie.folder_name)
+            crate::recycle_bin::discard_in_root(state, &root, dir.clone(), &movie.folder_name)
                 .await?;
         }
         for file in outside {
             let prune_path = file.path.clone();
             if let Err(problem) = crate::recycle_bin::discard_in_root(
-                &state,
+                state,
                 &file.root,
                 file.path,
                 &file.relative_path,
@@ -1356,7 +1377,7 @@ pub async fn delete_movie(
                     folder_was_present,
                     library_id,
                 };
-                return Err(reconcile_partial_delete(&state, &movie, &folder, problem).await);
+                return Err(reconcile_partial_delete(state, &movie, &folder, problem).await);
             }
             if let Some(subtitles) = file.subtitles
                 && let Err(error) = subtitles.execute().await
@@ -1382,7 +1403,7 @@ pub async fn delete_movie(
         Ok(txn) => txn,
         Err(error) => {
             let problem = failed(error);
-            let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
+            let problem = reconcile_after_discards(state, &movie, &partial, problem).await;
             return Err(problem);
         }
     };
@@ -1394,14 +1415,20 @@ pub async fn delete_movie(
         if !active.is_empty() {
             return Err(crate::downloads::active_downloads_problem("movie", &active));
         }
-        db::movies::delete(&txn, id).await.map_err(movie_error)
+        db::movies::delete(&txn, id).await.map_err(movie_error)?;
+        if add_import_exclusion {
+            db::import_exclusions::exclude_movie(&txn, movie.tmdb_id, &movie.title)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
     }
     .await;
     match deleted {
         Ok(()) => {
             if let Err(error) = txn.commit().await {
                 let problem = failed(error);
-                let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
+                let problem = reconcile_after_discards(state, &movie, &partial, problem).await;
                 return Err(problem);
             }
         }
@@ -1409,22 +1436,202 @@ pub async fn delete_movie(
             if let Err(error) = txn.rollback().await {
                 tracing::error!(%error, movie_id = id, "movie delete rollback failed");
             }
-            let problem = reconcile_after_discards(&state, &movie, &partial, problem).await;
+            let problem = reconcile_after_discards(state, &movie, &partial, problem).await;
             return Err(problem);
         }
-    }
-    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
-    if add_import_exclusion {
-        db::import_exclusions::exclude_movie(&state.db, movie.tmdb_id, &movie.title)
-            .await
-            .map_err(failed)?;
     }
     let event = Event::new("movie.deleted")
         .target("movie", id)
         .data(json!({ "title": movie.title, "deleteFiles": delete_files, "addImportExclusion": add_import_exclusion }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    record(state, &Actor::of(state, caller).await, ip, event).await;
     state.publish_movie_changed_in_library(id, library_id);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
+}
+
+/// A bulk delete request for movies or shows.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteRequest {
+    /// Ids of the titles to delete. Duplicates are ignored.
+    pub(crate) ids: Vec<i32>,
+    /// Also delete each title's folder on disk. Default `false`.
+    #[serde(default)]
+    pub(crate) delete_files: bool,
+    /// Put each deleted title on the import exclusion list. Default `false`.
+    #[serde(default)]
+    pub(crate) add_import_exclusion: bool,
+}
+
+/// One title deleted by a bulk delete.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleted {
+    id: i32,
+    title: String,
+}
+
+/// One title left in the library by a bulk delete, with the reason.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteRefused {
+    id: i32,
+    title: String,
+    /// Stable problem code, for example `active_downloads`.
+    code: String,
+    /// Problem detail or title. An active downloads problem names each
+    /// release and its state.
+    message: String,
+}
+
+/// What a bulk delete removed and what it refused.
+#[derive(Default, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteResult {
+    /// The deleted titles, in the order of `ids`.
+    deleted: Vec<BulkDeleted>,
+    /// The titles left in the library, in the order of `ids`.
+    refused: Vec<BulkDeleteRefused>,
+}
+
+impl BulkDeleteResult {
+    pub(crate) fn push_deleted(&mut self, id: i32, title: String) {
+        self.deleted.push(BulkDeleted { id, title });
+    }
+
+    pub(crate) fn push_refused(&mut self, id: i32, title: String, problem: Problem) {
+        let message = match problem.detail {
+            Some(detail) if !detail.is_empty() => detail,
+            _ => problem.title,
+        };
+        self.refused.push(BulkDeleteRefused {
+            id,
+            title,
+            code: problem.code,
+            message,
+        });
+    }
+}
+
+/// Checks a bulk delete's ids and drops duplicates, keeping order.
+pub(crate) fn checked_bulk_delete_ids(ids: &[i32], kind: &str) -> Result<Vec<i32>, Problem> {
+    let mut unique: Vec<i32> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if *id <= 0 {
+            return Err(Problem::validation(
+                "ids",
+                &format!("must be positive {kind} ids"),
+            ));
+        }
+        if !unique.contains(id) {
+            unique.push(*id);
+        }
+    }
+    if unique.is_empty() {
+        return Err(Problem::validation(
+            "ids",
+            &format!("must hold at least one {kind} id"),
+        ));
+    }
+    Ok(unique)
+}
+
+/// Checks every root folder a movie delete with files would touch: the movie
+/// root, outside movie files and their subtitles.
+async fn check_movie_delete_files_scope(
+    state: &AppState,
+    caller: &Caller,
+    movie: &db::entities::movies::Model,
+) -> Result<(), Problem> {
+    let root = root_path(state, movie).await?;
+    let dir = movie_dir(&root, &movie.folder_name)
+        .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+    let outside =
+        outside_movie_files_to_discard(state, &root, movie.root_folder_id, Some(&dir), movie.id)
+            .await?;
+    let root_ids: std::collections::BTreeSet<i32> =
+        outside.iter().map(|file| file.root_folder_id).collect();
+    for folder_id in root_ids {
+        if folder_id != movie.root_folder_id {
+            ensure_root_folder_access(state, caller, Permission::LibraryDelete, folder_id).await?;
+        }
+    }
+    for file in &outside {
+        if let Some(subtitles) = &file.subtitles {
+            subtitles.ensure_delete_roots(state, caller).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes many movies at once, with the options of the single delete.
+/// Every id must name a movie in a library where the caller may delete;
+/// one missing or out-of-scope id refuses the whole request and changes
+/// nothing. The movies are deleted one by one, so a movie with active
+/// downloads is refused and named in the result while the others are
+/// deleted; a movie deleted or moved to another library during the run is
+/// refused and named too. Each deleted movie records a `movie.deleted` audit
+/// event and publishes a change event.
+#[utoipa::path(
+    post,
+    path = "/api/v1/movies/bulk-delete",
+    tag = "movies",
+    request_body = BulkDeleteRequest,
+    responses(
+        (status = 200, description = "The deleted movies and the movies that were refused", body = BulkDeleteResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie, or a movie outside the caller's libraries", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn bulk_delete_movies(
+    caller: Require<LibraryDelete>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<BulkDeleteRequest>,
+) -> Result<Json<BulkDeleteResult>, Problem> {
+    let ids = checked_bulk_delete_ids(&body.ids, "movie")?;
+    let stored = db::movies::find_by_ids(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    if stored.len() != ids.len() {
+        return Err(Problem::not_found());
+    }
+    let mut by_id: std::collections::HashMap<i32, Stored> = stored
+        .into_iter()
+        .map(|movie| (movie.model.id, movie))
+        .collect();
+    let mut targets: Vec<(i32, String)> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let movie = by_id.remove(id).ok_or_else(Problem::not_found)?;
+        ensure_root_folder_access(
+            &state,
+            &caller,
+            Permission::LibraryDelete,
+            movie.model.root_folder_id,
+        )
+        .await?;
+        if body.delete_files {
+            check_movie_delete_files_scope(&state, &caller, &movie.model).await?;
+        }
+        targets.push((*id, movie.model.title));
+    }
+    let mut result = BulkDeleteResult::default();
+    for (id, title) in targets {
+        match delete_movie_now(
+            &state,
+            &caller,
+            &ip,
+            id,
+            body.delete_files,
+            body.add_import_exclusion,
+        )
+        .await
+        {
+            Ok(()) => result.push_deleted(id, title),
+            Err(problem) => result.push_refused(id, title, problem),
+        }
+    }
+    Ok(Json(result))
 }
 
 /// Where a movie delete with files stopped and what it may need to reconcile.

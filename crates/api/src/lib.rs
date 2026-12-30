@@ -35,6 +35,7 @@ pub mod importer;
 mod indexer_backoff;
 mod indexer_caps;
 mod indexer_factory;
+mod indexer_history;
 mod indexers;
 mod libraries;
 mod library;
@@ -181,6 +182,9 @@ pub struct AppState {
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
     /// Parsed indexer capabilities cached between searches (issue #702).
     pub(crate) indexer_caps: crate::indexer_caps::IndexerCapsCache,
+    /// Queues indexer request history rows for one background writer
+    /// (issue #723).
+    pub(crate) indexer_history: crate::indexer_history::HistoryWriter,
     /// Wakes open AI chat stream followers when a part is stored.
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
@@ -431,7 +435,8 @@ impl AppState {
         for id in &disabled {
             policy.disable(id);
         }
-        Ok(Self {
+        let indexer_history = crate::indexer_history::HistoryWriter::start(db.clone());
+        let state = Self {
             events: events::EventBus::new(),
             db,
             base_path,
@@ -468,10 +473,15 @@ impl AppState {
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
+            indexer_history,
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),
-        })
+        };
+        db::proxies::apply_environment(&state.db, &state.secrets, &state.settings_overrides)
+            .await
+            .map_err(|error| AuthError::internal(format!("apply proxy environment: {error}")))?;
+        Ok(state)
     }
 
     /// Sets where the TRaSH guide data is downloaded from.
@@ -744,6 +754,10 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryEdit, routes!(movies::update_movie))
         .require(Permission::LibraryEdit, routes!(movies::bulk_update_movies))
         .require(Permission::LibraryDelete, routes!(movies::delete_movie))
+        .require(
+            Permission::LibraryDelete,
+            routes!(movies::bulk_delete_movies),
+        )
         .require(Permission::LibraryAdd, routes!(movies::add_profile))
         .require(
             Permission::LibraryEdit,
@@ -770,6 +784,7 @@ pub fn routes() -> ApiRouter {
             routes!(shows::set_episode_monitored),
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
+        .require(Permission::LibraryDelete, routes!(shows::bulk_delete_shows))
         .require(
             Permission::LibraryEdit,
             routes!(shows::add_show_alias, shows::remove_show_alias),
@@ -1011,11 +1026,13 @@ pub fn routes() -> ApiRouter {
             Permission::SettingsManage,
             routes!(auth_settings::update_auth),
         )
-        .require(Permission::SettingsRead, routes!(proxy::get_settings))
+        .require(Permission::SettingsRead, routes!(proxy::list_proxies))
+        .require(Permission::SettingsManage, routes!(proxy::create_proxy))
         .require(
             Permission::SettingsManage,
-            routes!(proxy::update_settings, proxy::test_proxy),
+            routes!(proxy::update_proxy, proxy::delete_proxy),
         )
+        .require(Permission::SettingsManage, routes!(proxy::test_proxy))
         .require(Permission::SettingsRead, routes!(libraries::list_libraries))
         .require(
             Permission::SettingsManage,
@@ -1069,6 +1086,10 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::SettingsManage, routes!(root_folders::browse))
         .require(Permission::IndexersRead, routes!(indexers::list_indexers))
+        .require(
+            Permission::IndexersRead,
+            routes!(indexer_history::list_history),
+        )
         .require(
             Permission::IndexersManage,
             routes!(indexers::create_indexer),

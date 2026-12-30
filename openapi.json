@@ -4411,6 +4411,109 @@
         "x-permission": "indexers:manage"
       }
     },
+    "/api/v1/indexers/history": {
+      "get": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "One page of indexer request history, newest first.",
+        "operationId": "list_indexer_history",
+        "parameters": [
+          {
+            "name": "indexerId",
+            "in": "query",
+            "description": "Only rows of this indexer.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Only rows from this source: `interactive`, `automatic`, `rss` or `test`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Only rows with this outcome: `ok` or `failed`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Starts at 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "1 to 500. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of indexer history rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerHistoryPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:read"
+      }
+    },
     "/api/v1/indexers/{id}": {
       "get": {
         "tags": [
@@ -6155,6 +6258,68 @@
         "x-permission": "library:add"
       }
     },
+    "/api/v1/movies/bulk-delete": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Deletes many movies at once, with the options of the single delete.\nEvery id must name a movie in a library where the caller may delete;\none missing or out-of-scope id refuses the whole request and changes\nnothing. The movies are deleted one by one, so a movie with active\ndownloads is refused and named in the result while the others are\ndeleted; a movie deleted or moved to another library during the run is\nrefused and named too. Each deleted movie records a `movie.deleted` audit\nevent and publishes a change event.",
+        "operationId": "bulk_delete_movies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The deleted movies and the movies that were refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkDeleteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie, or a movie outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      }
+    },
     "/api/v1/movies/bulk-edit": {
       "post": {
         "tags": [
@@ -7706,6 +7871,360 @@
           }
         },
         "x-permission": "authenticated"
+      }
+    },
+    "/api/v1/proxies": {
+      "get": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Every proxy, ordered by name, without credentials.",
+        "operationId": "list_proxies",
+        "responses": {
+          "200": {
+            "description": "The proxies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Proxy"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "post": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Adds a named proxy. Its URL is stored encrypted.",
+        "operationId": "create_proxy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewProxy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proxy"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/proxies/{id}": {
+      "delete": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Deletes a proxy. A proxy that indexers use needs a replacement in the JSON\nbody, either another proxy id or `null` to clear the assignment; without a\nbody, or with `{}`, the delete is refused with 409 `proxy_in_use`. The\n`Default` proxy set by the environment cannot be deleted.",
+        "operationId": "delete_proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proxy id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ProxyDelete"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The proxy is in use or set by the environment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "patch": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Changes a proxy. An absent URL keeps the stored one. A field set by the\nlegacy environment variables on the `Default` proxy, and renaming that\nproxy, are refused with 409 `setting_overridden`.",
+        "operationId": "update_proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proxy id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proxy"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken or the proxy is set by the environment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/proxies/{id}/test": {
+      "post": {
+        "tags": [
+          "proxies"
+        ],
+        "summary": "Sends one request through the saved proxy, to check that it works.",
+        "operationId": "test_proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Proxy id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProxyTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The proxy carried the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyTestResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such proxy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The proxy cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The request through the proxy failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
       }
     },
     "/api/v1/quality-definitions": {
@@ -10755,170 +11274,6 @@
         "x-permission": "settings:manage"
       }
     },
-    "/api/v1/settings/proxy": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "The proxy settings, without the credentials.",
-        "operationId": "get_settings",
-        "responses": {
-          "200": {
-            "description": "The settings",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxySettings"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-permission": "settings:read"
-      },
-      "put": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Changes the proxy. The URL is stored encrypted.",
-        "operationId": "update_settings",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProxySettingsPatch"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "The settings after the change",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxySettings"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The environment sets this setting",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-permission": "settings:manage"
-      }
-    },
-    "/api/v1/settings/proxy/test": {
-      "post": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Sends one request through the saved proxy, to check that it works.",
-        "operationId": "test_proxy",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProxyTest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "The proxy carried the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxyTestResult"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "No proxy is set, or it cannot be used",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "The request through the proxy failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-permission": "settings:manage"
-      }
-    },
     "/api/v1/settings/recycle-bin": {
       "get": {
         "tags": [
@@ -11108,7 +11463,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "The retention settings for audit log rows, history rows, AI chats, events\nand AI rule runs.",
+        "summary": "The retention settings for audit log rows, history rows, indexer history\nrows, AI chats, events and AI rule runs.",
         "operationId": "get_retention_settings",
         "responses": {
           "200": {
@@ -11138,7 +11493,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the retention settings for audit log rows, history rows, AI chats,\nevents and AI rule runs, then prunes with the new windows right away.",
+        "summary": "Changes the retention settings for audit log rows, history rows, indexer\nhistory rows, AI chats, events and AI rule runs, then prunes with the new\nwindows right away.",
         "operationId": "update_retention_settings",
         "requestBody": {
           "content": {
@@ -11900,6 +12255,68 @@
           }
         },
         "x-permission": "library:add"
+      }
+    },
+    "/api/v1/shows/bulk-delete": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Deletes many shows at once, with the options of the single delete.\nEvery id must name a show in a library where the caller may delete;\none missing or out-of-scope id refuses the whole request and changes\nnothing. The shows are deleted one by one, so a show with active\ndownloads is refused and named in the result while the others are\ndeleted; a show deleted or moved to another library during the run is\nrefused and named too. Each deleted show records a `show.deleted` audit\nevent and publishes a change event.",
+        "operationId": "bulk_delete_shows",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The deleted shows and the shows that were refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkDeleteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show, or a show outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
       }
     },
     "/api/v1/shows/bulk-edit": {
@@ -15971,6 +16388,99 @@
           }
         }
       },
+      "BulkDeleteRefused": {
+        "type": "object",
+        "description": "One title left in the library by a bulk delete, with the reason.",
+        "required": [
+          "id",
+          "title",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable problem code, for example `active_downloads`."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "message": {
+            "type": "string",
+            "description": "Problem detail or title. An active downloads problem names each\nrelease and its state."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "BulkDeleteRequest": {
+        "type": "object",
+        "description": "A bulk delete request for movies or shows.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "addImportExclusion": {
+            "type": "boolean",
+            "description": "Put each deleted title on the import exclusion list. Default `false`."
+          },
+          "deleteFiles": {
+            "type": "boolean",
+            "description": "Also delete each title's folder on disk. Default `false`."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the titles to delete. Duplicates are ignored."
+          }
+        }
+      },
+      "BulkDeleteResult": {
+        "type": "object",
+        "description": "What a bulk delete removed and what it refused.",
+        "required": [
+          "deleted",
+          "refused"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BulkDeleted"
+            },
+            "description": "The deleted titles, in the order of `ids`."
+          },
+          "refused": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BulkDeleteRefused"
+            },
+            "description": "The titles left in the library, in the order of `ids`."
+          }
+        }
+      },
+      "BulkDeleted": {
+        "type": "object",
+        "description": "One title deleted by a bulk delete.",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "BulkSeasonPatch": {
         "type": "object",
         "required": [
@@ -17560,7 +18070,6 @@
           "categories",
           "tvCategories",
           "priority",
-          "useProxy",
           "minimumDelaySeconds",
           "consecutiveFailures",
           "enabled",
@@ -17638,6 +18147,14 @@
             "format": "int32",
             "description": "1 to 50. The lower number wins when two releases tie."
           },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The proxy for this indexer's traffic. Null connects directly."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -17656,10 +18173,94 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "IndexerHistoryItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "indexerName",
+          "kind",
+          "source",
+          "durationMs",
+          "outcome",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
           },
-          "useProxy": {
-            "type": "boolean",
-            "description": "Send the traffic through the configured proxy."
+          "durationMs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null after the indexer is deleted; `indexerName` keeps the name."
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`search`, `rss`, `grab`, `login` or `caps`."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`ok` or `failed`."
+          },
+          "resultCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Releases a search or RSS request returned; null for the other kinds."
+          },
+          "source": {
+            "type": "string",
+            "description": "`interactive`, `automatic`, `rss` or `test`."
+          }
+        }
+      },
+      "IndexerHistoryPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "page",
+          "pageSize",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerHistoryItem"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -17727,6 +18328,14 @@
             ],
             "format": "int32"
           },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored choice; `null` clears the proxy."
+          },
           "tags": {
             "type": [
               "array",
@@ -17751,12 +18360,6 @@
           "url": {
             "type": [
               "string",
-              "null"
-            ]
-          },
-          "useProxy": {
-            "type": [
-              "boolean",
               "null"
             ]
           }
@@ -19890,6 +20493,14 @@
             "type": "integer",
             "format": "int32"
           },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The proxy for this indexer's traffic. Absent or null connects directly."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -19906,9 +20517,6 @@
           },
           "url": {
             "type": "string"
-          },
-          "useProxy": {
-            "type": "boolean"
           }
         }
       },
@@ -20079,6 +20687,26 @@
           "url": {
             "type": "string",
             "description": "Stored encrypted and never returned."
+          }
+        }
+      },
+      "NewProxy": {
+        "type": "object",
+        "required": [
+          "name",
+          "url"
+        ],
+        "properties": {
+          "bypassLocal": {
+            "type": "boolean",
+            "description": "Requests to local addresses skip the proxy. Defaults to true."
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "`http://`, `https://`, `socks4://`, `socks5://` or `socks5h://`, with\noptional `user:password@`."
           }
         }
       },
@@ -20896,13 +21524,16 @@
           }
         }
       },
-      "ProxySettings": {
+      "Proxy": {
         "type": "object",
         "required": [
-          "hasUrl",
+          "id",
+          "name",
           "hasCredentials",
           "urlMustBeReentered",
+          "urlInvalid",
           "bypassLocal",
+          "indexerCount",
           "overridden"
         ],
         "properties": {
@@ -20911,7 +21542,7 @@
               "string",
               "null"
             ],
-            "description": "The proxy address without credentials, for example\n`socks5h://proxy.example:1080`."
+            "description": "The proxy address without credentials, for example\n`socks5h://proxy.example:1080`. Null when the stored URL cannot be read\nor is not valid."
           },
           "bypassLocal": {
             "type": "boolean",
@@ -20921,16 +21552,28 @@
             "type": "boolean",
             "description": "The address carries a user name or a password. They are never returned."
           },
-          "hasUrl": {
-            "type": "boolean",
-            "description": "A proxy is set."
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Indexers assigned to this proxy."
+          },
+          "name": {
+            "type": "string"
           },
           "overridden": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`)."
+            "description": "Fields set by the legacy environment variables (`url` for\n`UNSEENARR_SETTING_PROXY_URL`, `bypassLocal` for\n`UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`) on the `Default` proxy. They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "urlInvalid": {
+            "type": "boolean",
+            "description": "A URL is stored and readable but is not a valid proxy address: enter it\nagain."
           },
           "urlMustBeReentered": {
             "type": "boolean",
@@ -20938,7 +21581,20 @@
           }
         }
       },
-      "ProxySettingsPatch": {
+      "ProxyDelete": {
+        "type": "object",
+        "properties": {
+          "replacementProxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The proxy to assign to the indexers that use the deleted proxy, or\n`null` to clear their proxy. Absent: no replacement."
+          }
+        }
+      },
+      "ProxyPatch": {
         "type": "object",
         "properties": {
           "bypassLocal": {
@@ -20948,12 +21604,19 @@
             ],
             "description": "Absent keeps the stored value."
           },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent keeps the stored name."
+          },
           "url": {
             "type": [
               "string",
               "null"
             ],
-            "description": "`http://`, `https://`, `socks5://` or `socks5h://`, with optional\n`user:password@`. Absent keeps the stored URL; an empty string removes\nthe proxy."
+            "description": "Absent keeps the stored URL."
           }
         }
       },
@@ -21575,7 +22238,8 @@
           "accepted",
           "rejections",
           "customFormats",
-          "score"
+          "score",
+          "sources"
         ],
         "properties": {
           "accepted": {
@@ -21690,6 +22354,13 @@
             "description": "Size in bytes, if reported by the indexer.",
             "minimum": 0
           },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseSource"
+            },
+            "description": "Every indexer source of the release, the chosen source first."
+          },
           "title": {
             "type": "string"
           }
@@ -21768,6 +22439,75 @@
             "type": "integer",
             "format": "int32",
             "description": "Seeders on a log10 scale (`round(log10(seeders + 1))`).",
+            "minimum": 0
+          }
+        }
+      },
+      "ReleaseSource": {
+        "type": "object",
+        "description": "One indexer source of a grouped release.",
+        "required": [
+          "id",
+          "guid",
+          "indexerId",
+          "indexerName",
+          "freeleech",
+          "accepted",
+          "rejections"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Whether scoring accepted this source."
+          },
+          "freeleech": {
+            "type": "boolean",
+            "description": "Whether the indexer marks this source freeleech."
+          },
+          "guid": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Short-lived cache reference id to grab this source."
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "rejections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseRejection"
+            },
+            "description": "Empty when `accepted` is true; otherwise every broken rule in order."
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Size in bytes, if reported by the indexer.",
             "minimum": 0
           }
         }
@@ -22137,6 +22877,13 @@
             ],
             "format": "int64"
           },
+          "indexerHistoryRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "ruleRunRetentionDays": {
             "type": [
               "integer",
@@ -22148,10 +22895,11 @@
       },
       "RetentionSettings": {
         "type": "object",
-        "description": "The retention settings for audit log, history, AI chat, event and AI rule\nrun rows.",
+        "description": "The retention settings for audit log, history, indexer history, AI chat,\nevent and AI rule run rows.",
         "required": [
           "auditLogRetentionDays",
           "historyRetentionDays",
+          "indexerHistoryRetentionDays",
           "chatRetentionDays",
           "eventsRetentionDays",
           "ruleRunRetentionDays",
@@ -22177,6 +22925,11 @@
             "type": "integer",
             "format": "int64",
             "description": "Days history rows are kept. Zero keeps them all."
+          },
+          "indexerHistoryRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days indexer history rows are kept. Zero keeps them all."
           },
           "overridden": {
             "type": "array",
@@ -24371,7 +25124,8 @@
           "rejections",
           "score",
           "episodeIds",
-          "releaseType"
+          "releaseType",
+          "sources"
         ],
         "properties": {
           "accepted": {
@@ -24484,6 +25238,13 @@
             "format": "int64",
             "description": "Size in bytes, if reported by the indexer.",
             "minimum": 0
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseSource"
+            },
+            "description": "Every indexer source of the release, the chosen source first."
           },
           "title": {
             "type": "string"

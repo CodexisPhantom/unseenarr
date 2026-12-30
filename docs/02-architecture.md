@@ -12,8 +12,9 @@ Status: reviewed (2026-11-16).
 | `sabnzbd` | Usenet client (M9) | Direct |
 
 Unseenarr talks to metadata providers (TMDB and TVDB), indexers and download
-clients directly, not through the VPN. An optional HTTP or SOCKS5 proxy can be
-set for indexer traffic ([08-integrations.md](08-integrations.md)).
+clients directly, not through the VPN. Named HTTP, HTTPS, SOCKS4, SOCKS5 or
+SOCKS5h proxies can be assigned to indexers
+([08-integrations.md](08-integrations.md)).
 
 ```mermaid
 flowchart LR

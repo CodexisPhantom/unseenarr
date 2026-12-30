@@ -210,11 +210,15 @@ use. Save, then Test. The test reads the indexer's capabilities and one
 result feed. A failed test means the URL, the key, or the feed kind is
 wrong.
 
-Indexer traffic can go through one proxy. Set it under Settings, Proxy
-for indexers. The proxy applies to indexer traffic only, never to TMDB,
-download clients, or import sources. Each indexer has a Use proxy
-switch, on by default, in the indexer form. The API field is `useProxy`.
-See [08-integrations.md](08-integrations.md).
+Indexer traffic can go through a named proxy. Add proxies under Settings,
+Proxies, or with `/api/v1/proxies`. A proxy takes an HTTP, HTTPS, SOCKS4,
+SOCKS5 or SOCKS5h URL with optional credentials and a switch to skip local
+addresses. Each indexer picks one proxy, or No proxy, in the indexer form;
+the API field is `proxyId`. The proxy applies to indexer traffic only, never
+to TMDB, download clients or import sources. A proxy that cannot be used
+fails its indexers and never falls back to a direct connection. Removing a
+proxy that indexers use asks where their requests should go; the API delete
+takes `replacementProxyId`. See [08-integrations.md](08-integrations.md).
 
 ## Add your first movie
 
@@ -738,21 +742,28 @@ are treated as untrusted and cannot widen the offered tools or approve a call.
 The assistant can read and change selected settings sections, quality
 profiles, custom formats, quality sizes, language profiles, tags, TRaSH
 guides, indexers, download clients, notification targets, tasks and subtitle
-settings. Users, roles, API keys, ownership, backups, proxy settings, AI
-providers, AI rules, libraries and root folder writes stay out. No tool asks
-for or returns a secret, connection URL, username or host path; enter those
-in the web interface. Root folders show only the id, media kind, library id
-and last path component. Settings writes, task runs, indexer, download client
-and notification writes, and every delete are destructive or security
-relevant: a person approves each call and rules cannot auto-approve it.
-Quality profiles, custom formats, quality sizes, language profiles, tags and
-TRaSH apply and sync are mutate, so they can be listed in `autoApprove`.
+settings. It can also look up movies and shows, add a show, search releases,
+start the automatic search for a movie or show, set season and episode
+monitoring, decide requests, manage the blocklist, scan and download
+subtitles, change collections and list libraries. Users, roles, API keys,
+ownership, backups, proxies, AI providers, AI rules and root folder
+writes stay out. No tool asks for or returns a secret, connection URL, username
+or host path; enter those in the web interface. Root folders show only the id,
+media kind, library id and last path component. Settings writes, task runs,
+indexer, download client and notification writes, blocklist removals and every
+delete are destructive or security relevant: a person approves each call and
+rules cannot auto-approve it. Quality profiles, custom formats, quality sizes,
+language profiles, tags, TRaSH apply and sync, title monitoring, show adds,
+automatic searches, request decisions, subtitle scans and downloads and
+collection changes are mutate, so they can be listed in `autoApprove`.
 
 Open Automations (`ai:manage`) to create, edit, enable, delete and run AI
 rules, and to read their runs. A rule fires on a persisted domain event
 (`movie.added`, `movie.requested`, `release.grabbed`, `download.completed`,
-`download.failed`, `import.completed`, `import.failed` and `search.empty`)
-when its filters match, or on a 5-field UTC cron schedule. Scheduled rules
+`download.failed`, `import.completed`, `import.failed`, `search.empty`,
+`show.added`, `show.requested`, `request.approved`, `request.denied`,
+`subtitle.downloaded` and `task.failed`) when its filters match, or on a
+5-field UTC cron schedule. Scheduled rules
 run once per slot, do not catch up on missed slots, and can be queued with
 Run now. The form edits the name, trigger, prompt template, provider, tools,
 auto-approval, debounce (events only), cooldown, runs per hour and tokens per
@@ -779,7 +790,7 @@ Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
 `settings:read` and `settings:manage`. Change them in the AI limits section on
 Settings. The defaults are a global daily cap of
 1,000,000 tokens (`ai.daily_token_cap`, zero is unlimited), a 60 second
-provider timeout, 8 tool iterations, 16 tool calls and 100,000 tokens per
+provider timeout, 8 tool iterations, 16 tool calls and 250,000 tokens per
 turn. Each rule also has a daily token cap (`maxTokensPerDay`, default
 100,000, zero is unlimited) and a `maxRunsPerHour` cap. Provider calls record
 their tokens in `ai_token_usage`; a failed, truncated or timed-out call records

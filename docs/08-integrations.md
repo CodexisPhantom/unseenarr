@@ -101,6 +101,16 @@ Implementation notes (`torznab.rs`):
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and
   are not filtered against the caps category list.
+- Paging (issue #726): the caps `<limits max= default=/>` sets the page size.
+  A positive default is clamped to the max; when only one is set, that value
+  is used. Search and RSS requests then carry `limit`, and a request for a
+  later page also carries `offset`. Caps without a positive limit are not
+  paged, and their search and RSS requests carry neither parameter. RSS sync
+  reads pages until one is empty, every item on a page was already seen on an
+  earlier page, the page contains the last seen GUID, or it has read 10
+  pages. Without a last seen GUID it reads one page to set the marker. Page
+  requests share the indexer's request pacer, so
+  `minimum_delay_seconds` spaces them. Newznab follows the same rules.
 - Duplicate GUIDs: when a feed repeats a GUID, the first item wins and
   later copies are dropped.
 - Derives indexer flags as Radarr does. A `downloadvolumefactor` of 0 names
@@ -142,6 +152,17 @@ release lists. The overall `enabled` switch gates all three. A flow skips
 an indexer with its switch off without sending a request, and the skip is
 not an error or a back-off.
 
+Request history (issue #723, docs/04-database.md, docs/05-api.md): every
+caps fetch, search request, RSS fetch, client add attempt and indexer test
+writes one row to `indexer_history` with the indexer, kind, source, result
+count, duration, outcome and time. A grab row is written only when a
+download client add is attempted; refusals before that, including a failed
+release file fetch, write no row. Fetching the release file is part of the
+grab and is not a separate history row.
+Indexers make no login request. No key, cookie, passkey or download URL is
+stored. Writes pass through a bounded queue to one background writer and
+never slow or fail a search or grab.
+
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
 descriptions, HTTP error body snippets and transport errors have the
@@ -150,22 +171,44 @@ or a log line (the same scrubbing the Newznab client applies), so a hostile
 or faulty endpoint that echoes `apikey=...` cannot leak the write-only
 secret into caller-visible errors or downloadable log files.
 
-Proxy: one optional proxy (HTTP, HTTPS, SOCKS5 or SOCKS5h, with optional credentials)
-in settings. It applies to indexer traffic only. Each indexer has a "use
-proxy" switch, default on. Local addresses bypass the proxy by default.
-TMDB, download clients and import sources are never proxied.
+Proxy: a list of named proxies in the `proxies` table (issue #719). Each proxy
+has a name, a URL with optional credentials and a switch that lets local
+addresses bypass it, on by default. Each indexer picks one proxy, or none. The
+chosen proxy applies to every request the indexer makes: caps, search, test,
+and download. TMDB, download clients and import sources are never
+proxied. With no proxy assigned the indexer connects directly. The migration
+moved the former global proxy into the list as `Default` and assigned the
+indexers whose use switch was on to it; indexers whose switch was off keep no
+proxy.
 
-Details: the URL is `http://`, `https://`, `socks5://` or `socks5h://`, with
-optional `user:password@`, stored encrypted in `proxy.url` and never returned
-(the API shows the address without credentials). SOCKS5 always lets the proxy
-resolve names. "Local" for the bypass means a private, loopback or
-link-local address, `localhost`, a name without a dot (a container name) and
-the suffixes `.local`, `.lan`, `.internal` and `.home.arpa`. The system proxy
-variables (`HTTP_PROXY` and others) are ignored for indexer traffic. When a
-proxy is set but cannot be used (unreadable or invalid), an indexer with the
-switch on fails; it never falls back to a direct connection. Through a proxy
-the target name is resolved by the proxy, so the check on resolved addresses
-does not apply to it; the check on the URL itself still does.
+The legacy environment overrides `UNSEENARR_SETTING_PROXY_URL` and
+`UNSEENARR_SETTING_PROXY_BYPASS_LOCAL` still win at startup and update the
+`Default` proxy (docs/10-configuration.md). While one of them is set, the
+`Default` proxy response lists the affected field in `overridden` (`url` or
+`bypassLocal`); changing that field, renaming `Default` or deleting `Default`
+is refused with 409 `setting_overridden`.
+
+Details: the URL is `http://`, `https://`, `socks4://`, `socks5://` or
+`socks5h://`, with optional `user:password@`, stored encrypted in
+`proxies.url` and never returned (the API shows the address without
+credentials). `urlMustBeReentered` means the stored URL cannot be decrypted;
+`urlInvalid` means it decrypts but is not a valid proxy URL. SOCKS5 always
+lets the proxy resolve names, so `socks5://` is
+stored and shown as `socks5h://`; SOCKS4 resolves the target name locally.
+"Local" for the bypass means a private, loopback or link-local address,
+`localhost`, a name without a dot (a container name) and the suffixes `.local`,
+`.lan`, `.internal` and `.home.arpa`. The system proxy variables (`HTTP_PROXY`
+and others) are ignored for indexer traffic. When an assigned proxy cannot be
+used (its row is missing, its URL cannot be read or is invalid, or the proxy
+does not answer), the indexer fails; it never falls back to a direct
+connection. Through a proxy the target name is resolved by the proxy, so the
+check on resolved addresses does not apply to it; the check on the URL itself
+still does.
+
+Deleting a proxy that indexers use needs a replacement: another proxy, or
+`null` to clear their assignment. The delete request names the replacement in
+its JSON body; a delete with no replacement is refused with 409
+`proxy_in_use`.
 
 ## TRaSH guides (M5)
 
@@ -272,10 +315,10 @@ overwrites local edits.
 
 Implementation notes (`newznab.rs`):
 
-- Same capability cache, fallback, category selection and duplicate GUID
-  rules as Torznab above. Passes `extended=1` on every search and RSS request
-  so indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
-  without `tt`, then `tmdbid`, then title search. TV search sends
+- Same capability cache, fallback, category selection, paging and duplicate
+  GUID rules as Torznab above. Passes `extended=1` on every search and RSS
+  request so indexers include `newznab:attr` metadata. Movie search prefers
+  `imdbid` without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
   when the advertised `tv-search` mode supports them, uses the same title
   fallback and alternative-title queries as Torznab when no id or TV mode is

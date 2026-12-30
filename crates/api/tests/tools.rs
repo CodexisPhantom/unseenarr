@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use api::access::{Access, Caller};
 use api::scheduler::{Interval, Scheduler, Task};
@@ -9,7 +10,8 @@ use api::tools::{ApiToolExecutor, backing_routes, catalog_for, validate_argument
 use api::{AppState, routes};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{
-    media_requests, movies, role_permissions, roles, root_folders, shows, user_roles,
+    blocklist, collections, episodes, media_requests, movie_files, movies, role_permissions, roles,
+    root_folders, seasons, shows, user_roles,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,7 +20,7 @@ use tools::{ToolError, ToolExecutor, effective_arguments};
 use unseenarr_core::permission::{EffectivePermissions, LibraryScope, Permission};
 use unseenarr_core::quality::Quality;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_json, body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn state() -> (AppState, TempDir) {
@@ -118,7 +120,7 @@ async fn seed_movie_with_profile(
                 runtime: None,
                 status: "released".into(),
                 in_cinemas: None,
-                digital_release: None,
+                digital_release: Some("1999-03-31".into()),
                 physical_release: None,
                 poster_path: None,
                 genres: Vec::new(),
@@ -190,6 +192,32 @@ async fn mount_qbittorrent(server: &MockServer) {
         .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
         .mount(server)
         .await;
+}
+
+async fn seed_tool_indexer(state: &AppState, url: &str) -> i32 {
+    db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: format!("Tool indexer {url}"),
+            kind: "torznab".into(),
+            url: url.to_owned(),
+            api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            proxy_id: None,
+            enabled: true,
+            enable_rss: true,
+            enable_automatic_search: true,
+            enable_interactive_search: true,
+            minimum_delay_seconds: 0,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id
 }
 
 #[tokio::test]
@@ -437,6 +465,242 @@ async fn a_library_scoped_caller_only_sees_its_library() {
 }
 
 #[tokio::test]
+async fn new_library_tools_respect_library_scope() {
+    let (state, _dir) = state().await;
+    db::testing::insert_user(&state.db, "user-1").await;
+    let first_library = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let second_library = db::libraries::create(&state.db, "Second".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let first_movie = seed_movie_in_library(
+        &state,
+        first_library,
+        603,
+        "First Movie",
+        "first movie",
+        "/movies-scope-first",
+    )
+    .await;
+    let second_movie = seed_movie_in_library(
+        &state,
+        second_library,
+        604,
+        "Second Movie",
+        "second movie",
+        "/movies-scope-second",
+    )
+    .await;
+    let (first_show, _) =
+        seed_show_in_library_with_episode(&state, first_library, 1001, "First Show").await;
+    let (second_show, second_episode) =
+        seed_show_in_library_with_episode(&state, second_library, 1002, "Second Show").await;
+    let second_root = db::movies::find(&state.db, second_movie)
+        .await
+        .unwrap()
+        .unwrap()
+        .model
+        .root_folder_id;
+    let first_block = blocklist::ActiveModel {
+        movie_id: Set(Some(first_movie)),
+        show_id: Set(None),
+        release_title: Set("Bad.First".into()),
+        release_title_normalized: Set("bad first".into()),
+        indexer_id: Set(None),
+        reason: Set("failed".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let second_block = blocklist::ActiveModel {
+        movie_id: Set(Some(second_movie)),
+        show_id: Set(None),
+        release_title: Set("Bad.Second".into()),
+        release_title_normalized: Set("bad second".into()),
+        indexer_id: Set(None),
+        reason: Set("failed".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("movie profile");
+    let second_request = media_requests::ActiveModel {
+        target_kind: Set("movie".into()),
+        tmdb_id: Set(Some(604)),
+        title: Set("Second Movie".into()),
+        library_id: Set(second_library),
+        root_folder_id: Set(Some(second_root)),
+        quality_profile_id: Set(Some(profile.id)),
+        requester_id: Set(Some("user-1".into())),
+        requester_name: Set("User".into()),
+        state: Set("pending".into()),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let second_collection = collections::ActiveModel {
+        tmdb_id: Set(2344),
+        title: Set("Second Collection".into()),
+        sort_title: Set("second collection".into()),
+        monitored: Set(false),
+        minimum_availability: Set("released".into()),
+        root_folder_id: Set(Some(second_root)),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let permissions = [
+        "library:read",
+        "library:edit",
+        "library:add",
+        "queue:manage",
+        "requests:approve",
+        "subtitles:manage",
+        "settings:read",
+    ];
+    let scoped = Caller::new(
+        "user-1",
+        EffectivePermissions::from_scoped(
+            false,
+            permissions.into_iter().map(|permission| {
+                (
+                    permission,
+                    LibraryScope::Libraries(BTreeSet::from([first_library])),
+                )
+            }),
+        ),
+        None,
+        None,
+    );
+    let executor = ApiToolExecutor::new(state);
+
+    for (tool, args) in [
+        ("approve_request", json!({ "id": second_request.id })),
+        ("deny_request", json!({ "id": second_request.id })),
+    ] {
+        assert_eq!(
+            executor.execute(tool, args, &scoped).await,
+            Err(ToolError::NotFound),
+            "{tool}"
+        );
+    }
+    let blocklist = executor
+        .execute("list_blocklist", json!({}), &scoped)
+        .await
+        .unwrap();
+    let items = blocklist.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{blocklist}");
+    assert_eq!(items[0]["id"], first_block.id);
+    assert_eq!(
+        executor
+            .execute(
+                "remove_blocklist_item",
+                json!({ "id": second_block.id }),
+                &scoped
+            )
+            .await,
+        Err(ToolError::NotFound)
+    );
+    for (tool, args) in [
+        (
+            "set_monitored",
+            json!({ "target": "movie", "id": second_movie, "monitored": false }),
+        ),
+        (
+            "set_monitored",
+            json!({ "target": "show", "id": second_show, "monitored": false }),
+        ),
+        (
+            "set_season_monitored",
+            json!({ "showId": second_show, "seasonNumber": 1, "monitored": false }),
+        ),
+        (
+            "set_episode_monitored",
+            json!({ "showId": second_show, "episodeId": second_episode, "monitored": false }),
+        ),
+        (
+            "update_collection",
+            json!({ "id": second_collection.id, "monitored": false }),
+        ),
+        ("scan_movie_subtitles", json!({ "id": second_movie })),
+        ("scan_show_subtitles", json!({ "id": second_show })),
+        (
+            "search_movie_subtitles",
+            json!({ "movieId": second_movie, "fileId": 1 }),
+        ),
+        (
+            "search_episode_subtitles",
+            json!({ "showId": second_show, "fileId": 1 }),
+        ),
+    ] {
+        assert_eq!(
+            executor.execute(tool, args, &scoped).await,
+            Err(ToolError::NotFound),
+            "{tool}"
+        );
+    }
+    let collections = executor
+        .execute("list_collections", json!({}), &scoped)
+        .await
+        .unwrap();
+    assert!(
+        collections
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|collection| collection["id"] != second_collection.id),
+        "{collections}"
+    );
+    let libraries = executor
+        .execute("list_libraries", json!({}), &scoped)
+        .await
+        .unwrap();
+    let libraries = libraries.as_array().unwrap();
+    assert_eq!(libraries.len(), 1, "{libraries:?}");
+    assert_eq!(libraries[0]["id"], first_library);
+    // The in-scope title and show stay usable.
+    assert!(
+        executor
+            .execute(
+                "set_monitored",
+                json!({ "target": "movie", "id": first_movie, "monitored": false }),
+                &scoped
+            )
+            .await
+            .is_ok()
+    );
+    assert!(
+        executor
+            .execute(
+                "set_season_monitored",
+                json!({ "showId": first_show, "seasonNumber": 1, "monitored": true }),
+                &scoped
+            )
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn execute_rejects_unknown_tools_and_bad_arguments() {
     let (state, _dir) = state().await;
     let executor = ApiToolExecutor::new(state);
@@ -528,7 +792,7 @@ async fn remaining_read_tools_return_data_and_respect_permissions() {
             categories: json!([]),
             tv_categories: json!([]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -789,7 +1053,16 @@ async fn mutating_tools_run_through_their_backing_routes() {
 }
 
 const TMDB_MOVIE: &str = include_str!("../../../fixtures/tmdb/movie_603.json");
+const TMDB_SEARCH: &str = include_str!("../../../fixtures/tmdb/search_movie.json");
+const TMDB_TV: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+const TMDB_TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
+const TMDB_TV_S1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
+const TMDB_TV_S2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
 const GRAB_HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const OS_SEARCH: &str = include_str!("../../../fixtures/opensubtitles/search.json");
+const OS_LOGIN: &str = include_str!("../../../fixtures/opensubtitles/login.json");
+const OS_DOWNLOAD: &str = include_str!("../../../fixtures/opensubtitles/download.json");
+const OS_SUBTITLE_FILE: &[u8] = include_bytes!("../../../fixtures/opensubtitles/subtitle.srt");
 
 #[tokio::test]
 async fn add_movie_runs_through_its_backing_route() {
@@ -904,6 +1177,210 @@ async fn grab_release_runs_through_its_backing_route() {
         .unwrap();
     assert_eq!(grabbed["clientDownloadId"], GRAB_HASH);
     assert!(grabbed["downloadId"].as_i64().is_some());
+}
+
+#[tokio::test]
+async fn search_and_grab_tools_work_with_grouped_release_sources() {
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    for (server, guid) in [(&first, "guid-first"), (&second, "guid-second")] {
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .respond_with(xml_response(GROUPED_SEARCH_CAPS))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "movie"))
+            .and(query_param("limit", "1"))
+            .respond_with(xml_response(&grouped_release_feed(guid)))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent).await;
+    let (state, _dir) = state().await;
+    let root_id = seed_movie_root(&state, "/movies-grouped-tools").await;
+    let (movie_id, _) = seed_movie_with_profile(&state, 603, "The Matrix", root_id).await;
+    db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: qbittorrent.uri(),
+            username: Some("admin".into()),
+            password: Some(db::secret::encrypt(
+                &state.secrets,
+                &db::secret::Secret::new("pw"),
+            )),
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    for (server, name, priority) in [(&first, "First", 25), (&second, "Second", 10)] {
+        db::indexers::create(
+            &state.db,
+            db::indexers::Values {
+                name: name.into(),
+                kind: "torznab".into(),
+                url: server.uri(),
+                api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+                categories: json!([]),
+                tv_categories: json!([]),
+                priority,
+                proxy_id: None,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                minimum_delay_seconds: 0,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let executor = ApiToolExecutor::new(state);
+
+    let found = executor
+        .execute(
+            "search_movie_releases",
+            json!({ "id": movie_id }),
+            &caller(&["search:run"]),
+        )
+        .await
+        .unwrap();
+    let releases = found["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{found}");
+    let release = &releases[0];
+    let sources = release["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2, "{release}");
+    assert_eq!(sources[0]["id"], release["id"]);
+    assert_eq!(sources[0]["indexerName"], "Second");
+    let other_source_id = sources[1]["id"].as_str().expect("source id").to_owned();
+
+    let grabbed = executor
+        .execute(
+            "grab_release",
+            json!({ "id": other_source_id }),
+            &caller(&["release:grab"]),
+        )
+        .await
+        .unwrap();
+    assert!(grabbed["downloadId"].as_i64().is_some(), "{grabbed}");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn manual_release_search_tools_run_successfully() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml_response(GROUPED_SEARCH_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "1"))
+        .respond_with(xml_response(&grouped_release_feed("guid-movie-tool")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("limit", "1"))
+        .respond_with(xml_response(&tv_release_feed("guid-tv-tool")))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (state, _dir) = state().await;
+    let root_id = seed_movie_root(&state, "/movies-search-tools").await;
+    let (movie_id, _) = seed_movie_with_profile(&state, 603, "The Matrix", root_id).await;
+    let (show_id, episode_id) = seed_show_with_episode(&state, 1001, "Tool Show").await;
+    seed_tool_indexer(&state, &server.uri()).await;
+    let executor = ApiToolExecutor::new(state);
+    let searcher = caller(&["search:run"]);
+
+    let movie = executor
+        .execute(
+            "search_movie_releases",
+            json!({ "id": movie_id }),
+            &searcher,
+        )
+        .await
+        .unwrap();
+    assert_eq!(movie["releases"].as_array().unwrap().len(), 1, "{movie}");
+    let episode = executor
+        .execute(
+            "search_episode_releases",
+            json!({ "episodeId": episode_id }),
+            &searcher,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        episode["releases"].as_array().unwrap().len(),
+        1,
+        "{episode}"
+    );
+    let season = executor
+        .execute(
+            "search_season_releases",
+            json!({ "showId": show_id, "seasonNumber": 1 }),
+            &searcher,
+        )
+        .await
+        .unwrap();
+    assert_eq!(season["releases"].as_array().unwrap().len(), 1, "{season}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn automatic_search_tools_run_successfully() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml_response(GROUPED_SEARCH_CAPS))
+        .mount(&server)
+        .await;
+    for kind in ["movie", "tvsearch"] {
+        Mock::given(method("GET"))
+            .and(query_param("t", kind))
+            .respond_with(xml_response(&empty_feed()))
+            .mount(&server)
+            .await;
+    }
+    let (state, _dir) = state().await;
+    let root_id = seed_movie_root(&state, "/movies-search-now-tools").await;
+    let (movie_id, _) = seed_movie_with_profile(&state, 603, "The Matrix", root_id).await;
+    let (show_id, _) = seed_show_with_episode(&state, 1001, "Tool Show").await;
+    seed_tool_indexer(&state, &server.uri()).await;
+    let executor = ApiToolExecutor::new(state);
+    let searcher = caller(&["search:run"]);
+
+    let movie = executor
+        .execute("search_movie_now", json!({ "id": movie_id }), &searcher)
+        .await
+        .unwrap();
+    assert_eq!(movie["searched"], 1, "{movie}");
+    assert_eq!(movie["grabbed"], 0, "{movie}");
+    let show = executor
+        .execute("search_show_now", json!({ "id": show_id }), &searcher)
+        .await
+        .unwrap();
+    assert!(
+        show["searched"].as_u64().unwrap_or(0) >= 1,
+        "the show search tool ran: {show}"
+    );
+    assert_eq!(show["grabbed"], 0, "{show}");
 }
 
 #[tokio::test]
@@ -1929,7 +2406,7 @@ async fn indexer_client_and_notification_tools_omit_secrets_urls_and_paths() {
             categories: json!([]),
             tv_categories: json!([]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -2188,7 +2665,7 @@ async fn update_indexer_accepts_the_search_switches() {
             categories: json!([]),
             tv_categories: json!([]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -2378,6 +2855,34 @@ fn every_approval_tool_has_argument_validation_and_effective_arguments() {
         "update_notification" => json!({ "id": 1, "name": "Target" }),
         "delete_notification" => json!({ "id": 1 }),
         "run_task" => json!({ "name": "test.task" }),
+        "add_show" => json!({ "tmdbId": 1001, "rootFolderId": 1 }),
+        "search_movie_now" | "search_show_now" => json!({ "id": 1 }),
+        "set_season_monitored" => {
+            json!({ "showId": 1, "seasonNumber": 1, "monitored": true })
+        }
+        "set_episode_monitored" => {
+            json!({ "showId": 1, "episodeId": 1, "monitored": true })
+        }
+        "approve_request" | "cancel_request" | "remove_blocklist_item" => {
+            json!({ "id": 1 })
+        }
+        "deny_request" => json!({ "id": 1 }),
+        "scan_movie_subtitles" | "scan_show_subtitles" => json!({ "id": 1 }),
+        "download_movie_subtitle" => json!({
+            "movieId": 1,
+            "fileId": 1,
+            "providerId": "p",
+            "language": "en",
+            "kind": "normal",
+        }),
+        "download_episode_subtitle" => json!({
+            "showId": 1,
+            "fileId": 1,
+            "providerId": "p",
+            "language": "en",
+            "kind": "normal",
+        }),
+        "update_collection" => json!({ "id": 1, "monitored": true }),
         other => panic!("no minimal arguments for approval tool `{other}`"),
     };
     for tool in tools::catalog().tools() {
@@ -2413,6 +2918,7 @@ fn update_tools_must_change_at_least_one_field() {
         ("update_indexer", json!({ "id": 1 })),
         ("update_download_client", json!({ "id": 1 })),
         ("update_notification", json!({ "id": 1 })),
+        ("update_collection", json!({ "id": 1 })),
     ];
     for (tool, args) in empty {
         assert!(
@@ -2440,7 +2946,1080 @@ fn update_tools_must_change_at_least_one_field() {
         ("update_indexer", json!({ "id": 1, "tags": [] })),
         ("update_download_client", json!({ "id": 1, "tags": [] })),
         ("update_notification", json!({ "id": 1, "events": [] })),
+        (
+            "update_collection",
+            json!({ "id": 1, "minimumAvailability": "released" }),
+        ),
     ] {
         assert!(validate_arguments(tool, &args).is_ok(), "{tool}: {args}");
     }
+}
+
+async fn seed_show_with_episode(state: &AppState, tmdb_id: i32, title: &str) -> (i32, i32) {
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    seed_show_in_library_with_episode(state, library_id, tmdb_id, title).await
+}
+
+async fn seed_show_in_library_with_episode(
+    state: &AppState,
+    library_id: i32,
+    tmdb_id: i32,
+    title: &str,
+) -> (i32, i32) {
+    let root = root_folders::ActiveModel {
+        path: Set(format!("/shows-tools-{library_id}-{tmdb_id}")),
+        media_kind: Set("show".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(tmdb_id + 8000)),
+        tmdb_id: Set(Some(tmdb_id)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set(title.into()),
+        sort_title: Set(title.to_lowercase()),
+        year: Set(2024),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(root.id),
+        folder_name: Set(title.into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    seasons::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        monitored: Set(true),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let episode = episodes::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        episode_number: Set(1),
+        title: Set("Pilot".into()),
+        air_date: Set(Some("2020-01-01".into())),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    (show.id, episode.id)
+}
+
+fn json_response(body: &str, status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+fn xml_response(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/xml")
+}
+
+const GROUPED_SEARCH_CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits max="1" default="1" />
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <movie-search available="yes" supportedParams="q,imdbid,tmdbid"/>
+    <tv-search available="yes" supportedParams="q,imdbid,tvdbid,season,ep"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies"/>
+    <category id="5000" name="TV"/>
+  </categories>
+</caps>"#;
+
+fn grouped_release_feed(guid: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-GRP</title>
+      <guid>{guid}</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>8589934592</size>
+      <enclosure url="http://tracker.example/dl/{guid}.torrent" length="8589934592" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="peers" value="45" />
+      <torznab:attr name="infohash" value="aaaabbbbccccddddeeeeffff0000111122223333" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223333" />
+    </item>
+  </channel>
+</rss>"#
+    )
+}
+
+fn tv_release_feed(guid: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Tool.Show.S01E01.1080p.WEB-DL.x264-GRP</title>
+      <guid>{guid}</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>1073741824</size>
+      <enclosure url="http://tracker.example/dl/{guid}.torrent" length="1073741824" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="5000" />
+      <torznab:attr name="seeders" value="20" />
+      <torznab:attr name="peers" value="25" />
+      <torznab:attr name="infohash" value="cccccccccccccccccccccccccccccccccccccccc" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc" />
+    </item>
+  </channel>
+</rss>"#
+    )
+}
+
+fn empty_feed() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel></channel>
+</rss>"#
+        .to_owned()
+}
+
+#[tokio::test]
+async fn lookup_tools_find_movies_and_shows() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .respond_with(json_response(TMDB_SEARCH, 200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/search/tv"))
+        .respond_with(json_response(TMDB_TV_SEARCH, 200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (mut state, _dir) = state().await;
+    state.tmdb_base_url = server.uri();
+    db::settings::set_secret(
+        &state.db,
+        &state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    let executor = ApiToolExecutor::new(state);
+    let adder = caller(&["library:add"]);
+
+    let movies = executor
+        .execute("lookup_movies", json!({ "term": "the matrix" }), &adder)
+        .await
+        .unwrap();
+    assert_eq!(movies.as_array().unwrap().len(), 3);
+    assert_eq!(movies[0]["tmdbId"], 603);
+    assert_eq!(movies[0]["title"], "The Matrix");
+
+    let shows = executor
+        .execute("lookup_shows", json!({ "term": "test" }), &adder)
+        .await
+        .unwrap();
+    assert_eq!(shows.as_array().unwrap().len(), 2);
+    assert_eq!(shows[0]["tmdbId"], 1001);
+    assert_eq!(shows[0]["title"], "Test Show");
+
+    assert!(matches!(
+        executor.execute("lookup_movies", json!({}), &adder).await,
+        Err(ToolError::InvalidArguments(_))
+    ));
+    assert_eq!(
+        executor
+            .execute(
+                "lookup_shows",
+                json!({ "term": "test" }),
+                &caller(&["library:read"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn add_show_runs_through_its_backing_route_and_emits_show_added() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .respond_with(json_response(TMDB_TV, 200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/1"))
+        .respond_with(json_response(TMDB_TV_S1, 200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/2"))
+        .respond_with(json_response(TMDB_TV_S2, 200))
+        .mount(&server)
+        .await;
+    let (mut state, dir) = state().await;
+    state.tmdb_base_url = server.uri();
+    db::settings::set_secret(
+        &state.db,
+        &state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    let root_path = dir.path().join("shows");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let root = root_folders::ActiveModel {
+        path: Set(root_path.to_string_lossy().into_owned()),
+        media_kind: Set("show".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let executor = ApiToolExecutor::new(state.clone());
+    let adder = caller(&["library:add"]);
+
+    let added = executor
+        .execute(
+            "add_show",
+            json!({ "tmdbId": 1001, "rootFolderId": root.id }),
+            &adder,
+        )
+        .await
+        .unwrap();
+    assert_eq!(added["tmdbId"], 1001);
+    assert_eq!(added["tvdbId"], 2001);
+    assert_eq!(added["title"], "Test Show");
+    assert_eq!(added["monitored"], true);
+    let show_id = added["id"].as_i64().unwrap();
+
+    let events = db::events::list(&state.db).await.unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.kind == "show.added")
+        .expect("show.added event");
+    assert_eq!(event.payload["showId"], json!(show_id));
+    assert_eq!(event.payload["tmdbId"], json!(1001));
+    assert_eq!(event.payload["tvdbId"], json!(2001));
+    assert_eq!(event.payload["libraryId"], json!(library_id));
+    assert_eq!(event.actor, "user-1");
+    assert_eq!(event.dedupe_key, Some(format!("show:{show_id}")));
+
+    for bad in [
+        json!({ "rootFolderId": root.id }),
+        json!({ "tmdbId": 1001, "rootFolderId": root.id, "seriesType": "wrong" }),
+        json!({ "tmdbId": 1001, "rootFolderId": root.id, "monitorNewItems": "some" }),
+        json!({ "tmdbId": 1001, "rootFolderId": root.id, "monitorOption": "wrong" }),
+    ] {
+        assert!(
+            matches!(
+                validate_arguments("add_show", &bad),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad}"
+        );
+        assert!(
+            matches!(
+                executor.execute("add_show", bad.clone(), &adder).await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn season_and_episode_monitoring_tools_change_the_flags() {
+    let (state, _dir) = state().await;
+    let (show_id, episode_id) = seed_show_with_episode(&state, 1001, "Tool Show").await;
+    let executor = ApiToolExecutor::new(state);
+    let editor = caller(&["library:edit"]);
+
+    let updated = executor
+        .execute(
+            "set_season_monitored",
+            json!({ "showId": show_id, "seasonNumber": 1, "monitored": false }),
+            &editor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["seasons"][0]["monitored"], false);
+    assert_eq!(updated["seasons"][0]["episodes"][0]["monitored"], false);
+
+    let updated = executor
+        .execute(
+            "set_episode_monitored",
+            json!({ "showId": show_id, "episodeId": episode_id, "monitored": true }),
+            &editor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["seasons"][0]["monitored"], false);
+    assert_eq!(updated["seasons"][0]["episodes"][0]["monitored"], true);
+
+    assert_eq!(
+        executor
+            .execute(
+                "set_season_monitored",
+                json!({ "showId": show_id, "seasonNumber": 1, "monitored": false }),
+                &caller(&["library:read"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn request_decision_tools_run_and_emit_their_events() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .respond_with(json_response(TMDB_MOVIE, 200))
+        .mount(&server)
+        .await;
+    let (mut state, dir) = state().await;
+    state.tmdb_base_url = server.uri();
+    db::settings::set_secret(
+        &state.db,
+        &state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    db::testing::insert_user(&state.db, "user-1").await;
+    db::testing::insert_user(&state.db, "other-user").await;
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let root_path = dir.path().join("movies");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let root = root_folders::ActiveModel {
+        path: Set(root_path.to_string_lossy().into_owned()),
+        media_kind: Set("movie".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("default movie profile");
+
+    let insert_request = |requester: &str, title: &str| {
+        let db = state.db.clone();
+        let root_id = root.id;
+        let profile_id = profile.id;
+        let requester = requester.to_owned();
+        let title = title.to_owned();
+        async move {
+            media_requests::ActiveModel {
+                target_kind: Set("movie".into()),
+                tmdb_id: Set(Some(603)),
+                title: Set(title),
+                library_id: Set(library_id),
+                root_folder_id: Set(Some(root_id)),
+                quality_profile_id: Set(Some(profile_id)),
+                requester_id: Set(Some(requester)),
+                requester_name: Set("Requester".into()),
+                state: Set("pending".into()),
+                created_at: Set(db::now()),
+                updated_at: Set(db::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap()
+            .id
+        }
+    };
+
+    let executor = ApiToolExecutor::new(state.clone());
+    let denied_id = insert_request("other-user", "Denied Movie").await;
+    let denied = executor
+        .execute(
+            "deny_request",
+            json!({ "id": denied_id, "reason": "not wanted" }),
+            &caller(&["requests:approve"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied["state"], "denied");
+    assert_eq!(denied["denyReason"], "not wanted");
+
+    let cancelled_id = insert_request("user-1", "Cancelled Movie").await;
+    let cancelled = executor
+        .execute(
+            "cancel_request",
+            json!({ "id": cancelled_id }),
+            &caller(&["requests:create"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled["state"], "cancelled");
+
+    let approved_id = insert_request("other-user", "The Matrix").await;
+    let approved = executor
+        .execute(
+            "approve_request",
+            json!({ "id": approved_id }),
+            &caller(&["requests:approve", "library:add"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved["state"], "fulfilled");
+    assert!(approved["movieId"].as_i64().is_some());
+
+    let events = db::events::list(&state.db).await.unwrap();
+    let denied_event = events
+        .iter()
+        .find(|event| event.kind == "request.denied")
+        .expect("request.denied event");
+    assert_eq!(denied_event.payload["requestId"], json!(denied_id));
+    assert_eq!(denied_event.payload["state"], "denied");
+    assert_eq!(denied_event.payload["reason"], "not wanted");
+    assert_eq!(denied_event.actor, "user-1");
+    assert_eq!(
+        denied_event.dedupe_key,
+        Some(format!("request:{denied_id}"))
+    );
+
+    let approved_event = events
+        .iter()
+        .find(|event| event.kind == "request.approved")
+        .expect("request.approved event");
+    assert_eq!(approved_event.payload["requestId"], json!(approved_id));
+    assert_eq!(approved_event.payload["state"], "approved");
+    assert_eq!(approved_event.payload["selfApproval"], false);
+    assert_eq!(approved_event.actor, "user-1");
+    assert_eq!(
+        approved_event.dedupe_key,
+        Some(format!("request:{approved_id}"))
+    );
+    assert!(events.iter().any(|event| event.kind == "movie.added"));
+    assert!(events.iter().all(|event| event.kind != "request.cancelled"));
+
+    assert_eq!(
+        executor
+            .execute(
+                "deny_request",
+                json!({ "id": denied_id }),
+                &caller(&["requests:create"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert!(matches!(
+        executor
+            .execute(
+                "cancel_request",
+                json!({ "id": cancelled_id }),
+                &caller(&["requests:create"])
+            )
+            .await,
+        Err(ToolError::Failed(_))
+    ));
+    assert!(matches!(
+        executor
+            .execute("deny_request", json!({}), &caller(&["requests:approve"]))
+            .await,
+        Err(ToolError::InvalidArguments(_))
+    ));
+}
+
+#[tokio::test]
+async fn blocklist_collection_library_and_subtitle_tools_run_and_check_permissions() {
+    let (state, _dir) = state().await;
+    let movie_id = seed_movie(&state).await;
+    let (show_id, _episode_id) = seed_show_with_episode(&state, 1001, "Subtitle Show").await;
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let db = state.db.clone();
+    let executor = ApiToolExecutor::new(state);
+
+    let entry = blocklist::ActiveModel {
+        movie_id: Set(Some(movie_id)),
+        show_id: Set(None),
+        release_title: Set("Bad.Release".into()),
+        release_title_normalized: Set("bad release".into()),
+        indexer_id: Set(None),
+        reason: Set("failed".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let listed = executor
+        .execute("list_blocklist", json!({}), &caller(&["queue:manage"]))
+        .await
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], entry.id);
+    assert_eq!(listed[0]["releaseTitle"], "Bad.Release");
+    assert_eq!(
+        executor
+            .execute(
+                "remove_blocklist_item",
+                json!({ "id": entry.id }),
+                &caller(&["queue:read"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "remove_blocklist_item",
+                json!({ "id": entry.id }),
+                &caller(&["queue:manage"])
+            )
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    assert!(
+        db::downloads::find_blocklist(&db, entry.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let collection = collections::ActiveModel {
+        tmdb_id: Set(2344),
+        title: Set("The Matrix Collection".into()),
+        sort_title: Set("matrix collection".into()),
+        monitored: Set(false),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let listed = executor
+        .execute("list_collections", json!({}), &caller(&["library:read"]))
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == collection.id)
+    );
+    assert!(matches!(
+        validate_arguments("update_collection", &json!({ "id": collection.id })),
+        Err(ToolError::InvalidArguments(_))
+    ));
+    let updated = executor
+        .execute(
+            "update_collection",
+            json!({
+                "id": collection.id,
+                "monitored": false,
+                "minimumAvailability": "inCinemas",
+            }),
+            &caller(&["library:edit"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["minimumAvailability"], "inCinemas");
+    assert_eq!(
+        executor
+            .execute(
+                "update_collection",
+                json!({ "id": collection.id, "monitored": false }),
+                &caller(&["library:read"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+
+    let libraries = executor
+        .execute("list_libraries", json!({}), &caller(&["settings:read"]))
+        .await
+        .unwrap();
+    assert!(
+        libraries
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == library_id)
+    );
+    assert_eq!(
+        executor
+            .execute("list_libraries", json!({}), &caller(&["library:read"]))
+            .await,
+        Err(ToolError::Forbidden)
+    );
+
+    let manager = caller(&["subtitles:manage"]);
+    let scanned = executor
+        .execute("scan_movie_subtitles", json!({ "id": movie_id }), &manager)
+        .await
+        .unwrap();
+    assert!(scanned["subtitles"].is_array());
+    let scanned = executor
+        .execute("scan_show_subtitles", json!({ "id": show_id }), &manager)
+        .await
+        .unwrap();
+    assert!(scanned["subtitles"].is_array());
+    assert_eq!(
+        executor
+            .execute(
+                "search_movie_subtitles",
+                json!({
+                    "movieId": movie_id,
+                    "fileId": 999,
+                    "language": "en",
+                    "kind": "hi",
+                }),
+                &manager,
+            )
+            .await,
+        Err(ToolError::NotFound)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "search_episode_subtitles",
+                json!({ "showId": show_id, "fileId": 999 }),
+                &manager,
+            )
+            .await,
+        Err(ToolError::NotFound)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "download_movie_subtitle",
+                json!({
+                    "movieId": movie_id,
+                    "fileId": 999,
+                    "providerId": "p1",
+                    "language": "en",
+                    "kind": "normal",
+                }),
+                &manager,
+            )
+            .await,
+        Err(ToolError::NotFound)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "download_episode_subtitle",
+                json!({
+                    "showId": show_id,
+                    "fileId": 999,
+                    "providerId": "p1",
+                    "language": "en",
+                    "kind": "normal",
+                }),
+                &manager,
+            )
+            .await,
+        Err(ToolError::NotFound)
+    );
+    for bad in [
+        json!({ "movieId": movie_id, "fileId": 1, "providerId": "", "language": "en", "kind": "normal" }),
+        json!({ "movieId": movie_id, "fileId": 1, "providerId": "p1", "language": "", "kind": "normal" }),
+    ] {
+        assert!(
+            matches!(
+                validate_arguments("download_movie_subtitle", &bad),
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        executor
+            .execute(
+                "scan_movie_subtitles",
+                json!({ "id": movie_id }),
+                &caller(&["library:read"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+    assert_eq!(
+        executor
+            .execute(
+                "search_season_releases",
+                json!({ "showId": show_id, "seasonNumber": 1 }),
+                &caller(&["library:read"])
+            )
+            .await,
+        Err(ToolError::Forbidden)
+    );
+}
+
+async fn add_event_rule(state: &AppState, event_kind: &str) {
+    db::ai_rules::create(
+        &state.db,
+        "user-1",
+        db::ai_rules::Values {
+            name: format!("Watch {event_kind}"),
+            enabled: true,
+            event_kind: event_kind.to_owned(),
+            schedule: None,
+            next_run_at: None,
+            filters: json!({}),
+            prompt_template: "Event {{kind}}".into(),
+            provider_id: None,
+            tools: Vec::new(),
+            auto_approve: Vec::new(),
+            debounce_seconds: 0,
+            cooldown_seconds: 0,
+            max_runs_per_hour: 60,
+            max_tokens_per_day: 100_000,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agent_tagged_tool_events_do_not_queue_rule_runs() {
+    let server = MockServer::start().await;
+    for (endpoint, body) in [
+        ("/3/tv/1001", TMDB_TV),
+        ("/3/tv/1001/season/1", TMDB_TV_S1),
+        ("/3/tv/1001/season/2", TMDB_TV_S2),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(json_response(body, 200))
+            .mount(&server)
+            .await;
+    }
+    let (mut state, dir) = state().await;
+    state.tmdb_base_url = server.uri();
+    db::settings::set_secret(
+        &state.db,
+        &state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new("fixture-key-0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    db::testing::insert_user(&state.db, "user-1").await;
+    db::testing::insert_user(&state.db, "requester").await;
+    for kind in [
+        "show.added",
+        "show.requested",
+        "request.approved",
+        "request.denied",
+    ] {
+        add_event_rule(&state, kind).await;
+    }
+    let library_id = db::libraries::default_id(&state.db).await.unwrap().unwrap();
+    let movies_dir = dir.path().join("movies-agent");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    let movie_root = root_folders::ActiveModel {
+        path: Set(movies_dir.to_string_lossy().into_owned()),
+        media_kind: Set("movie".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let (movie_id, _) = seed_movie_with_profile(&state, 603, "The Matrix", movie_root.id).await;
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("movie profile");
+    let movie_root_id = db::movies::find(&state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .model
+        .root_folder_id;
+    let insert_request = |tmdb_id: i32, title: &str| {
+        let db = state.db.clone();
+        let root_id = movie_root_id;
+        let profile_id = profile.id;
+        let title = title.to_owned();
+        async move {
+            media_requests::ActiveModel {
+                target_kind: Set("movie".into()),
+                tmdb_id: Set(Some(tmdb_id)),
+                title: Set(title),
+                library_id: Set(library_id),
+                root_folder_id: Set(Some(root_id)),
+                quality_profile_id: Set(Some(profile_id)),
+                requester_id: Set(Some("requester".into())),
+                requester_name: Set("User".into()),
+                state: Set("pending".into()),
+                created_at: Set(db::now()),
+                updated_at: Set(db::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let deny_id = insert_request(604, "Denied Movie").await;
+    let approve_id = insert_request(603, "The Matrix").await;
+    let shows_dir = dir.path().join("shows-agent");
+    std::fs::create_dir_all(&shows_dir).unwrap();
+    let show_root = root_folders::ActiveModel {
+        path: Set(shows_dir.to_string_lossy().into_owned()),
+        media_kind: Set("show".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let check = state.clone();
+    let executor = ApiToolExecutor::new(state);
+    let agent = |permissions: &[&str]| caller(permissions).with_agent("assistant");
+
+    executor
+        .execute(
+            "request_media",
+            json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": show_root.id }),
+            &agent(&["requests:create"]),
+        )
+        .await
+        .unwrap();
+    executor
+        .execute(
+            "add_show",
+            json!({ "tmdbId": 1001, "rootFolderId": show_root.id }),
+            &agent(&["library:add"]),
+        )
+        .await
+        .unwrap();
+    executor
+        .execute(
+            "deny_request",
+            json!({ "id": deny_id, "reason": "no" }),
+            &agent(&["requests:approve"]),
+        )
+        .await
+        .unwrap();
+    executor
+        .execute(
+            "approve_request",
+            json!({ "id": approve_id }),
+            &agent(&["requests:approve", "library:add"]),
+        )
+        .await
+        .unwrap();
+
+    let events = db::events::list(&check.db).await.unwrap();
+    for kind in [
+        "show.added",
+        "show.requested",
+        "request.approved",
+        "request.denied",
+    ] {
+        let event = events
+            .iter()
+            .find(|event| event.kind == kind)
+            .unwrap_or_else(|| panic!("missing {kind} event: {events:?}"));
+        assert_eq!(event.actor, "agent:assistant", "{kind}: {event:?}");
+    }
+    assert!(
+        db::ai_rules::list_pending_runs(&check.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn agent_tagged_subtitle_download_does_not_queue_rule_runs() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/subtitles"))
+        .and(query_param("languages", "en"))
+        .respond_with(json_response(OS_SEARCH, 200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json_response(OS_LOGIN, 200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/download"))
+        .and(body_json(json!({ "file_id": 90001 })))
+        .respond_with(json_response(
+            &OS_DOWNLOAD.replace("{{base}}", &server.uri()),
+            200,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/files/90001/The.Matrix.1999.1080p.BluRay.x264-GROUP.srt",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(OS_SUBTITLE_FILE))
+        .mount(&server)
+        .await;
+    let (mut state, dir) = state().await;
+    state.opensubtitles_base_url = server.uri();
+    state.subtitles_min_delay = Duration::ZERO;
+    db::testing::insert_user(&state.db, "user-1").await;
+    add_event_rule(&state, "subtitle.downloaded").await;
+    db::settings::set_i64(&state.db, "subtitles.minimum_score", 40)
+        .await
+        .unwrap();
+    db::settings::set_bool(&state.db, "subtitles.exclude_machine_translated", false)
+        .await
+        .unwrap();
+    for (key, value) in [
+        ("subtitles.opensubtitles.api_key", "key-123"),
+        ("subtitles.opensubtitles.username", "neo"),
+        ("subtitles.opensubtitles.password", "pw"),
+    ] {
+        db::settings::set_secret(
+            &state.db,
+            &state.secrets,
+            key,
+            &db::secret::Secret::new(value),
+        )
+        .await
+        .unwrap();
+    }
+    let library_id = db::libraries::default_id(&state.db).await.unwrap().unwrap();
+    let movies_dir = dir.path().join("movies-subtitle-agent");
+    let movie_dir = movies_dir.join("The Matrix (1999)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    std::fs::write(movie_dir.join("Matrix.mkv"), b"video").unwrap();
+    let root = root_folders::ActiveModel {
+        path: Set(movies_dir.to_string_lossy().into_owned()),
+        media_kind: Set("movie".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("movie profile");
+    let movie = db::movies::create(
+        &state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id: 603,
+                imdb_id: Some("tt0133093".into()),
+                title: "The Matrix".into(),
+                original_title: None,
+                original_language: Some("en".into()),
+                sort_title: "matrix".into(),
+                year: 1999,
+                overview: None,
+                runtime: Some(136),
+                status: "released".into(),
+                in_cinemas: None,
+                digital_release: Some("1999-03-31".into()),
+                physical_release: None,
+                poster_path: None,
+                genres: Vec::new(),
+            },
+            collection_id: None,
+            root_folder_id: root.id,
+            folder_name: "The Matrix (1999)".into(),
+            monitored: true,
+            minimum_availability: "released".into(),
+        },
+        &[profile.id],
+        &[],
+    )
+    .await
+    .unwrap();
+    let file = movie_files::ActiveModel {
+        movie_id: Set(movie.model.id),
+        relative_path: Set("Matrix.mkv".into()),
+        size: Set(5),
+        quality_id: Set(7),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let check = state.clone();
+    let executor = ApiToolExecutor::new(state);
+    let downloaded = executor
+        .execute(
+            "download_movie_subtitle",
+            json!({
+                "movieId": movie.model.id,
+                "fileId": file.id,
+                "providerId": "90001",
+                "language": "en",
+                "kind": "normal"
+            }),
+            &caller(&["subtitles:manage"]).with_agent("assistant"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(downloaded["language"], "en");
+    let events = db::events::list(&check.db).await.unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.kind == "subtitle.downloaded")
+        .expect("subtitle.downloaded event");
+    assert_eq!(event.actor, "agent:assistant");
+    assert_eq!(event.payload["libraryId"], json!(library_id));
+    assert!(
+        db::ai_rules::list_pending_runs(&check.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

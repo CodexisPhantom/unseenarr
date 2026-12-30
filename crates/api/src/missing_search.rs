@@ -1251,7 +1251,14 @@ async fn grab_best_tv_release<'a>(
     actor: &str,
 ) -> Option<&'a TvRelease> {
     let release = releases.iter().find(|release| release.accepted)?;
-    match grab_cached(state, &release.id, actor).await {
+    match grab_cached(
+        state,
+        &release.id,
+        actor,
+        db::indexer_history::Source::Automatic,
+    )
+    .await
+    {
         Ok(_) => Some(release),
         Err(problem) => {
             tracing::warn!(
@@ -1517,7 +1524,14 @@ async fn grab_best(state: &AppState, releases: &[crate::releases::Release], acto
     let Some(release) = releases.iter().find(|release| release.accepted) else {
         return 0;
     };
-    match grab_cached(state, &release.id, actor).await {
+    match grab_cached(
+        state,
+        &release.id,
+        actor,
+        db::indexer_history::Source::Automatic,
+    )
+    .await
+    {
         Ok(_) => 1,
         Err(problem) => {
             tracing::warn!(

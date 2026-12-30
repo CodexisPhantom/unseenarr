@@ -18,7 +18,7 @@ pub const MAX_TOOL_ITERATIONS: usize = 8;
 /// Most tool calls one assistant turn may execute.
 pub const MAX_TOOL_CALLS_PER_TURN: usize = 16;
 /// Most tokens one assistant turn may spend, estimated or reported.
-pub const MAX_TOKENS_PER_TURN: u64 = 100_000;
+pub const MAX_TOKENS_PER_TURN: u64 = 250_000;
 /// Longest one provider call may take before the turn stops with a timeout.
 pub const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Characters per estimated token when a provider reports no usage.

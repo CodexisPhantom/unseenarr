@@ -1315,6 +1315,29 @@ async fn an_imported_movie_gets_a_subtitle_in_each_wanted_language() {
         let path = lib.movie_dir.join(name);
         assert_eq!(fs::read(path).unwrap(), SUBTITLE_FILE);
     }
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let downloaded = loop {
+        let events = db::events::list(&lib.app.state.db).await.unwrap();
+        let downloaded: Vec<_> = events
+            .into_iter()
+            .filter(|event| event.kind == "subtitle.downloaded")
+            .collect();
+        if downloaded.len() >= 2 || tokio::time::Instant::now() >= deadline {
+            break downloaded;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(downloaded.len(), 2, "{downloaded:?}");
+    assert!(
+        downloaded.iter().all(|event| {
+            event.payload["libraryId"] == json!(library_id) && event.payload["movieId"] == json!(id)
+        }),
+        "{downloaded:?}"
+    );
 }
 
 #[tokio::test]
@@ -1499,6 +1522,26 @@ async fn a_chosen_candidate_is_downloaded_once_and_never_overwrites() {
         SUBTITLE_FILE
     );
     assert_eq!(downloads_requested(&server).await, 1);
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let downloaded = events
+        .iter()
+        .find(|event| event.kind == "subtitle.downloaded")
+        .expect("subtitle.downloaded event");
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(downloaded.payload["subtitleId"], reply["id"]);
+    assert_eq!(downloaded.payload["libraryId"], json!(library_id));
+    assert_eq!(downloaded.payload["movieId"], json!(id));
+    assert_eq!(downloaded.payload["movieFileId"], json!(fid));
+    assert_eq!(downloaded.payload["language"], "en");
+    assert_eq!(downloaded.payload["kind"], "normal");
+    assert_eq!(downloaded.payload["providerId"], "90001");
+    assert_eq!(
+        downloaded.dedupe_key,
+        Some(format!("subtitle:{}", reply["id"]))
+    );
 
     // The same language and kind again: refused before quota is spent.
     let (status, reply) = lib
@@ -2360,6 +2403,22 @@ async fn a_chosen_episode_candidate_is_downloaded_once_and_deleted() {
         SUBTITLE_FILE
     );
     assert_eq!(downloads_requested(&server).await, 1);
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&app.state.db).await.unwrap();
+    let downloaded = events
+        .iter()
+        .find(|event| event.kind == "subtitle.downloaded")
+        .expect("subtitle.downloaded event");
+    assert_eq!(downloaded.payload["subtitleId"], reply["id"]);
+    assert_eq!(downloaded.payload["libraryId"], json!(library_id));
+    assert_eq!(downloaded.payload["showId"], json!(seed.show_id));
+    assert_eq!(downloaded.payload["episodeFileId"], json!(seed.file_id));
+    assert_eq!(downloaded.payload["language"], "en");
+    assert_eq!(downloaded.payload["kind"], "normal");
+    assert_eq!(downloaded.payload["providerId"], "90001");
 
     // The same language and kind again: refused before quota is spent.
     let (status, reply) = app
@@ -2815,6 +2874,23 @@ async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
     assert!(
         rows.iter()
             .all(|r| r.provider.as_deref() == Some("opensubtitles"))
+    );
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&app.state.db).await.unwrap();
+    let downloaded: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "subtitle.downloaded")
+        .collect();
+    assert_eq!(downloaded.len(), 2, "{downloaded:?}");
+    assert!(
+        downloaded.iter().all(|event| {
+            event.payload["libraryId"] == json!(library_id)
+                && event.payload["showId"] == json!(seed.show_id)
+        }),
+        "{downloaded:?}"
     );
 
     // Nothing is wanted any more.

@@ -235,10 +235,12 @@ In order:
   and last path component. People enter connection details in the web
   interface.
 - Settings writes, task runs, indexer, download client and notification
-  writes, and every delete are destructive or security relevant. They wait for
-  a person, never auto-approve and MCP clients must confirm them. Quality
-  profile, custom format, quality size, language profile, tag and TRaSH apply
-  and sync writes are mutate.
+  writes, blocklist removals, and every delete are destructive or security
+  relevant. They wait for a person, never auto-approve and MCP clients must
+  confirm them. Quality profile, custom format, quality size, language
+  profile, tag and TRaSH apply and sync writes, title adds and monitoring,
+  automatic searches, request decisions, subtitle scans and downloads, and
+  collection changes are mutate.
 - Mutating calls are stored in `ai_approvals` with the exact arguments and
   wait for a person to approve them. The approval flow reloads the approver's
   live permissions and library scope. Destructive tools are never
@@ -259,7 +261,7 @@ In order:
 |---|---|
 | User passwords | Argon2id hash (auth library, see Passwords) |
 | Unseenarr API keys | SHA-256 hash; shown once at creation; a short prefix is stored for display |
-| Indexer keys (including keys of indexers imported from Prowlarr), download client passwords, TMDB key, proxy credentials, import source keys, notification target URLs, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
+| Indexer keys (including keys of indexers imported from Prowlarr), download client passwords, TMDB key, proxy URLs and credentials, import source keys, notification target URLs, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
 
 Encryption of integration secrets:
 
@@ -297,7 +299,7 @@ resource, and never appear in logs or in the audit log.
 Indexers, download clients, import sources and AI providers are often on the
 local network, so private addresses cannot be blocked. The check is:
 
-- Scheme `http` or `https` only (proxy: also `socks5` and `socks5h`).
+- Scheme `http` or `https` only (proxy: also `socks4`, `socks5` and `socks5h`).
 - No link-local addresses (`169.254.0.0/16`, `fe80::/10`), which include the
   cloud metadata address, and no unspecified, broadcast or multicast
   addresses.
@@ -307,8 +309,12 @@ local network, so private addresses cannot be blocked. The check is:
   resolved-address check does not apply to a proxied target; the check on
   the URL text itself still does. A target that bypasses the proxy gets
   the resolved-address check.
-- Proxy environment variables (`HTTP_PROXY` and others) are ignored; the
-  only proxy is the one in settings, and it applies to indexer traffic only.
+- Proxy environment variables (`HTTP_PROXY` and others) are ignored. Named
+  proxies in the `proxies` table apply to indexer traffic only; an indexer
+  assigned to a proxy fails rather than connecting directly when that proxy
+  cannot be used. HTTP, HTTPS and SOCKS5 proxies resolve the target name, so
+  the resolved-address check does not apply to their targets; SOCKS4 resolves
+  the target name locally and keeps the check.
 - Release files (`.torrent` and NZB) are fetched by Unseenarr itself through
   the indexer client, not by a download client. The request URL and every
   redirect pass the checks above, and the body is capped at 4 MiB before

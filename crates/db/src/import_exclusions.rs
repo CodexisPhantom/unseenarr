@@ -48,7 +48,7 @@ async fn matching<C: ConnectionTrait>(
 }
 
 async fn exclude(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     kind: &str,
     tmdb_id: Option<i32>,
     tvdb_id: Option<i32>,
@@ -80,7 +80,7 @@ async fn exclude(
 
 /// Records a movie on the exclusion list by TMDB id.
 pub async fn exclude_movie(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tmdb_id: i32,
     title: &str,
 ) -> Result<(), DbErr> {
@@ -89,7 +89,7 @@ pub async fn exclude_movie(
 
 /// Records a show on the exclusion list by whichever provider ids it has.
 pub async fn exclude_show(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tmdb_id: Option<i32>,
     tvdb_id: Option<i32>,
     title: &str,

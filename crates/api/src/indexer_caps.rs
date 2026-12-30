@@ -456,7 +456,8 @@ mod tests {
             &self,
             _caps: &Caps,
             _category_ids: &[i32],
-        ) -> Result<Vec<IndexerRelease>, IndexerError> {
+            _offset: u32,
+        ) -> Result<unseenarr_core::indexer::FeedPage<IndexerRelease>, IndexerError> {
             Err(IndexerError::Unsupported(
                 "not used in this test".to_owned(),
             ))

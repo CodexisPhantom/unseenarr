@@ -17,6 +17,7 @@
 		grabLabel,
 		grabProblemMessage,
 		isGrabDisabled,
+		otherSources,
 		qualityChoices,
 		rejectionText,
 		sortReleases,
@@ -295,6 +296,7 @@
 				</Table.Header>
 				<Table.Body>
 					{#each rows as release (release.id)}
+						{@const others = otherSources(release)}
 						<Table.Row class={release.accepted ? '' : 'opacity-60'}>
 							<Table.Cell class="max-w-md whitespace-normal break-all">
 								{release.title}
@@ -314,7 +316,30 @@
 									</p>
 								{/if}
 							</Table.Cell>
-							<Table.Cell>{release.indexerName}</Table.Cell>
+							<Table.Cell>
+								{release.indexerName}
+								{#if others.length > 0}
+									<ul class="mt-1 grid gap-1 text-xs text-muted-foreground">
+										{#each others as source (source.id)}
+											<li>
+												<div class="flex flex-wrap items-center gap-1">
+													<span>Also on {source.indexerName}</span>
+													{#if !source.accepted}
+														<Badge variant="destructive" class="px-1 py-0 text-[10px]">
+															Rejected
+														</Badge>
+													{/if}
+												</div>
+												{#if !source.accepted && source.rejections.length > 0}
+													<p class="whitespace-pre-line text-destructive">
+														{rejectionText(source)}
+													</p>
+												{/if}
+											</li>
+										{/each}
+									</ul>
+								{/if}
+							</Table.Cell>
 							<Table.Cell>{release.qualityName}</Table.Cell>
 							<Table.Cell class="text-end">{formatBytes(release.size)}</Table.Cell>
 							<Table.Cell class="text-end">{release.seeders ?? '—'}</Table.Cell>

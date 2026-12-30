@@ -1,161 +1,250 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
-	import FieldError from '#lib/components/field-error.svelte';
+	import ProxyFormDialog from '#lib/components/proxy-form-dialog.svelte';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
-	import { changes, draftOf, summary, type Draft } from '#lib/proxy.js';
-	import { applyError, problemError } from '#lib/problem-errors.js';
+	import * as Field from '#lib/components/ui/field/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import * as Table from '#lib/components/ui/table/index.js';
+	import type { Proxy } from '#lib/proxy.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
 
-	const settings = createQuery(() => ({
-		queryKey: ['proxy-settings'],
+	const proxies = createQuery(() => ({
+		queryKey: ['proxies'],
 		queryFn: async () => {
-			const { data, error } = await api.GET('/api/v1/settings/proxy');
-			if (!data) throw new Error(error?.detail ?? 'The proxy settings could not be loaded.');
+			const { data, error } = await api.GET('/api/v1/proxies');
+			if (!data) throw new Error(error?.detail ?? 'The proxies could not be loaded.');
 			return data;
 		}
 	}));
 
-	let draft = $state<Draft>({ url: '', bypassLocal: true });
+	let editing = $state<Proxy | null>(null);
+	let formOpen = $state(false);
+	let removing = $state<Proxy | null>(null);
+	let replacement = $state('none');
 	let failure = $state('');
-	let fieldErrors = $state<Record<string, string>>({});
-	let result = $state('');
+	/** The last test result per proxy id: what it learned, or the problem text. */
+	let results = $state<Record<number, { ok: boolean; text: string }>>({});
+	let testing = $state<number | null>(null);
 
-	// Fill the form once the settings arrive, and again after each save.
-	$effect(() => {
-		if (settings.data) draft = draftOf(settings.data);
-	});
-
-	const body = $derived(settings.data ? changes(draft, settings.data) : {});
-	const dirty = $derived(Object.keys(body).length > 0);
+	const otherProxies = $derived(
+		(proxies.data ?? []).filter((proxy) => proxy.id !== removing?.id)
+	);
+	const replacementOptions = $derived([
+		{ value: 'none', label: 'No proxy (connect directly)' },
+		...otherProxies.map((proxy) => ({ value: String(proxy.id), label: proxy.name }))
+	]);
+	const replacementLabel = $derived(
+		replacementOptions.find((option) => option.value === replacement)?.label ??
+			'No proxy (connect directly)'
+	);
 
 	const queryClient = useQueryClient();
-
-	function showError(error: Error) {
-		const applied = applyError(error, { fields: ['url'] });
-		fieldErrors = applied.fields;
-		failure = applied.formError;
-	}
-
-	const save = createMutation(() => ({
-		mutationFn: async (patch: { url?: string; bypassLocal?: boolean }) => {
-			const { error } = await api.PUT('/api/v1/settings/proxy', { body: patch });
-			if (error) throw problemError(error);
-		},
-		onSuccess: () => {
-			failure = '';
-			fieldErrors = {};
-			result = '';
-		},
-		onError: showError,
-		onSettled: () => queryClient.invalidateQueries({ queryKey: ['proxy-settings'] })
-	}));
 	const test = createMutation(() => ({
-		mutationFn: async () => {
-			const { data, error } = await api.POST('/api/v1/settings/proxy/test', { body: {} });
-			if (!data) throw problemError(error, 'The test failed.');
-			return data;
+		mutationFn: async (proxy: Proxy) => {
+			testing = proxy.id;
+			const { data, error } = await api.POST('/api/v1/proxies/{id}/test', {
+				params: { path: { id: proxy.id } },
+				body: {}
+			});
+			results[proxy.id] = data
+				? {
+						ok: true,
+						text: `The proxy carried a request. The target answered HTTP ${data.status}.`
+					}
+				: { ok: false, text: error?.detail ?? error?.title ?? 'The test failed.' };
 		},
-		onSuccess: (data) => {
-			failure = '';
-			result = `The proxy carried a request. The target answered HTTP ${data.status}.`;
+		onError: (error, proxy) => {
+			results[proxy.id] = { ok: false, text: error.message || 'The test failed.' };
 		},
-		onError: (error) => {
-			result = '';
-			showError(error);
+		onSettled: () => (testing = null)
+	}));
+	const remove = createMutation(() => ({
+		mutationFn: async ({
+			proxy,
+			replacementProxyId
+		}: {
+			proxy: Proxy;
+			replacementProxyId: number | null;
+		}) => {
+			const { error } = await api.DELETE('/api/v1/proxies/{id}', {
+				params: { path: { id: proxy.id } },
+				body: { replacementProxyId }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => (failure = ''),
+		onError: (error) => (failure = error.message),
+		onSettled: async () => {
+			await queryClient.invalidateQueries({ queryKey: ['proxies'] });
+			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
 		}
 	}));
+
+	function openForm(proxy: Proxy | null) {
+		editing = proxy;
+		formOpen = true;
+	}
+
+	function openRemove(proxy: Proxy) {
+		replacement = 'none';
+		removing = proxy;
+	}
+
+	function confirmRemove() {
+		if (!removing) return;
+		const replacementProxyId = replacement === 'none' ? null : Number(replacement);
+		remove.mutate({ proxy: removing, replacementProxyId });
+		removing = null;
+	}
 </script>
 
 <section aria-labelledby="proxy-title">
-	<h2 id="proxy-title" class="text-lg font-semibold">Proxy for indexers</h2>
+	<div class="flex items-center justify-between gap-4">
+		<h2 id="proxy-title" class="text-lg font-semibold">Proxies</h2>
+		{#if manage}
+			<Button size="sm" onclick={() => openForm(null)}>Add proxy</Button>
+		{/if}
+	</div>
 	<p class="mt-1 text-sm text-muted-foreground">
-		Indexer requests can go through an HTTP, HTTPS or SOCKS5 proxy, so that an indexer does not see
-		this server's address. Each indexer has a switch to use it. TMDB, download clients and imports
-		never use it.
+		Each indexer can send its requests through one of these proxies, so that the indexer does not
+		see this server's address. HTTP, HTTPS, SOCKS4, SOCKS5 and SOCKS5h are supported. TMDB,
+		download clients and imports never use a proxy.
 	</p>
 
-	{#if settings.isPending}
+	{#if failure}
+		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
+	{/if}
+
+	{#if proxies.isPending}
 		<p class="mt-4 text-muted-foreground">Loading…</p>
-	{:else if settings.isError}
-		<p class="mt-4 text-destructive">{settings.error.message}</p>
+	{:else if proxies.isError}
+		<p class="mt-4 text-destructive">{proxies.error.message}</p>
+	{:else if proxies.data.length === 0}
+		<p class="mt-4 text-muted-foreground">No proxy yet.</p>
 	{:else}
-		{@const current = settings.data}
-		{@const note = summary(current)}
-		<form
-			class="mt-4 grid max-w-xl gap-4"
-			onsubmit={(event) => {
-				event.preventDefault();
-				save.mutate(body);
-			}}
-		>
-			<div class="grid gap-2">
-				<Label for="proxy-url">Proxy URL</Label>
-				<Input
-					id="proxy-url"
-					type="text"
-					autocomplete="off"
-					class="font-mono"
-					placeholder="socks5://user:password@proxy.example:1080"
-					disabled={!manage || current.overridden.includes('url')}
-					bind:value={draft.url}
-				/>
-				<FieldError message={fieldErrors.url} />
-				{#if note}
-					<p class="text-xs text-muted-foreground">
-						Set: <code>{note}</code>. Leave the field empty to keep it.
-					</p>
-				{/if}
-				{#if current.overridden.includes('url')}
-					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-				{/if}
-			</div>
-			<div class="flex items-center gap-2">
-				<Switch
-					id="proxy-bypass-local"
-					disabled={!manage || current.overridden.includes('bypassLocal')}
-					bind:checked={draft.bypassLocal}
-				/>
-				<Label for="proxy-bypass-local">Skip the proxy for local addresses</Label>
-				{#if current.overridden.includes('bypassLocal')}
-					<Badge variant="secondary">Set by an environment variable</Badge>
-				{/if}
-			</div>
-			{#if failure}
-				<p role="alert" class="text-sm text-destructive">{failure}</p>
-			{/if}
-			{#if result}
-				<p role="status" class="text-sm text-muted-foreground">{result}</p>
-			{/if}
-			{#if manage}
-				<div class="flex flex-wrap gap-2">
-					<Button type="submit" disabled={!dirty || save.isPending}>Save</Button>
-					<Button
-						type="button"
-						variant="outline"
-						disabled={!current.hasUrl || test.isPending}
-						onclick={() => test.mutate()}
-					>
-						Test
-					</Button>
-					{#if current.hasUrl && !current.overridden.includes('url')}
-						<Button
-							type="button"
-							variant="outline"
-							disabled={save.isPending}
-							onclick={() => save.mutate({ url: '' })}
-						>
-							Remove the proxy
-						</Button>
-					{/if}
-				</div>
-			{/if}
-		</form>
+		<Table.Root class="mt-4">
+			<Table.Header>
+				<Table.Row>
+					<Table.Head>Name</Table.Head>
+					<Table.Head>Address</Table.Head>
+					<Table.Head>Local addresses</Table.Head>
+					<Table.Head>Indexers</Table.Head>
+					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
+				</Table.Row>
+			</Table.Header>
+			<Table.Body>
+				{#each proxies.data as proxy (proxy.id)}
+					<Table.Row>
+						<Table.Cell>
+							{proxy.name}
+							{#if proxy.hasCredentials}
+								<Badge variant="secondary" class="ms-2">Credentials</Badge>
+							{/if}
+							{#if proxy.urlMustBeReentered}
+								<Badge variant="destructive" class="ms-2">URL must be re-entered</Badge>
+							{/if}
+							{#if proxy.urlInvalid}
+								<Badge variant="destructive" class="ms-2">Invalid URL</Badge>
+							{/if}
+							{#if proxy.overridden.length > 0}
+								<Badge variant="secondary" class="ms-2">Set by environment</Badge>
+							{/if}
+							{#if results[proxy.id]}
+								<p
+									role="status"
+									class="mt-1 text-xs {results[proxy.id].ok
+										? 'text-muted-foreground'
+										: 'text-destructive'}"
+								>
+									{results[proxy.id].text}
+								</p>
+							{/if}
+						</Table.Cell>
+						<Table.Cell class="font-mono text-xs">
+							{proxy.address ?? '—'}
+						</Table.Cell>
+						<Table.Cell>
+							{proxy.bypassLocal ? 'Connect directly' : 'Always proxied'}
+						</Table.Cell>
+						<Table.Cell>{proxy.indexerCount}</Table.Cell>
+						{#if manage}
+							<Table.Cell>
+								<div class="flex justify-end gap-2">
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={test.isPending}
+										onclick={() => test.mutate(proxy)}
+									>
+										{testing === proxy.id ? 'Testing…' : 'Test'}
+									</Button>
+									<Button variant="outline" size="sm" onclick={() => openForm(proxy)}>
+										Edit
+									</Button>
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={proxy.overridden.length > 0}
+										title={proxy.overridden.length > 0
+											? 'Set by the environment; remove the environment variables first.'
+											: undefined}
+										onclick={() => openRemove(proxy)}
+									>
+										Remove
+									</Button>
+								</div>
+							</Table.Cell>
+						{/if}
+					</Table.Row>
+				{/each}
+			</Table.Body>
+		</Table.Root>
 	{/if}
 </section>
+
+{#if manage}
+	<ProxyFormDialog bind:open={formOpen} proxy={editing} />
+
+	<AlertDialog.Root open={removing !== null} onOpenChange={(open) => !open && (removing = null)}>
+		<AlertDialog.Content>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Remove this proxy?</AlertDialog.Title>
+				<AlertDialog.Description>
+					{#if (removing?.indexerCount ?? 0) > 0}
+						{removing?.indexerCount}
+						{removing?.indexerCount === 1 ? 'indexer uses' : 'indexers use'} this proxy. Choose where
+						their requests go.
+					{:else}
+						No indexer uses this proxy.
+					{/if}
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			{#if (removing?.indexerCount ?? 0) > 0}
+				<Field.FieldGroup class="gap-2">
+					<Field.Field>
+						<Field.FieldLabel for="proxy-replacement">Assign its indexers to</Field.FieldLabel>
+						<Select.Root type="single" bind:value={replacement}>
+							<Select.Trigger id="proxy-replacement" class="w-full">
+								{replacementLabel}
+							</Select.Trigger>
+							<Select.Content>
+								{#each replacementOptions as option (option.value)}
+									<Select.Item value={option.value} label={option.label} />
+								{/each}
+							</Select.Content>
+						</Select.Root>
+					</Field.Field>
+				</Field.FieldGroup>
+			{/if}
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action onclick={confirmRemove}>Remove</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
+{/if}

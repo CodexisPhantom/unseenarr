@@ -1037,6 +1037,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One page of indexer request history, newest first. */
+        get: operations["list_indexer_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/{id}": {
         parameters: {
             query?: never;
@@ -1480,6 +1497,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deletes many movies at once, with the options of the single delete.
+         *     Every id must name a movie in a library where the caller may delete;
+         *     one missing or out-of-scope id refuses the whole request and changes
+         *     nothing. The movies are deleted one by one, so a movie with active
+         *     downloads is refused and named in the result while the others are
+         *     deleted; a movie deleted or moved to another library during the run is
+         *     refused and named too. Each deleted movie records a `movie.deleted` audit
+         *     event and publishes a change event.
+         */
+        post: operations["bulk_delete_movies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/bulk-edit": {
         parameters: {
             query?: never;
@@ -1883,6 +1926,68 @@ export interface paths {
         get: operations["list_permissions"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proxies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every proxy, ordered by name, without credentials. */
+        get: operations["list_proxies"];
+        put?: never;
+        /** Adds a named proxy. Its URL is stored encrypted. */
+        post: operations["create_proxy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proxies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a proxy. A proxy that indexers use needs a replacement in the JSON
+         *     body, either another proxy id or `null` to clear the assignment; without a
+         *     body, or with `{}`, the delete is refused with 409 `proxy_in_use`. The
+         *     `Default` proxy set by the environment cannot be deleted.
+         */
+        delete: operations["delete_proxy"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes a proxy. An absent URL keeps the stored one. A field set by the
+         *     legacy environment variables on the `Default` proxy, and renaming that
+         *     proxy, are refused with 409 `setting_overridden`.
+         */
+        patch: operations["update_proxy"];
+        trace?: never;
+    };
+    "/api/v1/proxies/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sends one request through the saved proxy, to check that it works. */
+        post: operations["test_proxy"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2597,41 +2702,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/settings/proxy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The proxy settings, without the credentials. */
-        get: operations["get_settings"];
-        /** Changes the proxy. The URL is stored encrypted. */
-        put: operations["update_settings"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/settings/proxy/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Sends one request through the saved proxy, to check that it works. */
-        post: operations["test_proxy"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/settings/recycle-bin": {
         parameters: {
             query?: never;
@@ -2676,13 +2746,14 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * The retention settings for audit log rows, history rows, AI chats, events
-         *     and AI rule runs.
+         * The retention settings for audit log rows, history rows, indexer history
+         *     rows, AI chats, events and AI rule runs.
          */
         get: operations["get_retention_settings"];
         /**
-         * Changes the retention settings for audit log rows, history rows, AI chats,
-         *     events and AI rule runs, then prunes with the new windows right away.
+         * Changes the retention settings for audit log rows, history rows, indexer
+         *     history rows, AI chats, events and AI rule runs, then prunes with the new
+         *     windows right away.
          */
         put: operations["update_retention_settings"];
         post?: never;
@@ -2843,6 +2914,32 @@ export interface paths {
          *     `{Series Title}`).
          */
         post: operations["create_show"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deletes many shows at once, with the options of the single delete.
+         *     Every id must name a show in a library where the caller may delete;
+         *     one missing or out-of-scope id refuses the whole request and changes
+         *     nothing. The shows are deleted one by one, so a show with active
+         *     downloads is refused and named in the result while the others are
+         *     deleted; a show deleted or moved to another library during the run is
+         *     refused and named too. Each deleted show records a `show.deleted` audit
+         *     event and publishes a change event.
+         */
+        post: operations["bulk_delete_shows"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3955,6 +4052,41 @@ export interface components {
             name: string;
             path: string;
         };
+        /** @description One title left in the library by a bulk delete, with the reason. */
+        BulkDeleteRefused: {
+            /** @description Stable problem code, for example `active_downloads`. */
+            code: string;
+            /** Format: int32 */
+            id: number;
+            /**
+             * @description Problem detail or title. An active downloads problem names each
+             *     release and its state.
+             */
+            message: string;
+            title: string;
+        };
+        /** @description A bulk delete request for movies or shows. */
+        BulkDeleteRequest: {
+            /** @description Put each deleted title on the import exclusion list. Default `false`. */
+            addImportExclusion?: boolean;
+            /** @description Also delete each title's folder on disk. Default `false`. */
+            deleteFiles?: boolean;
+            /** @description Ids of the titles to delete. Duplicates are ignored. */
+            ids: number[];
+        };
+        /** @description What a bulk delete removed and what it refused. */
+        BulkDeleteResult: {
+            /** @description The deleted titles, in the order of `ids`. */
+            deleted: components["schemas"]["BulkDeleted"][];
+            /** @description The titles left in the library, in the order of `ids`. */
+            refused: components["schemas"]["BulkDeleteRefused"][];
+        };
+        /** @description One title deleted by a bulk delete. */
+        BulkDeleted: {
+            /** Format: int32 */
+            id: number;
+            title: string;
+        };
         BulkSeasonPatch: {
             monitored: boolean;
             /** Format: int32 */
@@ -4586,6 +4718,11 @@ export interface components {
              */
             priority: number;
             /**
+             * Format: int32
+             * @description The proxy for this indexer's traffic. Null connects directly.
+             */
+            proxyId?: number | null;
+            /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
              */
@@ -4596,8 +4733,39 @@ export interface components {
              */
             tvCategories: number[];
             url: string;
-            /** @description Send the traffic through the configured proxy. */
-            useProxy: boolean;
+        };
+        IndexerHistoryItem: {
+            createdAt: string;
+            /** Format: int64 */
+            durationMs: number;
+            /** Format: int32 */
+            id: number;
+            /**
+             * Format: int32
+             * @description Null after the indexer is deleted; `indexerName` keeps the name.
+             */
+            indexerId?: number | null;
+            indexerName: string;
+            /** @description `search`, `rss`, `grab`, `login` or `caps`. */
+            kind: string;
+            /** @description `ok` or `failed`. */
+            outcome: string;
+            /**
+             * Format: int32
+             * @description Releases a search or RSS request returned; null for the other kinds.
+             */
+            resultCount?: number | null;
+            /** @description `interactive`, `automatic`, `rss` or `test`. */
+            source: string;
+        };
+        IndexerHistoryPage: {
+            items: components["schemas"]["IndexerHistoryItem"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            pageSize: number;
+            /** Format: int64 */
+            total: number;
         };
         IndexerPatch: {
             /** @description Absent keeps the stored key. */
@@ -4612,11 +4780,15 @@ export interface components {
             name?: string | null;
             /** Format: int32 */
             priority?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored choice; `null` clears the proxy.
+             */
+            proxyId?: number | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
             url?: string | null;
-            useProxy?: boolean | null;
         };
         /** @description A failure from one indexer during a manual search. */
         IndexerSearchError: {
@@ -5402,10 +5574,14 @@ export interface components {
             name: string;
             /** Format: int32 */
             priority?: number;
+            /**
+             * Format: int32
+             * @description The proxy for this indexer's traffic. Absent or null connects directly.
+             */
+            proxyId?: number | null;
             tags?: number[];
             tvCategories?: number[];
             url: string;
-            useProxy?: boolean;
         };
         NewLanguageProfile: {
             /** Format: int32 */
@@ -5479,6 +5655,16 @@ export interface components {
             kind?: string;
             name: string;
             /** @description Stored encrypted and never returned. */
+            url: string;
+        };
+        NewProxy: {
+            /** @description Requests to local addresses skip the proxy. Defaults to true. */
+            bypassLocal?: boolean;
+            name: string;
+            /**
+             * @description `http://`, `https://`, `socks4://`, `socks5://` or `socks5h://`, with
+             *     optional `user:password@`.
+             */
             url: string;
         };
         NewQualityProfile: {
@@ -5774,31 +5960,54 @@ export interface components {
             /** Format: int32 */
             totalScore: number;
         };
-        ProxySettings: {
+        Proxy: {
             /**
              * @description The proxy address without credentials, for example
-             *     `socks5h://proxy.example:1080`.
+             *     `socks5h://proxy.example:1080`. Null when the stored URL cannot be read
+             *     or is not valid.
              */
             address?: string | null;
             /** @description Requests to local addresses skip the proxy. */
             bypassLocal: boolean;
             /** @description The address carries a user name or a password. They are never returned. */
             hasCredentials: boolean;
-            /** @description A proxy is set. */
-            hasUrl: boolean;
-            /** @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). */
+            /** Format: int32 */
+            id: number;
+            /**
+             * Format: int64
+             * @description Indexers assigned to this proxy.
+             */
+            indexerCount: number;
+            name: string;
+            /**
+             * @description Fields set by the legacy environment variables (`url` for
+             *     `UNSEENARR_SETTING_PROXY_URL`, `bypassLocal` for
+             *     `UNSEENARR_SETTING_PROXY_BYPASS_LOCAL`) on the `Default` proxy. They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
             overridden: string[];
+            /**
+             * @description A URL is stored and readable but is not a valid proxy address: enter it
+             *     again.
+             */
+            urlInvalid: boolean;
             /** @description A URL is stored but cannot be decrypted: enter it again. */
             urlMustBeReentered: boolean;
         };
-        ProxySettingsPatch: {
+        ProxyDelete: {
+            /**
+             * Format: int32
+             * @description The proxy to assign to the indexers that use the deleted proxy, or
+             *     `null` to clear their proxy. Absent: no replacement.
+             */
+            replacementProxyId?: number | null;
+        };
+        ProxyPatch: {
             /** @description Absent keeps the stored value. */
             bypassLocal?: boolean | null;
-            /**
-             * @description `http://`, `https://`, `socks5://` or `socks5h://`, with optional
-             *     `user:password@`. Absent keeps the stored URL; an empty string removes
-             *     the proxy.
-             */
+            /** @description Absent keeps the stored name. */
+            name?: string | null;
+            /** @description Absent keeps the stored URL. */
             url?: string | null;
         };
         ProxyTest: {
@@ -6087,6 +6296,8 @@ export interface components {
              * @description Size in bytes, if reported by the indexer.
              */
             size?: number | null;
+            /** @description Every indexer source of the release, the chosen source first. */
+            sources: components["schemas"]["ReleaseSource"][];
             title: string;
         };
         /** @description Why a release was rejected by the profile or movie rules. */
@@ -6136,6 +6347,30 @@ export interface components {
              * @description Seeders on a log10 scale (`round(log10(seeders + 1))`).
              */
             seederScore: number;
+        };
+        /** @description One indexer source of a grouped release. */
+        ReleaseSource: {
+            /** @description Whether scoring accepted this source. */
+            accepted: boolean;
+            /** @description Whether the indexer marks this source freeleech. */
+            freeleech: boolean;
+            guid: string;
+            /** @description Short-lived cache reference id to grab this source. */
+            id: string;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /** Format: int32 */
+            leechers?: number | null;
+            /** @description Empty when `accepted` is true; otherwise every broken rule in order. */
+            rejections: components["schemas"]["ReleaseRejection"][];
+            /** Format: int32 */
+            seeders?: number | null;
+            /**
+             * Format: int64
+             * @description Size in bytes, if reported by the indexer.
+             */
+            size?: number | null;
         };
         /**
          * @description Renames the title and its files to the stored naming templates when
@@ -6296,11 +6531,13 @@ export interface components {
             /** Format: int64 */
             historyRetentionDays?: number | null;
             /** Format: int64 */
+            indexerHistoryRetentionDays?: number | null;
+            /** Format: int64 */
             ruleRunRetentionDays?: number | null;
         };
         /**
-         * @description The retention settings for audit log, history, AI chat, event and AI rule
-         *     run rows.
+         * @description The retention settings for audit log, history, indexer history, AI chat,
+         *     event and AI rule run rows.
          */
         RetentionSettings: {
             /**
@@ -6323,6 +6560,11 @@ export interface components {
              * @description Days history rows are kept. Zero keeps them all.
              */
             historyRetentionDays: number;
+            /**
+             * Format: int64
+             * @description Days indexer history rows are kept. Zero keeps them all.
+             */
+            indexerHistoryRetentionDays: number;
             /**
              * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
              *     read-only: a change is refused with 409 `setting_overridden`.
@@ -7204,6 +7446,8 @@ export interface components {
              * @description Size in bytes, if reported by the indexer.
              */
             size?: number | null;
+            /** @description Every indexer source of the release, the chosen source first. */
+            sources: components["schemas"]["ReleaseSource"][];
             title: string;
         };
         /** @description Result of a manual TV release search. */
@@ -10843,6 +11087,57 @@ export interface operations {
             };
         };
     };
+    list_indexer_history: {
+        parameters: {
+            query?: {
+                /** @description Only rows of this indexer. */
+                indexerId?: number;
+                /** @description Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`. */
+                kind?: string;
+                /** @description Only rows from this source: `interactive`, `automatic`, `rss` or `test`. */
+                source?: string;
+                /** @description Only rows with this outcome: `ok` or `failed`. */
+                outcome?: string;
+                /** @description Starts at 1. */
+                page?: number;
+                /** @description 1 to 500. Default 50. */
+                pageSize?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of indexer history rows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerHistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_indexer: {
         parameters: {
             query?: never;
@@ -12254,6 +12549,57 @@ export interface operations {
             };
         };
     };
+    bulk_delete_movies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description The deleted movies and the movies that were refused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkDeleteResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie, or a movie outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     bulk_update_movies: {
         parameters: {
             query?: never;
@@ -13406,6 +13752,282 @@ export interface operations {
             };
             /** @description Not signed in */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_proxies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The proxies */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proxy"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewProxy"];
+            };
+        };
+        responses: {
+            /** @description The new proxy */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proxy"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proxy id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProxyDelete"] | null;
+            };
+        };
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such proxy */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The proxy is in use or set by the environment */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proxy id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed proxy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proxy"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such proxy */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken or the proxy is set by the environment */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proxy id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyTest"];
+            };
+        };
+        responses: {
+            /** @description The proxy carried the request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyTestResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such proxy */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The proxy cannot be used */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request through the proxy failed */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15874,146 +16496,6 @@ export interface operations {
             };
         };
     };
-    get_settings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The settings */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProxySettings"];
-                };
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    update_settings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ProxySettingsPatch"];
-            };
-        };
-        responses: {
-            /** @description The settings after the change */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProxySettings"];
-                };
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The environment sets this setting */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    test_proxy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ProxyTest"];
-            };
-        };
-        responses: {
-            /** @description The proxy carried the request */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProxyTestResult"];
-                };
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description No proxy is set, or it cannot be used */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The request through the proxy failed */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
     get_recycle_bin: {
         parameters: {
             query?: never;
@@ -16858,6 +17340,57 @@ export interface operations {
             };
             /** @description Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`) */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    bulk_delete_shows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description The deleted shows and the shows that were refused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkDeleteResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show, or a show outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

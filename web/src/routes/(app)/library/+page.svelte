@@ -3,6 +3,8 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import { toggleId } from '#lib/bulk-edit.js';
+	import { bulkDeleteSummary, type BulkDeleteResult } from '#lib/bulk-delete.js';
+	import BulkDeleteDialog from '#lib/components/bulk-delete-dialog.svelte';
 	import LibrarySwitch from '#lib/components/library-switch.svelte';
 	import MonitoredSwitch from '#lib/components/monitored-switch.svelte';
 	import MovieBulkEditDialog from '#lib/components/movie-bulk-edit-dialog.svelte';
@@ -78,10 +80,14 @@
 	let selecting = $state(false);
 	let selected = $state<number[]>([]);
 	let bulkOpen = $state(false);
+	let deleteOpen = $state(false);
+	let deleteStatus = $state('');
 
 	const rows = $derived(visibleMovies(movies.data ?? [], filters, sort, direction));
 	const page = $derived(rows.slice(0, shown));
 	const canEdit = $derived(session.can('library:edit'));
+	const canDelete = $derived(session.can('library:delete'));
+	const canSelect = $derived(canEdit || canDelete);
 	const movieProfiles = $derived(
 		(profiles.data ?? [])
 			.filter((profile) => profile.mediaKind === 'movie')
@@ -98,6 +104,16 @@
 
 	function setAllFiltered(checked: boolean) {
 		selected = checked ? rows.map((movie) => movie.id) : [];
+	}
+
+	function onDeleted(result: BulkDeleteResult) {
+		deleteStatus = bulkDeleteSummary('movie', result);
+		if (result.refused.length > 0) {
+			selected = result.refused.map((item) => item.id);
+		} else {
+			selected = [];
+			selecting = false;
+		}
 	}
 
 	// A new filter or sort starts at the top again.
@@ -170,7 +186,7 @@
 		</h1>
 		<div class="flex flex-wrap items-center gap-2">
 			<LibrarySwitch current="movies" />
-			{#if canEdit}
+			{#if canSelect}
 				<Button
 					size="sm"
 					variant={selecting ? 'default' : 'outline'}
@@ -282,15 +298,33 @@
 				Select all filtered
 			</Label>
 			<span class="text-sm text-muted-foreground">{selected.length} selected</span>
-			<Button size="sm" disabled={selected.length === 0} onclick={() => (bulkOpen = true)}>
-				Edit selected
-			</Button>
+			{#if canEdit}
+				<Button size="sm" disabled={selected.length === 0} onclick={() => (bulkOpen = true)}>
+					Edit selected
+				</Button>
+			{/if}
+			{#if canDelete}
+				<Button
+					size="sm"
+					variant="destructive"
+					disabled={selected.length === 0}
+					onclick={() => {
+						deleteStatus = '';
+						deleteOpen = true;
+					}}
+				>
+					Delete selected
+				</Button>
+			{/if}
 			<Button size="sm" variant="outline" onclick={() => setSelecting(false)}>Done</Button>
 		</div>
 	{/if}
 
 	{#if failure}
 		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
+	{/if}
+	{#if deleteStatus}
+		<p role="status" class="mt-2 text-sm text-muted-foreground">{deleteStatus}</p>
 	{/if}
 
 	{#if movies.isPending}
@@ -406,6 +440,12 @@
 		}}
 		tags={tags.data ?? []}
 		profiles={movieProfiles}
+	/>
+	<BulkDeleteDialog
+		bind:open={deleteOpen}
+		kind="movie"
+		ids={selected}
+		ondeleted={onDeleted}
 	/>
 {/if}
 

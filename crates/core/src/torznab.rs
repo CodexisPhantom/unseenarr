@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::{DownloadedRelease, IndexerHttp};
+use crate::indexer::{
+    DownloadedRelease, FeedPage, INDEXER_FLAG_FREELEECH, IndexerHttp, append_page,
+};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as TorznabError, MovieQuery, SearchMode, TvQuery,
@@ -111,6 +113,7 @@ pub fn parse_caps(xml: &str) -> Result<Caps, TorznabError> {
         return Err(not_torznab());
     }
     let searching = root.children().find(|n| n.has_tag_name("searching"));
+    let limits = root.children().find(|n| n.has_tag_name("limits"));
     let categories = root
         .descendants()
         .filter(|n| n.has_tag_name("category") || n.has_tag_name("subcat"))
@@ -125,8 +128,8 @@ pub fn parse_caps(xml: &str) -> Result<Caps, TorznabError> {
         search: searching.and_then(|s| mode(s, "search")),
         movie_search: searching.and_then(|s| mode(s, "movie-search")),
         tv_search: searching.and_then(|s| mode(s, "tv-search")),
-        limits_max: None,
-        limits_default: None,
+        limits_max: limits.and_then(|n| n.attribute("max")?.parse().ok()),
+        limits_default: limits.and_then(|n| n.attribute("default")?.parse().ok()),
         retention_days: None,
         categories,
     })
@@ -150,7 +153,6 @@ fn attrs<'a>(item: Node<'a, 'a>, name: &'a str) -> impl Iterator<Item = &'a str>
 
 /// Radarr `IndexerFlags` values this parser can produce. A custom
 /// format's `IndexerFlagSpecification` carries one of these numbers.
-const FLAG_FREELEECH: i32 = 1;
 const FLAG_HALFLEECH: i32 = 2;
 const FLAG_DOUBLE_UPLOAD: i32 = 4;
 const FLAG_INTERNAL: i32 = 32;
@@ -176,7 +178,7 @@ fn indexer_flags(item: Node) -> Vec<i32> {
     let mut flags = Vec::new();
     let download = volume_factor(item, "downloadvolumefactor");
     if download == 0.0 {
-        flags.push(FLAG_FREELEECH);
+        flags.push(INDEXER_FLAG_FREELEECH);
     } else if download == 0.25 {
         flags.push(FLAG_FREELEECH_75);
     } else if download == 0.5 {
@@ -259,6 +261,11 @@ fn release(item: Node) -> Option<Release> {
 /// download address is skipped, because it cannot be grabbed. Repeated GUIDs
 /// keep the first item and drop the later copies.
 pub fn parse_feed(xml: &str) -> Result<Vec<Release>, TorznabError> {
+    parse_feed_page(xml).map(|page| page.releases)
+}
+
+/// [`parse_feed`] with the number of raw `<item>` elements the page held.
+pub fn parse_feed_page(xml: &str) -> Result<FeedPage<Release>, TorznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
     if let Some(error) = error_element(root, None) {
@@ -267,13 +274,21 @@ pub fn parse_feed(xml: &str) -> Result<Vec<Release>, TorznabError> {
     if root.tag_name().name() != "rss" {
         return Err(not_torznab());
     }
+    let item_count = root
+        .descendants()
+        .filter(|n| n.has_tag_name("item"))
+        .count();
     let mut seen = HashSet::new();
-    Ok(root
+    let releases = root
         .descendants()
         .filter(|n| n.has_tag_name("item"))
         .filter_map(release)
         .filter(|item| seen.insert(item.guid.clone()))
-        .collect())
+        .collect();
+    Ok(FeedPage {
+        releases,
+        item_count: u32::try_from(item_count).unwrap_or(u32::MAX),
+    })
 }
 
 /// The first of IMDb and TMDB id that the query has and the mode supports.
@@ -476,7 +491,9 @@ impl TorznabClient {
         caps: &Caps,
         query: &MovieQuery,
     ) -> Result<Vec<Release>, TorznabError> {
-        parse_feed(&self.get(&movie_params(caps, query)?).await?)
+        let mut params = movie_params(caps, query)?;
+        append_page(&mut params, caps, 0);
+        parse_feed(&self.get(&params).await?)
     }
 
     pub async fn search_tv(
@@ -484,7 +501,9 @@ impl TorznabClient {
         caps: &Caps,
         query: &TvQuery,
     ) -> Result<Vec<Release>, TorznabError> {
-        parse_feed(&self.get(&tv_params(caps, query)?).await?)
+        let mut params = tv_params(caps, query)?;
+        append_page(&mut params, caps, 0);
+        parse_feed(&self.get(&params).await?)
     }
 
     /// Searches every category for `query` with the plain search mode.
@@ -494,16 +513,22 @@ impl TorznabClient {
         query: &str,
         category_ids: &[i32],
     ) -> Result<Vec<Release>, TorznabError> {
-        parse_feed(&self.get(&text_params(caps, query, category_ids)?).await?)
+        let mut params = text_params(caps, query, category_ids)?;
+        append_page(&mut params, caps, 0);
+        parse_feed(&self.get(&params).await?)
     }
 
-    /// The newest releases, for RSS sync.
+    /// The newest releases, for RSS sync, starting `offset` results into the
+    /// feed when the caps describe a page size.
     pub async fn latest(
         &self,
         caps: &Caps,
         category_ids: &[i32],
-    ) -> Result<Vec<Release>, TorznabError> {
-        parse_feed(&self.get(&feed_params(caps, category_ids)?).await?)
+        offset: u32,
+    ) -> Result<FeedPage<Release>, TorznabError> {
+        let mut params = feed_params(caps, category_ids)?;
+        append_page(&mut params, caps, offset);
+        parse_feed_page(&self.get(&params).await?)
     }
 
     /// Fetches the file at a release download address through this client's

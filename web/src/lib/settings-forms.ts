@@ -267,6 +267,7 @@ export function importChanges(draft: ImportDraft, settings: ImportSettings) {
 export interface RetentionDraft {
 	auditLogRetentionDays: NumberInput;
 	historyRetentionDays: NumberInput;
+	indexerHistoryRetentionDays: NumberInput;
 	chatRetentionDays: NumberInput;
 	eventsRetentionDays: NumberInput;
 	ruleRunRetentionDays: NumberInput;
@@ -275,6 +276,7 @@ export interface RetentionDraft {
 export const RETENTION_NUMBER_FIELDS = [
 	'auditLogRetentionDays',
 	'historyRetentionDays',
+	'indexerHistoryRetentionDays',
 	'chatRetentionDays',
 	'eventsRetentionDays',
 	'ruleRunRetentionDays'
@@ -284,6 +286,7 @@ export function retentionDraftOf(settings: RetentionSettings): RetentionDraft {
 	return {
 		auditLogRetentionDays: settings.auditLogRetentionDays,
 		historyRetentionDays: settings.historyRetentionDays,
+		indexerHistoryRetentionDays: settings.indexerHistoryRetentionDays,
 		chatRetentionDays: settings.chatRetentionDays,
 		eventsRetentionDays: settings.eventsRetentionDays,
 		ruleRunRetentionDays: settings.ruleRunRetentionDays
@@ -295,6 +298,7 @@ export function retentionChanges(draft: RetentionDraft, settings: RetentionSetti
 	const body: {
 		auditLogRetentionDays?: number;
 		historyRetentionDays?: number;
+		indexerHistoryRetentionDays?: number;
 		chatRetentionDays?: number;
 		eventsRetentionDays?: number;
 		ruleRunRetentionDays?: number;

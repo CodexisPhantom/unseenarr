@@ -19,7 +19,7 @@ const settings: AiSettings = {
 	providerTimeoutSeconds: 60,
 	maxToolIterations: 8,
 	maxToolCallsPerTurn: 16,
-	maxTokensPerTurn: 100_000,
+	maxTokensPerTurn: 250_000,
 	overridden: []
 };
 
@@ -74,7 +74,7 @@ describe('AiLimitsSection', () => {
 		);
 		expect((screen.getByLabelText('Tool iterations per turn') as HTMLInputElement).value).toBe('8');
 		expect((screen.getByLabelText('Tool calls per turn') as HTMLInputElement).value).toBe('16');
-		expect((screen.getByLabelText('Tokens per turn') as HTMLInputElement).value).toBe('100000');
+		expect((screen.getByLabelText('Tokens per turn') as HTMLInputElement).value).toBe('250000');
 
 		await fireEvent.input(screen.getByLabelText('Daily token cap'), {
 			target: { value: '500000' }

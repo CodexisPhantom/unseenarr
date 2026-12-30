@@ -19,11 +19,12 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::access::{
-    LibraryAdd, LibraryDelete, LibraryEdit, LibraryRead, Require, allowed_root_folders,
+    Caller, LibraryAdd, LibraryDelete, LibraryEdit, LibraryRead, Require, allowed_root_folders,
     ensure_root_folder_access,
 };
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::movies::{BulkDeleteRequest, BulkDeleteResult, checked_bulk_delete_ids};
 use crate::tmdb::{tv_client, tv_provider_error};
 
 pub(crate) const MONITOR_OPTIONS: [&str; 4] = ["all", "future", "missing", "none"];
@@ -721,10 +722,27 @@ pub async fn create_show(
         .await
         .map_err(show_error)?
     };
+    let actor = Actor::of(&state, &caller).await;
     let event = Event::new("show.created").target("show", created.id).data(
         json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
     );
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    record(&state, &actor, &ip, event).await;
+    crate::events::emit(
+        &state,
+        "show.added",
+        json!({
+            "showId": created.id,
+            "tmdbId": created.tmdb_id,
+            "tvdbId": created.tvdb_id,
+            "title": created.title,
+            "year": created.year,
+            "rootFolderId": root.id,
+            "libraryId": root.library_id,
+        }),
+        &actor.event_actor(),
+        Some(&format!("show:{}", created.id)),
+    )
+    .await;
     state.publish_show_changed_in_library(created.id, root.library_id);
     if body.search_on_add && created.monitored {
         // Searching needs `search:run` for the show's library, on top of
@@ -1148,14 +1166,36 @@ pub async fn delete_show(
     Path(id): Path<i32>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, Problem> {
+    delete_show_now(
+        &state,
+        &caller,
+        &ip,
+        id,
+        params.delete_files.unwrap_or(false),
+        params.add_import_exclusion.unwrap_or(false),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes one show with the options of [`delete_show`], for the single
+/// route and each show of a bulk delete.
+async fn delete_show_now(
+    state: &AppState,
+    caller: &Caller,
+    ip: &ClientIp,
+    id: i32,
+    delete_files: bool,
+    add_import_exclusion: bool,
+) -> Result<(), Problem> {
     let _title_guard = state
         .grabs
         .acquire(&crate::grab::show_title_lock_key(id))
         .await;
-    let show = load(&state, id).await?;
+    let show = load(state, id).await?;
     let library_id = ensure_root_folder_access(
-        &state,
-        &caller,
+        state,
+        caller,
         Permission::LibraryDelete,
         show.root_folder_id,
     )
@@ -1166,7 +1206,6 @@ pub async fn delete_show(
     if !active.is_empty() {
         return Err(crate::downloads::active_downloads_problem("show", &active));
     }
-    let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
         let _folder_guard = state
             .grabs
@@ -1187,7 +1226,7 @@ pub async fn delete_show(
                 "show folder is shared with another show; keeping it on disk"
             );
         } else {
-            let root = root_path(&state, &show).await?;
+            let root = root_path(state, &show).await?;
             let dir = crate::movies::movie_dir(&root, &show.folder_name)
                 .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
             if crate::movies::folder_parent_has_symlink(&root, &show.folder_name) {
@@ -1201,7 +1240,7 @@ pub async fn delete_show(
                     show.folder_name
                 )));
             }
-            crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await?;
+            crate::recycle_bin::discard_in_root(state, &root, dir, &show.folder_name).await?;
         }
     }
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
@@ -1212,7 +1251,13 @@ pub async fn delete_show(
         if !active.is_empty() {
             return Err(crate::downloads::active_downloads_problem("show", &active));
         }
-        db::shows::delete(&txn, id).await.map_err(show_error)
+        db::shows::delete(&txn, id).await.map_err(show_error)?;
+        if add_import_exclusion {
+            db::import_exclusions::exclude_show(&txn, show.tmdb_id, show.tvdb_id, &show.title)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
     }
     .await;
     match deleted {
@@ -1222,18 +1267,78 @@ pub async fn delete_show(
             return Err(problem);
         }
     }
-    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
-    if add_import_exclusion {
-        db::import_exclusions::exclude_show(&state.db, show.tmdb_id, show.tvdb_id, &show.title)
-            .await
-            .map_err(failed)?;
-    }
     let event = Event::new("show.deleted")
         .target("show", id)
         .data(json!({ "title": show.title, "deleteFiles": delete_files, "addImportExclusion": add_import_exclusion }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    record(state, &Actor::of(state, caller).await, ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
+}
+
+/// Deletes many shows at once, with the options of the single delete.
+/// Every id must name a show in a library where the caller may delete;
+/// one missing or out-of-scope id refuses the whole request and changes
+/// nothing. The shows are deleted one by one, so a show with active
+/// downloads is refused and named in the result while the others are
+/// deleted; a show deleted or moved to another library during the run is
+/// refused and named too. Each deleted show records a `show.deleted` audit
+/// event and publishes a change event.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/bulk-delete",
+    tag = "shows",
+    request_body = BulkDeleteRequest,
+    responses(
+        (status = 200, description = "The deleted shows and the shows that were refused", body = BulkDeleteResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show, or a show outside the caller's libraries", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn bulk_delete_shows(
+    caller: Require<LibraryDelete>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<BulkDeleteRequest>,
+) -> Result<Json<BulkDeleteResult>, Problem> {
+    let ids = checked_bulk_delete_ids(&body.ids, "show")?;
+    let stored = db::shows::find_by_ids(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    if stored.len() != ids.len() {
+        return Err(Problem::not_found());
+    }
+    let mut by_id: HashMap<i32, shows::Model> =
+        stored.into_iter().map(|show| (show.id, show)).collect();
+    let mut targets: Vec<(i32, String)> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let show = by_id.remove(id).ok_or_else(Problem::not_found)?;
+        ensure_root_folder_access(
+            &state,
+            &caller,
+            Permission::LibraryDelete,
+            show.root_folder_id,
+        )
+        .await?;
+        targets.push((*id, show.title));
+    }
+    let mut result = BulkDeleteResult::default();
+    for (id, title) in targets {
+        match delete_show_now(
+            &state,
+            &caller,
+            &ip,
+            id,
+            body.delete_files,
+            body.add_import_exclusion,
+        )
+        .await
+        {
+            Ok(()) => result.push_deleted(id, title),
+            Err(problem) => result.push_refused(id, title, problem),
+        }
+    }
+    Ok(Json(result))
 }
 
 /// Monitors or unmonitors one season and all its episodes.

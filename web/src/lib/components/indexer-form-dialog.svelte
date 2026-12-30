@@ -22,13 +22,20 @@
 		type Indexer
 	} from '#lib/indexers.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
+	import type { Proxy } from '#lib/proxy.js';
 	import type { Tag } from '#lib/tags.js';
 
 	let {
 		open = $bindable(false),
 		indexer,
-		tags = []
-	}: { open: boolean; indexer: Indexer | null; tags?: readonly Tag[] } = $props();
+		tags = [],
+		proxies = []
+	}: {
+		open: boolean;
+		indexer: Indexer | null;
+		tags?: readonly Tag[];
+		proxies?: readonly Proxy[];
+	} = $props();
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
@@ -45,6 +52,14 @@
 	});
 
 	const problem = $derived(draftProblem(draft, indexer !== null));
+	const proxyValue = $derived(draft.proxyId === null ? 'none' : String(draft.proxyId));
+	const proxyOptions = $derived([
+		{ value: 'none', label: 'No proxy' },
+		...proxies.map((proxy) => ({ value: String(proxy.id), label: proxy.name })),
+		...(draft.proxyId !== null && !proxies.some((proxy) => proxy.id === draft.proxyId)
+			? [{ value: String(draft.proxyId), label: `Proxy #${draft.proxyId}` }]
+			: [])
+	]);
 
 	function toggleTag(id: number, on: boolean) {
 		draft.tags = on
@@ -80,7 +95,7 @@
 					'tvCategories',
 					'tags',
 					'priority',
-					'useProxy',
+					'proxyId',
 					'minimumDelaySeconds',
 					'enableRss',
 					'enableAutomaticSearch',
@@ -307,20 +322,34 @@
 					/>
 				</div>
 				<FieldError message={fieldErrors.enableInteractiveSearch} />
-				<div class="flex items-center justify-between gap-4">
-					<div class="grid gap-0.5">
-						<Label for="indexer-use-proxy">Use proxy</Label>
-						<p id="indexer-use-proxy-description" class="text-xs text-muted-foreground">
-							Send requests to this indexer through the configured proxy.
-						</p>
-					</div>
-					<Switch
-						id="indexer-use-proxy"
-						aria-describedby="indexer-use-proxy-description"
-						bind:checked={draft.useProxy}
-					/>
+				<div class="grid gap-2">
+					<Label for="indexer-proxy">Proxy</Label>
+					<Select.Root
+						type="single"
+						value={proxyValue}
+						onValueChange={(value) => {
+							if (value === 'none') {
+								draft.proxyId = null;
+							} else {
+								const id = Number(value);
+								if (Number.isInteger(id)) draft.proxyId = id;
+							}
+						}}
+					>
+						<Select.Trigger id="indexer-proxy" class="w-full">
+							{proxyOptions.find((option) => option.value === proxyValue)?.label ?? 'No proxy'}
+						</Select.Trigger>
+						<Select.Content>
+							{#each proxyOptions as option (option.value)}
+								<Select.Item value={option.value} label={option.label} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<FieldError message={fieldErrors.proxyId} />
+					<p class="text-xs text-muted-foreground">
+						The proxy for requests to this indexer. No proxy connects directly.
+					</p>
 				</div>
-				<FieldError message={fieldErrors.useProxy} />
 			</div>
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>
