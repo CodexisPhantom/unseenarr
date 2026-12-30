@@ -524,7 +524,7 @@ Created by migration `m0042_domain_events` (ADR 0015).
 | `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`); index(`created_at`) |
 
 Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
-`download.completed`, `download.failed`, `import.completed`, `import.failed`
+`download.completed`, `download.failed`, `import.completed`, `import.failed`,
 `search.empty`, `show.added`, `show.requested`, `request.approved`,
 `request.denied`, `subtitle.downloaded` and `task.failed`. `db::events::emit`
 stores the row. An emit whose kind and

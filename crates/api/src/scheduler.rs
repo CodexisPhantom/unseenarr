@@ -998,19 +998,19 @@ async fn run_task(
     // A handler has no cancellation point of its own, so shutdown aborts
     // it and the run is recorded as failed below, before this returns.
     // `biased` prefers a result that landed at the same moment.
-    let (status, error, next) = tokio::select! {
+    let (status, error, next, interrupted) = tokio::select! {
         biased;
         result = &mut handle => match result {
-            Ok(Ok(next)) => ("ok", None, next),
-            Ok(Err(message)) => ("failed", Some(message), None),
-            Err(join) => ("failed", Some(format!("task panicked: {join}")), None),
+            Ok(Ok(next)) => ("ok", None, next, false),
+            Ok(Err(message)) => ("failed", Some(message), None, false),
+            Err(join) => ("failed", Some(format!("task panicked: {join}")), None, false),
         },
         _ = shutdown.cancelled() => {
             handle.abort();
             // Wait for the aborted handler to be dropped, so no part of
             // it is still running when the failure is recorded.
             let _ = (&mut handle).await;
-            ("failed", Some(INTERRUPTED_BY_SHUTDOWN.to_owned()), None)
+            ("failed", Some(INTERRUPTED_BY_SHUTDOWN.to_owned()), None, true)
         }
     };
     state
@@ -1028,7 +1028,7 @@ async fn run_task(
         tracing::warn!(%write_error, task = %task.name, "store task result failed");
     }
     state.publish_task_status(&task.name, status);
-    if status == "failed" {
+    if status == "failed" && !interrupted {
         crate::events::emit(
             &state,
             "task.failed",

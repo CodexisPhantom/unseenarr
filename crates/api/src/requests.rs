@@ -1446,9 +1446,6 @@ async fn decide_and_fulfil(
     record(state, &actor, ip, event).await;
     let mut approved_payload = notification_payload(&approved);
     approved_payload["selfApproval"] = json!(self_approval);
-    if retry {
-        approved_payload["retry"] = json!(true);
-    }
     crate::events::emit(
         state,
         "request.approved",

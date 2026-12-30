@@ -1515,6 +1515,21 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
     // just the title) and episode files in season folders.
     assert_eq!(show["folderName"], "Test Show");
     assert_eq!(show["seasonFolder"], true);
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let added = events
+        .iter()
+        .find(|event| event.kind == "show.added")
+        .expect("show.added event from request fulfilment");
+    assert_eq!(added.payload["showId"], json!(show_id));
+    assert_eq!(added.payload["tmdbId"], json!(1001));
+    assert_eq!(added.payload["tvdbId"], json!(2001));
+    assert_eq!(added.payload["rootFolderId"], json!(lib.show_root));
+    assert_eq!(added.payload["libraryId"], json!(library_id));
+    assert_eq!(added.dedupe_key, Some(format!("show:{show_id}")));
 }
 
 #[tokio::test]

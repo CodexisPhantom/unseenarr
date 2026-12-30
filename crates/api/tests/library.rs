@@ -2223,6 +2223,22 @@ async fn adopt_shows_reports_each_folder_it_cannot_adopt_and_adopts_the_rest() {
             ("Flat Show", "provider_not_found"),
         ]
     );
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let added = events
+        .iter()
+        .find(|event| event.kind == "show.added")
+        .expect("show.added event from adopt");
+    assert_eq!(added.payload["title"], "Test Show");
+    assert_eq!(added.payload["rootFolderId"], json!(lib.show_root));
+    assert_eq!(added.payload["libraryId"], json!(library_id));
+    assert_eq!(
+        added.dedupe_key,
+        Some(format!("show:{}", added.payload["showId"]))
+    );
 }
 
 #[tokio::test]

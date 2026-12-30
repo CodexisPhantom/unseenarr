@@ -666,7 +666,7 @@ Routes need `settings:read` to read and `settings:manage` to change.
 `GET /api/v1/settings/ai` returns `dailyTokenCap` (default 1,000,000, zero is
 unlimited), `providerTimeoutSeconds` (default 60), `maxToolIterations`
 (default 8), `maxToolCallsPerTurn` (default 16), `maxTokensPerTurn` (default
-100,000) and `overridden`, the fields fixed by `UNSEENARR_SETTING_...`
+250,000) and `overridden`, the fields fixed by `UNSEENARR_SETTING_...`
 variables. `PUT` changes any present field and audits `setting.updated` with
 target `ai`. Out of range values answer 422; an overridden field answers 409
 `setting_overridden`. The same limits apply to chat turns and rule runs.
@@ -805,7 +805,7 @@ separated by a blank line. A turn runs at most `maxToolIterations` tool rounds
 (default 8); the request after that many offers no tools, and an identical
 repeated call is refused in the turn. It stops before the next tool call after
 `maxToolCallsPerTurn` tool calls (default 16) and before the next provider
-call after `maxTokensPerTurn` tokens (default 100,000), when the rule's
+call after `maxTokensPerTurn` tokens (default 250,000), when the rule's
 `maxTokensPerDay` cap (default 100,000, zero unlimited) or the global
 `dailyTokenCap` is reached. A provider call is limited by
 `providerTimeoutSeconds` (default 60). Destructive tools never auto-approve.

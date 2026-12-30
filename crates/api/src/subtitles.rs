@@ -1675,7 +1675,7 @@ pub async fn download_movie_subtitle(
     Json(body): Json<DownloadSubtitle>,
 ) -> Result<(StatusCode, Json<Subtitle>), Problem> {
     let movie = load_movie(&state, id).await?;
-    ensure_root_folder_access(
+    let library_id = ensure_root_folder_access(
         &state,
         &caller,
         Permission::SubtitlesManage,
@@ -1801,6 +1801,7 @@ pub async fn download_movie_subtitle(
     let event = Event::new("subtitle.downloaded")
         .target("subtitle", row.id)
         .data(json!({
+            "libraryId": library_id,
             "movieId": id,
             "movieFileId": file.id,
             "language": candidate.language,
@@ -1815,6 +1816,7 @@ pub async fn download_movie_subtitle(
         "subtitle.downloaded",
         json!({
             "subtitleId": row.id,
+            "libraryId": library_id,
             "movieId": id,
             "movieFileId": file.id,
             "language": candidate.language,
@@ -2128,7 +2130,7 @@ pub async fn download_episode_subtitle(
     Json(body): Json<DownloadSubtitle>,
 ) -> Result<(StatusCode, Json<Subtitle>), Problem> {
     let show = load_show(&state, id).await?;
-    ensure_root_folder_access(
+    let library_id = ensure_root_folder_access(
         &state,
         &caller,
         Permission::SubtitlesManage,
@@ -2257,6 +2259,7 @@ pub async fn download_episode_subtitle(
     let event = Event::new("subtitle.downloaded")
         .target("subtitle", row.id)
         .data(json!({
+            "libraryId": library_id,
             "showId": id,
             "episodeFileId": file.id,
             "language": candidate.language,
@@ -2271,6 +2274,7 @@ pub async fn download_episode_subtitle(
         "subtitle.downloaded",
         json!({
             "subtitleId": row.id,
+            "libraryId": library_id,
             "showId": id,
             "episodeFileId": file.id,
             "language": candidate.language,
@@ -2695,6 +2699,7 @@ pub struct Fetch {
 /// so the loop never asks which kind of media it holds.
 struct FetchOne {
     target: db::subtitles::Target,
+    library_id: i32,
     movie_id: Option<i32>,
     show_id: Option<i32>,
     title: String,
@@ -2719,8 +2724,14 @@ async fn movie_fetch_items(
         let Some(dir) = movie_dir_for(state, &wanted.movie).await? else {
             continue;
         };
+        let library_id =
+            db::libraries::library_of_root_folder(&state.db, wanted.movie.root_folder_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the movie's library does not exist".to_owned())?;
         items.push(FetchOne {
             target: db::subtitles::Target::MovieFile(wanted.file.id),
+            library_id,
             movie_id: Some(wanted.movie.id),
             show_id: None,
             title: wanted.movie.title.clone(),
@@ -2750,8 +2761,14 @@ async fn episode_fetch_items(
         else {
             continue;
         };
+        let library_id =
+            db::libraries::library_of_root_folder(&state.db, wanted.show.root_folder_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the show's library does not exist".to_owned())?;
         items.push(FetchOne {
             target: db::subtitles::Target::EpisodeFile(wanted.file.id),
+            library_id,
             movie_id: None,
             show_id: Some(wanted.show.id),
             title: wanted.show.title.clone(),
@@ -2992,6 +3009,7 @@ async fn fetch(state: &AppState, wanted: Vec<FetchOne>) -> Result<Fetch, String>
                 let payload = match item.target {
                     db::subtitles::Target::MovieFile(file_id) => json!({
                         "subtitleId": row.id,
+                        "libraryId": item.library_id,
                         "movieId": item.movie_id,
                         "movieFileId": file_id,
                         "language": item.language,
@@ -3001,6 +3019,7 @@ async fn fetch(state: &AppState, wanted: Vec<FetchOne>) -> Result<Fetch, String>
                     }),
                     db::subtitles::Target::EpisodeFile(file_id) => json!({
                         "subtitleId": row.id,
+                        "libraryId": item.library_id,
                         "showId": item.show_id,
                         "episodeFileId": file_id,
                         "language": item.language,

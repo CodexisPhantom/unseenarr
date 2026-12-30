@@ -551,6 +551,14 @@ async fn shutdown_interrupts_a_loop_run_in_flight_and_records_it_failed() {
     assert_eq!(row.last_status.as_deref(), Some("failed"));
     assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the loop ran again");
+    assert!(
+        db::events::list(&state.db)
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "task.failed"),
+        "a shutdown interruption must not emit task.failed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

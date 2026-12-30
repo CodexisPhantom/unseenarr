@@ -97,7 +97,7 @@ Settings. A missing row means the default below.
 | `ai.provider_timeout_seconds` | `60`; timeout of one AI provider call, from 1 to 300 | `settings:manage` |
 | `ai.max_tool_iterations` | `8`; tool iterations in one AI turn, from 1 to 32 | `settings:manage` |
 | `ai.max_tool_calls_per_turn` | `16`; tool calls in one AI turn, from 1 to 64 | `settings:manage` |
-| `ai.max_tokens_per_turn` | `100000`; tokens in one AI turn, from 1 to 10000000. The turn stops before its next provider call after this many tokens | `settings:manage` |
+| `ai.max_tokens_per_turn` | `250000`; tokens in one AI turn, from 1 to 10000000. The turn stops before its next provider call after this many tokens | `settings:manage` |
 | `ai.chat_retention_days` | `90`; AI chat threads whose `updated_at` is older are deleted at startup, daily in `ai.chats.prune`, and when the setting changes, from 0 to 3650. Zero keeps every chat. The 90-day default deletes existing threads older than 90 days on the first startup after an upgrade. Set `UNSEENARR_SETTING_AI_CHAT_RETENTION_DAYS=0` before starting the new version, or store 0, to keep them | `settings:manage` |
 | `ai.rule_run_retention_days` | `0`; `0` keeps every rule run. Above zero, finished (`ok`, `failed`, `skipped`) AI rule runs whose `finished_at`, or `created_at` when `finished_at` is null, is older are deleted once a day in `ai.rule_runs.prune` and when the setting changes, from 0 to 3650, in bounded batches. Rule runs are pruned before events. Pending and running runs are never deleted. Deleting a finished run resets its rule dedupe key, so the same event can trigger the rule again | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |

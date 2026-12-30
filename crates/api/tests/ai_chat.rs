@@ -1603,14 +1603,6 @@ async fn a_repeated_identical_tool_call_is_refused_without_a_second_audit_row() 
 #[tokio::test]
 async fn a_turn_stops_after_eight_tool_iterations() {
     let app = App::new().await;
-    let (status, updated) = app
-        .owner(
-            Method::PUT,
-            "/api/v1/settings/ai",
-            Some(json!({ "maxTokensPerTurn": 1_000_000 })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{updated}");
     let responses: Vec<Vec<String>> = (1..=9)
         .map(|id| {
             vec![

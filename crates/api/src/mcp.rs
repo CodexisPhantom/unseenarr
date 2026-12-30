@@ -1264,6 +1264,7 @@ fn context_caller(context: &RequestContext<RoleServer>) -> Result<Caller, McpErr
     context_parts(context)
         .and_then(|parts| parts.extensions.get::<Caller>())
         .cloned()
+        .map(|caller| caller.with_agent("mcp"))
         .ok_or_else(|| McpError::internal_error("missing MCP caller", None))
 }
 

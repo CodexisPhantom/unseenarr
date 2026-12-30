@@ -790,7 +790,7 @@ Budgets and limits are under `GET` and `PUT /api/v1/settings/ai` with
 `settings:read` and `settings:manage`. Change them in the AI limits section on
 Settings. The defaults are a global daily cap of
 1,000,000 tokens (`ai.daily_token_cap`, zero is unlimited), a 60 second
-provider timeout, 8 tool iterations, 16 tool calls and 100,000 tokens per
+provider timeout, 8 tool iterations, 16 tool calls and 250,000 tokens per
 turn. Each rule also has a daily token cap (`maxTokensPerDay`, default
 100,000, zero is unlimited) and a `maxRunsPerHour` cap. Provider calls record
 their tokens in `ai_token_usage`; a failed, truncated or timed-out call records
