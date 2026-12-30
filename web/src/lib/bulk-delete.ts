@@ -22,9 +22,10 @@ function folderAndFiles(kind: BulkDeleteKind, count: number): { folders: string;
 /** Request body for `POST /movies/bulk-delete` and `POST /shows/bulk-delete`. */
 export function bulkDeleteBody(
 	ids: readonly number[],
-	deleteFiles: boolean
-): { ids: number[]; deleteFiles: boolean } {
-	return { ids: [...ids], deleteFiles };
+	deleteFiles: boolean,
+	addImportExclusion: boolean
+): { ids: number[]; deleteFiles: boolean; addImportExclusion: boolean } {
+	return { ids: [...ids], deleteFiles, addImportExclusion };
 }
 
 /** Dialog heading naming the number of selected titles. */

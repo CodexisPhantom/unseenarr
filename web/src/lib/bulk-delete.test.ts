@@ -9,8 +9,16 @@ import {
 
 describe('bulk delete copy and bodies', () => {
 	it('builds a body for the selected ids and the delete files option', () => {
-		expect(bulkDeleteBody([3, 4], true)).toEqual({ ids: [3, 4], deleteFiles: true });
-		expect(bulkDeleteBody([3], false)).toEqual({ ids: [3], deleteFiles: false });
+		expect(bulkDeleteBody([3, 4], true, true)).toEqual({
+			ids: [3, 4],
+			deleteFiles: true,
+			addImportExclusion: true
+		});
+		expect(bulkDeleteBody([3], false, false)).toEqual({
+			ids: [3],
+			deleteFiles: false,
+			addImportExclusion: false
+		});
 	});
 
 	it('names the number of titles in the heading and checkbox', () => {

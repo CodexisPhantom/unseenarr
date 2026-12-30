@@ -10,11 +10,15 @@ use db::entities::{
     quality_profile_custom_formats, quality_profiles, root_folders, tags,
 };
 use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 use unseenarr_core::search::{CachedRelease, CachedTarget, SearchCache};
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -23,6 +27,13 @@ const PASSWORD: &str = "correct horse";
 const GRAB: &str = "/api/v1/releases/grab";
 const CATEGORY: &str = "unseenarr";
 const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const HASH2: &str = "bbbbccccddddeeeeffff00001111222233334444";
+const V1_HASH: &str = "a805d0e7b651acc7a53443c25e96ca80e1c41e30";
+const V2_HASH: &str = "253c54923f326448bacb450c7a25186ce9c61053";
+const HYBRID_HASH: &str = "0267a6e3f54e7f5b82c9807d772a779fbbfab32a";
+const V1_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/v1.torrent");
+const V2_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/v2.torrent");
+const HYBRID_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/hybrid.torrent");
 
 struct App {
     router: Router,
@@ -178,6 +189,77 @@ impl App {
         reply["id"].as_i64().unwrap()
     }
 
+    async fn add_indexer(&self, server: &MockServer, api_key: &str) -> i32 {
+        self.add_indexer_kind(server, api_key, "torznab").await
+    }
+
+    async fn add_indexer_kind(&self, server: &MockServer, api_key: &str, kind: &str) -> i32 {
+        self.add_indexer_values(server, api_key, kind, None).await
+    }
+
+    async fn add_indexer_values(
+        &self,
+        server: &MockServer,
+        api_key: &str,
+        kind: &str,
+        proxy_id: Option<i32>,
+    ) -> i32 {
+        db::indexers::create(
+            &self.state.db,
+            db::indexers::Values {
+                name: "Tracker".into(),
+                kind: kind.into(),
+                url: server.uri(),
+                api_key: db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new(api_key),
+                ),
+                categories: json!([]),
+                tv_categories: json!([]),
+                priority: 25,
+                proxy_id,
+                minimum_delay_seconds: 0,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+
+    async fn add_sab_client(&self, server: &MockServer) -> i32 {
+        db::download_clients::create(
+            &self.state.db,
+            db::download_clients::Values {
+                name: "Sab".into(),
+                kind: "sabnzbd".into(),
+                url: server.uri(),
+                username: None,
+                password: None,
+                api_key: Some(db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new("sabkey"),
+                )),
+                category: CATEGORY.into(),
+                remote_path: None,
+                local_path: None,
+                enabled: true,
+                remove_completed: false,
+                priority: 25,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+
     /// Gives the movie one tag and returns its id.
     async fn tag_movie(&self, movie_id: i32) -> i32 {
         let tag = tags::ActiveModel {
@@ -231,13 +313,68 @@ async fn mount_qbittorrent(server: &MockServer, add_status: u16, adds: u64) {
         .await;
 }
 
-/// A release the client must fetch itself: a torrent URL and no magnet
-/// link, so the add call reports no hash.
-fn torrent_url_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
+/// A release whose torrent file the grab fetches from the tracker.
+fn torrent_url_release(
+    movie_id: i32,
+    movie_profile_id: i32,
+    indexer_id: i32,
+    url: &str,
+) -> CachedRelease {
     let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_id = indexer_id;
     release.magnet_url = None;
-    release.download_url = Some("https://tracker.example.org/dl/1.torrent".into());
+    release.download_url = Some(url.to_owned());
+    release.info_hash = None;
     release
+}
+
+async fn mount_tracker_file(server: &MockServer, route: &str, body: &[u8]) {
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(body.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// An HTTP proxy that records the first request line and answers every GET
+/// with `body`.
+async fn recording_proxy(body: Vec<u8>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let text = String::from_utf8_lossy(&request);
+                if let Some(line) = text.lines().next() {
+                    log.lock().unwrap().push(line.to_owned());
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+    (addr, seen)
 }
 
 fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> CachedRelease {
@@ -1003,68 +1140,140 @@ async fn info_sequence(server: &MockServer, first: Value, count: u64, second: Va
         .await;
 }
 
-/// A torrent URL grab: qBittorrent reports no hash and the torrent shows up
-/// in the category only on the second listing, under an internal name that
-/// differs from the release title. The known info hash finds it.
+/// A grab with a session-only download URL fetches the file through the
+/// indexer's client and never hands the tracker address or a key to the
+/// download client.
 #[tokio::test]
-async fn a_torrent_url_grab_finds_the_torrent_on_a_later_listing() {
+async fn a_torrent_file_grab_fetches_through_the_indexer_and_uploads_the_file() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .and(query_param("session", "tracker-session"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 1).await;
-    info_sequence(
-        &server,
-        json!([]),
-        1,
-        json!([{
-            "hash": HASH,
-            "name": "Different Internal Name",
-            "category": CATEGORY,
-        }]),
-    )
-    .await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
     app.add_client(&server).await;
     app.state.search_cache.insert(
         "rel1".into(),
-        torrent_url_release(movie_id, movie_profile_id),
+        torrent_url_release(
+            movie_id,
+            movie_profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?session=tracker-session", tracker.uri()),
+        ),
     );
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["clientDownloadId"], HASH);
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
     let download = db::downloads::find(&app.state.db, reply["downloadId"].as_i64().unwrap() as i32)
         .await
         .unwrap()
         .expect("the download row exists");
     assert_eq!(download.state, "queued");
-    assert_eq!(download.client_download_id, HASH);
+    assert_eq!(download.client_download_id, V1_HASH);
+    let requests = server.received_requests().await.unwrap();
+    let add = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/v2/torrents/add")
+        .expect("the upload call");
+    let body = String::from_utf8_lossy(&add.body);
+    assert!(body.contains("name=\"torrents\""), "{body}");
+    assert!(body.contains("Matrixtest"), "{body}");
+    for request in &requests {
+        let text = format!("{} {}", request.url, String::from_utf8_lossy(&request.body));
+        assert!(!text.contains("tracker-session"), "{text}");
+        assert!(!text.contains("tracker-key"), "{text}");
+        assert!(!text.contains(&tracker.uri()), "{text}");
+    }
+    tracker.verify().await;
     server.verify().await;
 }
 
-/// A torrent URL grab whose torrent never appears in the category fails
-/// with no download row, and the cached release stays usable for a retry.
 #[tokio::test]
-async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
-    let server = MockServer::start().await;
-    mount_qbittorrent(&server, 200, 1).await;
+async fn v1_v2_and_hybrid_torrents_give_the_hash_qbittorrent_reports() {
+    for (name, body, expected) in [
+        ("v1", V1_TORRENT, V1_HASH),
+        ("v2", V2_TORRENT, V2_HASH),
+        ("hybrid", HYBRID_TORRENT, HYBRID_HASH),
+    ] {
+        let tracker = MockServer::start().await;
+        mount_tracker_file(&tracker, "/dl/1.torrent", body).await;
+        let server = MockServer::start().await;
+        mount_qbittorrent(&server, 200, 1).await;
+        let app = App::new(SearchCache::new()).await;
+        let (movie_id, movie_profile_id) = app.seed_movie().await;
+        let indexer_id = app.add_indexer(&tracker, "key").await;
+        app.add_client(&server).await;
+        app.state.search_cache.insert(
+            "rel1".into(),
+            torrent_url_release(
+                movie_id,
+                movie_profile_id,
+                indexer_id,
+                &format!("{}/dl/1.torrent", tracker.uri()),
+            ),
+        );
+        let (status, reply) = app
+            .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        assert_eq!(reply["clientDownloadId"], expected, "{name}");
+        tracker.verify().await;
+        server.verify().await;
+    }
+}
+
+/// An HTML login page is not a torrent: the grab fails with a clear error,
+/// nothing is added to the client and the cached release stays usable.
+#[tokio::test]
+async fn an_html_answer_fails_the_grab_and_adds_nothing_to_the_client() {
+    let tracker = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v2/torrents/info"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-        .mount(&server)
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<!DOCTYPE html><html><body><form>Sign in</form></body></html>"),
+        )
+        .expect(1)
+        .mount(&tracker)
         .await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 0).await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
     app.add_client(&server).await;
     app.state.search_cache.insert(
         "rel1".into(),
-        torrent_url_release(movie_id, movie_profile_id),
+        torrent_url_release(
+            movie_id,
+            movie_profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent", tracker.uri()),
+        ),
     );
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
-    assert_eq!(reply["code"], "release_torrent_missing");
+    assert_eq!(reply["code"], "release_file_invalid", "{reply}");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("HTML") && detail.contains("torrent"),
+        "{detail}"
+    );
     assert!(app.state.search_cache.get("rel1").is_some());
     assert!(
         db::downloads::list_active(&app.state.db)
@@ -1079,6 +1288,466 @@ async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
             .unwrap()
             .is_empty()
     );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    tracker.verify().await;
+    server.verify().await;
+}
+
+/// The outbound URL check applies to the download address and to redirects,
+/// and a refused fetch adds nothing to the client.
+#[tokio::test]
+async fn a_blocked_download_address_or_redirect_fails_before_the_client() {
+    for blocked in [
+        "http://169.254.169.254/1.torrent",
+        "http://[fe80::1]/1.torrent",
+    ] {
+        let app = App::new(SearchCache::new()).await;
+        let (movie_id, movie_profile_id) = app.seed_movie().await;
+        let tracker = MockServer::start().await;
+        let indexer_id = app.add_indexer(&tracker, "key").await;
+        let client = MockServer::start().await;
+        mount_qbittorrent(&client, 200, 0).await;
+        app.add_client(&client).await;
+        app.state.search_cache.insert(
+            "rel1".into(),
+            torrent_url_release(movie_id, movie_profile_id, indexer_id, blocked),
+        );
+        let (status, reply) = app
+            .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{blocked}: {reply}");
+        assert_eq!(reply["code"], "release_download_failed", "{blocked}");
+        assert!(client.received_requests().await.unwrap().is_empty());
+        assert!(tracker.received_requests().await.unwrap().is_empty());
+    }
+
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/1.torrent"),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 200, 0).await;
+    app.add_client(&client).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        torrent_url_release(
+            movie_id,
+            movie_profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    assert!(client.received_requests().await.unwrap().is_empty());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_usenet_grab_uploads_the_nzb_and_never_sends_the_indexer_url_or_key() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.nzb"))
+        .and(query_param("session", "tracker-session"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            b"<?xml version=\"1.0\"?><nzb><file/></nzb>".to_vec(),
+            "application/x-nzb",
+        ))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let sab = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .and(query_param("mode", "addfile"))
+        .and(query_param("apikey", "sabkey"))
+        .and(query_param("cat", CATEGORY))
+        .and(query_param("nzbname", "The.Matrix.1999.1080p.BluRay"))
+        .and(body_string_contains("<nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_1"],
+        })))
+        .expect(1)
+        .mount(&sab)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app
+        .add_indexer_kind(&tracker, "tracker-key", "newznab")
+        .await;
+    app.add_sab_client(&sab).await;
+    let mut release = cached_release(movie_id, profile_id, true);
+    release.indexer_id = indexer_id;
+    release.protocol = "usenet".into();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!(
+        "{}/dl/1.nzb?session=tracker-session",
+        tracker.uri()
+    ));
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], "SABnzbd_nzo_1");
+    let requests = sab.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let text = format!(
+        "{} {}",
+        requests[0].url,
+        String::from_utf8_lossy(&requests[0].body)
+    );
+    assert!(!text.contains(&tracker.uri()), "{text}");
+    assert!(!text.contains("tracker-session"), "{text}");
+    assert!(!text.contains("tracker-key"), "{text}");
+    tracker.verify().await;
+    sab.verify().await;
+}
+
+#[tokio::test]
+async fn an_html_answer_for_an_nzb_fails_the_grab_and_adds_nothing_to_sab() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.nzb"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<!DOCTYPE html><html><body><form>Sign in</form></body></html>"),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let sab = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_1"],
+        })))
+        .expect(0)
+        .mount(&sab)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app
+        .add_indexer_kind(&tracker, "tracker-key", "newznab")
+        .await;
+    app.add_sab_client(&sab).await;
+    let mut release = cached_release(movie_id, profile_id, true);
+    release.indexer_id = indexer_id;
+    release.protocol = "usenet".into();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!("{}/dl/1.nzb", tracker.uri()));
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_file_invalid", "{reply}");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("HTML") && detail.contains("NZB"),
+        "{detail}"
+    );
+    assert!(sab.received_requests().await.unwrap().is_empty());
+    tracker.verify().await;
+    sab.verify().await;
+}
+
+#[tokio::test]
+async fn a_torrent_file_grab_downloads_through_the_configured_proxy() {
+    let tracker = MockServer::start().await;
+    let (proxy_addr, seen) = recording_proxy(V1_TORRENT.to_vec()).await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/proxies",
+            Some(json!({
+                "name": "Tracker proxy",
+                "url": format!("http://{proxy_addr}"),
+                "bypassLocal": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let proxy_id = i32::try_from(reply["id"].as_i64().unwrap()).unwrap();
+    let indexer_id = app
+        .add_indexer_values(&tracker, "tracker-key", "torznab", Some(proxy_id))
+        .await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?session=tracker-session", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with("GET http://")
+            && seen[0].contains(&format!(
+                "{}/dl/1.torrent?session=tracker-session",
+                tracker.uri()
+            )),
+        "{}",
+        seen[0]
+    );
+    assert!(
+        tracker.received_requests().await.unwrap().is_empty(),
+        "the tracker was called directly"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_grab_follows_a_benign_cross_host_redirect() {
+    let cdn = MockServer::start().await;
+    mount_tracker_file(&cdn, "/files/1.torrent", V1_TORRENT).await;
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/files/1.torrent", cdn.uri())),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?session=tracker-session", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    let requests = cdn.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/files/1.torrent");
+    assert_eq!(requests[0].url.query(), None);
+    assert!(requests[0].headers.get("referer").is_none());
+    assert!(requests[0].headers.get("cookie").is_none());
+    tracker.verify().await;
+    cdn.verify().await;
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_usenet_redirect_to_a_magnet_fails_the_grab() {
+    let tracker = MockServer::start().await;
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    Mock::given(method("GET"))
+        .and(path("/dl/1.nzb"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet.as_str()))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let sab = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app
+        .add_indexer_kind(&tracker, "tracker-key", "newznab")
+        .await;
+    app.add_sab_client(&sab).await;
+    let mut release = cached_release(movie_id, profile_id, true);
+    release.indexer_id = indexer_id;
+    release.protocol = "usenet".into();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!("{}/dl/1.nzb", tracker.uri()));
+    app.state.search_cache.insert("rel".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_file_invalid", "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("redirected the NZB download to a magnet link"),
+        "{reply}"
+    );
+    assert!(sab.received_requests().await.unwrap().is_empty());
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_an_invalid_magnet_fails_the_grab() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "magnet:?xt=urn:btih:not-a-hash"),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_file_invalid", "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("invalid magnet link"),
+        "{reply}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_redirected_magnet_uses_its_own_hash_for_duplicate_detection() {
+    let tracker = MockServer::start().await;
+    let magnet = format!("magnet:?xt=urn:btih:{HASH2}");
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet.as_str()))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let client_id = app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id as i32),
+            client_download_id: HASH2.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut release = torrent_url_release(
+        movie_id,
+        profile_id,
+        indexer_id,
+        &format!("{}/dl/1.torrent", tracker.uri()),
+    );
+    release.info_hash = Some(HASH.to_owned());
+    app.state.search_cache.insert("rel".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists", "{reply}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "the redirected magnet hash was not checked before the add"
+    );
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+}
+
+#[tokio::test]
+async fn a_download_error_scrubs_the_passkey_and_api_key_from_the_detail() {
+    let tracker = MockServer::start().await;
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("k", "tracker-key")
+        .finish();
+    let encoded = encoded.strip_prefix("k=").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(format!(
+            "passkey tracker-passkey api tracker-key encoded {encoded}"
+        )))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?passkey=tracker-passkey", tracker.uri()),
+        ),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(detail.contains("[redacted]"), "{detail}");
+    for secret in ["tracker-passkey", "tracker-key", encoded] {
+        assert!(!detail.contains(secret), "{detail}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    tracker.verify().await;
 }
 
 #[tokio::test]
@@ -1126,12 +1795,14 @@ async fn regrab_of_a_failed_download_with_the_same_hash() {
 
 #[tokio::test]
 async fn regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
+    let tracker = MockServer::start().await;
+    mount_tracker_file(&tracker, "/dl/1.torrent", V1_TORRENT).await;
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 1).await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "hash": HASH, "name": "The.Matrix.1999.1080p.BluRay", "category": CATEGORY,
+            "hash": V1_HASH, "name": "The.Matrix.1999.1080p.BluRay", "category": CATEGORY,
             "state": "uploading", "progress": 1.0,
         }])))
         .mount(&server)
@@ -1143,6 +1814,7 @@ async fn regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
         .await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
     let client_id = app.add_client(&server).await;
     db::downloads::create(
         &app.state.db,
@@ -1151,7 +1823,7 @@ async fn regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
             movie_profile_id: Some(profile_id),
             indexer_id: None,
             download_client_id: Some(client_id as i32),
-            client_download_id: HASH.into(),
+            client_download_id: V1_HASH.into(),
             release_title: "The.Matrix.1999.1080p.BluRay".into(),
             quality_id: 7,
             custom_format_score: 0,
@@ -1161,9 +1833,15 @@ async fn regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
     )
     .await
     .unwrap();
-    app.state
-        .search_cache
-        .insert("rel".into(), torrent_url_release(movie_id, profile_id));
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent", tracker.uri()),
+        ),
+    );
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
         .await;
@@ -1180,6 +1858,8 @@ async fn regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
         deletes.is_empty(),
         "status {status} {reply}, delete calls: {deletes:?}"
     );
+    tracker.verify().await;
+    server.verify().await;
 }
 
 /// A removed row is history: grabbing the same hash again records a new
@@ -1273,16 +1953,18 @@ async fn an_existing_client_torrent_without_a_row_survives_a_failed_insert() {
     server.verify().await;
 }
 
-/// The same holds when the indexer's info hash is wrong and the torrent is only
-/// found again by its name.
+/// The same holds when the indexer's info hash is wrong: the hash read from
+/// the uploaded file identifies the existing torrent.
 #[tokio::test]
-async fn an_existing_torrent_found_by_name_survives_a_failed_insert() {
+async fn an_existing_torrent_for_the_parsed_hash_survives_a_failed_insert() {
+    let tracker = MockServer::start().await;
+    mount_tracker_file(&tracker, "/dl/1.torrent", V1_TORRENT).await;
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 1).await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "hash": HASH,
+            "hash": V1_HASH,
             "name": "The.Matrix.1999.1080p.BluRay",
             "category": CATEGORY,
             "state": "uploading",
@@ -1298,18 +1980,23 @@ async fn an_existing_torrent_found_by_name_survives_a_failed_insert() {
         .await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, _) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
     app.add_client(&server).await;
     // A missing profile makes the insert fail after the existing torrent was
     // found in the client.
-    let mut release = cached_release(movie_id, 9999, true);
+    let mut release = torrent_url_release(
+        movie_id,
+        9999,
+        indexer_id,
+        &format!("{}/dl/1.torrent", tracker.uri()),
+    );
     release.info_hash = Some("f".repeat(40));
-    release.magnet_url = None;
-    release.download_url = Some("http://indexer.invalid/rel1.torrent".to_owned());
     app.state.search_cache.insert("rel1".into(), release);
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    tracker.verify().await;
     server.verify().await;
 }
 
@@ -1550,10 +2237,12 @@ async fn a_client_add_error_that_is_not_a_duplicate_refusal_does_not_reuse_a_lis
     server.verify().await;
 }
 
-/// A duplicate refusal without a known hash does not reuse a torrent found
-/// only by name.
+/// qBittorrent refuses a duplicate uploaded torrent with `Fails.`; the
+/// torrent with the parsed hash already in the category is reused.
 #[tokio::test]
-async fn a_duplicate_refusal_without_a_known_hash_does_not_reuse_a_name_match() {
+async fn a_duplicate_torrent_file_refusal_reuses_the_listed_torrent() {
+    let tracker = MockServer::start().await;
+    mount_tracker_file(&tracker, "/dl/1.torrent", V1_TORRENT).await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/auth/login"))
@@ -1565,17 +2254,6 @@ async fn a_duplicate_refusal_without_a_known_hash_does_not_reuse_a_name_match() 
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
         })))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v2/torrents/info"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "hash": HASH,
-            "name": "The.Matrix.1999.1080p.BluRay",
-            "category": CATEGORY,
-            "state": "uploading",
-            "progress": 1.0,
-        }])))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1584,6 +2262,17 @@ async fn a_duplicate_refusal_without_a_known_hash_does_not_reuse_a_name_match() 
         .expect(1)
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": V1_HASH,
+            "name": "Different Internal Name",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/delete"))
         .respond_with(ResponseTemplate::new(200))
@@ -1592,33 +2281,53 @@ async fn a_duplicate_refusal_without_a_known_hash_does_not_reuse_a_name_match() 
         .await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
     app.add_client(&server).await;
-    let mut release = torrent_url_release(movie_id, profile_id);
-    release.info_hash = None;
-    app.state.search_cache.insert("rel".into(), release);
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent", tracker.uri()),
+        ),
+    );
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
-    assert_eq!(reply["code"], "release_rejected", "{reply}");
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    let rows = db::downloads::list_active(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].download.client_download_id, V1_HASH);
     assert!(
-        db::downloads::list_active(&app.state.db)
-            .await
-            .unwrap()
-            .is_empty()
+        !rows[0].download.client_item_added,
+        "the duplicate grab reused a listed torrent"
     );
+    tracker.verify().await;
     server.verify().await;
 }
 
-/// With no expected hash, a same-name torrent listed before the add does not
-/// short-circuit the search for the torrent this grab added.
+/// A redirect to a magnet link is followed: the magnet is sent to the client
+/// and the tracker address is never sent to the client.
 #[tokio::test]
-async fn a_name_only_listing_does_not_short_circuit_finding_the_added_torrent() {
-    let old_hash = "1111222233334444555566667777888899990000";
+async fn a_torrent_download_redirect_to_a_magnet_link_sends_the_magnet() {
+    let tracker = MockServer::start().await;
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.1080p.BluRay");
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", magnet.as_str()))
+        .expect(1)
+        .mount(&tracker)
+        .await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/auth/login"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1628,43 +2337,27 @@ async fn a_name_only_listing_does_not_short_circuit_finding_the_added_torrent() 
         })))
         .mount(&server)
         .await;
-    info_sequence(
-        &server,
-        json!([{
-            "hash": old_hash,
-            "name": "The.Matrix.1999.1080p.BluRay",
-            "category": CATEGORY,
-            "state": "uploading",
-            "progress": 1.0,
-        }]),
-        1,
-        json!([{
-            "hash": HASH,
-            "name": "The.Matrix.1999.1080p.BluRay",
-            "category": CATEGORY,
-            "state": "uploading",
-            "progress": 1.0,
-        }]),
-    )
-    .await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .and(body_string_contains("urls=magnet%3A%3Fxt%3Durn%3Abtih%3A"))
         .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v2/torrents/delete"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&server)
-        .await;
     let app = App::new(SearchCache::new()).await;
     let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
     app.add_client(&server).await;
-    let mut release = torrent_url_release(movie_id, profile_id);
-    release.info_hash = None;
-    app.state.search_cache.insert("rel".into(), release);
+    app.state.search_cache.insert(
+        "rel".into(),
+        torrent_url_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            &format!("{}/dl/1.torrent?session=tracker-session", tracker.uri()),
+        ),
+    );
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
         .await;
@@ -1673,10 +2366,12 @@ async fn a_name_only_listing_does_not_short_circuit_finding_the_added_torrent() 
     let rows = db::downloads::list_active(&app.state.db).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].download.client_download_id, HASH);
-    assert!(
-        rows[0].download.client_item_added,
-        "the grab added the torrent after the listing proved it absent"
-    );
+    for request in server.received_requests().await.unwrap() {
+        let text = format!("{} {}", request.url, String::from_utf8_lossy(&request.body));
+        assert!(!text.contains(&tracker.uri()), "{text}");
+        assert!(!text.contains("tracker-session"), "{text}");
+    }
+    tracker.verify().await;
     server.verify().await;
 }
 

@@ -315,23 +315,47 @@ local network, so private addresses cannot be blocked. The check is:
   cannot be used. HTTP, HTTPS and SOCKS5 proxies resolve the target name, so
   the resolved-address check does not apply to their targets; SOCKS4 resolves
   the target name locally and keeps the check.
+- Release files (`.torrent` and NZB) are fetched by Unseenarr itself through
+  the indexer client, not by a download client. The request URL and every
+  redirect pass the checks above, and the body is capped at 4 MiB before
+  buffering. A redirect to a `magnet:` link is not fetched; the magnet link
+  is passed to qBittorrent as the release's magnet. A body that is not a
+  torrent or NZB is refused. The indexer URL and its key never reach the
+  download client for a release file.
 - A URL that another service fetches itself passes the scheme and literal
-  address checks above: the NZB link sent to SABnzbd with `addurl`, and an
-  http torrent URL sent to qBittorrent. Unseenarr also resolves the name
-  itself and refuses the URL when any resolved address is blocked. When
-  the name does not resolve here, the other service resolves it its own
-  way, as with a proxied target. A name that rebinds between this check
-  and that fetch can still reach a blocked address through the other
-  service. Unseenarr cannot pin the other service's resolution, so that
-  case cannot be prevented from here. Only the first URL is checked. The
-  fetching service follows redirects itself, so a public host can
-  redirect it to a blocked address after this check has passed, and
-  Unseenarr never sees the redirect target. Running the download client
-  on a network that cannot reach internal addresses removes that risk.
-  The blocked classes are link-local
+  address checks above: the `addurl` helper for SABnzbd and the `add` helper
+  for an http torrent URL in qBittorrent. Release grabs upload files instead
+  and do not use these helpers. Unseenarr also resolves the name itself and
+  refuses the URL when any resolved address is blocked. When the name does
+  not resolve here, the other service resolves it its own way, as with a
+  proxied target. A name that rebinds between this check and that fetch can
+  still reach a blocked address through the other service. Unseenarr cannot
+  pin the other service's resolution, so that case cannot be prevented from
+  here. Only the first URL is checked. The fetching service follows
+  redirects itself, so a public host can redirect it to a blocked address
+  after this check has passed, and Unseenarr never sees the redirect target.
+  Running the download client on a network that cannot reach internal
+  addresses removes that risk.
+- The blocked classes are link-local
   (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast and multicast,
   literal and resolved, for our own requests and for forwarded URLs.
-- Redirects are followed only to the same scheme, host and port, or from HTTP to HTTPS on the same host with default ports, at most 5.
+- Redirects on ordinary outbound requests are followed only to the same
+  scheme, host and port, or from HTTP to HTTPS on the same host with default
+  ports, at most 5.
+- Release-file downloads use a separate redirect policy. A redirect may cross
+  hosts, as Prowlarr or Jackett redirects to a tracker or a CDN, at most 5
+  hops. Every hop passes the checks above, including the resolved-address
+  guard at connect time, and an HTTPS download never redirects to HTTP. The
+  download request sets no credential or cookie headers, reqwest drops
+  Authorization and Cookie when the host or port changes, and Referer is
+  disabled so the query string of the download URL, which can hold an indexer
+  key or tracker passkey, never reaches another host. A redirect hop cannot
+  reach any address that a direct download URL from the indexer could not
+  reach: the same scheme, literal-address and resolved-address rules apply on
+  every hop. Through the indexer proxy the same limit as for a direct proxied
+  URL applies, because the proxy resolves the target name. The body cap stays
+  4 MiB, and a non-2xx download answer is read only as an 8 KiB prefix for an
+  indexer error element.
 - "Test" endpoints return a status and a short message, never the raw
   response body.
 

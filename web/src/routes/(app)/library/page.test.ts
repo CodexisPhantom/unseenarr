@@ -111,12 +111,12 @@ describe('Library bulk delete', () => {
 		expect(
 			within(dialog).getByText(/The movie folders and their files stay on disk/)
 		).toBeTruthy();
-		await fireEvent.click(within(dialog).getByRole('checkbox'));
+		await fireEvent.click(within(dialog).getAllByRole('checkbox')[0]);
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 
 		await waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/movies/bulk-delete', {
-				body: { ids: [1, 2], deleteFiles: true }
+				body: { ids: [1, 2], deleteFiles: true, addImportExclusion: false }
 			})
 		);
 		expect(

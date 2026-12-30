@@ -573,6 +573,15 @@ verdict was. The RSS sync and the automatic searches grab only freshly
 scored releases, per wanted movie profile; they go through the same
 rechecks.
 
+When a grabbed release has no magnet link, the grab fetches its `.torrent` or
+NZB file through the indexer client, validates it as a torrent or `<nzb>`,
+uploads it to the download client and stores the hash read from a `.torrent`.
+An HTML or login page fails the grab with 502 `release_file_invalid`, and a
+malformed release file fails it with 502 `release_file_malformed`. A
+transport, URL or size failure answers 502 `release_download_failed`. These
+add nothing to a client and leave the cached release usable until it expires.
+A torrent download that redirects to a magnet link sends that magnet.
+
 `searchOnAdd` on `POST /movies` and `POST /shows` (and `searchForMovie`,
 Sonarr `searchForMissingEpisodes` and `searchForCutoffUnmetEpisodes` in the
 compat APIs) runs a search only when the caller also holds `search:run` in
@@ -596,10 +605,11 @@ null for the other kinds), `durationMs`, `outcome` (`ok` or `failed`) and
 One row is written per caps fetch, search request, RSS fetch, client add
 attempt and indexer test (`caps` with source `test`, after the test's caps
 request and one-item feed request). Indexers make no login request. A refused
-grab that never reaches the download client add writes no row. A failed
-history write, or a full history queue, never fails or slows the search or
-grab. A page past the last returns an empty `items` list and the full
-`total`. The daily `indexer_history.prune` task prunes rows older than
+grab that never reaches the download client add, including a release file
+fetch that fails before the add, writes no row. A failed history write, or a
+full history queue, never fails or slows the search or grab. A page past the
+last returns an empty `items` list and the full `total`. The daily
+`indexer_history.prune` task prunes rows older than
 `indexer_history.retention_days`.
 
 ## Requests (ADR 0013)

@@ -271,9 +271,10 @@ request), an RSS feed fetch, a client add attempt and a `caps` row for an
 indexer test. The schema allows `login` for definition indexers, but no
 indexer login exists, so no `login` row is written. A grab row is written
 only once a qBittorrent or SABnzbd add is attempted: refusals before the add
-(no client, no download link, a rejected, blocklisted or cutoff release, an
-existing download, or a refused client login) write no grab row, while a
-failed add or a failed download row insert records `failed`. `source` names
+(no client, no download link, a failed release file fetch, a rejected,
+blocklisted or cutoff release, an existing download, or a refused client
+login) write no grab row, while a failed add or a failed download row insert
+records `failed`. `source` names
 the flow that asked: `interactive` for a release list opened by a user or a
 manual grab, `automatic` for a missing search, search on add, retry after a
 failed download, compat search command or wanted selection, `rss` for the

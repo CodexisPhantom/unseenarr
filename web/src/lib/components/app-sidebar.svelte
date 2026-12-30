@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ActivityIcon from '@lucide/svelte/icons/activity';
+	import BanIcon from '@lucide/svelte/icons/ban';
 	import BellIcon from '@lucide/svelte/icons/bell';
 	import CalendarIcon from '@lucide/svelte/icons/calendar';
 	import CaptionsIcon from '@lucide/svelte/icons/captions';
@@ -60,6 +61,7 @@
 		'settings/server-addresses': ServerIcon,
 		'settings/subtitles': LanguagesIcon,
 		'settings/tags': TagIcon,
+		'settings/import-exclusions': BanIcon,
 		users: UsersIcon,
 		roles: ShieldIcon,
 		system: ServerIcon,
@@ -91,6 +93,7 @@
 		'settings/server-addresses': resolve('settings/server-addresses'),
 		'settings/subtitles': resolve('settings/subtitles'),
 		'settings/tags': resolve('settings/tags'),
+		'settings/import-exclusions': resolve('settings/import-exclusions'),
 		'users': resolve('users'),
 		'roles': resolve('roles'),
 		'system': resolve('system'),

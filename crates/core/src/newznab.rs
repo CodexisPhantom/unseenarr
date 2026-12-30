@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::{FeedPage, IndexerHttp, append_page};
+use crate::indexer::{DownloadedRelease, FeedPage, IndexerHttp, append_page};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as NewznabError, MovieQuery, SearchMode, TvQuery,
@@ -602,6 +602,15 @@ impl NewznabClient {
     pub async fn download(&self, url: &str) -> Result<Vec<u8>, NewznabError> {
         self.http
             .get_file(url)
+            .await
+            .map_err(|failure| NewznabError::from_http(failure, true))
+    }
+
+    /// Fetches the file at a release download address, including a redirect
+    /// to a magnet link.
+    pub async fn download_release(&self, url: &str) -> Result<DownloadedRelease, NewznabError> {
+        self.http
+            .download_file(url)
             .await
             .map_err(|failure| NewznabError::from_http(failure, true))
     }

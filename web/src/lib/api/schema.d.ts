@@ -14723,7 +14723,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The download client did not accept the release */
+            /** @description The indexer did not return a usable release file, or the download client did not accept the release */
             502: {
                 headers: {
                     [name: string]: unknown;

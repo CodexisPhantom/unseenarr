@@ -7834,8 +7834,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -9117,7 +9117,7 @@
             }
           },
           "502": {
-            "description": "The download client did not accept the release",
+            "description": "The indexer did not return a usable release file, or the download client did not accept the release",
             "content": {
               "application/json": {
                 "schema": {

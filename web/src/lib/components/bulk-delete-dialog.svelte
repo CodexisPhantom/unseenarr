@@ -27,19 +27,21 @@
 	} = $props();
 
 	let deleteFiles = $state(false);
+	let addImportExclusion = $state(false);
 	let failure = $state('');
 
 	// Start from the same choices as the single delete each time the dialog opens.
 	$effect(() => {
 		if (!open) return;
 		deleteFiles = false;
+		addImportExclusion = false;
 		failure = '';
 	});
 
 	const queryClient = useQueryClient();
 	const remove = createMutation(() => ({
 		mutationFn: async (): Promise<BulkDeleteResult> => {
-			const body = bulkDeleteBody(ids, deleteFiles);
+			const body = bulkDeleteBody(ids, deleteFiles, addImportExclusion);
 			if (kind === 'movie') {
 				const { data, error } = await api.POST('/api/v1/movies/bulk-delete', { body });
 				if (error || !data) throw problemError(error, 'The movies could not be deleted.');
@@ -50,12 +52,16 @@
 			return data;
 		},
 		onSuccess: async (data) => {
+			const excluded = addImportExclusion;
 			for (const item of data.deleted) {
 				queryClient.removeQueries({ queryKey: [kind, item.id] });
 			}
 			await queryClient.invalidateQueries({
 				queryKey: [kind === 'movie' ? 'movies' : 'shows']
 			});
+			if (excluded) {
+				await queryClient.invalidateQueries({ queryKey: ['import-exclusions'] });
+			}
 			ondeleted?.(data);
 			open = false;
 		},
@@ -79,6 +85,20 @@
 			<Checkbox bind:checked={deleteFiles} disabled={remove.isPending} />
 			{bulkDeleteCheckboxLabel(kind, ids.length)}
 		</Label>
+		<div class="flex flex-col gap-1">
+			<Label class="gap-2 font-normal">
+				<Checkbox
+					bind:checked={addImportExclusion}
+					disabled={remove.isPending}
+					aria-describedby="bulk-import-exclusion-help"
+				/>
+				Exclude from imports
+			</Label>
+			<p id="bulk-import-exclusion-help" class="ps-6 text-sm text-muted-foreground">
+				The selected titles are not added again from any source, including manual adds and request
+				fulfilment, until you remove them on the Import exclusions page.
+			</p>
+		</div>
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
 		{/if}

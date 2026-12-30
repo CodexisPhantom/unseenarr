@@ -60,6 +60,13 @@ describe('entryFor', () => {
 		expect(entry?.anyOf).toEqual(['library:read']);
 	});
 
+	it('lists the import exclusions page for library:read only', () => {
+		const entry = navEntries.find(
+			(candidate) => candidate.path === 'settings/import-exclusions'
+		);
+		expect(entry?.anyOf).toEqual(['library:read']);
+	});
+
 	it('lists My requests for requests:create and the inbox for requests:approve', () => {
 		expect(entryFor('my-requests')).toEqual({
 			title: 'My requests',

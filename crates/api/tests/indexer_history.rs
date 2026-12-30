@@ -845,6 +845,51 @@ async fn rss_sync_records_its_caps_rss_and_grab_rows() {
 }
 
 #[tokio::test]
+async fn a_failed_release_file_fetch_writes_no_grab_row() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("tracker failed"))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 0).await;
+    let app = App::new().await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, API_KEY).await;
+    app.add_client(&client).await;
+    let mut release = cached_release(
+        movie_id,
+        movie_profile_id,
+        indexer_id,
+        "The.Matrix.1999.1080p.BluRay.x264-GRP",
+    );
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!("{}/dl/1.torrent", tracker.uri()));
+    app.state.search_cache.insert("rel".into(), release);
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "rel" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, total) = db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "a failed release fetch writes no grab row");
+    assert!(app.state.search_cache.get("rel").is_some());
+    tracker.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
 async fn history_route_pages_filters_checks_permission_and_deleted_indexers() {
     let app = App::new().await;
     let first = {

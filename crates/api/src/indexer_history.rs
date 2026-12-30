@@ -12,7 +12,7 @@ use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use unseenarr_core::indexer::{
-    Caps, FeedPage, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery,
+    Caps, DownloadedRelease, FeedPage, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery,
 };
 use utoipa::{IntoParams, ToSchema};
 
@@ -215,6 +215,13 @@ impl Indexer for RecordingIndexer {
 
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
         self.inner.download(release).await
+    }
+
+    async fn download_release(
+        &self,
+        release: &IndexerRelease,
+    ) -> Result<DownloadedRelease, IndexerError> {
+        self.inner.download_release(release).await
     }
 
     async fn test(&self) -> Result<Caps, IndexerError> {

@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::{FeedPage, INDEXER_FLAG_FREELEECH, IndexerHttp, append_page};
+use crate::indexer::{
+    DownloadedRelease, FeedPage, INDEXER_FLAG_FREELEECH, IndexerHttp, append_page,
+};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as TorznabError, MovieQuery, SearchMode, TvQuery,
@@ -534,6 +536,15 @@ impl TorznabClient {
     pub async fn download(&self, url: &str) -> Result<Vec<u8>, TorznabError> {
         self.http
             .get_file(url)
+            .await
+            .map_err(|failure| TorznabError::from_http(failure, false))
+    }
+
+    /// Fetches the file at a release download address, including a redirect
+    /// to a magnet link.
+    pub async fn download_release(&self, url: &str) -> Result<DownloadedRelease, TorznabError> {
+        self.http
+            .download_file(url)
             .await
             .map_err(|failure| TorznabError::from_http(failure, false))
     }

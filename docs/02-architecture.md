@@ -49,16 +49,19 @@ are configured with URL base `/radarr` or `/sonarr`.
 | Crate | Contains | May depend on |
 |---|---|---|
 | `core` | Domain logic, permission catalog, parsing, scoring, custom formats, traits for storage, metadata providers and external services | nothing in the workspace |
+| `definitions` | Cardigann definition model, parser, template engine, filters, selector layer and coded tracker clients | `core` |
 | `tools` | Tool catalog, input schemas, required permission, risk class and executor trait for the AI agent and MCP | `core` |
 | `ai` | AI provider trait, streaming clients (OpenAI-compatible and Ollama) and the tool loop | `core`, `tools` |
 | `db` | SeaORM entities, generated auth schema, queries, migrations | `core` |
 | `arr-compat` | Radarr/Sonarr v3 DTOs, mapping to and from core types, import client | `core` |
-| `api` | Axum routes, SSE, OpenAPI, auth wiring, permission extractor, static files, `main`, tool executor | `core`, `db`, `arr-compat`, `tools`, `ai` |
+| `api` | Axum routes, SSE, OpenAPI, auth wiring, permission extractor, static files, `main`, tool executor | `core`, `db`, `arr-compat`, `definitions`, `tools`, `ai` |
 
 Rules:
 - `core` has no HTTP server code and no SeaORM types.
 - `tools` depends on `core` only and has no HTTP code. `api` implements its executor and runs tools through the `/api/v1` router in process.
 - `arr-compat` never touches the database. `api` connects it to `db`.
+- `definitions` has no HTTP server, database or route code. Its only allowed
+  workspace dependency is `core`.
 - Only `api` knows about Axum and builds the Better Auth instance. `db`
   depends on `better-auth` (feature `seaorm2` only) because the generated
   auth schema needs its derives.

@@ -91,12 +91,12 @@ describe('Shows bulk delete', () => {
 		expect(
 			within(dialog).getByText(/The show folder and its files stay on disk/)
 		).toBeTruthy();
-		await fireEvent.click(within(dialog).getByRole('checkbox'));
+		await fireEvent.click(within(dialog).getAllByRole('checkbox')[0]);
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 
 		await waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/shows/bulk-delete', {
-				body: { ids: [7], deleteFiles: true }
+				body: { ids: [7], deleteFiles: true, addImportExclusion: false }
 			})
 		);
 		expect(await screen.findByText('Deleted 1 show: Example Show.')).toBeTruthy();
@@ -137,7 +137,7 @@ describe('Shows bulk delete', () => {
 
 		await waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/shows/bulk-delete', {
-				body: { ids: [7, 8], deleteFiles: false }
+				body: { ids: [7, 8], deleteFiles: false, addImportExclusion: false }
 			})
 		);
 		expect(

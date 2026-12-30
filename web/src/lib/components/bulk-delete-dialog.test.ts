@@ -37,6 +37,7 @@ describe('bulk-delete-dialog', () => {
 		const client = new QueryClient();
 		client.setQueryData(['movie', 1], { id: 1 });
 		client.setQueryData(['movies'], []);
+		client.setQueryData(['import-exclusions'], []);
 		render(
 			BulkDeleteDialog,
 			{ props: { open: true, kind: 'movie', ids: [1, 2], ondeleted } },
@@ -48,13 +49,15 @@ describe('bulk-delete-dialog', () => {
 		expect(
 			within(dialog).getByText(/The movie folders and their files stay on disk/)
 		).toBeTruthy();
-		expect(within(dialog).getByRole('checkbox').getAttribute('aria-checked')).toBe('false');
+		const boxes = within(dialog).getAllByRole('checkbox');
+		expect(boxes).toHaveLength(2);
+		expect(boxes.map((box) => box.getAttribute('aria-checked'))).toEqual(['false', 'false']);
 
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 
 		await vi.waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/movies/bulk-delete', {
-				body: { ids: [1, 2], deleteFiles: false }
+				body: { ids: [1, 2], deleteFiles: false, addImportExclusion: false }
 			})
 		);
 		await vi.waitFor(() =>
@@ -68,20 +71,25 @@ describe('bulk-delete-dialog', () => {
 		);
 		expect(client.getQueryData(['movie', 1])).toBeUndefined();
 		expect(client.getQueryState(['movies'])?.isInvalidated).toBe(true);
+		expect(client.getQueryState(['import-exclusions'])?.isInvalidated).toBe(false);
 	});
 
-	it('states that files are deleted when the box is ticked and sends it for shows', async () => {
+	it('sends delete files and import exclusion choices for shows', async () => {
 		const ondeleted = vi.fn();
+		const client = new QueryClient();
+		client.setQueryData(['import-exclusions'], []);
 		render(
 			BulkDeleteDialog,
 			{ props: { open: true, kind: 'show', ids: [7], ondeleted } },
-			{ wrapper: QueryWrapper }
+			{ wrapper: QueryWrapper, wrapperProps: { client } }
 		);
 
 		const dialog = await screen.findByRole('alertdialog');
 		expect(within(dialog).getByText('Delete 1 show?')).toBeTruthy();
-		await fireEvent.click(within(dialog).getByRole('checkbox'));
-		expect(within(dialog).getByRole('checkbox').getAttribute('aria-checked')).toBe('true');
+		const boxes = within(dialog).getAllByRole('checkbox');
+		await fireEvent.click(boxes[0]);
+		await fireEvent.click(boxes[1]);
+		expect(boxes.map((box) => box.getAttribute('aria-checked'))).toEqual(['true', 'true']);
 		expect(
 			within(dialog).getByText(
 				/The show folder and its files will also be deleted from disk/
@@ -91,8 +99,11 @@ describe('bulk-delete-dialog', () => {
 
 		await vi.waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/shows/bulk-delete', {
-				body: { ids: [7], deleteFiles: true }
+				body: { ids: [7], deleteFiles: true, addImportExclusion: true }
 			})
+		);
+		await vi.waitFor(() =>
+			expect(client.getQueryState(['import-exclusions'])?.isInvalidated).toBe(true)
 		);
 	});
 
@@ -112,7 +123,7 @@ describe('bulk-delete-dialog', () => {
 		);
 
 		const dialog = await screen.findByRole('alertdialog');
-		await fireEvent.click(within(dialog).getByRole('checkbox'));
+		await fireEvent.click(within(dialog).getAllByRole('checkbox')[0]);
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 		expect(await within(dialog).findByText('No such movie')).toBeTruthy();
 		expect(screen.getByRole('alertdialog')).toBe(dialog);
