@@ -141,11 +141,13 @@ an indexer with its switch off without sending a request, and the skip is
 not an error or a back-off.
 
 Request history (issue #723, docs/04-database.md, docs/05-api.md): every
-caps fetch, search request, RSS fetch, grab attempt and indexer test writes
-one row to `indexer_history` with the indexer, kind, source, result count,
-duration, outcome and time. Indexers make no login request. No key, cookie,
-passkey or download URL is stored. Writes run in a background task and never
-slow or fail a search or grab.
+caps fetch, search request, RSS fetch, client add attempt and indexer test
+writes one row to `indexer_history` with the indexer, kind, source, result
+count, duration, outcome and time. A grab row is written only when a
+download client add is attempted; refusals before that write no row.
+Indexers make no login request. No key, cookie, passkey or download URL is
+stored. Writes pass through a bounded queue to one background writer and
+never slow or fail a search or grab.
 
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error

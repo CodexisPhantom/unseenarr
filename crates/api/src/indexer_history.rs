@@ -1,7 +1,8 @@
 //! Indexer request history (issue #723, docs/04-database.md,
-//! docs/05-api.md). One row records one search, RSS, grab, login or caps
-//! request. Writes are best effort: they run in their own task and a failure
-//! never slows or fails the search or grab that produced them.
+//! docs/05-api.md). One row records one search, RSS, grab or caps request.
+//! Writes are best effort: one background task drains a bounded queue and a
+//! failed or dropped write never slows or fails the search or grab that
+//! produced it.
 
 use std::time::Instant;
 
@@ -9,6 +10,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use unseenarr_core::indexer::{Caps, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery};
 use utoipa::{IntoParams, ToSchema};
 
@@ -18,6 +20,8 @@ use crate::error::Problem;
 
 const DEFAULT_PAGE_SIZE: u64 = 50;
 const MAX_PAGE_SIZE: u64 = 500;
+/// Entries queued for the single history writer task.
+const QUEUE_CAPACITY: usize = 1024;
 
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "indexer history");
@@ -32,43 +36,62 @@ fn result_count(len: usize) -> i32 {
     i32::try_from(len).unwrap_or(i32::MAX)
 }
 
-/// Writes one row in a background task. A failed write is logged and
-/// dropped: it must never fail or slow the caller.
-pub(crate) fn record(db: &db::DatabaseConnection, entry: Entry) {
-    let db = db.clone();
-    tokio::spawn(async move {
-        if let Err(error) = db::indexer_history::insert(&db, entry).await {
-            tracing::warn!(%error, "could not record indexer history");
+/// One background writer drains a bounded queue in order. A full or closed
+/// queue drops the row with a warning instead of blocking the caller.
+#[derive(Clone)]
+pub(crate) struct HistoryWriter {
+    sender: mpsc::Sender<Entry>,
+}
+
+impl HistoryWriter {
+    pub(crate) fn start(db: db::DatabaseConnection) -> Self {
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(entry) = receiver.recv().await {
+                if let Err(error) = db::indexer_history::insert(&db, entry).await {
+                    tracing::warn!(%error, "could not record indexer history");
+                }
+            }
+        });
+        Self { sender }
+    }
+
+    pub(crate) fn record(&self, entry: Entry) {
+        match self.sender.try_send(entry) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("indexer history queue is full; dropping a row");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!("indexer history writer is closed; dropping a row");
+            }
         }
-    });
+    }
 }
 
 /// Records one grab attempt under the release's indexer.
 pub(crate) fn record_grab(
-    db: &db::DatabaseConnection,
+    writer: &HistoryWriter,
     indexer_id: Option<i32>,
     indexer_name: &str,
     source: Source,
     started: Instant,
     succeeded: bool,
 ) {
-    record(
-        db,
-        Entry {
-            indexer_id,
-            indexer_name: indexer_name.to_owned(),
-            kind: Kind::Grab,
-            source,
-            result_count: None,
-            duration_ms: elapsed_ms(started),
-            outcome: if succeeded {
-                Outcome::Ok
-            } else {
-                Outcome::Failed
-            },
-            created_at: db::now(),
+    writer.record(Entry {
+        indexer_id,
+        indexer_name: indexer_name.to_owned(),
+        kind: Kind::Grab,
+        source,
+        result_count: None,
+        duration_ms: elapsed_ms(started),
+        outcome: if succeeded {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
         },
-    );
+        created_at: db::now(),
+    });
 }
 
 /// Wraps an indexer client so every caps, search and RSS request it makes
@@ -76,7 +99,7 @@ pub(crate) fn record_grab(
 /// indexer test records one caps row. `download` is not recorded here: the
 /// grab path records the whole grab attempt once.
 pub(crate) fn recorded_client(
-    db: db::DatabaseConnection,
+    writer: HistoryWriter,
     inner: Box<dyn Indexer>,
     indexer_id: i32,
     indexer_name: String,
@@ -84,7 +107,7 @@ pub(crate) fn recorded_client(
 ) -> Box<dyn Indexer> {
     Box::new(RecordingIndexer {
         inner,
-        db,
+        writer,
         indexer_id,
         indexer_name,
         source,
@@ -93,7 +116,7 @@ pub(crate) fn recorded_client(
 
 struct RecordingIndexer {
     inner: Box<dyn Indexer>,
-    db: db::DatabaseConnection,
+    writer: HistoryWriter,
     indexer_id: i32,
     indexer_name: String,
     source: Source,
@@ -101,19 +124,16 @@ struct RecordingIndexer {
 
 impl RecordingIndexer {
     fn record(&self, kind: Kind, started: Instant, result_count: Option<i32>, outcome: Outcome) {
-        record(
-            &self.db,
-            Entry {
-                indexer_id: Some(self.indexer_id),
-                indexer_name: self.indexer_name.clone(),
-                kind,
-                source: self.source,
-                result_count,
-                duration_ms: elapsed_ms(started),
-                outcome,
-                created_at: db::now(),
-            },
-        );
+        self.writer.record(Entry {
+            indexer_id: Some(self.indexer_id),
+            indexer_name: self.indexer_name.clone(),
+            kind,
+            source: self.source,
+            result_count,
+            duration_ms: elapsed_ms(started),
+            outcome,
+            created_at: db::now(),
+        });
     }
 
     fn record_list<T>(&self, kind: Kind, started: Instant, result: &Result<Vec<T>, IndexerError>) {

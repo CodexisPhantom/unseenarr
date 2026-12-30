@@ -3,8 +3,8 @@
 //! No API key, cookie, passkey or download URL is stored.
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 
 use crate::entities::indexer_history;
@@ -173,24 +173,49 @@ pub async fn list_page(
     page: u64,
     page_size: u64,
 ) -> Result<(Vec<indexer_history::Model>, u64), DbErr> {
-    let query = filter
-        .apply(indexer_history::Entity::find())
+    let query = || filter.apply(indexer_history::Entity::find());
+    let total = query().count(db).await?;
+    let offset = page
+        .saturating_sub(1)
+        .checked_mul(page_size)
+        .unwrap_or(u64::MAX);
+    if offset >= total {
+        return Ok((Vec::new(), total));
+    }
+    let rows = query()
         .order_by_desc(indexer_history::Column::CreatedAt)
-        .order_by_desc(indexer_history::Column::Id);
-    let paginator = query.paginate(db, page_size);
-    let total = paginator.num_items().await?;
-    let rows = paginator.fetch_page(page.saturating_sub(1)).await?;
+        .order_by_desc(indexer_history::Column::Id)
+        .limit(page_size)
+        .offset(offset)
+        .all(db)
+        .await?;
     Ok((rows, total))
 }
 
 /// Deletes rows created before `cutoff`, in the stored timestamp format
-/// (`crate::now`). Returns the number of rows deleted.
+/// (`crate::now`), in bounded batches. Returns the number of rows deleted.
 pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
-    let result = indexer_history::Entity::delete_many()
-        .filter(indexer_history::Column::CreatedAt.lt(cutoff))
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected)
+    const PRUNE_BATCH: i64 = 500;
+    let mut removed = 0u64;
+    loop {
+        let result = db
+            .execute_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "DELETE FROM indexer_history WHERE id IN (\
+                    SELECT id FROM indexer_history \
+                    WHERE created_at < ? \
+                    ORDER BY id LIMIT ?\
+                )",
+                [cutoff.to_owned().into(), PRUNE_BATCH.into()],
+            ))
+            .await?;
+        let batch = result.rows_affected();
+        removed += batch;
+        if batch < PRUNE_BATCH.unsigned_abs() {
+            break;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

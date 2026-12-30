@@ -629,7 +629,7 @@ async fn rss_sync_records_caps_and_rss_rows() {
 }
 
 #[tokio::test]
-async fn automatic_search_and_a_failed_grab_record_automatic_rows() {
+async fn automatic_search_records_automatic_caps_and_search_rows_without_a_grab() {
     let server = MockServer::start().await;
     mount_indexer(
         &server,
@@ -651,27 +651,26 @@ async fn automatic_search_and_a_failed_grab_record_automatic_rows() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["searched"], 1, "{reply}");
     assert_eq!(reply["grabbed"], 0, "{reply}");
-    let rows = wait_for_rows(&app, 3).await;
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    // No client serves the movie, so the grab is refused before any client
+    // add is attempted and writes no grab row.
+    let rows = wait_for_rows(&app, 2).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
     let caps = rows.iter().find(|row| row.kind == "caps").unwrap();
+    assert_eq!(caps.indexer_id, Some(indexer_id));
     assert_eq!(caps.source, "automatic");
     let search = rows.iter().find(|row| row.kind == "search").unwrap();
+    assert_eq!(search.indexer_id, Some(indexer_id));
     assert_eq!(search.source, "automatic");
     assert_eq!(search.outcome, "ok");
     assert_eq!(search.result_count, Some(1));
-    let grab = rows.iter().find(|row| row.kind == "grab").unwrap();
-    assert_eq!(grab.indexer_id, Some(indexer_id));
-    assert_eq!(grab.source, "automatic");
-    assert_eq!(grab.outcome, "failed");
-    assert_eq!(grab.result_count, None);
+    assert!(rows.iter().all(|row| row.kind != "grab"), "{rows:?}");
 }
 
 #[tokio::test]
-async fn grab_records_success_and_failure_without_download_urls() {
+async fn grab_records_only_client_add_attempts_without_download_urls() {
     let app = App::new().await;
     let (movie_id, movie_profile_id) = app.seed_movie().await;
     let server = MockServer::start().await;
-    mount_qbittorrent(&server, 1).await;
     let indexer_id = {
         let (status, reply) = app
             .owner(
@@ -706,15 +705,70 @@ async fn grab_records_success_and_failure_without_download_urls() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "no_download_client", "{reply}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, total) = db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        total, 0,
+        "a refusal before the client add writes no grab row"
+    );
+
+    // A client that refuses the torrent records a failed grab.
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rejected".into(),
+        cached_release(
+            movie_id,
+            movie_profile_id,
+            indexer_id,
+            "The.Matrix.1999.720p",
+        ),
+    );
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "rejected" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_rejected", "{reply}");
     let rows = wait_for_rows(&app, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, "grab");
     assert_eq!(rows[0].source, "interactive");
     assert_eq!(rows[0].outcome, "failed");
     assert_eq!(rows[0].result_count, None);
     assert_eq!(rows[0].indexer_id, Some(indexer_id));
     assert_eq!(rows[0].indexer_name, "Mock");
+    server.verify().await;
 
-    app.add_client(&server).await;
+    server.reset().await;
+    mount_qbittorrent(&server, 1).await;
     app.state.search_cache.insert(
         "ok".into(),
         cached_release(
@@ -742,11 +796,52 @@ async fn grab_records_success_and_failure_without_download_urls() {
     assert_eq!(ok.source, "interactive");
     assert_eq!(ok.result_count, None);
     assert_eq!(ok.indexer_id, Some(indexer_id));
+    assert_eq!(ok.indexer_name, "Mock");
     let text = app.history("").await.to_string();
     assert!(!text.contains(API_KEY), "{text}");
     assert!(!text.contains(DOWNLOAD_URL), "{text}");
     assert!(!text.contains("magnet:"), "{text}");
     assert!(!text.contains("The.Matrix"), "{text}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_records_its_caps_rss_and_grab_rows() {
+    let server = MockServer::start().await;
+    mount_caps(&server, API_KEY, CAPS).await;
+    mount_feed(
+        &server,
+        API_KEY,
+        feed("The.Matrix.1999.1080p.BluRay.x264-GRP", "guid-matrix"),
+    )
+    .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    let _ = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&server, API_KEY).await;
+    app.add_client(&client).await;
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = wait_for_rows(&app, 3).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.iter().filter(|row| row.kind == "caps").count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.kind == "rss").count(), 1);
+    let grab = rows
+        .iter()
+        .find(|row| row.kind == "grab")
+        .expect("rss grab row");
+    assert_eq!(grab.indexer_id, Some(indexer_id));
+    assert_eq!(grab.indexer_name, "Mock");
+    assert_eq!(grab.source, "rss");
+    assert_eq!(grab.outcome, "ok");
+    assert_eq!(grab.result_count, None);
+    assert!(rows.iter().all(|row| row.source == "rss"), "{rows:?}");
+    let text = app.history("?kind=grab").await.to_string();
+    assert!(!text.contains(DOWNLOAD_URL), "{text}");
+    assert!(!text.contains("magnet:"), "{text}");
+    client.verify().await;
 }
 
 #[tokio::test]
@@ -843,6 +938,14 @@ async fn history_route_pages_filters_checks_permission_and_deleted_indexers() {
     assert_eq!(paged["items"].as_array().unwrap().len(), 2);
     assert_eq!(paged["items"][0]["kind"], "search");
     assert_eq!(paged["items"][1]["kind"], "caps");
+    let beyond = app.history("?page=3&pageSize=2").await;
+    assert_eq!(beyond["page"], 3);
+    assert_eq!(beyond["pageSize"], 2);
+    assert_eq!(beyond["total"], 4);
+    assert_eq!(beyond["items"], json!([]));
+    let huge = app.history("?page=18446744073709551615&pageSize=2").await;
+    assert_eq!(huge["total"], 4);
+    assert_eq!(huge["items"], json!([]));
 
     assert_eq!(
         app.history(&format!("?indexerId={first}")).await["total"],
@@ -955,6 +1058,17 @@ async fn retention_setting_and_task_prune_old_indexer_history() {
         .await;
     assert_eq!(status, StatusCode::OK, "{settings}");
     assert_eq!(settings["indexerHistoryRetentionDays"], 0, "{settings}");
+    assert_eq!(
+        api::retention::prune_indexer_history(&app.state)
+            .await
+            .unwrap(),
+        0,
+        "zero retention keeps old rows"
+    );
+    let (_, total) = db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 50)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
 
     for invalid in [-1, 3651] {
         let (status, reply) = app
@@ -1073,26 +1187,30 @@ async fn a_blocked_history_write_does_not_slow_a_search() {
     let (movie_id, _) = app.seed_movie().await;
     app.add_indexer(&server, API_KEY).await;
 
-    // Hold SQLite's write lock so any awaited history insert would block.
+    // Hold SQLite's write lock so any awaited history insert would block, and
+    // queue more rows than the database connection pool has connections so a
+    // per-row background task would exhaust the pool and stall the searches.
     let txn = db::begin_immediate(&app.state.db).await.unwrap();
     let started = Instant::now();
-    let (status, reply) = app
-        .owner(
-            Method::GET,
-            &format!("/api/v1/movies/{movie_id}/releases"),
-            None,
-        )
-        .await;
+    for _ in 0..12 {
+        let (status, reply) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/movies/{movie_id}/releases"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
+    }
     let elapsed = started.elapsed();
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
     assert!(
         elapsed < Duration::from_secs(2),
-        "the search waited {elapsed:?} for the history write"
+        "the searches waited {elapsed:?} for the history writes"
     );
     txn.rollback().await.unwrap();
-    let rows = wait_for_rows(&app, 2).await;
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    let rows = wait_for_rows(&app, 13).await;
+    assert_eq!(rows.len(), 13, "{rows:?}");
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
 //! Episode and season-pack search, grab, missing search, RSS sync and
 //! season-pack import (issue #91, docs/07-release-scoring.md,
 //! docs/09-filesystem.md).
+use std::time::{Duration, Instant};
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -902,6 +904,37 @@ async fn tv_title_search_merges_alias_queries_and_dedupes_titles() {
         queries.iter().map(|query| query.to_lowercase()).collect();
     assert_eq!(lower.len(), queries.len(), "queries are deduplicated");
     torznab.verify().await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let rows = loop {
+        let (rows, total) =
+            db::indexer_history::list_page(&app.state.db, &Default::default(), 1, 100)
+                .await
+                .unwrap();
+        if total >= 5 {
+            break rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected 5 indexer history rows, got {total}: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows.iter().filter(|row| row.kind == "caps").count(), 1);
+    let searches: Vec<_> = rows.iter().filter(|row| row.kind == "search").collect();
+    assert_eq!(searches.len(), 4, "{rows:?}");
+    for row in &searches {
+        assert_eq!(row.source, "interactive");
+        assert_eq!(row.outcome, "ok");
+    }
+    let mut counts: Vec<Option<i32>> = searches.iter().map(|row| row.result_count).collect();
+    counts.sort();
+    assert_eq!(
+        counts,
+        [Some(0), Some(0), Some(1), Some(1)],
+        "one history row per title query"
+    );
 }
 
 #[tokio::test]

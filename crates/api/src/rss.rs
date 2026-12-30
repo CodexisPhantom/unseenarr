@@ -235,7 +235,7 @@ async fn fetch_feed(
         .build(state, model, api_key.expose())
         .map_err(|error| IndexerFailure::not_retryable(error.message()))?;
     let client = crate::indexer_history::recorded_client(
-        state.db.clone(),
+        state.indexer_history.clone(),
         client,
         model.id,
         model.name.clone(),

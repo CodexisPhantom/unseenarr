@@ -182,6 +182,9 @@ pub struct AppState {
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
     /// Parsed indexer capabilities cached between searches (issue #702).
     pub(crate) indexer_caps: crate::indexer_caps::IndexerCapsCache,
+    /// Queues indexer request history rows for one background writer
+    /// (issue #723).
+    pub(crate) indexer_history: crate::indexer_history::HistoryWriter,
     /// Wakes open AI chat stream followers when a part is stored.
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
@@ -432,6 +435,7 @@ impl AppState {
         for id in &disabled {
             policy.disable(id);
         }
+        let indexer_history = crate::indexer_history::HistoryWriter::start(db.clone());
         let state = Self {
             events: events::EventBus::new(),
             db,
@@ -469,6 +473,7 @@ impl AppState {
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
+            indexer_history,
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),

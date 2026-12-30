@@ -694,7 +694,7 @@ pub(crate) async fn search_tv(
         let indexer_id = model.id;
         let indexer_name = model.name.clone();
         let client = crate::indexer_history::recorded_client(
-            state.db.clone(),
+            state.indexer_history.clone(),
             client,
             indexer_id,
             indexer_name.clone(),

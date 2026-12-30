@@ -581,7 +581,7 @@ pub async fn test_indexer(
         }
     };
     let client = crate::indexer_history::recorded_client(
-        state.db.clone(),
+        state.indexer_history.clone(),
         client,
         indexer_id,
         model.name.clone(),

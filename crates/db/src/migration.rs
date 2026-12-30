@@ -4477,7 +4477,7 @@ CREATE TABLE IF NOT EXISTS indexer_history (
     indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
     indexer_name text NOT NULL,
     kind text NOT NULL CHECK (kind IN ('search', 'rss', 'grab', 'login', 'caps')),
-    source text NOT NULL,
+    source text NOT NULL CHECK (source IN ('interactive', 'automatic', 'rss', 'test')),
     result_count integer CHECK (result_count IS NULL OR result_count >= 0),
     duration_ms integer NOT NULL CHECK (duration_ms >= 0),
     outcome text NOT NULL CHECK (outcome IN ('ok', 'failed')),
@@ -4487,6 +4487,10 @@ CREATE INDEX IF NOT EXISTS indexer_history_created_at_idx
     ON indexer_history (created_at);
 CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
     ON indexer_history (indexer_id, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_kind_created_at_idx
+    ON indexer_history (kind, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
+    ON indexer_history (outcome, created_at);
 "#,
         )
         .await
@@ -4495,7 +4499,9 @@ CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(
             manager,
-            "DROP INDEX IF EXISTS indexer_history_indexer_id_created_at_idx; \
+            "DROP INDEX IF EXISTS indexer_history_outcome_created_at_idx; \
+             DROP INDEX IF EXISTS indexer_history_kind_created_at_idx; \
+             DROP INDEX IF EXISTS indexer_history_indexer_id_created_at_idx; \
              DROP INDEX IF EXISTS indexer_history_created_at_idx; \
              DROP TABLE IF EXISTS indexer_history",
         )

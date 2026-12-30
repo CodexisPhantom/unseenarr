@@ -592,10 +592,14 @@ carries `id`, `indexerId` (null after the indexer is deleted), `indexerName`,
 `kind`, `source`, `resultCount` (releases a search or RSS request returned;
 null for the other kinds), `durationMs`, `outcome` (`ok` or `failed`) and
 `createdAt`. No key, cookie, passkey or download URL is stored or returned.
-One row is written per caps fetch, search request, RSS fetch, grab attempt
-and indexer test (`caps` with source `test`). A failed history write never
-fails or slows the search or grab. The daily `indexer_history.prune` task
-prunes rows older than `indexer_history.retention_days`.
+One row is written per caps fetch, search request, RSS fetch, client add
+attempt and indexer test (`caps` with source `test`, after the test's caps
+request and one-item feed request). Indexers make no login request. A refused
+grab that never reaches the download client add writes no row. A failed
+history write, or a full history queue, never fails or slows the search or
+grab. A page past the last returns an empty `items` list and the full
+`total`. The daily `indexer_history.prune` task prunes rows older than
+`indexer_history.retention_days`.
 
 ## Requests (ADR 0013)
 
