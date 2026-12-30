@@ -15,6 +15,11 @@
 		void movie.id;
 		return false;
 	});
+	let addImportExclusion = $derived.by(() => {
+		void open;
+		void movie.id;
+		return false;
+	});
 	let failure = $derived.by(() => {
 		void open;
 		void movie.id;
@@ -25,14 +30,18 @@
 	const remove = createMutation(() => ({
 		mutationFn: async () => {
 			const { error } = await api.DELETE('/api/v1/movies/{id}', {
-				params: { path: { id: movie.id }, query: { deleteFiles } }
+				params: { path: { id: movie.id }, query: { deleteFiles, addImportExclusion } }
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
 		onSuccess: async () => {
+			const excluded = addImportExclusion;
 			open = false;
 			queryClient.removeQueries({ queryKey: ['movie', movie.id] });
 			await queryClient.invalidateQueries({ queryKey: ['movies'] });
+			if (excluded) {
+				await queryClient.invalidateQueries({ queryKey: ['import-exclusions'] });
+			}
 			await goto(resolve('library'));
 		},
 		onError: (error) => (failure = error.message)
@@ -49,13 +58,30 @@
 			<AlertDialog.Title>Delete {movie.title}?</AlertDialog.Title>
 			<AlertDialog.Description>
 				Unseenarr forgets the movie. The folder <code class="break-all">{movie.folderName}</code> stays
-				on disk unless you tick the box below. Removing the movie from Unseenarr cannot be undone.
+				on disk unless you tick the delete box below. Removing the movie from Unseenarr cannot be
+				undone.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
-		<Label class="gap-2 font-normal">
-			<Checkbox bind:checked={deleteFiles} disabled={remove.isPending} />
-			Also delete the movie folder and its files from disk
-		</Label>
+		<div class="flex flex-col gap-3">
+			<Label class="gap-2 font-normal">
+				<Checkbox bind:checked={deleteFiles} disabled={remove.isPending} />
+				Also delete the movie folder and its files from disk
+			</Label>
+			<div class="flex flex-col gap-1">
+				<Label class="gap-2 font-normal">
+					<Checkbox
+						bind:checked={addImportExclusion}
+						disabled={remove.isPending}
+						aria-describedby="movie-import-exclusion-help"
+					/>
+					Exclude from imports
+				</Label>
+				<p id="movie-import-exclusion-help" class="ps-6 text-sm text-muted-foreground">
+					The movie is not added again from any source, including manual adds and request
+					fulfilment, until you remove the exclusion on the Import exclusions page.
+				</p>
+			</div>
+		</div>
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
 		{/if}

@@ -119,10 +119,32 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-/// How many titles one TV search sends as text to an indexer: the show title
+/// How many titles one TV search sends as text to an indexer, for the
+/// alternative-title TV queries and the anime title searches: the show title
 /// and a few alternative titles. More titles would spend the indexer's rate
 /// limit without adding useful results.
 const MAX_TITLE_QUERIES: usize = 4;
+
+/// The extra plain title search an anime show sends to an indexer besides
+/// the season and episode query (docs/08-integrations.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnimeTitleSearch {
+    /// Episode search: the show title and the absolute episode number, with
+    /// at least two digits.
+    Absolute(u32),
+    /// Season search: the show title alone, so a batch release without a
+    /// season token still matches.
+    Season,
+}
+
+impl AnimeTitleSearch {
+    fn text(self, title: &str) -> String {
+        match self {
+            Self::Absolute(absolute) => format!("{title} {absolute:02}"),
+            Self::Season => title.to_owned(),
+        }
+    }
+}
 
 fn search_titles(show: &db::entities::shows::Model, aliases: &[String]) -> Vec<String> {
     let mut titles = Vec::new();
@@ -611,6 +633,21 @@ pub(crate) async fn search_tv(
     };
 
     let manual_override = matches!(search_kind, db::indexers::SearchKind::Interactive);
+    let anime_title_search = if show.series_type == "anime" {
+        match target {
+            TvTarget::Episode(id) => episodes
+                .iter()
+                .find(|episode| episode.id == id)
+                .and_then(|episode| episode.absolute_number)
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|number| *number > 0)
+                .map(AnimeTitleSearch::Absolute),
+            TvTarget::Season(season) if season > 0 => Some(AnimeTitleSearch::Season),
+            TvTarget::Season(_) => None,
+        }
+    } else {
+        None
+    };
     let aliases = db::shows::unambiguous_aliases_of(&state.db, show.id)
         .await
         .map_err(failed)?;
@@ -700,12 +737,11 @@ pub(crate) async fn search_tv(
         let query_titles = query_titles.clone();
         let caps_cache = state.indexer_caps.clone();
         join_set.spawn(async move {
-            let mut titles = query_titles.into_iter();
             let query = TvQuery {
                 tvdb_id,
                 tmdb_id,
                 imdb_id,
-                title: titles.next().unwrap_or_default(),
+                title: query_titles.first().cloned().unwrap_or_default(),
                 season: season_param,
                 episode: episode_param,
                 categories,
@@ -728,16 +764,46 @@ pub(crate) async fn search_tv(
                         items.push(release);
                     }
                 }
-                if tv_query_uses_title(&caps, &query) {
-                    let mut alias_query = query.clone();
-                    for title in titles {
-                        alias_query.title = title;
-                        for release in client.search_tv(&caps, &alias_query).await? {
-                            if seen.insert(release.guid.clone()) {
-                                items.push(release);
+                let extras = async {
+                    if tv_query_uses_title(&caps, &query) {
+                        let mut alias_query = query.clone();
+                        for title in query_titles.iter().skip(1) {
+                            alias_query.title = title.clone();
+                            for release in client.search_tv(&caps, &alias_query).await? {
+                                if seen.insert(release.guid.clone()) {
+                                    items.push(release);
+                                }
                             }
                         }
                     }
+                    // The title list is capped at MAX_TITLE_QUERIES, so the
+                    // extra plain title searches stay limited per indexer.
+                    let supports_text_search =
+                        caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
+                    if let Some(kind) = anime_title_search
+                        && supports_text_search
+                    {
+                        for title in &query_titles {
+                            let text = kind.text(title);
+                            for release in
+                                client.search_text(&caps, &text, &query.categories).await?
+                            {
+                                if seen.insert(release.guid.clone()) {
+                                    items.push(release);
+                                }
+                            }
+                        }
+                    }
+                    Ok::<(), IndexerError>(())
+                }
+                .await;
+                if let Err(error) = extras {
+                    tracing::warn!(
+                        indexer_id,
+                        indexer = %indexer_name,
+                        error = %error,
+                        "extra TV title search failed; keeping the TV search results"
+                    );
                 }
                 Ok::<_, IndexerError>((items, retention_days))
             }
@@ -1096,5 +1162,13 @@ mod tests {
             "Show.S01E01.1080p.WEB-DL.mkv"
         );
         assert_eq!(stored_file_name("Show.S01E01.mkv"), "Show.S01E01.mkv");
+    }
+
+    #[test]
+    fn anime_absolute_title_search_pads_the_number_to_two_digits() {
+        assert_eq!(AnimeTitleSearch::Absolute(5).text("Show"), "Show 05");
+        assert_eq!(AnimeTitleSearch::Absolute(30).text("Show"), "Show 30");
+        assert_eq!(AnimeTitleSearch::Absolute(1085).text("Show"), "Show 1085");
+        assert_eq!(AnimeTitleSearch::Season.text("Show"), "Show");
     }
 }

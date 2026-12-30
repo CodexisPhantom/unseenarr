@@ -85,6 +85,18 @@ Implementation notes (`torznab.rs`):
   to `categories` when it is empty. When a TV search falls back to a title
   query, it queries the show title and up to three unambiguous alternative
   titles, deduplicated by normalized title, and merges the results by GUID.
+  For an anime show, a TV search also sends plain `t=search` queries when the
+  indexer advertises `q` in its `search` mode. An episode search sends
+  `{title} {absolute}` with the absolute number padded to at least two digits.
+  A season search for season 1 or later sends `{title}` alone, so a batch
+  release without a season token still matches; season 0 and episodes without
+  a positive absolute number send no such extra query. Both use the same
+  capped title list and merge results by GUID, so one indexer receives at
+  most four extra title searches and three alternative-title TV queries per
+  search. A failed extra query stops the remaining extra queries for that
+  indexer and keeps the results already gathered. These plain title searches
+  can match a release of another show with the same title and no year; they
+  do not filter by show identity.
   RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
   shows requests both category sets. Configured ids are sent as given and
@@ -265,9 +277,9 @@ Implementation notes (`newznab.rs`):
   so indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
   without `tt`, then `tmdbid`, then title search. TV search sends
   `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
-  when the advertised `tv-search` mode supports them, and uses the same
-  title fallback and alternative-title queries as Torznab when no id or TV
-  mode is available.
+  when the advertised `tv-search` mode supports them, uses the same title
+  fallback and alternative-title queries as Torznab when no id or TV mode is
+  available, and sends the same anime title searches as Torznab.
 - Picks the `application/x-nzb` `<enclosure>` (falling back to an untyped
   enclosure, then `<link>`) and ignores non-NZB attachments such as cover
   images. Items without an NZB address are skipped.
@@ -289,6 +301,34 @@ Implementation notes (`newznab.rs`):
   write-only encrypted `api_key` and outbound proxy rules, and validate via a
   fresh `t=caps` followed by an RSS fetch with `limit=1`.
 
+### Release file fetch
+
+When a grabbed release has no magnet link, Unseenarr fetches its `.torrent` or
+NZB file itself through the indexer client, with the indexer's proxy, pacer
+and error scrubbing, instead of sending the address to qBittorrent or
+SABnzbd. The address from the feed is fetched as given; no API key is added
+to it. The request URL and every redirect pass the outbound URL check in
+[11-security.md](11-security.md). A download may follow a redirect to another
+host, for example from Prowlarr or Jackett to a tracker or CDN, at most 5
+hops. It never downgrades HTTPS to HTTP, keeps the resolved-address guard on
+every hop, and does not forward indexer credentials, cookies or a Referer
+header to another host. The body is capped at 4 MiB (`MAX_RESPONSE_BYTES`)
+before buffering, and a non-2xx answer is read only as an 8 KiB prefix to
+classify an indexer error element. A redirect to a `magnet:` link returns
+that link, and a torrent grab sends the magnet to qBittorrent. A body that is
+not a bencoded torrent (v1, v2 or hybrid) or an `<nzb>` document fails the
+grab before any download client is called: an HTML login or error page
+answers 502 `release_file_invalid`, and any other invalid body answers 502
+`release_file_malformed`. A transport, URL or size failure answers 502
+`release_download_failed` and also adds nothing to a client. A failed grab
+keeps the cached release usable until it expires. RSS sync keeps its feed
+marker for `release_download_failed` and `release_file_invalid` answers, so a
+transient login page is retried, but not for a malformed release file.
+
+The info hash read from a `.torrent` is qBittorrent's TorrentID: the SHA-1 of
+the bencoded `info` dictionary for a v1 torrent, and the first 20 bytes of its
+SHA-256 (40 hex characters) for a v2 or hybrid torrent.
+
 ## qBittorrent (M4)
 
 | | |
@@ -309,20 +349,26 @@ Rules of the client in `core` (`qbittorrent.rs`):
   category. A torrent in another category, or in none, is never listed. A
   delete or a properties call for its hash does nothing: the hashes sent to
   qBittorrent are the ones found in our category, never the caller's text.
-- Add takes a magnet link or an http(s) torrent URL, sets the category and
-  nothing else. An http(s) torrent URL passes the forwarded URL check in
-  [11-security.md](11-security.md) before qBittorrent is sent it, because
-  qBittorrent fetches the file itself. qBittorrent follows redirects
-  itself after that check, so a redirect to a blocked address cannot be
-  stopped here (see [11-security.md](11-security.md)). The save path is left to qBittorrent, and Unseenarr reads
-  `content_path` from the torrent list. The category is created when
-  `torrents/categories` does not have it, without a save path. A magnet link
-  gives its info hash at once. A torrent URL does not, because qBittorrent
-  fetches the file itself. The grab polls the category listing until that
-  torrent appears, by info hash when the release has one and otherwise by
-  exact name. A torrent that never appears gets its entry deleted by its
-  known info hash when it has one, so it does not stay in the category
-  untracked. The delete keeps its files.
+- Add sends a magnet link as form field `urls`, or uploads a `.torrent` file
+  as multipart field `torrents` with `category`, and sets nothing else. The
+  save path is left to qBittorrent, and Unseenarr reads `content_path` from
+  the torrent list. The category is created when `torrents/categories` does
+  not have it, without a save path. Release grabs fetch a torrent file
+  through the indexer and upload it, so the indexer URL and its key never
+  reach qBittorrent (see "Release file fetch" above). The info hash is read
+  from the `.torrent`: SHA-1 of the bencoded `info` dictionary for a v1
+  torrent, and the first 20 bytes of its SHA-256, 40 hex characters, for a
+  v2 or hybrid torrent, which is the TorrentID qBittorrent reports as
+  `hash`. The parsed hash finds a listed torrent and is stored as
+  `client_download_id`. A magnet link gives its info hash at once. A grab
+  whose add call gives no hash, such as a magnet without a usable btih,
+  polls the category listing until the torrent appears, by info hash when
+  the release has one and otherwise by exact name. A torrent that never
+  appears gets its entry deleted by its known info hash when it has one, so
+  it does not stay in the category untracked. The delete keeps its files.
+  The `add` helper still accepts an http(s) torrent URL through the
+  forwarded URL check in [11-security.md](11-security.md); release grabs do
+  not use that path.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.
@@ -349,22 +395,28 @@ Rules of the client in `core` (`qbittorrent.rs`):
 
 | | |
 |---|---|
-| Endpoints (`/api?output=json&apikey=`) | `mode=queue`, `mode=history`, `mode=addurl`, `mode=version` |
+| Endpoints (`/api?output=json&apikey=`) | `mode=queue`, `mode=history`, `mode=addurl`, `mode=addfile`, `mode=version` |
 | Auth | API key in the `apikey` query parameter on every call |
 | Rate limits | None; poll while downloads are active, 60 s when idle |
 | Failure | An HTTP 401 names the key; anything else is unavailable |
 | Mock | JSON fixtures per endpoint |
 
-- Add takes an http(s) NZB URL as `name` and the category as `cat`, with
-  `nzbname` only when a display name is given, and returns the first of
-  `nzo_ids`. Unseenarr checks the NZB URL before it sends it, with the
-  forwarded URL check in [11-security.md](11-security.md), because SABnzbd
-  fetches the file itself and a hostile indexer could point it at an
-  internal address. SABnzbd follows redirects itself after that check,
-  so a redirect to a blocked address cannot be stopped here (see
-  [11-security.md](11-security.md)). An empty category is refused at save time, at test
-  time and on every call. No password is sent: password protected NZBs are rejected at
-  scoring and never grabbed (see the Newznab notes above).
+- Add uploads an NZB file with `mode=addfile` as a POST multipart form: the
+  file data is the part `name`, `cat` and optional `nzbname` go in the
+  query, and the first of `nzo_ids` is returned. Release grabs fetch the NZB
+  themselves through the indexer client and validate it as an `<nzb>`
+  document, so the indexer URL and its key never reach SABnzbd (see "Release
+  file fetch" above). An HTML or other non-NZB answer fails the grab before
+  SABnzbd is called. The `mode=addurl` helper remains available: Unseenarr
+  checks its http(s) URL with the forwarded URL check in
+  [11-security.md](11-security.md), because SABnzbd fetches the file itself
+  and a hostile indexer could point it at an internal address. SABnzbd
+  follows redirects itself after that check, so a redirect to a blocked
+  address cannot be stopped here (see [11-security.md](11-security.md)); a
+  release grab does not use `addurl`. An empty category is refused at save
+  time, at test time and on every call. No password is sent: password
+  protected NZBs are rejected at scoring and never grabbed (see the Newznab
+  notes above).
 - A queue slot in a post-processing status (`Verifying`, `QuickCheck`,
   `Repairing`, `Extracting`, `Unpacking`, `Moving`, `Running`,
   `Postprocessing`) is an active download. The poller keeps the download in

@@ -293,9 +293,9 @@ async fn fetch_indexer(
     })
 }
 
-/// True when a failed grab is about the download client or the absence of a
-/// usable one, not the release. The feed marker stays then, so the next run
-/// offers the release again.
+/// True when a failed grab is about the download client, the release file
+/// download or the absence of a usable client, not the release. The feed
+/// marker stays then, so the next run offers the release again.
 fn client_failure(problem: &Problem) -> bool {
     matches!(
         problem.code.as_str(),
@@ -309,6 +309,8 @@ fn client_failure(problem: &Problem) -> bool {
             | "client_api_key_unreadable"
             | "client_password_unreadable"
             | "client_download_id_missing"
+            | "release_download_failed"
+            | "release_file_invalid"
     )
 }
 
@@ -1343,6 +1345,8 @@ mod tests {
             "client_api_key_unreadable",
             "client_password_unreadable",
             "client_download_id_missing",
+            "release_download_failed",
+            "release_file_invalid",
         ] {
             assert!(client_failure(&Problem::new(
                 StatusCode::BAD_GATEWAY,
@@ -1355,6 +1359,11 @@ mod tests {
             "No enabled download client serves this movie",
         )));
         assert!(client_failure(&Problem::internal()));
+        assert!(!client_failure(&Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "release_file_malformed",
+            "The indexer did not return a valid release file",
+        )));
         assert!(!client_failure(&Problem::new(
             StatusCode::BAD_GATEWAY,
             "release_rejected",
