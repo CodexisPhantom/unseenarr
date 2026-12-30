@@ -348,35 +348,6 @@ pub trait Indexer: Send + Sync {
     async fn test(&self) -> Result<Caps, IndexerError>;
 }
 
-/// The stored kinds with an implementation.
-pub const SUPPORTED_KINDS: &[&str] = &[TORZNAB, NEWZNAB];
-
-/// Whether a stored kind has an implementation.
-pub fn is_supported_kind(kind: &str) -> bool {
-    SUPPORTED_KINDS.contains(&kind)
-}
-
-/// Builds the implementation for a stored kind. This is the only place that
-/// matches on the kind.
-pub fn build(
-    kind: &str,
-    http: OutboundClient,
-    base_url: &str,
-    api_key: &str,
-    min_delay: Duration,
-    pacer: RequestPacer,
-) -> Option<Box<dyn Indexer>> {
-    match kind {
-        TORZNAB => Some(Box::new(TorznabIndexer::new(
-            http, base_url, api_key, min_delay, pacer,
-        ))),
-        NEWZNAB => Some(Box::new(NewznabIndexer::new(
-            http, base_url, api_key, min_delay, pacer,
-        ))),
-        _ => None,
-    }
-}
-
 fn releases_from_torznab(releases: Vec<crate::torznab::Release>) -> Vec<IndexerRelease> {
     releases.into_iter().map(IndexerRelease::from).collect()
 }
@@ -398,7 +369,8 @@ pub struct TorznabIndexer {
 }
 
 impl TorznabIndexer {
-    fn new(
+    /// Builds a Torznab indexer with the shared HTTP client and request pacer.
+    pub fn new(
         http: OutboundClient,
         base_url: &str,
         api_key: &str,
@@ -478,7 +450,8 @@ pub struct NewznabIndexer {
 }
 
 impl NewznabIndexer {
-    fn new(
+    /// Builds a Newznab indexer with the shared HTTP client and request pacer.
+    pub fn new(
         http: OutboundClient,
         base_url: &str,
         api_key: &str,
