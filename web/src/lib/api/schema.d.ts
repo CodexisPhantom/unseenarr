@@ -1037,6 +1037,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One page of indexer request history, newest first. */
+        get: operations["list_indexer_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/{id}": {
         parameters: {
             query?: never;
@@ -2723,13 +2740,14 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * The retention settings for audit log rows, history rows, AI chats, events
-         *     and AI rule runs.
+         * The retention settings for audit log rows, history rows, indexer history
+         *     rows, AI chats, events and AI rule runs.
          */
         get: operations["get_retention_settings"];
         /**
-         * Changes the retention settings for audit log rows, history rows, AI chats,
-         *     events and AI rule runs, then prunes with the new windows right away.
+         * Changes the retention settings for audit log rows, history rows, indexer
+         *     history rows, AI chats, events and AI rule runs, then prunes with the new
+         *     windows right away.
          */
         put: operations["update_retention_settings"];
         post?: never;
@@ -4709,6 +4727,39 @@ export interface components {
             tvCategories: number[];
             url: string;
         };
+        IndexerHistoryItem: {
+            createdAt: string;
+            /** Format: int64 */
+            durationMs: number;
+            /** Format: int32 */
+            id: number;
+            /**
+             * Format: int32
+             * @description Null after the indexer is deleted; `indexerName` keeps the name.
+             */
+            indexerId?: number | null;
+            indexerName: string;
+            /** @description `search`, `rss`, `grab`, `login` or `caps`. */
+            kind: string;
+            /** @description `ok` or `failed`. */
+            outcome: string;
+            /**
+             * Format: int32
+             * @description Releases a search or RSS request returned; null for the other kinds.
+             */
+            resultCount?: number | null;
+            /** @description `interactive`, `automatic`, `rss` or `test`. */
+            source: string;
+        };
+        IndexerHistoryPage: {
+            items: components["schemas"]["IndexerHistoryItem"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            pageSize: number;
+            /** Format: int64 */
+            total: number;
+        };
         IndexerPatch: {
             /** @description Absent keeps the stored key. */
             apiKey?: string | null;
@@ -6435,11 +6486,13 @@ export interface components {
             /** Format: int64 */
             historyRetentionDays?: number | null;
             /** Format: int64 */
+            indexerHistoryRetentionDays?: number | null;
+            /** Format: int64 */
             ruleRunRetentionDays?: number | null;
         };
         /**
-         * @description The retention settings for audit log, history, AI chat, event and AI rule
-         *     run rows.
+         * @description The retention settings for audit log, history, indexer history, AI chat,
+         *     event and AI rule run rows.
          */
         RetentionSettings: {
             /**
@@ -6462,6 +6515,11 @@ export interface components {
              * @description Days history rows are kept. Zero keeps them all.
              */
             historyRetentionDays: number;
+            /**
+             * Format: int64
+             * @description Days indexer history rows are kept. Zero keeps them all.
+             */
+            indexerHistoryRetentionDays: number;
             /**
              * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
              *     read-only: a change is refused with 409 `setting_overridden`.
@@ -10964,6 +11022,57 @@ export interface operations {
             };
             /** @description The name is taken */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_indexer_history: {
+        parameters: {
+            query?: {
+                /** @description Only rows of this indexer. */
+                indexerId?: number;
+                /** @description Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`. */
+                kind?: string;
+                /** @description Only rows from this source: `interactive`, `automatic`, `rss` or `test`. */
+                source?: string;
+                /** @description Only rows with this outcome: `ok` or `failed`. */
+                outcome?: string;
+                /** @description Starts at 1. */
+                page?: number;
+                /** @description 1 to 500. Default 50. */
+                pageSize?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of indexer history rows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerHistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

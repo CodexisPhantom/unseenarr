@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -273,7 +273,14 @@ pub async fn grab_release(
     };
     ensure_root_folder_access(&state, &caller, Permission::ReleaseGrab, root_folder_id).await?;
     let actor = crate::events::actor_of(&caller);
-    grab_cached(&state, &body.id, &actor).await.map(Json)
+    grab_cached(
+        &state,
+        &body.id,
+        &actor,
+        db::indexer_history::Source::Interactive,
+    )
+    .await
+    .map(Json)
 }
 
 /// Grabs a cached release without an HTTP caller: the scheduler and the
@@ -282,9 +289,10 @@ pub(crate) async fn grab_cached(
     state: &AppState,
     id: &str,
     actor: &str,
+    source: db::indexer_history::Source,
 ) -> Result<Grabbed, Problem> {
     let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
-    let grabbed = send_to_client(state, &release, actor).await?;
+    let grabbed = send_to_client(state, &release, actor, source).await?;
     // The grab is recorded, so the id is spent: only now is it dropped.
     let _ = state.search_cache.remove(id);
     Ok(grabbed)
@@ -297,6 +305,30 @@ pub(crate) async fn send_to_client(
     state: &AppState,
     release: &CachedRelease,
     actor: &str,
+    source: db::indexer_history::Source,
+) -> Result<Grabbed, Problem> {
+    let started = Instant::now();
+    let indexer_id = db::indexers::find(&state.db, release.indexer_id)
+        .await
+        .map_err(failed)?
+        .map(|indexer| indexer.model.id);
+    let result = send_to_client_inner(state, release, actor, indexer_id).await;
+    crate::indexer_history::record_grab(
+        &state.db,
+        indexer_id,
+        &release.indexer_name,
+        source,
+        started,
+        result.is_ok(),
+    );
+    result
+}
+
+async fn send_to_client_inner(
+    state: &AppState,
+    release: &CachedRelease,
+    actor: &str,
+    indexer_id: Option<i32>,
 ) -> Result<Grabbed, Problem> {
     enum Resolved {
         Movie(db::movies::Movie),
@@ -480,10 +512,6 @@ pub(crate) async fn send_to_client(
             .map_err(failed)?,
         Resolved::Movie(_) => Vec::new(),
     };
-    let indexer_id = db::indexers::find(&state.db, release.indexer_id)
-        .await
-        .map_err(failed)?
-        .map(|indexer| indexer.model.id);
     let usenet = release.protocol == USENET;
     let clients = db::download_clients::list(&state.db)
         .await

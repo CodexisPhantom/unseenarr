@@ -27,6 +27,7 @@ pub mod history;
 pub mod import_exclusions;
 pub mod import_map;
 pub mod import_sources;
+pub mod indexer_history;
 pub mod indexer_tags;
 pub mod indexers;
 pub mod language_profiles;

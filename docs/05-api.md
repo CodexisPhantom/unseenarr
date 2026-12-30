@@ -28,7 +28,7 @@ This document explains the conventions. The compat APIs are in
 | Metrics | `/metrics` (Prometheus text, `system:metrics`) | #382 |
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
-| Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
+| Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/history` | M3 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
@@ -570,6 +570,23 @@ title is still added and no search runs. Adding a show searches its monitored,
 aired episodes in the background, up to `search.missing_run_limit` searches
 spaced by `search.missing_search_delay_ms`.
 
+## Indexer history
+
+`GET /api/v1/indexers/history` (`indexers:read`) returns one page of indexer
+request rows, newest first: `{ items, page, pageSize, total }` with the
+paging of the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
+`?indexerId=` narrows to one indexer, `?kind=` to `search`, `rss`, `grab`,
+`login` or `caps`, `?source=` to `interactive`, `automatic`, `rss` or `test`,
+and `?outcome=` to `ok` or `failed`; an unknown value answers 422. Each item
+carries `id`, `indexerId` (null after the indexer is deleted), `indexerName`,
+`kind`, `source`, `resultCount` (releases a search or RSS request returned;
+null for the other kinds), `durationMs`, `outcome` (`ok` or `failed`) and
+`createdAt`. No key, cookie, passkey or download URL is stored or returned.
+One row is written per caps fetch, search request, RSS fetch, grab attempt
+and indexer test (`caps` with source `test`). A failed history write never
+fails or slows the search or grab. The daily `indexer_history.prune` task
+prunes rows older than `indexer_history.retention_days`.
+
 ## Requests (ADR 0013)
 
 Native requests and their approval flow. The tables, limits and permissions
@@ -667,6 +684,7 @@ call, and writes `ai.budget_exceeded` with `limit` `rule` or `global`.
 
 `GET /api/v1/settings/retention` and `PUT /api/v1/settings/retention` manage
 `auditLogRetentionDays` (default 0), `historyRetentionDays` (default 0),
+`indexerHistoryRetentionDays` (`indexer_history.retention_days`, default 0),
 `chatRetentionDays` (`ai.chat_retention_days`, default 90),
 `eventsRetentionDays` (`events.retention_days`, default 0) and
 `ruleRunRetentionDays` (`ai.rule_run_retention_days`, default 0). Zero keeps

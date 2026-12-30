@@ -35,6 +35,7 @@ pub mod importer;
 mod indexer_backoff;
 mod indexer_caps;
 mod indexer_factory;
+mod indexer_history;
 mod indexers;
 mod libraries;
 mod library;
@@ -1080,6 +1081,10 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::SettingsManage, routes!(root_folders::browse))
         .require(Permission::IndexersRead, routes!(indexers::list_indexers))
+        .require(
+            Permission::IndexersRead,
+            routes!(indexer_history::list_history),
+        )
         .require(
             Permission::IndexersManage,
             routes!(indexers::create_indexer),

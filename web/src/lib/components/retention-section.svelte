@@ -33,6 +33,7 @@
 	let draft = $state<RetentionDraft>({
 		auditLogRetentionDays: 0,
 		historyRetentionDays: 0,
+		indexerHistoryRetentionDays: 0,
 		chatRetentionDays: 90,
 		eventsRetentionDays: 0,
 		ruleRunRetentionDays: 0
@@ -60,6 +61,7 @@
 		mutationFn: async (patch: {
 			auditLogRetentionDays?: number;
 			historyRetentionDays?: number;
+			indexerHistoryRetentionDays?: number;
 			chatRetentionDays?: number;
 			eventsRetentionDays?: number;
 			ruleRunRetentionDays?: number;
@@ -90,9 +92,9 @@
 <section aria-labelledby="retention-title">
 	<h2 id="retention-title" class="text-lg font-semibold">Retention</h2>
 	<p class="mt-1 text-sm text-muted-foreground">
-		How long audit log rows, history rows, AI chats, events and AI rule runs are kept. Zero keeps
-		every row or chat. A value above zero deletes older rows or chats once a day and when this
-		setting changes. Pending and running AI rule runs are never deleted.
+		How long audit log rows, history rows, indexer history rows, AI chats, events and AI rule runs
+		are kept. Zero keeps every row or chat. A value above zero deletes older rows or chats once a
+		day and when this setting changes. Pending and running AI rule runs are never deleted.
 	</p>
 
 	{#if settings.isPending}
@@ -159,6 +161,35 @@
 						message={fieldErrors.historyRetentionDays ?? missingFields.historyRetentionDays}
 					/>
 					{#if current.overridden.includes('historyRetentionDays')}
+						<Badge variant="secondary">Set by an environment variable</Badge>
+					{/if}
+				</Field.Field>
+				<Field.Field
+					data-invalid={Boolean(
+						fieldErrors.indexerHistoryRetentionDays ??
+							missingFields.indexerHistoryRetentionDays
+					)}
+				>
+					<Field.FieldLabel for="retention-indexer-history">
+						Indexer history rows kept for, in days
+					</Field.FieldLabel>
+					<Input
+						id="retention-indexer-history"
+						type="number"
+						min="0"
+						max="3650"
+						aria-invalid={Boolean(
+							fieldErrors.indexerHistoryRetentionDays ??
+								missingFields.indexerHistoryRetentionDays
+						)}
+						disabled={!manage || current.overridden.includes('indexerHistoryRetentionDays')}
+						bind:value={draft.indexerHistoryRetentionDays}
+					/>
+					<FieldError
+						message={fieldErrors.indexerHistoryRetentionDays ??
+							missingFields.indexerHistoryRetentionDays}
+					/>
+					{#if current.overridden.includes('indexerHistoryRetentionDays')}
 						<Badge variant="secondary">Set by an environment variable</Badge>
 					{/if}
 				</Field.Field>

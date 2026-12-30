@@ -364,13 +364,14 @@ async fn the_built_in_tasks_are_registered() {
             "logs.prune",
             "audit_log.prune",
             "history.prune",
+            "indexer_history.prune",
             "ai.chats.prune",
             "ai.rule_runs.prune",
             "events.prune"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 18);
+    assert_eq!(rows.len(), 19);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(
         names,
@@ -383,6 +384,7 @@ async fn the_built_in_tasks_are_registered() {
             "downloads.poll",
             "events.prune",
             "history.prune",
+            "indexer_history.prune",
             "library.disk_scan",
             "logs.prune",
             "metadata.refresh",
@@ -406,6 +408,7 @@ async fn the_built_in_tasks_are_registered() {
     assert_eq!(interval_of("logs.prune"), 86400);
     assert_eq!(interval_of("audit_log.prune"), 86400);
     assert_eq!(interval_of("history.prune"), 86400);
+    assert_eq!(interval_of("indexer_history.prune"), 86400);
     assert_eq!(interval_of("ai.chats.prune"), 86400);
     assert_eq!(interval_of("events.prune"), 86400);
     assert_eq!(interval_of("ai.rule_runs.prune"), 86400);

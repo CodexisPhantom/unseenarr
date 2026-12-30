@@ -76,6 +76,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0062CompatAddresses),
             Box::new(M0063RetentionIndexes),
             Box::new(M0064Proxies),
+            Box::new(M0065IndexerHistory),
         ]
     }
 }
@@ -4446,5 +4447,57 @@ ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.up
         .await?;
         drop_column_if_exists(manager, "indexers", "proxy_id").await?;
         execute_sql(manager, "DROP TABLE IF EXISTS proxies").await
+    }
+}
+
+struct M0065IndexerHistory;
+
+impl MigrationName for M0065IndexerHistory {
+    fn name(&self) -> &str {
+        "m0065_indexer_history"
+    }
+}
+
+/// Indexer request history for limits, statistics and ranking (issue #723,
+/// docs/04-database.md, "Indexer history"). Deleting an indexer keeps its
+/// rows with `indexer_id` null and the stored name.
+#[async_trait::async_trait]
+impl MigrationTrait for M0065IndexerHistory {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS indexer_history (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    indexer_name text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('search', 'rss', 'grab', 'login', 'caps')),
+    source text NOT NULL,
+    result_count integer CHECK (result_count IS NULL OR result_count >= 0),
+    duration_ms integer NOT NULL CHECK (duration_ms >= 0),
+    outcome text NOT NULL CHECK (outcome IN ('ok', 'failed')),
+    created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS indexer_history_created_at_idx
+    ON indexer_history (created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
+    ON indexer_history (indexer_id, created_at);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS indexer_history_indexer_id_created_at_idx; \
+             DROP INDEX IF EXISTS indexer_history_created_at_idx; \
+             DROP TABLE IF EXISTS indexer_history",
+        )
+        .await
     }
 }

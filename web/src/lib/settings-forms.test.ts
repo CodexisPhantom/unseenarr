@@ -72,6 +72,7 @@ const importSettings: ImportSettings = {
 const retention: RetentionSettings = {
 	auditLogRetentionDays: 0,
 	historyRetentionDays: 0,
+	indexerHistoryRetentionDays: 0,
 	chatRetentionDays: 90,
 	eventsRetentionDays: 0,
 	ruleRunRetentionDays: 0,
@@ -190,6 +191,7 @@ describe('retentionChanges', () => {
 				{
 					auditLogRetentionDays: 30,
 					historyRetentionDays: 7,
+					indexerHistoryRetentionDays: 9,
 					chatRetentionDays: 14,
 					eventsRetentionDays: 21,
 					ruleRunRetentionDays: 11
@@ -198,6 +200,7 @@ describe('retentionChanges', () => {
 			)
 		).toEqual({
 			auditLogRetentionDays: 30,
+			indexerHistoryRetentionDays: 9,
 			chatRetentionDays: 14,
 			eventsRetentionDays: 21,
 			ruleRunRetentionDays: 11
