@@ -752,6 +752,26 @@ fn dateparse_and_timeparse_keep_the_definition_timezone() {
             "2023-05-10 14:30:00",
             "2023-05-10T14:30:00+00:00",
         ),
+        (
+            "Mon Jan 2 15:04:05 MST 2006",
+            "Wed May 10 14:30:00 UTC 2023",
+            "2023-05-10T14:30:00+00:00",
+        ),
+        (
+            "2006-01-02T15:04:05.000Z07:00",
+            "2023-05-10T14:30:00.123Z",
+            "2023-05-10T14:30:00+00:00",
+        ),
+        (
+            "02 Jan 06 15:04 MST",
+            "10 May 23 14:30 UTC",
+            "2023-05-10T14:30:00+00:00",
+        ),
+        (
+            "2006-01-02 15:04:05 -07",
+            "2023-05-10 14:30:00 +08",
+            "2023-05-10T14:30:00+08:00",
+        ),
     ];
     for (layout, input, expected) in go_cases {
         let output =
@@ -812,6 +832,11 @@ fn dateparse_and_timeparse_keep_the_definition_timezone() {
         )
         .expect("timeparse");
     assert_eq!(output, formatted("2024-01-10T14:30:00+08:00"));
+
+    let output = new_engine("dummy")
+        .apply_filters("2:30PM", &[single(FilterName::TimeParse, "3:04PM")])
+        .expect("go time layout");
+    assert_eq!(output, formatted("2024-01-10T14:30:00+00:00"));
 
     // append and replace chains used by 13city-api and btdirectory.
     let output = apply(
