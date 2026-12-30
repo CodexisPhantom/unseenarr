@@ -22219,7 +22219,8 @@
           "accepted",
           "rejections",
           "customFormats",
-          "score"
+          "score",
+          "sources"
         ],
         "properties": {
           "accepted": {
@@ -22334,6 +22335,13 @@
             "description": "Size in bytes, if reported by the indexer.",
             "minimum": 0
           },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseSource"
+            },
+            "description": "Every indexer source of the release, the chosen source first."
+          },
           "title": {
             "type": "string"
           }
@@ -22412,6 +22420,62 @@
             "type": "integer",
             "format": "int32",
             "description": "Seeders on a log10 scale (`round(log10(seeders + 1))`).",
+            "minimum": 0
+          }
+        }
+      },
+      "ReleaseSource": {
+        "type": "object",
+        "description": "One indexer source of a grouped release.",
+        "required": [
+          "id",
+          "guid",
+          "indexerId",
+          "indexerName",
+          "freeleech"
+        ],
+        "properties": {
+          "freeleech": {
+            "type": "boolean",
+            "description": "Whether the indexer marks this source freeleech."
+          },
+          "guid": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Short-lived cache reference id to grab this source."
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Size in bytes, if reported by the indexer.",
             "minimum": 0
           }
         }
@@ -25028,7 +25092,8 @@
           "rejections",
           "score",
           "episodeIds",
-          "releaseType"
+          "releaseType",
+          "sources"
         ],
         "properties": {
           "accepted": {
@@ -25141,6 +25206,13 @@
             "format": "int64",
             "description": "Size in bytes, if reported by the indexer.",
             "minimum": 0
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseSource"
+            },
+            "description": "Every indexer source of the release, the chosen source first."
           },
           "title": {
             "type": "string"

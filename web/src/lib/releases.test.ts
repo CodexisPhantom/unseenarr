@@ -6,6 +6,7 @@ import {
 	grabLabel,
 	grabProblemMessage,
 	isGrabDisabled,
+	otherSources,
 	qualityChoices,
 	rejectionText,
 	sortReleases,
@@ -21,6 +22,15 @@ function release(id: string, overrides: Partial<Release> = {}): Release {
 		title: id,
 		indexerId: 1,
 		indexerName: 'Indexer',
+		sources: [
+			{
+				id,
+				guid: id,
+				indexerId: 1,
+				indexerName: 'Indexer',
+				freeleech: false
+			}
+		],
 		qualityId: 7,
 		qualityName: 'Bluray-1080p',
 		size: 1000,
@@ -102,6 +112,34 @@ describe('quality filter', () => {
 	it('keeps one quality, or everything for null', () => {
 		expect(ids(filterByQuality([hd, uhd, hd2], 7))).toEqual(['hd', 'hd2']);
 		expect(ids(filterByQuality([hd, uhd, hd2], null))).toEqual(['hd', 'uhd', 'hd2']);
+	});
+});
+
+describe('otherSources', () => {
+	it('lists the sources other than the chosen one', () => {
+		const grouped = release('alpha-source', {
+			sources: [
+				{
+					id: 'alpha-source',
+					guid: 'alpha-guid',
+					indexerId: 1,
+					indexerName: 'Alpha',
+					freeleech: true
+				},
+				{
+					id: 'beta-source',
+					guid: 'beta-guid',
+					indexerId: 2,
+					indexerName: 'Beta',
+					freeleech: false
+				}
+			]
+		});
+		expect(otherSources(grouped).map((source) => source.indexerName)).toEqual(['Beta']);
+	});
+
+	it('returns no other sources for a single source release', () => {
+		expect(otherSources(release('only'))).toEqual([]);
 	});
 });
 
@@ -215,6 +253,15 @@ describe('TV releases', () => {
 		title: 'Pilot.S01E01',
 		indexerId: 1,
 		indexerName: 'Indexer',
+		sources: [
+			{
+				id: 'first',
+				guid: 'first',
+				indexerId: 1,
+				indexerName: 'Indexer',
+				freeleech: false
+			}
+		],
 		qualityId: 7,
 		qualityName: 'WEBDL-1080p',
 		size: 1000,
@@ -244,6 +291,15 @@ describe('TV releases', () => {
 		...first,
 		id: 'rejected',
 		guid: 'rejected',
+		sources: [
+			{
+				id: 'rejected',
+				guid: 'rejected',
+				indexerId: 1,
+				indexerName: 'Indexer',
+				freeleech: false
+			}
+		],
 		title: 'Pilot.S01E01.BAD',
 		accepted: false,
 		rejections: [{ code: 'quality_not_allowed', reason: 'Quality is not allowed' }]

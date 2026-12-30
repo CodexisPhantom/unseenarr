@@ -233,6 +233,33 @@ Compare in this order, first difference wins:
 
 Verify this order against Radarr's decision comparer before implementing.
 
+## Grouping sources
+
+One search result can have several indexer sources, as tracked by issue #736.
+Sources share a result when they come from different indexers, use the same
+protocol and revision, and one of these holds:
+
+- both report the same non-empty info hash;
+- at least one reports no info hash, their normalised release titles match,
+  and their sizes lie within 5 percent of the larger size.
+
+Normalisation follows the blocklist title rule: lowercase, with alphanumeric
+runs separated by one space. A missing size on either side prevents grouping
+by title. Two different info hashes never group. A PROPER or REPACK never
+groups with the original because the revision differs. Torrent and Usenet
+sources never share a result.
+
+The result carries the facts of its chosen source. An accepted source beats a
+rejected one. Among sources of equal acceptance, the lower indexer priority
+wins, then the higher seeder count, then a freeleech source with
+`G_Freeleech`, flag 1. A tie keeps the scored order. Results are ranked by the
+chosen source's score.
+
+Every source is cached under its own release id. The result's `id` is the
+chosen source's id. Its `sources` list holds every source of the group,
+chosen source first, with the source id, guid, indexer, size, seeders,
+leechers and freeleech flag.
+
 ## Upgrade rules
 
 A release upgrades the file of a movie profile when `upgradeAllowed` is on

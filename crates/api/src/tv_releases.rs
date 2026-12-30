@@ -19,6 +19,7 @@ use unseenarr_core::custom_format::{
     ScoredFormat, code_language_ids, release_info_from_parsed_tv, release_language_ids,
     score_release,
 };
+use unseenarr_core::grouping::{self, SourceFacts};
 use unseenarr_core::indexer::{Caps, IndexerError, IndexerRelease, TvQuery};
 use unseenarr_core::naming::normalize_title;
 use unseenarr_core::permission::Permission;
@@ -39,8 +40,8 @@ use crate::error::Problem;
 use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
 use crate::indexer_factory::IndexerFactory;
 use crate::releases::{
-    IndexerSearchError, ReleaseRejection, ReleaseScore, scored_formats_for_profile,
-    stored_indexer_flags,
+    IndexerSearchError, ReleaseRejection, ReleaseScore, ReleaseSource, release_source,
+    scored_formats_for_profile, stored_indexer_flags,
 };
 
 /// Query of the TV release searches.
@@ -91,6 +92,8 @@ pub struct TvRelease {
     /// `episode`, `multi_episode`, `season_pack`, `multi_season_pack` or
     /// `unknown`.
     pub release_type: String,
+    /// Every indexer source of the release, the chosen source first.
+    pub sources: Vec<ReleaseSource>,
 }
 
 /// Result of a manual TV release search.
@@ -866,11 +869,69 @@ pub(crate) async fn search_tv(
         }),
     );
 
+    let facts: Vec<SourceFacts<'_>> = ranked
+        .iter()
+        .map(|(item, decision)| SourceFacts {
+            accepted: decision.accepted(),
+            indexer_id: item.indexer_id,
+            indexer_priority: item.indexer_priority,
+            protocol: item.payload.protocol,
+            title: &item.payload.title,
+            size: item.payload.size,
+            info_hash: item.payload.info_hash.as_deref(),
+            version: decision.parsed.version,
+            seeders: item.payload.seeders,
+            indexer_flags: &item.payload.indexer_flags,
+        })
+        .collect();
+    let mut groups = grouping::group_sources(&facts);
+    drop(facts);
+    groups.sort_by(|left, right| {
+        scoring::compare_tv_decisions(&ranked[left[0]].1, &ranked[right[0]].1, target)
+    });
+
     let now_secs = now.timestamp();
-    let mut releases = Vec::with_capacity(ranked.len());
+    let mut releases = Vec::with_capacity(groups.len());
     let mut cache_entries = Vec::with_capacity(ranked.len());
-    for (index, (fetched_item, decision)) in ranked.into_iter().enumerate() {
-        let release_id = hex(&rand::random::<[u8; 16]>());
+    for (group_index, group) in groups.into_iter().enumerate() {
+        let mut sources = Vec::with_capacity(group.len());
+        for member in &group {
+            let release_id = hex(&rand::random::<[u8; 16]>());
+            let (fetched_item, decision) = &ranked[*member];
+            let release = &fetched_item.payload;
+            cache_entries.push((
+                release_id.clone(),
+                CachedRelease {
+                    target: CachedTarget::Tv {
+                        show_id: show.id,
+                        episode_ids: decision.covered_episode_ids.clone(),
+                        quality_profile_id: input.quality_profile_id,
+                        show_profile_id: input.show_profile_id,
+                    },
+                    indexer_id: fetched_item.indexer_id,
+                    indexer_name: fetched_item.indexer_name.clone(),
+                    guid: release.guid.clone(),
+                    title: release.title.clone(),
+                    indexer_flags: release.indexer_flags.clone(),
+                    download_url: release.download_url.clone(),
+                    magnet_url: release.magnet_url.clone(),
+                    info_hash: release.info_hash.clone(),
+                    size: release.size,
+                    quality_id: decision.quality.id(),
+                    custom_format_score: decision.custom_format_score(),
+                    protocol: decision.protocol().as_str().to_owned(),
+                    accepted: decision.accepted(),
+                },
+            ));
+            sources.push(release_source(
+                release_id,
+                release,
+                fetched_item.indexer_id,
+                fetched_item.indexer_name.as_str(),
+            ));
+        }
+
+        let (fetched_item, decision) = &ranked[group[0]];
         let release = &fetched_item.payload;
         let accepted = decision.accepted();
         let published = release.posted_at();
@@ -882,11 +943,6 @@ pub(crate) async fn search_tv(
         let seeders = release.seeders;
         let leechers = release.leechers();
         let protocol = release.protocol.as_str().to_owned();
-        let (download_url, magnet_url, info_hash) = (
-            release.download_url.clone(),
-            release.magnet_url.clone(),
-            release.info_hash.clone(),
-        );
         let languages = decision
             .parsed
             .languages
@@ -902,7 +958,7 @@ pub(crate) async fn search_tv(
             })
             .collect();
         let score = ReleaseScore {
-            rank: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            rank: u32::try_from(group_index + 1).unwrap_or(u32::MAX),
             quality_rank: decision
                 .quality_rank()
                 .and_then(|rank| u32::try_from(rank).ok()),
@@ -912,30 +968,7 @@ pub(crate) async fn search_tv(
             seeder_score: decision.seeder_score(),
             preferred_size_distance: decision.preferred_distance(),
         };
-        cache_entries.push((
-            release_id.clone(),
-            CachedRelease {
-                target: CachedTarget::Tv {
-                    show_id: show.id,
-                    episode_ids: decision.covered_episode_ids.clone(),
-                    quality_profile_id: input.quality_profile_id,
-                    show_profile_id: input.show_profile_id,
-                },
-                indexer_id: fetched_item.indexer_id,
-                indexer_name: fetched_item.indexer_name.clone(),
-                guid: release.guid.clone(),
-                title: release.title.clone(),
-                indexer_flags: release.indexer_flags.clone(),
-                download_url,
-                magnet_url,
-                info_hash,
-                size: release.size,
-                quality_id: decision.quality.id(),
-                custom_format_score: decision.custom_format_score(),
-                protocol: protocol.clone(),
-                accepted,
-            },
-        ));
+        let release_id = sources[0].id.clone();
         releases.push(TvRelease {
             id: release_id,
             guid: release.guid.clone(),
@@ -959,6 +992,7 @@ pub(crate) async fn search_tv(
             score,
             episode_ids: decision.covered_episode_ids.clone(),
             release_type: release_type_name(decision.parsed.release_type).to_owned(),
+            sources,
         });
     }
     state.search_cache.insert_batch(cache_entries);

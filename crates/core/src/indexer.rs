@@ -21,6 +21,8 @@ use crate::scoring::Protocol;
 pub const TORZNAB: &str = "torznab";
 /// Stored kind of a Newznab indexer.
 pub const NEWZNAB: &str = "newznab";
+/// Radarr indexer flag for a freeleech release (`G_Freeleech`).
+pub const INDEXER_FLAG_FREELEECH: i32 = 1;
 
 /// Why an indexer call failed.
 #[derive(Debug, PartialEq, Eq)]

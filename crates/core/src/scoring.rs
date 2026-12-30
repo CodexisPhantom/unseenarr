@@ -925,7 +925,10 @@ impl Decision<'_> {
 /// priority, protocol health on the shared badness scale (see
 /// [`health_badness`]) and size (docs/07, "Scoring"). The title and the guid
 /// end every tie, so the order is total.
-fn compare(a: &Decision, b: &Decision) -> Ordering {
+/// `Less` when `a` ranks before `b` in the movie scoring order
+/// (docs/07-release-scoring.md, "Scoring").
+#[must_use]
+pub fn compare(a: &Decision, b: &Decision) -> Ordering {
     let (ra, rb) = (a.candidate.release, b.candidate.release);
     let size = |x: &Decision, y: &Decision| match (x.preferred_distance, y.preferred_distance) {
         // Closest to the preferred size; on a tie the larger release.
@@ -1561,7 +1564,9 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
 /// after the revision — a season search prefers the release covering more
 /// episodes, an episode search the one covering fewer (docs/07, "Season
 /// search").
-fn compare_tv_decisions(a: &TvDecision<'_>, b: &TvDecision<'_>, target: TvTarget) -> Ordering {
+/// `Less` when `a` ranks before `b` in the TV scoring order for `target`.
+#[must_use]
+pub fn compare_tv_decisions(a: &TvDecision<'_>, b: &TvDecision<'_>, target: TvTarget) -> Ordering {
     let coverage = match target {
         TvTarget::Season(_) => b
             .covered_episode_ids
