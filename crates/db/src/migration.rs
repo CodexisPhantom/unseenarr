@@ -75,6 +75,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0061ShowAliasSource),
             Box::new(M0062CompatAddresses),
             Box::new(M0063RetentionIndexes),
+            Box::new(M0064Proxies),
         ]
     }
 }
@@ -4309,5 +4310,141 @@ CREATE INDEX IF NOT EXISTS ai_rule_runs_status_created_at_idx ON ai_rule_runs (s
              DROP INDEX IF EXISTS events_created_at_idx",
         )
         .await
+    }
+}
+
+struct M0064Proxies;
+
+impl MigrationName for M0064Proxies {
+    fn name(&self) -> &str {
+        "m0064_proxies"
+    }
+}
+
+/// Named indexer proxies (issue #719, docs/04-database.md, docs/08-integrations.md).
+/// The existing global proxy and its local bypass switch become one proxy named
+/// `Default`; indexers with their use switch on are assigned to it and those
+/// with it off keep connecting directly. When no global proxy URL is stored
+/// but an indexer has its use switch on or a bypass setting exists, a
+/// `Default` placeholder with an empty URL is created so startup can fill it
+/// from `UNSEENARR_SETTING_PROXY_URL` or remove it when no proxy is set. The
+/// old settings keys are removed.
+#[async_trait::async_trait]
+impl MigrationTrait for M0064Proxies {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS proxies (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL UNIQUE,
+    url text NOT NULL,
+    bypass_local boolean NOT NULL DEFAULT TRUE,
+    created_at text NOT NULL
+);
+
+INSERT INTO proxies (name, url, bypass_local, created_at)
+SELECT
+    'Default',
+    COALESCE(
+        (
+            SELECT json_extract(value, '$')
+            FROM settings
+            WHERE key = 'proxy.url'
+              AND json_type(value) = 'text'
+              AND json_extract(value, '$') IS NOT NULL
+        ),
+        ''
+    ),
+    COALESCE(
+        (SELECT json_extract(value, '$') FROM settings WHERE key = 'proxy.bypass_local'),
+        1
+    ) != 0,
+    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE (
+    EXISTS (
+        SELECT 1 FROM settings
+        WHERE key = 'proxy.url'
+          AND json_type(value) = 'text'
+          AND json_extract(value, '$') IS NOT NULL
+    )
+    OR EXISTS (SELECT 1 FROM settings WHERE key = 'proxy.bypass_local')
+    OR EXISTS (SELECT 1 FROM indexers WHERE use_proxy = 1)
+)
+  AND NOT EXISTS (SELECT 1 FROM proxies WHERE name = 'Default');
+"#,
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "proxy_id",
+            "ALTER TABLE indexers ADD COLUMN proxy_id integer REFERENCES proxies (id) ON DELETE RESTRICT",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            r#"
+UPDATE indexers
+SET proxy_id = (SELECT id FROM proxies WHERE name = 'Default')
+WHERE use_proxy = 1
+  AND proxy_id IS NULL
+  AND EXISTS (SELECT 1 FROM proxies WHERE name = 'Default');
+"#,
+        )
+        .await?;
+        drop_column_if_exists(manager, "indexers", "use_proxy").await?;
+        execute_sql(
+            manager,
+            "DELETE FROM settings WHERE key IN ('proxy.url', 'proxy.bypass_local')",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "use_proxy",
+            "ALTER TABLE indexers ADD COLUMN use_proxy boolean NOT NULL DEFAULT TRUE",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "UPDATE indexers SET use_proxy = CASE WHEN proxy_id IS NULL THEN 0 ELSE 1 END",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            r#"
+INSERT INTO settings (key, value, updated_at)
+SELECT
+    'proxy.url',
+    json_quote(url),
+    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM proxies
+WHERE url != ''
+ORDER BY id
+LIMIT 1
+ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+
+INSERT INTO settings (key, value, updated_at)
+SELECT
+    'proxy.bypass_local',
+    json(CASE WHEN bypass_local THEN 'true' ELSE 'false' END),
+    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM proxies
+ORDER BY id
+LIMIT 1
+ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+"#,
+        )
+        .await?;
+        drop_column_if_exists(manager, "indexers", "proxy_id").await?;
+        execute_sql(manager, "DROP TABLE IF EXISTS proxies").await
     }
 }

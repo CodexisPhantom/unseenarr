@@ -1914,6 +1914,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/proxies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every proxy, ordered by name, without credentials. */
+        get: operations["list_proxies"];
+        put?: never;
+        /** Adds a named proxy. Its URL is stored encrypted. */
+        post: operations["create_proxy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proxies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a proxy. A proxy that indexers use needs a replacement in the JSON
+         *     body, either another proxy id or `null` to clear the assignment; without a
+         *     body the delete is refused with 409 `proxy_in_use`.
+         */
+        delete: operations["delete_proxy"];
+        options?: never;
+        head?: never;
+        /** Changes a proxy. An absent URL keeps the stored one. */
+        patch: operations["update_proxy"];
+        trace?: never;
+    };
+    "/api/v1/proxies/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sends one request through the saved proxy, to check that it works. */
+        post: operations["test_proxy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quality-definitions": {
         parameters: {
             query?: never;
@@ -2616,41 +2673,6 @@ export interface paths {
         put?: never;
         /** Sends a `Test` payload to one target, queued like any other delivery. */
         post: operations["test_target"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/settings/proxy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The proxy settings, without the credentials. */
-        get: operations["get_settings"];
-        /** Changes the proxy. The URL is stored encrypted. */
-        put: operations["update_settings"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/settings/proxy/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Sends one request through the saved proxy, to check that it works. */
-        post: operations["test_proxy"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4671,6 +4693,11 @@ export interface components {
              */
             priority: number;
             /**
+             * Format: int32
+             * @description The proxy for this indexer's traffic. Null connects directly.
+             */
+            proxyId?: number | null;
+            /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
              */
@@ -4681,8 +4708,6 @@ export interface components {
              */
             tvCategories: number[];
             url: string;
-            /** @description Send the traffic through the configured proxy. */
-            useProxy: boolean;
         };
         IndexerPatch: {
             /** @description Absent keeps the stored key. */
@@ -4697,11 +4722,15 @@ export interface components {
             name?: string | null;
             /** Format: int32 */
             priority?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored choice; `null` clears the proxy.
+             */
+            proxyId?: number | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
             url?: string | null;
-            useProxy?: boolean | null;
         };
         /** @description A failure from one indexer during a manual search. */
         IndexerSearchError: {
@@ -5487,10 +5516,14 @@ export interface components {
             name: string;
             /** Format: int32 */
             priority?: number;
+            /**
+             * Format: int32
+             * @description The proxy for this indexer's traffic. Absent or null connects directly.
+             */
+            proxyId?: number | null;
             tags?: number[];
             tvCategories?: number[];
             url: string;
-            useProxy?: boolean;
         };
         NewLanguageProfile: {
             /** Format: int32 */
@@ -5564,6 +5597,16 @@ export interface components {
             kind?: string;
             name: string;
             /** @description Stored encrypted and never returned. */
+            url: string;
+        };
+        NewProxy: {
+            /** @description Requests to local addresses skip the proxy. Defaults to true. */
+            bypassLocal?: boolean;
+            name: string;
+            /**
+             * @description `http://`, `https://`, `socks4://`, `socks5://` or `socks5h://`, with
+             *     optional `user:password@`.
+             */
             url: string;
         };
         NewQualityProfile: {
@@ -5859,31 +5902,42 @@ export interface components {
             /** Format: int32 */
             totalScore: number;
         };
-        ProxySettings: {
+        Proxy: {
             /**
              * @description The proxy address without credentials, for example
-             *     `socks5h://proxy.example:1080`.
+             *     `socks5h://proxy.example:1080`. Null when the stored URL cannot be read
+             *     or is not valid.
              */
             address?: string | null;
             /** @description Requests to local addresses skip the proxy. */
             bypassLocal: boolean;
             /** @description The address carries a user name or a password. They are never returned. */
             hasCredentials: boolean;
-            /** @description A proxy is set. */
-            hasUrl: boolean;
-            /** @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). */
-            overridden: string[];
+            /** Format: int32 */
+            id: number;
+            /**
+             * Format: int64
+             * @description Indexers assigned to this proxy.
+             */
+            indexerCount: number;
+            name: string;
             /** @description A URL is stored but cannot be decrypted: enter it again. */
             urlMustBeReentered: boolean;
         };
-        ProxySettingsPatch: {
+        ProxyDelete: {
+            /**
+             * Format: int32
+             * @description The proxy to assign to the indexers that use the deleted proxy, or
+             *     `null` to clear their proxy.
+             */
+            replacementProxyId?: number | null;
+        };
+        ProxyPatch: {
             /** @description Absent keeps the stored value. */
             bypassLocal?: boolean | null;
-            /**
-             * @description `http://`, `https://`, `socks5://` or `socks5h://`, with optional
-             *     `user:password@`. Absent keeps the stored URL; an empty string removes
-             *     the proxy.
-             */
+            /** @description Absent keeps the stored name. */
+            name?: string | null;
+            /** @description Absent keeps the stored URL. */
             url?: string | null;
         };
         ProxyTest: {
@@ -13551,6 +13605,282 @@ export interface operations {
             };
         };
     };
+    list_proxies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The proxies */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proxy"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewProxy"];
+            };
+        };
+        responses: {
+            /** @description The new proxy */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proxy"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proxy id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyDelete"];
+            };
+        };
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such proxy */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The proxy is in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proxy id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed proxy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proxy"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such proxy */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_proxy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proxy id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyTest"];
+            };
+        };
+        responses: {
+            /** @description The proxy carried the request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyTestResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such proxy */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The proxy cannot be used */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request through the proxy failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_definitions: {
         parameters: {
             query?: {
@@ -16001,146 +16331,6 @@ export interface operations {
             };
             /** @description No such target */
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    get_settings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The settings */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProxySettings"];
-                };
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    update_settings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ProxySettingsPatch"];
-            };
-        };
-        responses: {
-            /** @description The settings after the change */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProxySettings"];
-                };
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The environment sets this setting */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    test_proxy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ProxyTest"];
-            };
-        };
-        responses: {
-            /** @description The proxy carried the request */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProxyTestResult"];
-                };
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description No proxy is set, or it cannot be used */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The request through the proxy failed */
-            502: {
                 headers: {
                     [name: string]: unknown;
                 };

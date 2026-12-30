@@ -29,6 +29,7 @@ This document explains the conventions. The compat APIs are in
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
+| Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
@@ -38,7 +39,7 @@ This document explains the conventions. The compat APIs are in
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -395,6 +396,18 @@ monitored collection whose default root folder or quality profile was
 deleted (that default is set null, see [04-database.md](04-database.md)) adds
 nothing and fails the refresh with an error naming the collection until
 the defaults are set again; the other collections still refresh.
+
+## Proxies (#719)
+
+`GET /api/v1/proxies` lists named proxies, `POST /api/v1/proxies` creates one,
+`PATCH /api/v1/proxies/{id}` changes it and `DELETE /api/v1/proxies/{id}`
+removes it. `POST /api/v1/proxies/{id}/test` sends one request through the
+saved proxy. Responses never carry the URL or its credentials; they show the
+address without credentials and `hasCredentials`. Indexers choose a proxy
+with `proxyId`; `null` connects directly. When a proxy is in use, its delete
+request must carry `{"replacementProxyId": id}` to move its indexers to
+another proxy, or `{"replacementProxyId": null}` to connect them directly.
+Without a replacement the delete answers 409 `proxy_in_use`.
 
 ## Calendar
 

@@ -268,7 +268,7 @@ impl fmt::Display for ProxyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Invalid => "not a valid proxy URL",
-            Self::Scheme => "the scheme must be http, https, socks5 or socks5h",
+            Self::Scheme => "the scheme must be http, https, socks4, socks5 or socks5h",
             Self::Address => "this address is not allowed",
         })
     }
@@ -284,13 +284,14 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    /// `http://host:port`, `https://...`, `socks5://...` or `socks5h://...`,
-    /// with optional `user:password@`. SOCKS5 always lets the proxy resolve
-    /// names, so the local resolver does not see the indexer's name.
+    /// `http://host:port`, `https://...`, `socks4://...`, `socks5://...` or
+    /// `socks5h://...`, with optional `user:password@`. SOCKS5 always lets the
+    /// proxy resolve names, so the local resolver does not see the indexer's
+    /// name. SOCKS4 resolves the target name locally.
     pub fn parse(text: &str, bypass_local: bool) -> Result<Self, ProxyError> {
         let mut url = Url::parse(text.trim()).map_err(|_| ProxyError::Invalid)?;
         match url.scheme() {
-            "http" | "https" | "socks5h" => {}
+            "http" | "https" | "socks4" | "socks5h" => {}
             "socks5" => url
                 .set_scheme("socks5h")
                 .map_err(|()| ProxyError::Invalid)?,
@@ -728,6 +729,10 @@ mod tests {
         );
         assert!(socks.has_credentials());
         assert!(!format!("{socks:?}").contains("secret"));
+        let socks4 = Proxy::parse("socks4://user:secret@proxy.example:1080", true).unwrap();
+        assert_eq!(socks4.display(), "socks4://proxy.example:1080");
+        assert!(socks4.has_credentials());
+        assert!(!format!("{socks4:?}").contains("secret"));
         assert!(
             !Proxy::parse("http://proxy:3128", true)
                 .unwrap()
@@ -908,6 +913,86 @@ mod tests {
         assert_eq!(
             target.lock().unwrap().as_deref(),
             Some("indexer.example:8080")
+        );
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            ["GET /api?t=caps HTTP/1.1"]
+        );
+    }
+
+    /// A SOCKS4 proxy that records the requested address and the request
+    /// line sent through the tunnel, then answers 200.
+    async fn recording_socks4_proxy() -> (
+        SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let target = Arc::new(std::sync::Mutex::new(None));
+        let (lines_log, target_log) = (lines.clone(), target.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (lines, target) = (lines_log.clone(), target_log.clone());
+                tokio::spawn(async move {
+                    let mut header = [0u8; 8];
+                    socket.read_exact(&mut header).await.unwrap();
+                    let port = u16::from_be_bytes([header[2], header[3]]);
+                    let ip = std::net::Ipv4Addr::new(header[4], header[5], header[6], header[7]);
+                    let mut user = Vec::new();
+                    loop {
+                        let mut byte = [0u8; 1];
+                        socket.read_exact(&mut byte).await.unwrap();
+                        if byte[0] == 0 {
+                            break;
+                        }
+                        user.push(byte[0]);
+                    }
+                    *target.lock().unwrap() = Some(format!(
+                        "{ip}:{port} user={}",
+                        String::from_utf8_lossy(&user)
+                    ));
+                    // Granted, empty port and address.
+                    socket
+                        .write_all(&[0x00, 0x5a, 0x00, 0x00, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    let mut buffer = [0; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buffer[..read]);
+                    lines
+                        .lock()
+                        .unwrap()
+                        .push(text.lines().next().unwrap_or_default().to_owned());
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nproxied")
+                        .await;
+                });
+            }
+        });
+        (addr, lines, target)
+    }
+
+    #[tokio::test]
+    async fn a_socks4_request_goes_through_the_proxy() {
+        let (proxy_addr, lines, target) = recording_socks4_proxy().await;
+        let proxy = Proxy::parse(&format!("socks4://{proxy_addr}"), false).unwrap();
+        let client = OutboundClient::with_proxy(&proxy).unwrap();
+        let body = client
+            .request(Method::GET, "http://127.0.0.1:8080/api?t=caps")
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "proxied");
+        assert_eq!(
+            target.lock().unwrap().as_deref(),
+            Some("127.0.0.1:8080 user=")
         );
         assert_eq!(
             lines.lock().unwrap().as_slice(),

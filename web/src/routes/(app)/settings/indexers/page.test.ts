@@ -24,7 +24,7 @@ const indexer: Indexer = {
 	categories: [2000, 2040],
 	tvCategories: [5000],
 	priority: 10,
-	useProxy: true,
+	proxyId: null,
 	minimumDelaySeconds: 0,
 	consecutiveFailures: 0,
 	backoffUntil: null,

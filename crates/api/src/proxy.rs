@@ -1,14 +1,15 @@
-//! The proxy for indexer traffic (docs/08-integrations.md). The URL can hold
-//! credentials, so it is stored encrypted and never returned: the response
-//! carries the address without them.
+//! Named proxies for indexer traffic (issue #719, docs/08-integrations.md).
+//! The URL can hold credentials, so it is stored encrypted and never returned:
+//! responses carry the address without them.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use db::secret::Secret;
-use db::settings::{SecretSetting, get_bool, get_secret, remove, set_bool, set_secret};
-use serde::{Deserialize, Serialize};
-use unseenarr_core::http::{OutboundClient, Proxy, check_url_text};
+use db::entities::proxies::Model as ProxyModel;
+use db::proxies::{Proxy as StoredProxy, ProxyError, Values};
+use db::secret::{Secret, decrypt, encrypt};
+use serde::{Deserialize, Deserializer, Serialize};
+use unseenarr_core::http::{OutboundClient, Proxy as CoreProxy, check_url_text};
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -16,82 +17,80 @@ use crate::access::{Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 
-const URL: &str = "proxy.url";
-const BYPASS_LOCAL: &str = "proxy.bypass_local";
 /// What the test button asks for when the request names no address.
 const TEST_URL: &str = "https://www.example.com/";
 
 fn failed(error: impl std::fmt::Display) -> Problem {
-    tracing::error!(%error, "proxy settings");
+    tracing::error!(%error, "proxies");
     Problem::internal()
 }
 
-/// The stored or environment URL: `None` when not set.
-async fn stored_url(state: &AppState) -> Result<Option<SecretSetting>, Problem> {
-    if let Some(url) = state.settings_overrides.get(URL) {
-        return Ok(Some(SecretSetting::Set(url.clone())));
-    }
-    get_secret(&state.db, &state.secrets, URL)
-        .await
-        .map_err(failed)
+fn default_true() -> bool {
+    true
 }
 
-async fn bypass_local(state: &AppState) -> Result<bool, Problem> {
-    if let Some(value) = state.settings_overrides.get(BYPASS_LOCAL) {
-        return Ok(!matches!(
-            value.expose().to_ascii_lowercase().as_str(),
-            "false" | "0" | "no"
-        ));
-    }
-    Ok(get_bool(&state.db, BYPASS_LOCAL)
-        .await
-        .map_err(failed)?
-        .unwrap_or(true))
-}
-
-/// The configured proxy, or `None` when there is none.
-async fn configured(state: &AppState) -> Result<Option<Proxy>, Problem> {
-    let url = match stored_url(state).await? {
-        None => return Ok(None),
-        Some(SecretSetting::Set(url)) => url,
-        Some(SecretSetting::MustReenter) => {
-            return Err(Problem::conflict(
-                "proxy_unreadable",
-                "The stored proxy URL cannot be read; enter it again in settings",
+fn proxy_error(error: ProxyError) -> Problem {
+    match error {
+        ProxyError::NotFound => Problem::not_found(),
+        ProxyError::NameTaken => Problem::conflict("name_taken", "A proxy has this name"),
+        ProxyError::InUse { indexer_count } => {
+            let mut problem = Problem::conflict(
+                "proxy_in_use",
+                "The proxy is in use; choose a replacement for its indexers",
+            );
+            let noun = if indexer_count == 1 {
+                "indexer uses"
+            } else {
+                "indexers use"
+            };
+            problem.detail = Some(format!(
+                "{indexer_count} {noun} this proxy. Choose another proxy or no proxy to remove it."
             ));
-        }
-    };
-    let bypass = bypass_local(state).await?;
-    Proxy::parse(url.expose(), bypass)
-        .map(Some)
-        .map_err(|error| {
-            let mut problem = Problem::conflict("proxy_invalid", "The proxy URL is not valid");
-            problem.detail = Some(error.to_string());
             problem
-        })
+        }
+        ProxyError::ReplacementIsSelf => {
+            Problem::validation("replacementProxyId", "must be another proxy")
+        }
+        ProxyError::ReplacementNotFound => {
+            Problem::validation("replacementProxyId", "must be an existing proxy")
+        }
+        ProxyError::Db(error) => failed(error),
+    }
 }
 
-/// The client for one indexer's traffic. An indexer with `use_proxy` off, or
-/// no proxy in settings, gets the plain client. A proxy that cannot be used
-/// is an error and never a direct connection: the point of the proxy is that
-/// the indexer does not see this address.
-pub async fn indexer_client(state: &AppState, use_proxy: bool) -> Result<OutboundClient, Problem> {
-    if !use_proxy {
-        return Ok(state.http.clone());
-    }
-    match configured(state).await? {
-        None => Ok(state.http.clone()),
-        Some(proxy) => OutboundClient::with_proxy(&proxy).map_err(failed),
-    }
+/// The usable proxy of one stored row, or the problem the user must fix.
+pub(crate) fn configured(
+    secrets: &db::secret::SecretKey,
+    model: &ProxyModel,
+) -> Result<CoreProxy, Problem> {
+    let url = decrypt(secrets, &model.url).map_err(|_| {
+        Problem::conflict(
+            "proxy_unreadable",
+            "The stored proxy URL cannot be read; enter it again in settings",
+        )
+    })?;
+    CoreProxy::parse(url.expose(), model.bypass_local).map_err(|error| {
+        let mut problem = Problem::conflict("proxy_invalid", "The proxy URL is not valid");
+        problem.detail = Some(error.to_string());
+        problem
+    })
+}
+
+/// The HTTP client for one stored proxy. A proxy that cannot be used is an
+/// error and never a direct connection.
+pub(crate) fn client_for(state: &AppState, model: &ProxyModel) -> Result<OutboundClient, Problem> {
+    let proxy = configured(&state.secrets, model)?;
+    OutboundClient::with_proxy(&proxy).map_err(failed)
 }
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ProxySettings {
-    /// A proxy is set.
-    has_url: bool,
+pub struct Proxy {
+    id: i32,
+    name: String,
     /// The proxy address without credentials, for example
-    /// `socks5h://proxy.example:1080`.
+    /// `socks5h://proxy.example:1080`. Null when the stored URL cannot be read
+    /// or is not valid.
     address: Option<String>,
     /// The address carries a user name or a password. They are never returned.
     has_credentials: bool,
@@ -99,118 +98,54 @@ pub struct ProxySettings {
     url_must_be_reentered: bool,
     /// Requests to local addresses skip the proxy.
     bypass_local: bool,
-    /// Fields set by an environment variable (`UNSEENARR_SETTING_...`).
-    overridden: Vec<&'static str>,
+    /// Indexers assigned to this proxy.
+    indexer_count: i64,
 }
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ProxySettingsPatch {
-    /// `http://`, `https://`, `socks5://` or `socks5h://`, with optional
-    /// `user:password@`. Absent keeps the stored URL; an empty string removes
-    /// the proxy.
+pub struct NewProxy {
+    name: String,
+    /// `http://`, `https://`, `socks4://`, `socks5://` or `socks5h://`, with
+    /// optional `user:password@`.
+    url: String,
+    /// Requests to local addresses skip the proxy. Defaults to true.
+    #[serde(default = "default_true")]
+    bypass_local: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPatch {
+    /// Absent keeps the stored name.
+    name: Option<String>,
+    /// Absent keeps the stored URL.
     url: Option<String>,
     /// Absent keeps the stored value.
     bypass_local: Option<bool>,
 }
 
-async fn current(state: &AppState) -> Result<ProxySettings, Problem> {
-    let url = stored_url(state).await?;
-    let proxy = match &url {
-        Some(SecretSetting::Set(url)) => Proxy::parse(url.expose(), true).ok(),
-        _ => None,
-    };
-    let overridden = [("url", URL), ("bypassLocal", BYPASS_LOCAL)]
-        .into_iter()
-        .filter(|(_, key)| state.settings_overrides.contains(key))
-        .map(|(field, _)| field)
-        .collect();
-    Ok(ProxySettings {
-        has_url: matches!(url, Some(SecretSetting::Set(_))),
-        address: proxy.as_ref().map(Proxy::display),
-        has_credentials: proxy.as_ref().is_some_and(Proxy::has_credentials),
-        url_must_be_reentered: matches!(url, Some(SecretSetting::MustReenter)),
-        bypass_local: bypass_local(state).await?,
-        overridden,
-    })
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyDelete {
+    /// The proxy to assign to the indexers that use the deleted proxy, or
+    /// `null` to clear their proxy.
+    #[serde(deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    replacement_proxy_id: Option<Option<i32>>,
 }
 
-/// The proxy settings, without the credentials.
-#[utoipa::path(
-    get,
-    path = "/api/v1/settings/proxy",
-    tag = "settings",
-    responses(
-        (status = 200, description = "The settings", body = ProxySettings),
-        (status = 403, description = "Permission denied", body = Problem),
-    )
-)]
-pub async fn get_settings(
-    _: Require<SettingsRead>,
-    State(state): State<AppState>,
-) -> Result<Json<ProxySettings>, Problem> {
-    current(&state).await.map(Json)
-}
-
-/// Changes the proxy. The URL is stored encrypted.
-#[utoipa::path(
-    put,
-    path = "/api/v1/settings/proxy",
-    tag = "settings",
-    request_body = ProxySettingsPatch,
-    responses(
-        (status = 200, description = "The settings after the change", body = ProxySettings),
-        (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "The environment sets this setting", body = Problem),
-        (status = 422, description = "Validation failed", body = Problem),
-    )
-)]
-pub async fn update_settings(
-    caller: Require<SettingsManage>,
-    State(state): State<AppState>,
-    ip: ClientIp,
-    Json(body): Json<ProxySettingsPatch>,
-) -> Result<Json<ProxySettings>, Problem> {
-    let url = body.url.as_deref().map(str::trim);
-    if let Some(url) = url.filter(|url| !url.is_empty())
-        && let Err(error) = Proxy::parse(url, true)
-    {
-        return Err(Problem::validation("url", &error.to_string()));
-    }
-    if url.is_some() && state.settings_overrides.contains(URL) {
-        return Err(Problem::setting_overridden(URL));
-    }
-    if body.bypass_local.is_some() && state.settings_overrides.contains(BYPASS_LOCAL) {
-        return Err(Problem::setting_overridden(BYPASS_LOCAL));
-    }
-
-    let before = current(&state).await?;
-    match url {
-        Some("") => remove(&state.db, URL).await.map_err(failed)?,
-        Some(url) => set_secret(&state.db, &state.secrets, URL, &Secret::new(url))
-            .await
-            .map_err(failed)?,
-        None => {}
-    }
-    if let Some(bypass) = body.bypass_local {
-        set_bool(&state.db, BYPASS_LOCAL, bypass)
-            .await
-            .map_err(failed)?;
-    }
-    let after = current(&state).await?;
-
-    let mut changes = Changes::new().field("bypassLocal", before.bypass_local, after.bypass_local);
-    if url.is_some() {
-        changes = changes.secret("url");
-    }
-    let event = Event::new("setting.updated")
-        .target("setting", "proxy")
-        .data(changes.into_data());
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    Ok(Json(after))
+/// Tells an absent field (`None`) from a `null` one (`Some(None)`).
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ProxyTest {
     /// The address to request through the proxy. Absent: a public page.
     url: Option<String>,
@@ -222,16 +157,228 @@ pub struct ProxyTestResult {
     status: u16,
 }
 
+fn view(state: &AppState, stored: StoredProxy) -> Proxy {
+    let model = stored.model;
+    let secret = decrypt(&state.secrets, &model.url);
+    let proxy = secret
+        .as_ref()
+        .ok()
+        .and_then(|url| CoreProxy::parse(url.expose(), model.bypass_local).ok());
+    Proxy {
+        id: model.id,
+        name: model.name,
+        address: proxy.as_ref().map(CoreProxy::display),
+        has_credentials: proxy.as_ref().is_some_and(CoreProxy::has_credentials),
+        url_must_be_reentered: secret.is_err(),
+        bypass_local: model.bypass_local,
+        indexer_count: stored.indexer_count,
+    }
+}
+
+fn view_of(state: &AppState, model: ProxyModel, indexer_count: i64) -> Proxy {
+    view(
+        state,
+        StoredProxy {
+            model,
+            indexer_count,
+        },
+    )
+}
+
+fn checked_name(name: &str) -> Result<String, Problem> {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err(Problem::validation("name", "must not be empty"));
+    }
+    Ok(name)
+}
+
+fn checked_url(state: &AppState, url: &str) -> Result<String, Problem> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(Problem::validation("url", "must not be empty"));
+    }
+    if let Err(error) = CoreProxy::parse(url, true) {
+        return Err(Problem::validation("url", &error.to_string()));
+    }
+    Ok(encrypt(&state.secrets, &Secret::new(url)))
+}
+
+/// Every proxy, ordered by name, without credentials.
+#[utoipa::path(
+    get,
+    path = "/api/v1/proxies",
+    tag = "proxies",
+    responses(
+        (status = 200, description = "The proxies", body = Vec<Proxy>),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn list_proxies(
+    _: Require<SettingsRead>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Proxy>>, Problem> {
+    let proxies = db::proxies::list(&state.db).await.map_err(failed)?;
+    Ok(Json(
+        proxies
+            .into_iter()
+            .map(|proxy| view(&state, proxy))
+            .collect(),
+    ))
+}
+
+/// Adds a named proxy. Its URL is stored encrypted.
+#[utoipa::path(
+    post,
+    path = "/api/v1/proxies",
+    tag = "proxies",
+    request_body = NewProxy,
+    responses(
+        (status = 201, description = "The new proxy", body = Proxy),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The name is taken", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn create_proxy(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<NewProxy>,
+) -> Result<(StatusCode, Json<Proxy>), Problem> {
+    let values = Values {
+        name: checked_name(&body.name)?,
+        url: checked_url(&state, &body.url)?,
+        bypass_local: body.bypass_local,
+    };
+    let name = values.name.clone();
+    let created = db::proxies::create(&state.db, values)
+        .await
+        .map_err(proxy_error)?;
+    let event = Event::new("proxy.created")
+        .target("proxy", created.id)
+        .data(serde_json::json!({ "name": name }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok((StatusCode::CREATED, Json(view_of(&state, created, 0))))
+}
+
+/// Changes a proxy. An absent URL keeps the stored one.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/proxies/{id}",
+    tag = "proxies",
+    params(("id" = i32, Path, description = "Proxy id")),
+    request_body = ProxyPatch,
+    responses(
+        (status = 200, description = "The changed proxy", body = Proxy),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such proxy", body = Problem),
+        (status = 409, description = "The name is taken", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn update_proxy(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<ProxyPatch>,
+) -> Result<Json<Proxy>, Problem> {
+    let current = db::proxies::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let name = match body.name {
+        Some(name) => checked_name(&name)?,
+        None => current.name.clone(),
+    };
+    let url_changed = body.url.is_some();
+    let url = match body.url {
+        Some(url) => checked_url(&state, &url)?,
+        None => current.url.clone(),
+    };
+    let bypass_local = body.bypass_local.unwrap_or(current.bypass_local);
+    let updated = db::proxies::update(
+        &state.db,
+        id,
+        Values {
+            name,
+            url,
+            bypass_local,
+        },
+    )
+    .await
+    .map_err(proxy_error)?;
+    let mut changes = Changes::new()
+        .field("name", &current.name, &updated.name)
+        .field("bypassLocal", current.bypass_local, updated.bypass_local);
+    if url_changed {
+        changes = changes.secret("url");
+    }
+    let event = Event::new("proxy.updated")
+        .target("proxy", id)
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    let count = db::proxies::usage_count(&state.db, id)
+        .await
+        .map_err(failed)?;
+    Ok(Json(view_of(&state, updated, count)))
+}
+
+/// Deletes a proxy. A proxy that indexers use needs a replacement in the JSON
+/// body, either another proxy id or `null` to clear the assignment; without a
+/// body the delete is refused with 409 `proxy_in_use`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/proxies/{id}",
+    tag = "proxies",
+    params(("id" = i32, Path, description = "Proxy id")),
+    request_body = ProxyDelete,
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such proxy", body = Problem),
+        (status = 409, description = "The proxy is in use", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn delete_proxy(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    body: Option<Json<ProxyDelete>>,
+) -> Result<StatusCode, Problem> {
+    let current = db::proxies::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let replacement = body.map(|Json(body)| body.replacement_proxy_id.unwrap_or(None));
+    db::proxies::delete(&state.db, id, replacement)
+        .await
+        .map_err(proxy_error)?;
+    let event = Event::new("proxy.deleted")
+        .target("proxy", id)
+        .data(serde_json::json!({
+            "name": current.name,
+            "replacementProxyId": replacement.flatten(),
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Sends one request through the saved proxy, to check that it works.
 #[utoipa::path(
     post,
-    path = "/api/v1/settings/proxy/test",
-    tag = "settings",
+    path = "/api/v1/proxies/{id}/test",
+    tag = "proxies",
+    params(("id" = i32, Path, description = "Proxy id")),
     request_body = ProxyTest,
     responses(
         (status = 200, description = "The proxy carried the request", body = ProxyTestResult),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "No proxy is set, or it cannot be used", body = Problem),
+        (status = 404, description = "No such proxy", body = Problem),
+        (status = 409, description = "The proxy cannot be used", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
         (status = 502, description = "The request through the proxy failed", body = Problem),
     )
@@ -239,16 +386,18 @@ pub struct ProxyTestResult {
 pub async fn test_proxy(
     _: Require<SettingsManage>,
     State(state): State<AppState>,
+    Path(id): Path<i32>,
     Json(body): Json<ProxyTest>,
 ) -> Result<Json<ProxyTestResult>, Problem> {
     let target = body.url.as_deref().map_or(TEST_URL, str::trim);
     if let Err(error) = check_url_text(target) {
         return Err(Problem::validation("url", &error.to_string()));
     }
-    let proxy = configured(&state)
-        .await?
-        .ok_or_else(|| Problem::conflict("proxy_not_set", "No proxy is set"))?;
-    let client = OutboundClient::with_proxy(&proxy).map_err(failed)?;
+    let model = db::proxies::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let client = client_for(&state, &model)?;
     let request = client
         .get(target)
         .map_err(|error| Problem::validation("url", &error.to_string()))?;

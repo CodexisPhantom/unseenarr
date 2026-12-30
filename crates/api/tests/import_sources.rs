@@ -1043,7 +1043,7 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
             api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new(KEY)),
             categories: json!([2000]),
             priority: 25,
-            use_proxy: false,
+            proxy_id: None,
             minimum_delay_seconds: 0,
             enabled: true,
             enable_rss: true,
@@ -1083,7 +1083,7 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
     assert!(renamed.model.enable_rss);
     assert!(renamed.model.enable_automatic_search);
     assert!(!renamed.model.enable_interactive_search);
-    assert!(!renamed.model.use_proxy);
+    assert_eq!(renamed.model.proxy_id, None);
     assert!(renamed.tags.is_empty());
     assert_eq!(
         db::secret::decrypt(&app.state.secrets, &renamed.model.api_key)

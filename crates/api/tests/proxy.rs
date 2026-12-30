@@ -136,7 +136,7 @@ impl App {
     }
 }
 
-const SETTINGS: &str = "/api/v1/settings/proxy";
+const PROXIES: &str = "/api/v1/proxies";
 const INDEXERS: &str = "/api/v1/indexers";
 const CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
 const FEED: &str = include_str!("../../../fixtures/torznab/jackett_movie.xml");
@@ -171,67 +171,173 @@ async fn indexer_proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     (addr, seen)
 }
 
-async fn set_proxy(app: &App, proxy: SocketAddr, bypass_local: bool) {
+async fn create_proxy(app: &App, name: &str, url: &str, bypass_local: bool) -> Value {
     let (status, reply) = app
         .owner(
-            Method::PUT,
-            SETTINGS,
-            Some(json!({ "url": format!("http://user:{SECRET}@{proxy}"), "bypassLocal": bypass_local })),
+            Method::POST,
+            PROXIES,
+            Some(json!({ "name": name, "url": url, "bypassLocal": bypass_local })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    reply
 }
 
-async fn indexer(app: &App, url: &str, use_proxy: bool) -> i64 {
-    let name = format!("Indexer at {url}");
-    let body = json!({ "name": name, "url": url, "apiKey": "key", "useProxy": use_proxy });
+async fn indexer(app: &App, url: &str, proxy_id: Option<i64>) -> i64 {
+    let name = format!("Indexer at {url} with {proxy_id:?}");
+    let body = json!({
+        "name": name,
+        "url": url,
+        "apiKey": "key",
+        "proxyId": proxy_id,
+    });
     let (status, reply) = app.owner(Method::POST, INDEXERS, Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
     reply["id"].as_i64().unwrap()
 }
 
-async fn test_indexer(app: &App, id: i64) -> StatusCode {
+async fn test_indexer(app: &App, id: i64) -> (StatusCode, Value) {
     app.owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
         .await
-        .0
 }
 
 #[tokio::test]
-async fn the_proxy_is_stored_encrypted_and_its_credentials_are_never_returned() {
+async fn proxies_are_listed_created_updated_and_deleted_without_returning_credentials() {
     let app = App::new().await;
-    let (status, reply) = app.owner(Method::GET, SETTINGS, None).await;
+    let (status, reply) = app.owner(Method::GET, PROXIES, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        reply,
-        json!({
-            "hasUrl": false,
-            "address": null,
-            "hasCredentials": false,
-            "urlMustBeReentered": false,
-            "bypassLocal": true,
-            "overridden": []
-        })
-    );
+    assert_eq!(reply, json!([]));
 
     let url = format!("socks5://user:{SECRET}@proxy.example:1080");
+    let created = create_proxy(&app, "Work", &url, false).await;
+    let id = created["id"].as_i64().unwrap();
+    assert_eq!(created["name"], "Work");
+    assert_eq!(created["address"], "socks5h://proxy.example:1080");
+    assert_eq!(created["hasCredentials"], true);
+    assert_eq!(created["urlMustBeReentered"], false);
+    assert_eq!(created["bypassLocal"], false);
+    assert_eq!(created["indexerCount"], 0);
+    assert!(!created.to_string().contains(SECRET));
+
+    let stored = db::proxies::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db::secret::is_ciphertext(&stored.url));
+    assert!(!stored.url.contains(SECRET));
+    assert_eq!(
+        db::secret::decrypt(&app.state.secrets, &stored.url)
+            .unwrap()
+            .expose(),
+        url
+    );
+
+    // A second proxy, with SOCKS4 and the default local bypass.
     let (status, reply) = app
         .owner(
-            Method::PUT,
-            SETTINGS,
-            Some(json!({ "url": url, "bypassLocal": false })),
+            Method::POST,
+            PROXIES,
+            Some(json!({ "name": "Home", "url": "socks4://proxy.example:1080" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["address"], "socks4://proxy.example:1080");
+    assert_eq!(reply["hasCredentials"], false);
+    assert_eq!(reply["bypassLocal"], true);
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PROXIES,
+            Some(json!({ "name": "Work", "url": "http://proxy.example:3128" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "name_taken");
+
+    for (body, field) in [
+        (json!({ "name": "Bad", "url": "ftp://proxy:21" }), "url"),
+        (json!({ "name": "Bad", "url": "proxy" }), "url"),
+        (
+            json!({ "name": "Bad", "url": "http://169.254.169.254:3128" }),
+            "url",
+        ),
+        (json!({ "name": " ", "url": "http://proxy:3128" }), "name"),
+    ] {
+        let (status, reply) = app.owner(Method::POST, PROXIES, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{reply}");
+    }
+
+    let (status, list) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|proxy| proxy["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Home", "Work"]);
+
+    // An update without a URL keeps the stored one.
+    let path = format!("{PROXIES}/{id}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "name": "Work 2", "bypassLocal": true })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["name"], "Work 2");
+    assert_eq!(reply["bypassLocal"], true);
     assert_eq!(reply["address"], "socks5h://proxy.example:1080");
     assert_eq!(reply["hasCredentials"], true);
-    assert_eq!(reply["bypassLocal"], false);
     assert!(!reply.to_string().contains(SECRET));
+    assert_eq!(
+        db::proxies::find(&app.state.db, id as i32)
+            .await
+            .unwrap()
+            .unwrap()
+            .url,
+        stored.url
+    );
 
-    // A change without a URL keeps it; the audit log has the fact only.
-    let (_, reply) = app
-        .owner(Method::PUT, SETTINGS, Some(json!({ "bypassLocal": true })))
+    let new_url = format!("http://new:{SECRET}@proxy.example:3128");
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "url": new_url })))
         .await;
-    assert_eq!(reply["hasUrl"], true);
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["address"], "http://proxy.example:3128");
+    assert!(!reply.to_string().contains(SECRET));
+    assert_eq!(
+        db::secret::decrypt(
+            &app.state.secrets,
+            &db::proxies::find(&app.state.db, id as i32)
+                .await
+                .unwrap()
+                .unwrap()
+                .url
+        )
+        .unwrap()
+        .expose(),
+        new_url
+    );
+
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "url": "" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": "Home" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "name_taken");
+    let (status, _) = app
+        .owner(Method::PATCH, &format!("{PROXIES}/999"), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let (_, log) = app
         .owner(
             Method::GET,
@@ -239,71 +345,157 @@ async fn the_proxy_is_stored_encrypted_and_its_credentials_are_never_returned() 
             None,
         )
         .await;
-    assert_eq!(log["total"], 2);
+    let (_, proxy_log) = app.owner(Method::GET, "/api/v1/audit-log", None).await;
     assert!(!log.to_string().contains(SECRET));
+    let text = proxy_log.to_string();
+    assert!(text.contains("proxy.created"), "{text}");
+    assert!(text.contains("proxy.updated"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
 
-    // The row decrypts to the URL that was sent.
-    let row: Option<String> = db::settings::get_secret(
-        &app.state.db,
-        &db::secret::SecretKey::derive("test secret"),
-        "proxy.url",
-    )
-    .await
-    .unwrap()
-    .map(|stored| match stored {
-        db::settings::SecretSetting::Set(url) => url.expose().to_owned(),
-        db::settings::SecretSetting::MustReenter => String::new(),
-    });
-    assert_eq!(row.as_deref(), Some(url.as_str()));
-
-    // An empty URL removes the proxy.
-    let (_, reply) = app
-        .owner(Method::PUT, SETTINGS, Some(json!({ "url": "" })))
-        .await;
-    assert_eq!(reply["hasUrl"], false);
-    assert_eq!(reply["address"], Value::Null);
+    // Removing an unused proxy needs no body.
+    let (status, _) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn a_bad_proxy_url_is_refused() {
+async fn a_proxy_in_use_cannot_be_deleted_without_choosing_a_replacement() {
     let app = App::new().await;
-    for url in ["ftp://proxy:21", "proxy", "http://169.254.169.254:3128"] {
+    let first = create_proxy(&app, "First", "http://first.example:3128", true).await;
+    let first_id = first["id"].as_i64().unwrap();
+    let second = create_proxy(&app, "Second", "http://second.example:3128", true).await;
+    let second_id = second["id"].as_i64().unwrap();
+    let indexer_id = indexer(&app, "http://indexer.example/api", Some(first_id)).await;
+
+    let path = format!("{PROXIES}/{first_id}");
+    let (status, reply) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "proxy_in_use");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("1 indexer"),
+        "{reply}"
+    );
+    assert!(
+        db::proxies::find(&app.state.db, first_id as i32)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    for replacement in [json!(999), json!(first_id)] {
         let (status, reply) = app
-            .owner(Method::PUT, SETTINGS, Some(json!({ "url": url })))
+            .owner(
+                Method::DELETE,
+                &path,
+                Some(json!({ "replacementProxyId": replacement })),
+            )
             .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}: {reply}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], "replacementProxyId");
     }
-    let (_, reply) = app.owner(Method::GET, SETTINGS, None).await;
-    assert_eq!(reply["hasUrl"], false);
+    assert!(
+        db::indexers::find(&app.state.db, indexer_id as i32)
+            .await
+            .unwrap()
+            .unwrap()
+            .model
+            .proxy_id
+            == Some(first_id as i32)
+    );
+
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &path,
+            Some(json!({ "replacementProxyId": second_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        db::proxies::find(&app.state.db, first_id as i32)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (_, moved) = app
+        .owner(Method::GET, &format!("{INDEXERS}/{indexer_id}"), None)
+        .await;
+    assert_eq!(moved["proxyId"], second_id);
+
+    // Choosing no proxy clears the assignment explicitly.
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &format!("{PROXIES}/{second_id}"),
+            Some(json!({ "replacementProxyId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, cleared) = app
+        .owner(Method::GET, &format!("{INDEXERS}/{indexer_id}"), None)
+        .await;
+    assert!(cleared["proxyId"].is_null(), "{cleared}");
 }
 
 #[tokio::test]
-async fn an_indexer_request_goes_through_the_proxy_unless_the_switch_is_off_or_the_address_is_local()
- {
+async fn an_indexer_uses_only_its_assigned_proxy_and_never_falls_back() {
     let app = App::new().await;
-    let (proxy, seen) = indexer_proxy().await;
-    set_proxy(&app, proxy, true).await;
+    let (proxy_a, seen_a) = indexer_proxy().await;
+    let (proxy_b, seen_b) = indexer_proxy().await;
+    let first = create_proxy(&app, "A", &format!("http://user:{SECRET}@{proxy_a}"), true).await;
+    let first_id = first["id"].as_i64().unwrap();
+    let second = create_proxy(&app, "B", &format!("http://{proxy_b}"), true).await;
+    let second_id = second["id"].as_i64().unwrap();
 
-    // A name that only the proxy can reach.
-    let remote = indexer(&app, "http://indexer.example/api", true).await;
-    assert_eq!(test_indexer(&app, remote).await, StatusCode::OK);
+    // Each remote name only its proxy can resolve.
+    let a = indexer(&app, "http://indexer-a.example/api", Some(first_id)).await;
+    assert_eq!(test_indexer(&app, a).await.0, StatusCode::OK);
     {
-        let seen = seen.lock().unwrap();
+        let seen = seen_a.lock().unwrap();
         assert!(!seen.is_empty());
         assert!(
             seen.iter()
-                .all(|line| line.starts_with("GET http://indexer.example/api?")),
+                .all(|line| line.starts_with("GET http://indexer-a.example/api?")),
             "{seen:?}"
         );
     }
+    assert!(seen_b.lock().unwrap().is_empty());
 
-    // The switch off: a direct request, which cannot resolve the name.
-    let before = seen.lock().unwrap().len();
-    let direct = indexer(&app, "http://indexer.example/direct", false).await;
-    assert_eq!(test_indexer(&app, direct).await, StatusCode::BAD_GATEWAY);
-    assert_eq!(seen.lock().unwrap().len(), before);
+    let b = indexer(&app, "http://indexer-b.example/api", Some(second_id)).await;
+    assert_eq!(test_indexer(&app, b).await.0, StatusCode::OK);
+    {
+        let seen = seen_b.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter()
+                .all(|line| line.starts_with("GET http://indexer-b.example/api?")),
+            "{seen:?}"
+        );
+    }
+    let seen_a_count = seen_a.lock().unwrap().len();
+    assert!(
+        seen_a
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| line.contains("indexer-a.example"))
+    );
 
-    // A local address with the bypass on is a direct request.
+    // No proxy chosen: a direct request that cannot use either proxy.
+    let direct = indexer(&app, "http://indexer-c.example/api", None).await;
+    assert_eq!(test_indexer(&app, direct).await.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(seen_a.lock().unwrap().len(), seen_a_count);
+    assert!(!seen_b.lock().unwrap().is_empty());
+    assert!(
+        seen_b
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| line.contains("indexer-b.example"))
+    );
+
+    // A local address bypasses the proxy when the switch is on.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(query_param("t", "caps"))
@@ -315,93 +507,98 @@ async fn an_indexer_request_goes_through_the_proxy_unless_the_switch_is_off_or_t
         .respond_with(ResponseTemplate::new(200).set_body_string(FEED))
         .mount(&server)
         .await;
-    let local = indexer(&app, &server.uri(), true).await;
-    assert_eq!(test_indexer(&app, local).await, StatusCode::OK);
-    assert_eq!(seen.lock().unwrap().len(), before);
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    let local = indexer(&app, &server.uri(), Some(first_id)).await;
+    assert_eq!(test_indexer(&app, local).await.0, StatusCode::OK);
+    assert_eq!(seen_a.lock().unwrap().len(), seen_a_count);
+    let server_requests = server.received_requests().await.unwrap().len();
+    assert_eq!(server_requests, 2);
 
     // With the bypass off the same address goes through the proxy.
-    set_proxy(&app, proxy, false).await;
-    assert_eq!(test_indexer(&app, local).await, StatusCode::OK);
-    assert!(seen.lock().unwrap().len() > before);
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{PROXIES}/{first_id}"),
+            Some(json!({ "bypassLocal": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(test_indexer(&app, local).await.0, StatusCode::OK);
+    assert!(seen_a.lock().unwrap().len() > seen_a_count);
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn an_unreadable_proxy_stops_indexer_traffic_instead_of_going_direct() {
+async fn a_proxy_that_cannot_be_used_stops_its_indexers_instead_of_going_direct() {
     let app = App::new().await;
     let server = MockServer::start().await;
-    db::settings::set_secret(
+
+    // A row encrypted with another key cannot be read.
+    let other_secret = db::secret::SecretKey::derive("another secret");
+    let unreadable = db::proxies::create(
         &app.state.db,
-        &db::secret::SecretKey::derive("another secret"),
-        "proxy.url",
-        &db::secret::Secret::new("http://proxy:3128"),
+        db::proxies::Values {
+            name: "Unreadable".into(),
+            url: db::secret::encrypt(
+                &other_secret,
+                &db::secret::Secret::new("http://proxy.example:3128"),
+            ),
+            bypass_local: false,
+        },
     )
     .await
     .unwrap();
-    let id = indexer(&app, &server.uri(), true).await;
-    let (status, reply) = app
-        .owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
-        .await;
+    let first = indexer(&app, &server.uri(), Some(unreadable.id.into())).await;
+    let (status, reply) = test_indexer(&app, first).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "proxy_unreadable");
     assert!(server.received_requests().await.unwrap().is_empty());
-    let (_, reply) = app.owner(Method::GET, SETTINGS, None).await;
-    assert_eq!(reply["urlMustBeReentered"], true);
-}
+    let (_, list) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(list[0]["urlMustBeReentered"], true);
+    assert!(list[0]["address"].is_null());
 
-#[tokio::test]
-async fn an_invalid_stored_proxy_stops_indexer_traffic_instead_of_going_direct() {
-    let app = App::new().await;
-    let server = MockServer::start().await;
-    // Stored (readable) but not a usable proxy URL.
-    db::settings::set_secret(
+    // A readable row whose stored URL is not a valid proxy.
+    let invalid = db::proxies::create(
         &app.state.db,
-        &db::secret::SecretKey::derive("test secret"),
-        "proxy.url",
-        &db::secret::Secret::new("ftp://proxy:21"),
+        db::proxies::Values {
+            name: "Invalid".into(),
+            url: db::secret::encrypt(
+                &app.state.secrets,
+                &db::secret::Secret::new("ftp://proxy:21"),
+            ),
+            bypass_local: false,
+        },
     )
     .await
     .unwrap();
-    let id = indexer(&app, &server.uri(), true).await;
-    let (status, reply) = app
-        .owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
-        .await;
+    let second = indexer(&app, &server.uri(), Some(invalid.id.into())).await;
+    let (status, reply) = test_indexer(&app, second).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "proxy_invalid");
     assert!(server.received_requests().await.unwrap().is_empty());
-}
 
-#[tokio::test]
-async fn a_dead_proxy_fails_instead_of_connecting_directly() {
-    let app = App::new().await;
-    let server = MockServer::start().await;
+    // A dead proxy fails the request; the local indexer is not contacted.
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_addr = dead.local_addr().unwrap();
     drop(dead);
-    // The bypass stays off, so even a local indexer must use the proxy.
-    set_proxy(&app, dead_addr, false).await;
-    let id = indexer(&app, &server.uri(), true).await;
-    let (status, reply) = app
-        .owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
-        .await;
+    let dead_proxy = create_proxy(&app, "Dead", &format!("http://{dead_addr}"), false).await;
+    let dead_id = dead_proxy["id"].as_i64().unwrap();
+    let third = indexer(&app, &server.uri(), Some(dead_id)).await;
+    let (status, reply) = test_indexer(&app, third).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "indexer_unavailable");
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn the_proxy_test_sends_one_request_through_the_proxy() {
+async fn the_proxy_test_sends_one_request_through_the_selected_proxy() {
     let app = App::new().await;
-    let test = format!("{SETTINGS}/test");
     let target = json!({ "url": "http://indexer.example/api?t=caps" });
-
-    let (status, reply) = app.owner(Method::POST, &test, Some(target.clone())).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    assert_eq!(reply["code"], "proxy_not_set");
-
     let (proxy, seen) = indexer_proxy().await;
-    set_proxy(&app, proxy, true).await;
-    let (status, reply) = app.owner(Method::POST, &test, Some(target)).await;
+    let created = create_proxy(&app, "Test", &format!("http://user:{SECRET}@{proxy}"), true).await;
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PROXIES}/{id}/test");
+
+    let (status, reply) = app.owner(Method::POST, &path, Some(target.clone())).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["status"], 200);
     assert_eq!(
@@ -410,19 +607,35 @@ async fn the_proxy_test_sends_one_request_through_the_proxy() {
     );
 
     let (status, _) = app
-        .owner(Method::POST, &test, Some(json!({ "url": "ftp://x" })))
+        .owner(Method::POST, &path, Some(json!({ "url": "ftp://x" })))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = app
+        .owner(
+            Method::POST,
+            &format!("{PROXIES}/999/test"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // A proxy that is not listening is a 502 that names the failure.
+    // A proxy that is not listening is a 502 that names the failure and
+    // never leaks its credentials.
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_addr = dead.local_addr().unwrap();
     drop(dead);
-    set_proxy(&app, dead_addr, true).await;
+    let dead_proxy = create_proxy(
+        &app,
+        "Dead",
+        &format!("http://user:{SECRET}@{dead_addr}"),
+        true,
+    )
+    .await;
+    let dead_id = dead_proxy["id"].as_i64().unwrap();
     let (status, reply) = app
         .owner(
             Method::POST,
-            &test,
+            &format!("{PROXIES}/{dead_id}/test"),
             Some(json!({ "url": "http://indexer.example/" })),
         )
         .await;
@@ -432,46 +645,109 @@ async fn the_proxy_test_sends_one_request_through_the_proxy() {
 }
 
 #[tokio::test]
-async fn reading_needs_settings_read_and_writing_needs_settings_manage() {
+async fn reading_needs_settings_read_and_changing_needs_settings_manage() {
     let app = App::new().await;
+    let created = create_proxy(&app, "Work", "http://proxy.example:3128", true).await;
+    let id = created["id"].as_i64().unwrap();
     let (_, reader, _) = app.member("reader@example.com", &["settings:read"]).await;
-    let (status, _, _) = app.send(Method::GET, SETTINGS, Some(&reader), None).await;
+    let (status, _, _) = app.send(Method::GET, PROXIES, Some(&reader), None).await;
     assert_eq!(status, StatusCode::OK);
     for (method, path, payload) in [
         (
-            Method::PUT,
-            SETTINGS.to_owned(),
-            json!({ "bypassLocal": false }),
+            Method::POST,
+            PROXIES.to_owned(),
+            json!({ "name": "New", "url": "http://new.example:3128" }),
         ),
-        (Method::POST, format!("{SETTINGS}/test"), json!({})),
+        (
+            Method::PATCH,
+            format!("{PROXIES}/{id}"),
+            json!({ "name": "Renamed" }),
+        ),
+        (Method::DELETE, format!("{PROXIES}/{id}"), json!({})),
+        (Method::POST, format!("{PROXIES}/{id}/test"), json!({})),
     ] {
         let (status, _, reply) = app.send(method, &path, Some(&reader), Some(payload)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(reply["requiredPermission"], "settings:manage");
     }
+
+    // Assigning a proxy needs indexers:manage, not settings:manage.
+    let indexer_id = indexer(&app, "http://indexer.example/api", None).await;
+    let (_, indexer_manager, _) = app
+        .member("manager@example.com", &["indexers:manage"])
+        .await;
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &format!("{INDEXERS}/{indexer_id}"),
+            Some(&indexer_manager),
+            Some(json!({ "proxyId": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["proxyId"], id);
 }
 
 #[tokio::test]
-async fn an_environment_proxy_wins_and_refuses_changes() {
-    let mut app = App::new().await;
-    app.state.settings_overrides = db::settings::Overrides::from_vars([(
-        "UNSEENARR_SETTING_PROXY_URL".to_owned(),
-        format!("http://user:{SECRET}@proxy:3128"),
-    )]);
-    app.router = router(app.state.clone());
+async fn an_environment_proxy_updates_default_and_routes_indexers() {
+    let app = App::new().await;
+    let (first, seen_first) = indexer_proxy().await;
+    let environment = db::settings::Overrides::from_vars([
+        (
+            "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+            format!("http://user:{SECRET}@{first}"),
+        ),
+        (
+            "UNSEENARR_SETTING_PROXY_BYPASS_LOCAL".to_owned(),
+            "false".to_owned(),
+        ),
+    ]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &environment)
+        .await
+        .unwrap();
+    let (status, list) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let id = list[0]["id"].as_i64().unwrap();
+    assert_eq!(list[0]["name"], "Default");
+    assert_eq!(list[0]["address"], format!("http://{first}"));
+    assert_eq!(list[0]["hasCredentials"], true);
+    assert_eq!(list[0]["bypassLocal"], false);
+    assert!(!list.to_string().contains(SECRET));
 
-    let (_, reply) = app.owner(Method::GET, SETTINGS, None).await;
-    assert_eq!(reply["address"], "http://proxy:3128");
-    assert_eq!(reply["overridden"], json!(["url"]));
-    assert!(!reply.to_string().contains(SECRET));
-    let (status, reply) = app
-        .owner(Method::PUT, SETTINGS, Some(json!({ "url": "" })))
-        .await;
+    let indexer_id = indexer(&app, "http://indexer.example/api", Some(id)).await;
+    assert_eq!(test_indexer(&app, indexer_id).await.0, StatusCode::OK);
+    assert!(!seen_first.lock().unwrap().is_empty());
+    let first_count = seen_first.lock().unwrap().len();
+
+    // A new environment URL replaces the Default URL; the stale one is not
+    // used and the existing indexer keeps its assignment.
+    let (second, seen_second) = indexer_proxy().await;
+    let replacement = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+        format!("http://{second}"),
+    )]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &replacement)
+        .await
+        .unwrap();
+    let (status, updated) = app.owner(Method::GET, PROXIES, None).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated.as_array().unwrap().len(), 1);
+    assert_eq!(updated[0]["id"], id);
+    assert_eq!(updated[0]["address"], format!("http://{second}"));
+    assert_eq!(test_indexer(&app, indexer_id).await.0, StatusCode::OK);
+    assert!(!seen_second.lock().unwrap().is_empty());
+    assert_eq!(seen_first.lock().unwrap().len(), first_count);
+
+    // An invalid environment URL fails the indexer instead of going direct.
+    let invalid = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_PROXY_URL".to_owned(),
+        "ftp://bad-proxy:21".to_owned(),
+    )]);
+    db::proxies::apply_environment(&app.state.db, &app.state.secrets, &invalid)
+        .await
+        .unwrap();
+    let (status, reply) = test_indexer(&app, indexer_id).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    assert_eq!(reply["code"], "setting_overridden");
-    // The other field is still editable.
-    let (status, _) = app
-        .owner(Method::PUT, SETTINGS, Some(json!({ "bypassLocal": false })))
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["code"], "proxy_invalid");
 }

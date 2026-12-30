@@ -55,7 +55,7 @@ Milestones M0 to M11 are shipped. They contain:
 - Library: movies from TMDB, TV shows from TMDB and TVDB, collections, tags,
   root folders, several quality profiles and files per title, adoption of
   existing Radarr and Sonarr libraries in place.
-- Search: Torznab and Newznab indexers with an optional proxy, quality
+- Search: Torznab and Newznab indexers with named proxies assigned per indexer, quality
   profiles with size limits, custom formats, manual search with scored
   results.
 - Download and import: qBittorrent and SABnzbd, a live queue, import with

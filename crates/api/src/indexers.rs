@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use db::indexers::{Indexer as Stored, IndexerError, Values};
 use db::secret::{Secret, decrypt, encrypt};
 use sea_orm::ConnectionTrait;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use unseenarr_core::http::check_url_text;
 use unseenarr_core::indexer::{self, IndexerError as CoreIndexerError};
@@ -41,8 +41,8 @@ pub struct Indexer {
     tv_categories: Vec<i32>,
     /// 1 to 50. The lower number wins when two releases tie.
     priority: i32,
-    /// Send the traffic through the configured proxy.
-    use_proxy: bool,
+    /// The proxy for this indexer's traffic. Null connects directly.
+    proxy_id: Option<i32>,
     /// Minimum seconds between requests to this indexer, and a floor under
     /// every back-off wait (issue #336).
     minimum_delay_seconds: i32,
@@ -93,8 +93,8 @@ pub struct NewIndexer {
     tv_categories: Vec<i32>,
     #[serde(default = "default_priority")]
     priority: i32,
-    #[serde(default = "default_true")]
-    use_proxy: bool,
+    /// The proxy for this indexer's traffic. Absent or null connects directly.
+    proxy_id: Option<i32>,
     /// Minimum seconds between requests to this indexer (and a floor under
     /// every back-off wait). Defaults to 0 (no spacing or extra floor).
     #[serde(default)]
@@ -121,7 +121,10 @@ pub struct IndexerPatch {
     categories: Option<Vec<i32>>,
     tv_categories: Option<Vec<i32>>,
     priority: Option<i32>,
-    use_proxy: Option<bool>,
+    /// Absent keeps the stored choice; `null` clears the proxy.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    proxy_id: Option<Option<i32>>,
     minimum_delay_seconds: Option<i32>,
     enabled: Option<bool>,
     enable_rss: Option<bool>,
@@ -141,8 +144,18 @@ fn indexer_error(error: IndexerError) -> Problem {
         IndexerError::NotFound => Problem::not_found(),
         IndexerError::NameTaken => Problem::conflict("name_taken", "An indexer has this name"),
         IndexerError::UnknownTag => Problem::validation("tags", "must be ids of existing tags"),
+        IndexerError::UnknownProxy => Problem::validation("proxyId", "must be an existing proxy"),
         IndexerError::Db(error) => failed(error),
     }
+}
+
+/// Tells an absent field (`None`) from a `null` one (`Some(None)`).
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
@@ -158,7 +171,7 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         categories: serde_json::from_value(model.categories).map_err(failed)?,
         tv_categories: serde_json::from_value(model.tv_categories).map_err(failed)?,
         priority: model.priority,
-        use_proxy: model.use_proxy,
+        proxy_id: model.proxy_id,
         minimum_delay_seconds: model.minimum_delay_seconds,
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
@@ -229,7 +242,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         categories: json!(new.categories),
         tv_categories: json!(new.tv_categories),
         priority: new.priority,
-        use_proxy: new.use_proxy,
+        proxy_id: new.proxy_id,
         minimum_delay_seconds: new.minimum_delay_seconds,
         enabled: new.enabled,
         enable_rss: new.enable_rss,
@@ -369,7 +382,7 @@ pub async fn update_indexer(
             categories,
             tv_categories,
             priority: body.priority.unwrap_or(current.model.priority),
-            use_proxy: body.use_proxy.unwrap_or(current.model.use_proxy),
+            proxy_id: body.proxy_id.unwrap_or(current.model.proxy_id),
             minimum_delay_seconds: body
                 .minimum_delay_seconds
                 .unwrap_or(current.model.minimum_delay_seconds),
@@ -415,7 +428,7 @@ pub async fn update_indexer(
         .field("categories", &before.categories, &after.categories)
         .field("tvCategories", &before.tv_categories, &after.tv_categories)
         .field("priority", before.priority, after.priority)
-        .field("useProxy", before.use_proxy, after.use_proxy)
+        .field("proxyId", before.proxy_id, after.proxy_id)
         .field(
             "minimumDelaySeconds",
             before.minimum_delay_seconds,
@@ -559,7 +572,7 @@ pub async fn test_indexer(
         )
     })?;
     let indexer_id = model.id;
-    let factory = IndexerFactory::new(&state, [model.use_proxy]).await;
+    let factory = IndexerFactory::new(&state, [model.proxy_id]).await;
     let client = match factory.build(&state, &model, key.expose()) {
         Ok(client) => client,
         Err(BuildError::Proxy(problem)) => return Err(problem),

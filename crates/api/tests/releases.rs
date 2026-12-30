@@ -661,13 +661,18 @@ async fn misconfigured_proxy_fails_only_proxied_indexers() {
     let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
     let movie_id = movie["id"].as_i64().unwrap();
 
-    // Store an unreadable proxy URL encrypted with a different key.
+    // Store a proxy whose URL is encrypted with a different key.
     let other_secret = db::secret::SecretKey::derive("wrong secret");
-    db::settings::set_secret(
+    let proxy = db::proxies::create(
         &fx.app.state.db,
-        &other_secret,
-        "proxy.url",
-        &db::secret::Secret::new("http://user:pass@proxy.example:8080"),
+        db::proxies::Values {
+            name: "Unreadable".into(),
+            url: db::secret::encrypt(
+                &other_secret,
+                &db::secret::Secret::new("http://user:pass@proxy.example:8080"),
+            ),
+            bypass_local: false,
+        },
     )
     .await
     .unwrap();
@@ -694,7 +699,6 @@ async fn misconfigured_proxy_fails_only_proxied_indexers() {
         "name": "Direct",
         "url": direct_server.uri(),
         "apiKey": "direct-key",
-        "useProxy": false,
     }))
     .await;
     let proxied_id = fx
@@ -702,7 +706,7 @@ async fn misconfigured_proxy_fails_only_proxied_indexers() {
             "name": "Proxied",
             "url": direct_server.uri(),
             "apiKey": "proxied-key",
-            "useProxy": true,
+            "proxyId": proxy.id,
         }))
         .await;
 

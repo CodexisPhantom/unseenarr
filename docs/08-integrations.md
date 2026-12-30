@@ -138,22 +138,39 @@ or a log line (the same scrubbing the Newznab client applies), so a hostile
 or faulty endpoint that echoes `apikey=...` cannot leak the write-only
 secret into caller-visible errors or downloadable log files.
 
-Proxy: one optional proxy (HTTP, HTTPS, SOCKS5 or SOCKS5h, with optional credentials)
-in settings. It applies to indexer traffic only. Each indexer has a "use
-proxy" switch, default on. Local addresses bypass the proxy by default.
-TMDB, download clients and import sources are never proxied.
+Proxy: a list of named proxies in the `proxies` table (issue #719). Each proxy
+has a name, a URL with optional credentials and a switch that lets local
+addresses bypass it, on by default. Each indexer picks one proxy, or none. The
+chosen proxy applies to every request the indexer makes: caps, search, test,
+login and download. TMDB, download clients and import sources are never
+proxied. With no proxy assigned the indexer connects directly. The migration
+moved the former global proxy into the list as `Default` and assigned the
+indexers whose use switch was on to it; indexers whose switch was off keep no
+proxy.
 
-Details: the URL is `http://`, `https://`, `socks5://` or `socks5h://`, with
-optional `user:password@`, stored encrypted in `proxy.url` and never returned
-(the API shows the address without credentials). SOCKS5 always lets the proxy
-resolve names. "Local" for the bypass means a private, loopback or
-link-local address, `localhost`, a name without a dot (a container name) and
-the suffixes `.local`, `.lan`, `.internal` and `.home.arpa`. The system proxy
-variables (`HTTP_PROXY` and others) are ignored for indexer traffic. When a
-proxy is set but cannot be used (unreadable or invalid), an indexer with the
-switch on fails; it never falls back to a direct connection. Through a proxy
-the target name is resolved by the proxy, so the check on resolved addresses
-does not apply to it; the check on the URL itself still does.
+The legacy environment overrides `UNSEENARR_SETTING_PROXY_URL` and
+`UNSEENARR_SETTING_PROXY_BYPASS_LOCAL` still win at startup and update the
+`Default` proxy (docs/10-configuration.md).
+
+Details: the URL is `http://`, `https://`, `socks4://`, `socks5://` or
+`socks5h://`, with optional `user:password@`, stored encrypted in
+`proxies.url` and never returned (the API shows the address without
+credentials). SOCKS5 always lets the proxy resolve names, so `socks5://` is
+stored and shown as `socks5h://`; SOCKS4 resolves the target name locally.
+"Local" for the bypass means a private, loopback or link-local address,
+`localhost`, a name without a dot (a container name) and the suffixes `.local`,
+`.lan`, `.internal` and `.home.arpa`. The system proxy variables (`HTTP_PROXY`
+and others) are ignored for indexer traffic. When an assigned proxy cannot be
+used (its row is missing, its URL cannot be read or is invalid, or the proxy
+does not answer), the indexer fails; it never falls back to a direct
+connection. Through a proxy the target name is resolved by the proxy, so the
+check on resolved addresses does not apply to it; the check on the URL itself
+still does.
+
+Deleting a proxy that indexers use needs a replacement: another proxy, or
+`null` to clear their assignment. The delete request names the replacement in
+its JSON body; a delete with no replacement is refused with 409
+`proxy_in_use`.
 
 ## TRaSH guides (M5)
 

@@ -24,7 +24,7 @@ const indexer: Indexer = {
   categories: [2000, 2040],
   tvCategories: [5000],
   priority: 10,
-  useProxy: true,
+  proxyId: 3,
   minimumDelaySeconds: 0,
   consecutiveFailures: 0,
   backoffUntil: null,
@@ -64,12 +64,12 @@ describe('kind helpers', () => {
 });
 
 describe('draftOf', () => {
-  it('starts a new indexer as torznab with movie categories, priority 25, proxy and enabled', () => {
+  it('starts a new indexer as torznab with movie categories, priority 25, no proxy and enabled', () => {
     expect(draftOf(null)).toMatchObject({
       kind: 'torznab',
       categories: '2000',
       priority: 25,
-      useProxy: true,
+      proxyId: null,
       minimumDelaySeconds: 0,
       enabled: true,
       enableRss: true,
@@ -89,7 +89,7 @@ describe('draftOf', () => {
       tvCategories: '5000',
       tags: [],
       priority: 10,
-      useProxy: true,
+      proxyId: 3,
       minimumDelaySeconds: 0,
       enabled: false,
       enableRss: true,
@@ -105,7 +105,7 @@ describe('draftOf', () => {
       tvCategories: '5000',
       tags: [],
       priority: 15,
-      useProxy: true,
+      proxyId: 3,
       minimumDelaySeconds: 0,
       enabled: true,
       enableRss: true,
@@ -115,8 +115,9 @@ describe('draftOf', () => {
     expect(draftOf({ ...indexer, kind: 'unknown' }).kind).toBe('torznab');
   });
 
-  it('copies the stored proxy setting', () => {
-    expect(draftOf({ ...indexer, useProxy: false }).useProxy).toBe(false);
+  it('copies the stored proxy assignment', () => {
+    expect(draftOf({ ...indexer, proxyId: 7 }).proxyId).toBe(7);
+    expect(draftOf({ ...indexer, proxyId: null }).proxyId).toBeNull();
   });
 });
 
@@ -177,13 +178,13 @@ describe('requestBody and createRequestBody', () => {
         ...draftOf(indexer),
         name: ' A ',
         priority: 5,
-        useProxy: false,
+        proxyId: 7,
         minimumDelaySeconds: 300
       })
     ).toMatchObject({
       name: 'A',
       priority: 5,
-      useProxy: false,
+      proxyId: 7,
       minimumDelaySeconds: 300,
       categories: [2000, 2040],
       enabled: false,
@@ -202,7 +203,7 @@ describe('requestBody and createRequestBody', () => {
       tvCategories: [5000],
       tags: [],
       priority: 15,
-      useProxy: true,
+      proxyId: 3,
       minimumDelaySeconds: 0,
       enabled: true,
       enableRss: true,
@@ -222,10 +223,10 @@ describe('requestBody and createRequestBody', () => {
     );
   });
 
-  it('sends a changed proxy setting and keeps the stored one for another edit', () => {
-    const draft = draftOf({ ...indexer, useProxy: false });
-    expect(requestBody({ ...draft, name: 'Renamed' }).useProxy).toBe(false);
-    expect(requestBody({ ...draft, useProxy: true }).useProxy).toBe(true);
+  it('sends a changed proxy assignment and keeps the stored one for another edit', () => {
+    const draft = draftOf({ ...indexer, proxyId: null });
+    expect(requestBody({ ...draft, name: 'Renamed' }).proxyId).toBeNull();
+    expect(requestBody({ ...draft, proxyId: 8 }).proxyId).toBe(8);
   });
 });
 
