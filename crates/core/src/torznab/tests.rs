@@ -283,7 +283,9 @@ fn duplicate_guids_keep_the_first_item() {
         </item>
       </channel>
     </rss>"#;
-    let releases = parse_feed(xml).unwrap();
+    let page = parse_feed_page(xml).unwrap();
+    assert_eq!(page.item_count, 3);
+    let releases = page.releases;
     assert_eq!(
         releases
             .iter()
@@ -455,14 +457,9 @@ async fn the_latest_feed_has_no_query_text() {
         .mount(&server)
         .await;
     let caps = parse_caps(JACKETT_CAPS).unwrap();
-    assert_eq!(
-        client(&server, "k")
-            .latest(&caps, &[], 0)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    let page = client(&server, "k").latest(&caps, &[], 0).await.unwrap();
+    assert_eq!(page.releases.len(), 2);
+    assert_eq!(page.item_count, 3, "the skipped item is still counted");
 }
 
 #[tokio::test]
@@ -490,6 +487,7 @@ async fn paged_latest_clamps_limit_and_sends_offset() {
             .latest(&caps, &[], 30)
             .await
             .unwrap()
+            .releases
             .len(),
         2
     );
@@ -514,6 +512,7 @@ async fn latest_without_caps_limits_sends_no_limit_or_offset() {
             .latest(&caps, &[], 100)
             .await
             .unwrap()
+            .releases
             .len(),
         2
     );
@@ -821,6 +820,7 @@ async fn a_tv_search_sends_tvsearch_with_the_show_ids() {
         .and(query_param("tvdbid", "78804"))
         .and(query_param("season", "1"))
         .and(query_param("ep", "2"))
+        .and(query_param("limit", "100"))
         .and(query_param("apikey", "secret"))
         .respond_with(xml(JACKETT_MOVIE))
         .expect(1)
@@ -829,6 +829,27 @@ async fn a_tv_search_sends_tvsearch_with_the_show_ids() {
     let caps = parse_caps(JACKETT_CAPS).unwrap();
     let releases = client(&server, "secret")
         .search_tv(&caps, &tv_query())
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 2);
+}
+
+#[tokio::test]
+async fn a_text_search_sends_the_query_categories_and_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "The Matrix"))
+        .and(query_param("cat", "2000"))
+        .and(query_param("limit", "100"))
+        .and(query_param("apikey", "secret"))
+        .respond_with(xml(JACKETT_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    let releases = client(&server, "secret")
+        .search_text(&caps, "The Matrix", &[2000])
         .await
         .unwrap();
     assert_eq!(releases.len(), 2);

@@ -1231,7 +1231,7 @@ async fn rss_sync_records_each_paged_request() {
     Mock::given(method("GET"))
         .and(query_param("t", "movie"))
         .and(query_param("limit", "2"))
-        .and(query_param("offset", "2"))
+        .and(query_param("offset", "1"))
         .respond_with(xml(&feed(
             "Other.Movie.2020.1080p.BluRay.x264-GRP",
             "guid-page-two",

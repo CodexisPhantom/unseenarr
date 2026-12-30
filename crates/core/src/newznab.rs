@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::{IndexerHttp, append_page};
+use crate::indexer::{FeedPage, IndexerHttp, append_page};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as NewznabError, MovieQuery, SearchMode, TvQuery,
@@ -321,6 +321,11 @@ fn release(item: Node) -> Option<NzbRelease> {
 /// NZB download address is skipped, because it cannot be grabbed. Repeated
 /// GUIDs keep the first item and drop the later copies.
 pub fn parse_feed(xml: &str) -> Result<Vec<NzbRelease>, NewznabError> {
+    parse_feed_page(xml).map(|page| page.releases)
+}
+
+/// [`parse_feed`] with the number of raw `<item>` elements the page held.
+pub fn parse_feed_page(xml: &str) -> Result<FeedPage<NzbRelease>, NewznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
     if let Some(error) = error_element(root, None) {
@@ -329,13 +334,21 @@ pub fn parse_feed(xml: &str) -> Result<Vec<NzbRelease>, NewznabError> {
     if root.tag_name().name() != "rss" {
         return Err(not_newznab());
     }
+    let item_count = root
+        .descendants()
+        .filter(|n| n.has_tag_name("item"))
+        .count();
     let mut seen = HashSet::new();
-    Ok(root
+    let releases = root
         .descendants()
         .filter(|n| n.has_tag_name("item"))
         .filter_map(release)
         .filter(|item| seen.insert(item.guid.clone()))
-        .collect())
+        .collect();
+    Ok(FeedPage {
+        releases,
+        item_count: u32::try_from(item_count).unwrap_or(u32::MAX),
+    })
 }
 
 /// The first of IMDb and TMDB id that the query has and the mode supports.
@@ -578,10 +591,10 @@ impl NewznabClient {
         caps: &Caps,
         category_ids: &[i32],
         offset: u32,
-    ) -> Result<Vec<NzbRelease>, NewznabError> {
+    ) -> Result<FeedPage<NzbRelease>, NewznabError> {
         let mut params = rss_params(caps, category_ids)?;
         append_page(&mut params, caps, offset);
-        parse_feed(&self.get(&params).await?)
+        parse_feed_page(&self.get(&params).await?)
     }
 
     /// Fetches the file at a release download address through this client's

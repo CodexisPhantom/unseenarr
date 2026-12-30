@@ -1513,6 +1513,75 @@ async fn rss_sync_stops_paging_at_an_empty_page() {
 }
 
 #[tokio::test]
+async fn rss_sync_page_two_failure_keeps_the_last_seen_marker_and_grabs_nothing() {
+    let torznab = MockServer::start().await;
+    mount_paged_caps(&torznab).await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(&[
+            (
+                "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+                "guid-matrix",
+                "Mon, 30 Nov 2026 10:00:00 +0000",
+            ),
+            (
+                "Other.Movie.2020.1080p.BluRay.x264-GROUP",
+                "guid-other",
+                "Mon, 30 Nov 2026 09:00:00 +0000",
+            ),
+        ])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("page two failed"))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    fixture
+        .set_rss_last_seen("guid-old", Some("2026-11-30T09:00:00.000Z"))
+        .await;
+
+    let error = api::rss::run(&fixture.state).await.unwrap_err();
+    assert!(error.contains("page two failed"), "{error}");
+    assert_eq!(
+        fixture.download_count().await,
+        0,
+        "no release from the partial feed is grabbed"
+    );
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        indexer.model.rss_last_seen_guid.as_deref(),
+        Some("guid-old")
+    );
+    assert_eq!(
+        indexer.model.rss_last_seen_at.as_deref(),
+        Some("2026-11-30T09:00:00.000Z")
+    );
+    qbittorrent.verify().await;
+    torznab.verify().await;
+}
+
+#[tokio::test]
 async fn rss_sync_respects_the_page_limit() {
     let torznab = MockServer::start().await;
     mount_paged_caps(&torznab).await;

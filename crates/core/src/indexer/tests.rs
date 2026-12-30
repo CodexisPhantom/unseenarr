@@ -64,8 +64,11 @@ impl Indexer for TestIndexer {
         _caps: &Caps,
         _category_ids: &[i32],
         _offset: u32,
-    ) -> Result<Vec<IndexerRelease>, IndexerError> {
-        Ok(vec![self.release("Latest")])
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
+        Ok(FeedPage {
+            releases: vec![self.release("Latest")],
+            item_count: 1,
+        })
     }
 
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
@@ -105,12 +108,26 @@ impl TestIndexer {
 }
 
 struct PagedIndexer {
-    pages: Mutex<VecDeque<Vec<IndexerRelease>>>,
+    pages: Mutex<VecDeque<FeedPage<IndexerRelease>>>,
     offsets: Mutex<Vec<u32>>,
 }
 
 impl PagedIndexer {
     fn new(pages: Vec<Vec<IndexerRelease>>) -> Self {
+        let pages = pages
+            .into_iter()
+            .map(|releases| {
+                let item_count = u32::try_from(releases.len()).unwrap_or(u32::MAX);
+                FeedPage {
+                    releases,
+                    item_count,
+                }
+            })
+            .collect();
+        Self::with_pages(pages)
+    }
+
+    fn with_pages(pages: Vec<FeedPage<IndexerRelease>>) -> Self {
         Self {
             pages: Mutex::new(pages.into()),
             offsets: Mutex::new(Vec::new()),
@@ -166,9 +183,12 @@ impl Indexer for PagedIndexer {
         _caps: &Caps,
         _category_ids: &[i32],
         offset: u32,
-    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         self.offsets.lock().unwrap().push(offset);
-        Ok(self.pages.lock().unwrap().pop_front().unwrap_or_default())
+        Ok(self.pages.lock().unwrap().pop_front().unwrap_or(FeedPage {
+            releases: Vec::new(),
+            item_count: 0,
+        }))
     }
 
     async fn download(&self, _release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
@@ -251,6 +271,44 @@ async fn latest_pages_stops_at_an_empty_page() {
         .unwrap();
     assert_eq!(guids(&releases), ["a", "b"]);
     assert_eq!(indexer.offsets(), [0, 2]);
+}
+
+#[tokio::test]
+async fn latest_pages_advances_by_the_raw_item_count() {
+    let indexer = PagedIndexer::with_pages(vec![
+        FeedPage {
+            releases: vec![TestIndexer.release("a"), TestIndexer.release("b")],
+            item_count: 5,
+        },
+        FeedPage {
+            releases: vec![TestIndexer.release("c")],
+            item_count: 1,
+        },
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(5), &[], Some("c"), 5)
+        .await
+        .unwrap();
+    assert_eq!(guids(&releases), ["a", "b", "c"]);
+    assert_eq!(indexer.offsets(), [0, 5]);
+}
+
+#[tokio::test]
+async fn latest_pages_stops_when_every_raw_item_is_filtered_out() {
+    let indexer = PagedIndexer::with_pages(vec![
+        FeedPage {
+            releases: Vec::new(),
+            item_count: 2,
+        },
+        FeedPage {
+            releases: vec![TestIndexer.release("later")],
+            item_count: 1,
+        },
+    ]);
+    let releases = latest_pages(&indexer, &paged_caps(2), &[], Some("missing"), 5)
+        .await
+        .unwrap();
+    assert!(releases.is_empty());
+    assert_eq!(indexer.offsets(), [0]);
 }
 
 #[tokio::test]

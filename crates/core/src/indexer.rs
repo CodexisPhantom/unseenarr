@@ -334,6 +334,15 @@ impl From<crate::newznab::NzbRelease> for IndexerRelease {
     }
 }
 
+/// One page of an RSS or latest-releases feed: the releases that parsed and
+/// the number of raw `<item>` elements the page held before skipped items and
+/// repeated GUIDs were removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedPage<T> {
+    pub releases: Vec<T>,
+    pub item_count: u32,
+}
+
 /// One indexer implementation. Callers use this trait only, never a stored
 /// kind.
 #[async_trait]
@@ -363,7 +372,7 @@ pub trait Indexer: Send + Sync {
         caps: &Caps,
         category_ids: &[i32],
         offset: u32,
-    ) -> Result<Vec<IndexerRelease>, IndexerError>;
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError>;
     /// Downloads the release file, or the release's HTTP download address.
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError>;
     /// Reads `caps` and asks for one item, so a key refused only by search is
@@ -384,9 +393,11 @@ pub(crate) fn append_page(params: &mut Vec<(&'static str, String)>, caps: &Caps,
 }
 
 /// Reads the newest releases of one indexer page by page for RSS sync. It
-/// stops at an empty page, a page whose items were all seen on earlier pages,
-/// the page that holds `last_guid`, or after `max_pages` pages. Without a
-/// last seen item, or with caps that give no page size, it reads one page.
+/// stops at a page with no raw items or whose releases were all seen on
+/// earlier pages, the page that holds `last_guid`, or after `max_pages`
+/// pages. The offset advances by the page's raw item count, not by the
+/// number of releases that parsed. Without a last seen item, or with caps
+/// that give no page size, it reads one page.
 pub async fn latest_pages(
     client: &dyn Indexer,
     caps: &Caps,
@@ -395,24 +406,31 @@ pub async fn latest_pages(
     max_pages: usize,
 ) -> Result<Vec<IndexerRelease>, IndexerError> {
     let Some(last_guid) = last_guid else {
-        return client.latest(caps, category_ids, 0).await;
+        return Ok(client.latest(caps, category_ids, 0).await?.releases);
     };
-    let Some(page_size) = caps.page_size() else {
-        return client.latest(caps, category_ids, 0).await;
-    };
+    if caps.page_size().is_none() {
+        return Ok(client.latest(caps, category_ids, 0).await?.releases);
+    }
     let mut releases = Vec::new();
     let mut seen = HashSet::new();
     let mut offset = 0u32;
     for _ in 0..max_pages {
         let page = client.latest(caps, category_ids, offset).await?;
-        if page.is_empty() {
+        if page.item_count == 0 {
             break;
         }
-        if page.iter().all(|release| seen.contains(&release.guid)) {
+        if page
+            .releases
+            .iter()
+            .all(|release| seen.contains(&release.guid))
+        {
             break;
         }
-        let reached_last = page.iter().any(|release| release.guid == last_guid);
-        for release in page {
+        let reached_last = page
+            .releases
+            .iter()
+            .any(|release| release.guid == last_guid);
+        for release in page.releases {
             if seen.insert(release.guid.clone()) {
                 releases.push(release);
             }
@@ -420,7 +438,7 @@ pub async fn latest_pages(
         if reached_last {
             break;
         }
-        offset = offset.saturating_add(page_size);
+        offset = offset.saturating_add(page.item_count);
     }
     Ok(releases)
 }
@@ -534,11 +552,14 @@ impl Indexer for TorznabIndexer {
         caps: &Caps,
         category_ids: &[i32],
         offset: u32,
-    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         self.client
             .latest(caps, category_ids, offset)
             .await
-            .map(releases_from_torznab)
+            .map(|page| FeedPage {
+                releases: releases_from_torznab(page.releases),
+                item_count: page.item_count,
+            })
     }
 
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {
@@ -615,11 +636,14 @@ impl Indexer for NewznabIndexer {
         caps: &Caps,
         category_ids: &[i32],
         offset: u32,
-    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         self.client
             .rss(caps, category_ids, offset)
             .await
-            .map(releases_from_newznab)
+            .map(|page| FeedPage {
+                releases: releases_from_newznab(page.releases),
+                item_count: page.item_count,
+            })
     }
 
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError> {

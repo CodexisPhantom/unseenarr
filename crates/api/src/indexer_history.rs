@@ -11,7 +11,9 @@ use axum::extract::{Query, State};
 use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use unseenarr_core::indexer::{Caps, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery};
+use unseenarr_core::indexer::{
+    Caps, FeedPage, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery,
+};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
@@ -198,10 +200,16 @@ impl Indexer for RecordingIndexer {
         caps: &Caps,
         category_ids: &[i32],
         offset: u32,
-    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         let started = Instant::now();
         let result = self.inner.latest(caps, category_ids, offset).await;
-        self.record_list(Kind::Rss, started, &result);
+        match &result {
+            Ok(page) => {
+                let count = result_count(page.releases.len());
+                self.record(Kind::Rss, started, Some(count), Outcome::Ok);
+            }
+            Err(_) => self.record(Kind::Rss, started, None, Outcome::Failed),
+        }
         result
     }
 

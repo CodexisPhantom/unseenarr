@@ -997,7 +997,7 @@ async fn paged_rss_requests_use_the_proxy_and_history_stores_no_proxy_credential
         "{lines:?}"
     );
     assert!(
-        movie_lines.iter().any(|line| line.contains("offset=100")),
+        movie_lines.iter().any(|line| line.contains("offset=3")),
         "{lines:?}"
     );
 
