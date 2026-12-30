@@ -256,6 +256,29 @@ describe('ShowPage', () => {
 		expect(client.getQueryState(['shows'])?.isInvalidated).toBe(true);
 	});
 
+	it('invalidates import exclusions when the show is excluded', async () => {
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		const client = new QueryClient();
+		client.setQueryData(['import-exclusions'], []);
+		const dialog = await openDelete(client);
+		await fireEvent.click(
+			within(dialog).getByRole('checkbox', { name: /Exclude from imports/ })
+		);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/shows'));
+		expect(client.getQueryState(['import-exclusions'])?.isInvalidated).toBe(true);
+	});
+
+	it('links the exclusion helper text to the checkbox', async () => {
+		const dialog = await openDelete();
+		const exclude = within(dialog).getByRole('checkbox', { name: /Exclude from imports/ });
+		const id = exclude.getAttribute('aria-describedby');
+		expect(id).toBe('show-import-exclusion-help');
+		const help = dialog.querySelector(`#${id}`)?.textContent?.replace(/\s+/g, ' ');
+		expect(help).toContain('not added again from any source');
+		expect(help).toContain('manual adds and request fulfilment');
+	});
+
 	it('closes without a request when Cancel is clicked', async () => {
 		const dialog = await openDelete();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));

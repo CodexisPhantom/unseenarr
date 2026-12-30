@@ -35,9 +35,13 @@
 			if (error) throw new Error(error.detail ?? error.title);
 		},
 		onSuccess: async () => {
+			const excluded = addImportExclusion;
 			open = false;
 			queryClient.removeQueries({ queryKey: ['show', show.id] });
 			await queryClient.invalidateQueries({ queryKey: ['shows'] });
+			if (excluded) {
+				await queryClient.invalidateQueries({ queryKey: ['import-exclusions'] });
+			}
 			await goto(resolve('shows'));
 		},
 		onError: (error) => (failure = error.message)
@@ -65,12 +69,16 @@
 			</Label>
 			<div class="flex flex-col gap-1">
 				<Label class="gap-2 font-normal">
-					<Checkbox bind:checked={addImportExclusion} disabled={remove.isPending} />
+					<Checkbox
+						bind:checked={addImportExclusion}
+						disabled={remove.isPending}
+						aria-describedby="show-import-exclusion-help"
+					/>
 					Exclude from imports
 				</Label>
-				<p class="ps-6 text-sm text-muted-foreground">
-					Keeps the show out of imports until you remove the exclusion on the Import exclusions
-					page.
+				<p id="show-import-exclusion-help" class="ps-6 text-sm text-muted-foreground">
+					The show is not added again from any source, including manual adds and request
+					fulfilment, until you remove the exclusion on the Import exclusions page.
 				</p>
 			</div>
 		</div>

@@ -142,6 +142,44 @@ describe('import exclusions page', () => {
 		expect(screen.getByText('The Matrix')).toBeTruthy();
 	});
 
+	it('clears a previous failure when the next removal starts', async () => {
+		signIn(['library:read', 'library:delete']);
+		mockList(() => ({ data: [matrix, expanse], error: undefined }));
+		del.mockResolvedValueOnce({
+			data: undefined,
+			error: { title: 'Forbidden', detail: 'The exclusion could not be removed.' }
+		} as never);
+		let answer!: (value: unknown) => void;
+		del.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)) as never);
+		render(ImportExclusionsPage, {}, { wrapper: QueryWrapper });
+
+		const matrixRow = (await screen.findByText('The Matrix')).closest('tr');
+		if (!matrixRow) throw new Error('The Matrix row did not render.');
+		await fireEvent.click(within(matrixRow).getByRole('button', { name: 'Remove' }));
+		const first = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(first).getByRole('button', { name: 'Remove' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('The exclusion could not be removed.');
+
+		const expanseRow = screen.getByText('The Expanse').closest('tr');
+		if (!expanseRow) throw new Error('The Expanse row did not render.');
+		await fireEvent.click(within(expanseRow).getByRole('button', { name: 'Remove' }));
+		const second = await screen.findByRole('alertdialog');
+		expect(within(second).getByText('Unseenarr can add The Expanse again.')).toBeTruthy();
+		await fireEvent.click(within(second).getByRole('button', { name: 'Remove' }));
+		await vi.waitFor(() => expect(del).toHaveBeenCalledTimes(2));
+		expect(screen.queryByRole('alert')).toBeNull();
+
+		answer({ data: undefined, error: undefined });
+		await vi.waitFor(() =>
+			expect(
+				screen
+					.getAllByRole('button', { name: 'Remove' })
+					.every((button) => !button.hasAttribute('disabled'))
+			).toBe(true)
+		);
+	});
+
 	it('hides Remove without library:delete and explains why', async () => {
 		signIn(['library:read']);
 		mockList(() => ({ data: [matrix], error: undefined }));

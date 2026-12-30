@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { cleanup, fireEvent, render, screen, setup, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { goto } from '$app/navigation';
@@ -50,6 +51,26 @@ afterEach(() => {
 });
 
 describe('MovieDeleteDialog', () => {
+	it('sends addImportExclusion=false by default', async () => {
+		const dialog = await renderDialog();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/library'));
+		expect(del).toHaveBeenCalledExactlyOnceWith('/api/v1/movies/{id}', {
+			params: { path: { id: 42 }, query: { deleteFiles: false, addImportExclusion: false } }
+		});
+	});
+
+	it('links the exclusion helper text to the checkbox', async () => {
+		const dialog = await renderDialog();
+		const exclude = within(dialog).getByRole('checkbox', { name: /Exclude from imports/ });
+		const id = exclude.getAttribute('aria-describedby');
+		expect(id).toBe('movie-import-exclusion-help');
+		const help = dialog.querySelector(`#${id}`)?.textContent?.replace(/\s+/g, ' ');
+		expect(help).toContain('not added again from any source');
+		expect(help).toContain('manual adds and request fulfilment');
+	});
+
 	it('sends addImportExclusion=true when Exclude from imports is ticked', async () => {
 		const dialog = await renderDialog();
 		await fireEvent.click(
@@ -91,5 +112,75 @@ describe('MovieDeleteDialog', () => {
 		expect(alert.textContent).toContain('The movie has active downloads.');
 		expect(screen.getByRole('alertdialog')).toBe(dialog);
 		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('resets both checkboxes and the error when reopened', async () => {
+		del.mockResolvedValue({
+			data: undefined,
+			error: { title: 'Conflict', detail: 'Still in use.' }
+		} as never);
+		const view = render(
+			MovieDeleteDialog,
+			{ props: { open: true, movie } },
+			{ wrapper: QueryWrapper }
+		);
+		const dialog = await screen.findByRole('alertdialog');
+		const folder = within(dialog).getByRole('checkbox', {
+			name: /Also delete the movie folder/
+		});
+		const exclude = within(dialog).getByRole('checkbox', { name: /Exclude from imports/ });
+		await fireEvent.click(folder);
+		await fireEvent.click(exclude);
+		expect(folder.getAttribute('aria-checked')).toBe('true');
+		expect(exclude.getAttribute('aria-checked')).toBe('true');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		expect(await within(dialog).findByText('Still in use.')).toBeTruthy();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+		await view.rerender({ open: false, movie });
+		await view.rerender({ open: true, movie });
+		const reopened = await screen.findByRole('alertdialog');
+		expect(
+			within(reopened)
+				.getByRole('checkbox', { name: /Also delete the movie folder/ })
+				.getAttribute('aria-checked')
+		).toBe('false');
+		expect(
+			within(reopened)
+				.getByRole('checkbox', { name: /Exclude from imports/ })
+				.getAttribute('aria-checked')
+		).toBe('false');
+		expect(within(reopened).queryByText('Still in use.')).toBeNull();
+	});
+
+	it('disables both checkboxes while the delete is pending', async () => {
+		let answer!: (value: unknown) => void;
+		del.mockReturnValue(new Promise((resolve) => (answer = resolve)) as never);
+		const dialog = await renderDialog();
+		const action = within(dialog).getByRole('button', { name: 'Delete' });
+		const checkboxes = within(dialog).getAllByRole('checkbox');
+		expect(checkboxes).toHaveLength(2);
+		await fireEvent.click(action);
+		await vi.waitFor(() => expect(action.hasAttribute('disabled')).toBe(true));
+		expect(checkboxes.every((checkbox) => checkbox.hasAttribute('disabled'))).toBe(true);
+		answer({ data: undefined, error: undefined });
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/library'));
+	});
+
+	it('invalidates import exclusions when the movie is excluded', async () => {
+		const client = new QueryClient();
+		client.setQueryData(['import-exclusions'], []);
+		render(
+			MovieDeleteDialog,
+			{ props: { open: true, movie } },
+			{ wrapper: QueryWrapper, wrapperProps: { client } }
+		);
+		const dialog = await screen.findByRole('alertdialog');
+		await fireEvent.click(
+			within(dialog).getByRole('checkbox', { name: /Exclude from imports/ })
+		);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/library'));
+		expect(client.getQueryState(['import-exclusions'])?.isInvalidated).toBe(true);
 	});
 });
