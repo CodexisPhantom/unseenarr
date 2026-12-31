@@ -13,7 +13,7 @@ use db::entities::{indexers, role_permissions, roles, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{header as match_header, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -473,6 +473,7 @@ async fn a_custom_definition_with_the_same_id_wins_and_reports_custom() {
     assert_eq!(shared["name"], "Custom");
     assert_eq!(shared["status"], "active");
     assert_eq!(shared["canRollback"], true);
+    assert_eq!(shared["shadowsDownloaded"], true);
 
     // Removing the custom file puts the downloaded copy back in use.
     std::fs::remove_file(folder.path().join("shared.yml")).unwrap();
@@ -710,6 +711,10 @@ async fn definition_settings_default_off_and_validate_input() {
             json!({ "commitsUrl": "http://example.test/commits" }),
         ),
         ("archiveUrl", json!({ "archiveUrl": "not a url" })),
+        (
+            "commitsUrl",
+            json!({ "commitsUrl": "https://169.254.169.254/commits" }),
+        ),
         ("customFolder", json!({ "customFolder": "relative/folder" })),
         ("syncIntervalHours", json!({ "syncIntervalHours": 0 })),
     ] {
@@ -736,4 +741,240 @@ async fn definition_settings_default_off_and_validate_input() {
     assert_eq!(updated["remoteEnabled"], true);
     assert_eq!(updated["commitsUrl"], "https://mirror.test/commits/master");
     assert_eq!(updated["syncIntervalHours"], 6);
+}
+
+#[tokio::test]
+async fn a_commit_sha_must_be_40_hex_characters() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/commits/master"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": "not-hex" })))
+        .mount(&server)
+        .await;
+    let app = App::new(Some(source(&server))).await;
+    set_settings(&app, json!({ "remoteEnabled": true })).await;
+    let (status, reply) = sync(&app).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "definitions_unavailable");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("invalid"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_304_with_an_etag_skips_the_archive() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/commits/master"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v1\"")
+                .set_body_json(json!({ "sha": COMMIT_1 })),
+        )
+        .mount(&server)
+        .await;
+    mount_archive(
+        &server,
+        COMMIT_1,
+        zip_files(&[("v11/a.yml", yaml("a", "A"))]),
+    )
+    .await;
+    let app = App::new(Some(source(&server))).await;
+    set_settings(&app, json!({ "remoteEnabled": true })).await;
+    let (status, result) = sync(&app).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["commit"], COMMIT_1);
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/commits/master"))
+        .and(match_header("if-none-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+    let (status, result) = sync(&app).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["changed"], false);
+    assert_eq!(result["commit"], COMMIT_1);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() == "/commits/master")
+    );
+}
+
+#[tokio::test]
+async fn a_large_commits_answer_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/commits/master"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b' '; 1024 * 1024 + 1]))
+        .mount(&server)
+        .await;
+    let app = App::new(Some(source(&server))).await;
+    set_settings(&app, json!({ "remoteEnabled": true })).await;
+    let (status, reply) = sync(&app).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "definitions_unavailable");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("too large"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_etag_is_ignored_when_no_downloaded_definition_is_stored() {
+    let server = MockServer::start().await;
+    mount_commit(&server, COMMIT_1).await;
+    mount_archive(
+        &server,
+        COMMIT_1,
+        zip_files(&[("v11/a.yml", yaml("a", "A"))]),
+    )
+    .await;
+    let app = App::new(Some(source(&server))).await;
+    db::settings::set_string(&app.state.db, "definitions.etag", "\"old\"")
+        .await
+        .unwrap();
+    set_settings(&app, json!({ "remoteEnabled": true })).await;
+    let (status, result) = sync(&app).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["added"], 1);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/commits/master")
+            .all(|request| !request.headers.contains_key("if-none-match"))
+    );
+}
+
+#[tokio::test]
+async fn changing_a_source_url_deletes_the_stored_commit_and_etag() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/commits/master"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v1\"")
+                .set_body_json(json!({ "sha": COMMIT_1 })),
+        )
+        .mount(&server)
+        .await;
+    mount_archive(
+        &server,
+        COMMIT_1,
+        zip_files(&[("v11/a.yml", yaml("a", "A"))]),
+    )
+    .await;
+    let app = App::new(Some(source(&server))).await;
+    set_settings(&app, json!({ "remoteEnabled": true })).await;
+    let (status, _) = sync(&app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        db::settings::get_string(&app.state.db, "definitions.commit")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db::settings::get_string(&app.state.db, "definitions.etag")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    set_settings(&app, json!({ "archiveUrl": "https://mirror.test/zip" })).await;
+    assert_eq!(
+        db::settings::get_string(&app.state.db, "definitions.commit")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db::settings::get_string(&app.state.db, "definitions.etag")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_environment_override_refuses_a_definition_setting_change() {
+    let server = MockServer::start().await;
+    let mut app = App::new(Some(source(&server))).await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_DEFINITIONS_SYNC_INTERVAL_HOURS".to_owned(),
+        "9".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+
+    let (status, settings) = app.owner(Method::GET, SETTINGS, None).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["syncIntervalHours"], 9);
+    assert_eq!(settings["overridden"], json!(["syncIntervalHours"]));
+
+    let (status, reply) = app
+        .owner(Method::PUT, SETTINGS, Some(json!({ "syncIntervalHours": 6 })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_DEFINITIONS_SYNC_INTERVAL_HOURS"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_sync_interval_override_uses_the_default() {
+    let server = MockServer::start().await;
+    let mut app = App::new(Some(source(&server))).await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_DEFINITIONS_SYNC_INTERVAL_HOURS".to_owned(),
+        "not a number".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+    let (status, settings) = app.owner(Method::GET, SETTINGS, None).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["syncIntervalHours"], 24);
+    assert_eq!(settings["overridden"], json!(["syncIntervalHours"]));
+}
+
+#[tokio::test]
+async fn an_unreadable_custom_folder_fails_and_keeps_the_stored_definitions() {
+    let server = MockServer::start().await;
+    let app = App::new(Some(source(&server))).await;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("local.yml"), yaml("local", "Local")).unwrap();
+    let folder_path = folder.path().display().to_string();
+    set_settings(&app, json!({ "customFolder": folder_path })).await;
+    let (status, result) = sync(&app).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (_, before) = app.owner(Method::GET, DEFINITIONS, None).await;
+    let synced_at = before["lastSyncAt"].clone();
+    let hash = definition(&before, "local")["contentHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let missing = folder.path().join("missing").display().to_string();
+    set_settings(&app, json!({ "customFolder": missing })).await;
+    let (status, reply) = sync(&app).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "definitions_unavailable");
+
+    let (_, after) = app.owner(Method::GET, DEFINITIONS, None).await;
+    let local = definition(&after, "local");
+    assert_eq!(local["source"], "custom");
+    assert_eq!(local["status"], "active");
+    assert_eq!(local["contentHash"], hash);
+    assert_eq!(after["lastSyncAt"], synced_at);
+    let errors = after["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["source"], "custom");
 }

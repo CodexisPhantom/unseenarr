@@ -5,6 +5,7 @@
 	import FieldError from '#lib/components/field-error.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
@@ -23,6 +24,7 @@
 	} from '#lib/definitions.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
+	import { syncDraft } from '#lib/settings-forms.js';
 
 	const read = $derived(session.can('indexers:read'));
 	const manage = $derived(session.can('indexers:manage'));
@@ -100,32 +102,56 @@
 		}
 	}));
 
-	type Draft = { remoteEnabled: boolean; customFolder: string; syncIntervalHours: number };
-	let draft = $state<Draft>({ remoteEnabled: false, customFolder: '', syncIntervalHours: 24 });
+	type Draft = {
+		remoteEnabled: boolean;
+		customFolder: string;
+		commitsUrl: string;
+		archiveUrl: string;
+		syncIntervalHours: number;
+	};
+
+	function draftOf(data: DefinitionSettings): Draft {
+		return {
+			remoteEnabled: data.remoteEnabled,
+			customFolder: data.customFolder,
+			commitsUrl: data.commitsUrl,
+			archiveUrl: data.archiveUrl,
+			syncIntervalHours: data.syncIntervalHours
+		};
+	}
+
+	function changesOf(value: Draft, data: DefinitionSettings): Partial<Draft> {
+		const body: Partial<Draft> = {};
+		if (value.remoteEnabled !== data.remoteEnabled) body.remoteEnabled = value.remoteEnabled;
+		if (value.customFolder !== data.customFolder) body.customFolder = value.customFolder;
+		if (value.commitsUrl !== data.commitsUrl) body.commitsUrl = value.commitsUrl;
+		if (value.archiveUrl !== data.archiveUrl) body.archiveUrl = value.archiveUrl;
+		if (value.syncIntervalHours !== data.syncIntervalHours) {
+			body.syncIntervalHours = value.syncIntervalHours;
+		}
+		return body;
+	}
+
+	let draft = $state<Draft>({
+		remoteEnabled: false,
+		customFolder: '',
+		commitsUrl: '',
+		archiveUrl: '',
+		syncIntervalHours: 24
+	});
 	let loaded: DefinitionSettings | null = null;
 	let fieldErrors = $state<Record<string, string>>({});
+	let sourceFailure = $state('');
+	let sourceNotice = $state('');
 
 	$effect(() => {
 		const data = settings.data;
 		if (!data) return;
-		draft = untrack(() => ({
-			remoteEnabled: data.remoteEnabled,
-			customFolder: data.customFolder,
-			syncIntervalHours: data.syncIntervalHours
-		}));
+		draft = untrack(() => syncDraft(draft, loaded, data, draftOf, changesOf));
 		loaded = data;
 	});
 
-	const changes = $derived.by(() => {
-		const body: Partial<Draft> = {};
-		if (!loaded) return body;
-		if (draft.remoteEnabled !== loaded.remoteEnabled) body.remoteEnabled = draft.remoteEnabled;
-		if (draft.customFolder !== loaded.customFolder) body.customFolder = draft.customFolder;
-		if (draft.syncIntervalHours !== loaded.syncIntervalHours) {
-			body.syncIntervalHours = draft.syncIntervalHours;
-		}
-		return body;
-	});
+	const changes = $derived(settings.data ? changesOf(draft, settings.data) : {});
 	const dirty = $derived(Object.keys(changes).length > 0);
 
 	const save = createMutation(() => ({
@@ -136,14 +162,11 @@
 		},
 		onSuccess: (saved) => {
 			if (saved) {
-				draft = {
-					remoteEnabled: saved.remoteEnabled,
-					customFolder: saved.customFolder,
-					syncIntervalHours: saved.syncIntervalHours
-				};
+				draft = draftOf(saved);
 				loaded = saved;
 			}
-			failure = '';
+			sourceFailure = '';
+			sourceNotice = 'Saved the definition source.';
 			fieldErrors = {};
 		},
 		onError: (error) => {
@@ -151,7 +174,8 @@
 				fields: ['customFolder', 'syncIntervalHours', 'commitsUrl', 'archiveUrl']
 			});
 			fieldErrors = applied.fields;
-			failure = applied.formError;
+			sourceNotice = '';
+			sourceFailure = applied.formError;
 		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['definition-settings'] })
 	}));
@@ -218,9 +242,14 @@
 								<span class="ms-1 font-mono text-xs text-muted-foreground">{definition.id}</span>
 							</Table.Cell>
 							<Table.Cell>
-								<Badge variant={sourceTone(definition.source)}>
-									{sourceLabel(definition.source)}
-								</Badge>
+								<div class="flex flex-wrap items-center gap-1">
+									<Badge variant={sourceTone(definition.source)}>
+										{sourceLabel(definition.source)}
+									</Badge>
+									{#if definition.shadowsDownloaded}
+										<Badge variant="secondary">Shadows a downloaded definition</Badge>
+									{/if}
+								</div>
 							</Table.Cell>
 							<Table.Cell class="font-mono text-xs">
 								{schemaLabel(definition.schemaVersion)}
@@ -260,7 +289,7 @@
 		{#if errors.length > 0}
 			<div class="mt-6">
 				<h3 class="text-sm font-semibold">Files that failed to parse</h3>
-				<ul class="mt-2 space-y-1 text-sm">
+				<ul class="mt-2 flex flex-col gap-1 text-sm">
 					{#each errors as error, index (`${error.source}:${error.file}:${index}`)}
 						<li class="text-destructive">
 							<span class="font-mono text-xs">{error.file}</span>: {error.message}
@@ -285,65 +314,113 @@
 			{:else}
 				{@const current = settings.data}
 				<form
-					class="mt-4 grid max-w-xl gap-4"
+					class="mt-4 max-w-xl"
 					onsubmit={(event) => {
 						event.preventDefault();
 						if (!dirty || save.isPending) return;
 						save.mutate(changes);
 					}}
 				>
-					<div class="flex items-start gap-3">
-						<Switch
-							id="definitions-remote-enabled"
-							bind:checked={draft.remoteEnabled}
-							disabled={!settingsManage || current.overridden.includes('remoteEnabled')}
-						/>
-						<div class="grid gap-1">
-							<Label for="definitions-remote-enabled">Download definition updates</Label>
-							<p class="text-xs text-muted-foreground">
-								Download new definitions from the source when one is published.
-							</p>
-							{#if current.overridden.includes('remoteEnabled')}
+					<Field.FieldGroup class="gap-4">
+						<Field.Field orientation="horizontal" class="items-start">
+							<Switch
+								id="definitions-remote-enabled"
+								bind:checked={draft.remoteEnabled}
+								disabled={!settingsManage || current.overridden.includes('remoteEnabled')}
+							/>
+							<Field.Content>
+								<Field.FieldLabel for="definitions-remote-enabled">
+									Download definition updates
+								</Field.FieldLabel>
+								<Field.FieldDescription>
+									Download new definitions from the source when one is published.
+								</Field.FieldDescription>
+								{#if current.overridden.includes('remoteEnabled')}
+									<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+								{/if}
+							</Field.Content>
+						</Field.Field>
+						<Field.Field data-invalid={Boolean(fieldErrors.customFolder)}>
+							<Field.FieldLabel for="definitions-custom-folder">Custom folder</Field.FieldLabel>
+							<Input
+								id="definitions-custom-folder"
+								placeholder="/config/definitions"
+								aria-invalid={Boolean(fieldErrors.customFolder)}
+								disabled={!settingsManage || current.overridden.includes('customFolder')}
+								bind:value={draft.customFolder}
+							/>
+							<FieldError message={fieldErrors.customFolder} />
+							<Field.FieldDescription>
+								Absolute path to a folder of definition files. Its files take priority over
+								downloaded ones. Leave empty for none.
+							</Field.FieldDescription>
+							{#if current.overridden.includes('customFolder')}
 								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
 							{/if}
-						</div>
-					</div>
-					<div class="grid gap-2">
-						<Label for="definitions-custom-folder">Custom folder</Label>
-						<Input
-							id="definitions-custom-folder"
-							placeholder="/config/definitions"
-							disabled={!settingsManage || current.overridden.includes('customFolder')}
-							bind:value={draft.customFolder}
-						/>
-						<FieldError message={fieldErrors.customFolder} />
-						<p class="text-xs text-muted-foreground">
-							Absolute path to a folder of definition files. Its files take priority over
-							downloaded ones. Leave empty for none.
-						</p>
-						{#if current.overridden.includes('customFolder')}
-							<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-						{/if}
-					</div>
-					<div class="grid gap-2">
-						<Label for="definitions-sync-interval">Update interval, in hours</Label>
-						<Input
-							id="definitions-sync-interval"
-							type="number"
-							step="1"
-							min="1"
-							max="8760"
-							class="w-32 tabular-nums"
-							disabled={!settingsManage || current.overridden.includes('syncIntervalHours')}
-							bind:value={draft.syncIntervalHours}
-						/>
-						<FieldError message={fieldErrors.syncIntervalHours} />
-						{#if current.overridden.includes('syncIntervalHours')}
-							<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-						{/if}
-					</div>
+						</Field.Field>
+						<Field.Field data-invalid={Boolean(fieldErrors.commitsUrl)}>
+							<Field.FieldLabel for="definitions-commits-url">Commits URL</Field.FieldLabel>
+							<Input
+								id="definitions-commits-url"
+								aria-invalid={Boolean(fieldErrors.commitsUrl)}
+								disabled={!settingsManage || current.overridden.includes('commitsUrl')}
+								bind:value={draft.commitsUrl}
+							/>
+							<FieldError message={fieldErrors.commitsUrl} />
+							<Field.FieldDescription>
+								The commits endpoint that names the commit to pin. Leave empty for the
+								default.
+							</Field.FieldDescription>
+							{#if current.overridden.includes('commitsUrl')}
+								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+							{/if}
+						</Field.Field>
+						<Field.Field data-invalid={Boolean(fieldErrors.archiveUrl)}>
+							<Field.FieldLabel for="definitions-archive-url">Archive URL</Field.FieldLabel>
+							<Input
+								id="definitions-archive-url"
+								aria-invalid={Boolean(fieldErrors.archiveUrl)}
+								disabled={!settingsManage || current.overridden.includes('archiveUrl')}
+								bind:value={draft.archiveUrl}
+							/>
+							<FieldError message={fieldErrors.archiveUrl} />
+							<Field.FieldDescription>
+								The archive base URL. The updater adds the commit id to it. Leave empty for
+								the default.
+							</Field.FieldDescription>
+							{#if current.overridden.includes('archiveUrl')}
+								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+							{/if}
+						</Field.Field>
+						<Field.Field data-invalid={Boolean(fieldErrors.syncIntervalHours)}>
+							<Field.FieldLabel for="definitions-sync-interval">
+								Update interval, in hours
+							</Field.FieldLabel>
+							<Input
+								id="definitions-sync-interval"
+								type="number"
+								step="1"
+								min="1"
+								max="8760"
+								class="w-32 tabular-nums"
+								aria-invalid={Boolean(fieldErrors.syncIntervalHours)}
+								disabled={!settingsManage || current.overridden.includes('syncIntervalHours')}
+								bind:value={draft.syncIntervalHours}
+							/>
+							<FieldError message={fieldErrors.syncIntervalHours} />
+							{#if current.overridden.includes('syncIntervalHours')}
+								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+							{/if}
+						</Field.Field>
+					</Field.FieldGroup>
+					{#if sourceNotice}
+						<p role="status" class="mt-3 text-sm text-muted-foreground">{sourceNotice}</p>
+					{/if}
+					{#if sourceFailure}
+						<p role="alert" class="mt-3 text-sm text-destructive">{sourceFailure}</p>
+					{/if}
 					{#if settingsManage}
-						<Button type="submit" class="w-fit" disabled={!dirty || save.isPending}>
+						<Button type="submit" class="mt-4 w-fit" disabled={!dirty || save.isPending}>
 							Save
 						</Button>
 					{/if}

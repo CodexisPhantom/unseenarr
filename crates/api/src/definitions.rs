@@ -2,7 +2,7 @@
 //! (docs/04-database.md, docs/08-integrations.md, issue #712).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
@@ -12,6 +12,7 @@ use db::entities::definitions as definition_rows;
 use definitions::{MAX_ARCHIVE_BYTES, Parsed, parse_archive, parse_folder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unseenarr_core::http::check_url_text;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -26,6 +27,7 @@ pub const SYNC_INTERVAL_KEY: &str = "definitions.sync_interval_hours";
 /// Default update interval, in hours.
 pub const DEFAULT_SYNC_INTERVAL_HOURS: i64 = 24;
 const MAX_HOURS: i64 = 8760;
+const MAX_COMMITS_BYTES: u64 = 1024 * 1024;
 
 /// On: update archives are downloaded. Off by default until the licence
 /// answer in ADR 0016 turns it on (docs/10-configuration.md).
@@ -85,6 +87,8 @@ pub struct DefinitionItem {
     content_hash: String,
     /// The source commit the stored copy came from, when downloaded.
     source_commit: Option<String>,
+    /// True when a custom definition shadows a downloaded definition with the same id.
+    shadows_downloaded: bool,
     updated_at: String,
     /// True when a previous working version is stored for rollback.
     can_rollback: bool,
@@ -222,10 +226,8 @@ async fn setting_bool(state: &AppState, key: &str) -> Result<bool, Problem> {
 }
 
 async fn setting_i64(state: &AppState, key: &str, default: i64) -> Result<i64, Problem> {
-    if let Some(raw) = state.settings_overrides.get(key)
-        && let Ok(value) = raw.expose().trim().parse::<i64>()
-    {
-        return Ok(value);
+    if let Some(raw) = state.settings_overrides.get(key) {
+        return Ok(raw.expose().trim().parse::<i64>().unwrap_or(default));
     }
     db::settings::get_i64(&state.db, key)
         .await
@@ -290,6 +292,8 @@ fn item_of(
         replaced_by: row.replaced_by.clone(),
         content_hash: row.content_hash.clone(),
         source_commit: row.source_commit.clone(),
+        shadows_downloaded: row.source == store::CUSTOM
+            && row.previous_source.as_deref() == Some(store::DOWNLOADED),
         updated_at: row.updated_at.clone(),
         can_rollback: row.previous_content.is_some(),
         indexers: users
@@ -467,12 +471,16 @@ pub async fn update_settings(
     ] {
         if let Some(value) = value
             && !value.trim().is_empty()
-            && !is_https_url(value.trim())
         {
-            return Err(Problem::validation(
-                field,
-                "must be an https URL or empty for the default",
-            ));
+            if let Err(error) = check_url_text(value.trim()) {
+                return Err(Problem::validation(field, &error.to_string()));
+            }
+            if !is_https_url(value.trim()) {
+                return Err(Problem::validation(
+                    field,
+                    "must be an https URL or empty for the default",
+                ));
+            }
         }
     }
     if let Some(folder) = &body.custom_folder
@@ -521,6 +529,14 @@ pub async fn update_settings(
         state.reschedule_tasks();
     }
     let after = current_settings(&state).await?;
+    if before.commits_url != after.commits_url || before.archive_url != after.archive_url {
+        db::settings::remove(&state.db, COMMIT_KEY)
+            .await
+            .map_err(internal)?;
+        db::settings::remove(&state.db, ETAG_KEY)
+            .await
+            .map_err(internal)?;
+    }
 
     let changes = Changes::new()
         .field("remoteEnabled", before.remote_enabled, after.remote_enabled)
@@ -589,20 +605,27 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<DefinitionSyncResult, P
         None
     } else {
         touched = true;
-        match parse_folder(Path::new(&custom_folder)) {
-            Ok(parsed) => Some(to_source_input(parsed, db::definitions::CUSTOM, None)),
-            Err(message) => {
+        let folder = PathBuf::from(&custom_folder);
+        match tokio::task::spawn_blocking(move || parse_folder(&folder)).await {
+            Ok(Ok(parsed)) => Some(to_source_input(parsed, db::definitions::CUSTOM, None)),
+            Ok(Err(message)) => {
                 // An unreadable folder keeps the stored custom definitions
                 // and reports the error instead of dropping them.
                 let errors = vec![ErrorValue {
                     source: db::definitions::CUSTOM.to_owned(),
                     file: custom_folder.clone(),
                     definition_id: None,
-                    message,
+                    message: message.clone(),
                 }];
                 store::replace_errors(&state.db, db::definitions::CUSTOM, &errors)
                     .await
                     .map_err(internal)?;
+                hard_error = Some(unavailable(format!("the custom folder: {message}")));
+                None
+            }
+            Err(error) => {
+                tracing::error!(%error, "definitions folder task");
+                hard_error = Some(internal(error));
                 None
             }
         }
@@ -623,21 +646,28 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<DefinitionSyncResult, P
             Ok(Fetched::Commit { sha, etag, changed }) => {
                 if changed {
                     match fetch_archive(state, &source, &sha).await {
-                        Ok(bytes) => match parse_archive(&bytes) {
-                            Ok(parsed) => {
-                                downloaded_input = Some(to_source_input(
-                                    parsed,
-                                    db::definitions::DOWNLOADED,
-                                    Some(&sha),
-                                ));
-                                new_commit = Some(sha);
-                                new_etag = etag;
+                        Ok(bytes) => {
+                            match tokio::task::spawn_blocking(move || parse_archive(&bytes)).await {
+                                Ok(Ok(parsed)) => {
+                                    downloaded_input = Some(to_source_input(
+                                        parsed,
+                                        db::definitions::DOWNLOADED,
+                                        Some(&sha),
+                                    ));
+                                    new_commit = Some(sha);
+                                    new_etag = etag;
+                                }
+                                Ok(Err(message)) => {
+                                    hard_error = Some(unavailable(format!(
+                                        "the definition archive: {message}"
+                                    )));
+                                }
+                                Err(error) => {
+                                    tracing::error!(%error, "definitions archive task");
+                                    hard_error = Some(internal(error));
+                                }
                             }
-                            Err(message) => {
-                                hard_error =
-                                    Some(unavailable(format!("the definition archive: {message}")));
-                            }
-                        },
+                        }
                         Err(problem) => hard_error = Some(problem),
                     }
                 } else {
@@ -704,9 +734,14 @@ enum Fetched {
 }
 
 async fn fetch_new_commit(state: &AppState, source: &UpdateSource) -> Result<Fetched, Problem> {
-    let etag = db::settings::get_string(&state.db, ETAG_KEY)
-        .await
-        .map_err(internal)?;
+    let has_downloaded = store::has_downloaded(&state.db).await.map_err(internal)?;
+    let etag = if has_downloaded {
+        db::settings::get_string(&state.db, ETAG_KEY)
+            .await
+            .map_err(internal)?
+    } else {
+        None
+    };
     let mut request = state
         .http
         .get(&source.commits)
@@ -716,12 +751,17 @@ async fn fetch_new_commit(state: &AppState, source: &UpdateSource) -> Result<Fet
     if let Some(etag) = &etag {
         request = request.header("If-None-Match", etag.as_str());
     }
-    let response = request
+    let mut response = request
         .send()
         .await
         .map_err(|error| unavailable(format!("commits: {error}")))?;
     if response.status().as_u16() == 304 {
-        return Ok(Fetched::NotModified);
+        if has_downloaded {
+            return Ok(Fetched::NotModified);
+        }
+        return Err(unavailable(
+            "the commits endpoint answered 304 with no downloaded definition stored",
+        ));
     }
     if !response.status().is_success() {
         return Err(unavailable(format!("commits: {}", response.status())));
@@ -731,10 +771,23 @@ async fn fetch_new_commit(state: &AppState, source: &UpdateSource) -> Result<Fet
         .get("etag")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = response
-        .bytes()
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_COMMITS_BYTES)
+    {
+        return Err(unavailable("the commits answer is too large"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| unavailable(format!("commits: {error}")))?;
+        .map_err(|error| unavailable(format!("commits: {error}")))?
+    {
+        if (body.len() + chunk.len()) as u64 > MAX_COMMITS_BYTES {
+            return Err(unavailable("the commits answer is too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
     let body: Value = serde_json::from_slice(&body)
         .map_err(|error| unavailable(format!("commits answer: {error}")))?;
     let sha = body
@@ -745,11 +798,14 @@ async fn fetch_new_commit(state: &AppState, source: &UpdateSource) -> Result<Fet
     if !is_commit_sha(&sha) {
         return Err(unavailable("the commit sha is invalid"));
     }
-    let stored_commit = db::settings::get_string(&state.db, COMMIT_KEY)
-        .await
-        .map_err(internal)?;
-    let stored = store::list(&state.db).await.map_err(internal)?;
-    let changed = stored_commit.as_deref() != Some(sha.as_str()) || stored.is_empty();
+    let stored_commit = if has_downloaded {
+        db::settings::get_string(&state.db, COMMIT_KEY)
+            .await
+            .map_err(internal)?
+    } else {
+        None
+    };
+    let changed = !has_downloaded || stored_commit.as_deref() != Some(sha.as_str());
     Ok(Fetched::Commit { sha, etag, changed })
 }
 

@@ -8219,8 +8219,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -17660,6 +17660,7 @@
           "source",
           "status",
           "contentHash",
+          "shadowsDownloaded",
           "updatedAt",
           "canRollback",
           "indexers"
@@ -17701,6 +17702,10 @@
             "format": "int32",
             "description": "The schema version the stored file was parsed with (11 or 12).",
             "minimum": 0
+          },
+          "shadowsDownloaded": {
+            "type": "boolean",
+            "description": "True when a custom definition shadows a downloaded definition with the same id."
           },
           "source": {
             "type": "string",

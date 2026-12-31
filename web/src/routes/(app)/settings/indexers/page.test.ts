@@ -71,6 +71,7 @@ const definition: DefinitionItem = {
 	replacedBy: null,
 	contentHash: 'abc',
 	sourceCommit: null,
+	shadowsDownloaded: false,
 	updatedAt: '2026-12-27T00:00:00.000Z',
 	canRollback: false,
 	indexers: []

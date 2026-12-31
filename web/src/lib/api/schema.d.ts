@@ -4485,6 +4485,8 @@ export interface components {
              * @description The schema version the stored file was parsed with (11 or 12).
              */
             schemaVersion: number;
+            /** @description True when a custom definition shadows a downloaded definition with the same id. */
+            shadowsDownloaded: boolean;
             /**
              * @description `custom`, `downloaded` or `imported`. A custom definition wins over a
              *     downloaded one with the same id and reports `custom` here.
