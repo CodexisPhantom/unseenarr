@@ -4,11 +4,15 @@
 //! The windows start at the beginning of the hour or day. The live counts
 //! live in memory behind one mutex, so requests that arrive together cannot
 //! pass a limit together and a held database write lock never slows a search.
-//! Every change is queued to one background writer that stores it in
-//! `indexer_usage`, and startup loads those rows back, so a restart keeps the
-//! count. A reached limit skips the indexer or refuses the grab with the
-//! instant the window opens again; it never counts as an indexer failure and
-//! never touches the back-off state.
+//! Every indexer with a limit has its configured window queued to one
+//! background writer that stores it in `indexer_usage`, and startup loads
+//! those rows back, so a restart keeps that count. Unlimited indexers are
+//! counted in memory for the statistics route but keep no stored row, so
+//! their count starts over on restart. Both current UTC hour and day windows
+//! are counted in memory; the stored row covers the configured period. A
+//! reached limit skips the indexer or refuses the grab with the instant the
+//! window opens again; it never counts as an indexer failure and never
+//! touches the back-off state.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use db::indexer_usage::{Kind, Period, Reservation};
 use sea_orm::{DatabaseConnection, EntityTrait};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::AppState;
 
@@ -45,6 +49,11 @@ struct Update {
     used: i32,
 }
 
+enum Message {
+    Update(Update),
+    Flush(oneshot::Sender<()>),
+}
+
 /// The live query and grab counters of every indexer.
 type WindowKey = (i32, Kind, Period);
 type Windows = HashMap<WindowKey, Window>;
@@ -52,7 +61,7 @@ type Windows = HashMap<WindowKey, Window>;
 #[derive(Clone)]
 pub(crate) struct Limiter {
     windows: Arc<Mutex<Windows>>,
-    updates: mpsc::Sender<Update>,
+    updates: mpsc::Sender<Message>,
 }
 
 impl Limiter {
@@ -90,26 +99,33 @@ impl Limiter {
                 },
             );
         }
-        let (updates, mut receiver) = mpsc::channel::<Update>(UPDATE_QUEUE);
+        let (updates, mut receiver) = mpsc::channel::<Message>(UPDATE_QUEUE);
         let writer_db = db.clone();
         tokio::spawn(async move {
-            while let Some(update) = receiver.recv().await {
-                let window_start = db::indexer_usage::format_timestamp(update.window_start);
-                if let Err(error) = db::indexer_usage::save(
-                    &writer_db,
-                    update.indexer_id,
-                    update.kind,
-                    &window_start,
-                    update.used,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        indexer_id = update.indexer_id,
-                        kind = update.kind.as_str(),
-                        %error,
-                        "could not store the indexer usage count"
-                    );
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    Message::Update(update) => {
+                        let window_start = db::indexer_usage::format_timestamp(update.window_start);
+                        if let Err(error) = db::indexer_usage::save(
+                            &writer_db,
+                            update.indexer_id,
+                            update.kind,
+                            &window_start,
+                            update.used,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                indexer_id = update.indexer_id,
+                                kind = update.kind.as_str(),
+                                %error,
+                                "could not store the indexer usage count"
+                            );
+                        }
+                    }
+                    Message::Flush(done) => {
+                        let _ = done.send(());
+                    }
                 }
             }
         });
@@ -117,6 +133,52 @@ impl Limiter {
             windows: Arc::new(Mutex::new(windows)),
             updates,
         })
+    }
+
+    fn send_update(&self, indexer_id: i32, kind: Kind, window_start: DateTime<Utc>, used: i32) {
+        match self.updates.try_send(Message::Update(Update {
+            indexer_id,
+            kind,
+            window_start,
+            used,
+        })) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("indexer usage queue is full; dropping a count update");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!("indexer usage writer is closed; dropping a count update");
+            }
+        }
+    }
+
+    /// Waits until every queued count update has been written. Called on
+    /// graceful shutdown so a restart does not lose the last counts.
+    pub(crate) async fn flush(&self) {
+        let (done, wait) = oneshot::channel();
+        if self.updates.send(Message::Flush(done)).await.is_ok() {
+            let _ = wait.await;
+        }
+    }
+
+    /// Forgets the in-memory counters of a deleted indexer. Its stored rows
+    /// are removed by the foreign key cascade.
+    pub(crate) fn remove(&self, indexer_id: i32) {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        windows.retain(|(id, _, _), _| *id != indexer_id);
+    }
+
+    /// Forgets the in-memory counters of one kind, so a period change starts
+    /// that limit's window over.
+    pub(crate) fn reset(&self, indexer_id: i32, kind: Kind) {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        windows.retain(|(id, window_kind, _), _| *id != indexer_id || *window_kind != kind);
     }
 
     /// Counts one request of `kind` for `indexer_id` against `limit` per
@@ -172,23 +234,36 @@ impl Limiter {
         // Only an indexer with a limit keeps a stored count; unlimited
         // requests stay in memory and never write to the database.
         if limit > 0 {
-            let update = Update {
-                indexer_id,
-                kind,
-                window_start: period.window_start(now),
-                used,
-            };
-            match self.updates.try_send(update) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("indexer usage queue is full; dropping a count update");
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    tracing::warn!("indexer usage writer is closed; dropping a count update");
-                }
-            }
+            self.send_update(indexer_id, kind, period.window_start(now), used);
         }
         Reservation::Allowed { used }
+    }
+
+    /// Takes one counted reservation back when the grab was refused before
+    /// it reached the indexer. Both windows drop by one and the stored row of
+    /// the configured period is corrected when the indexer has a limit.
+    fn refund(&self, indexer_id: i32, kind: Kind, period: Period, limit: i32, now: DateTime<Utc>) {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for window_period in Period::ALL {
+            let window_start = window_period.window_start(now);
+            if let Some(window) = windows.get_mut(&(indexer_id, kind, window_period))
+                && window.window_start == window_start
+                && window.used > 0
+            {
+                window.used -= 1;
+            }
+        }
+        let used = match windows.get(&(indexer_id, kind, period)) {
+            Some(window) if window.window_start == period.window_start(now) => window.used,
+            _ => 0,
+        };
+        drop(windows);
+        if limit > 0 {
+            self.send_update(indexer_id, kind, period.window_start(now), used);
+        }
     }
 
     /// The count of `kind` in the current window of `period` for `indexer_id`.
@@ -273,6 +348,15 @@ pub(crate) fn reserve_grab(
     model: &db::entities::indexers::Model,
 ) -> Option<LimitReached> {
     reserve(state, model, Kind::Grab)
+}
+
+/// Returns one grab reservation taken by [`reserve_grab`] when the grab was
+/// refused before any request reached the indexer.
+pub(crate) fn refund_grab(state: &AppState, model: &db::entities::indexers::Model) {
+    let (limit, period) = config(model, Kind::Grab);
+    state
+        .indexer_limits
+        .refund(model.id, Kind::Grab, period, limit, Utc::now());
 }
 
 #[cfg(test)]
@@ -397,6 +481,59 @@ mod tests {
         }
         assert_eq!(allowed, 3);
         assert_eq!(limited, 9);
+    }
+
+    #[tokio::test]
+    async fn flush_writes_queued_counts_and_remove_forgets_an_indexer() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let indexer_id = seed_indexer(&db).await;
+        let limiter = Limiter::load(&db).await.unwrap();
+        let now = at(1_700_000_000);
+        assert_eq!(
+            limiter.reserve(indexer_id, Kind::Query, 5, Period::Day, now),
+            Reservation::Allowed { used: 1 }
+        );
+        limiter.flush().await;
+        let rows = db::indexer_usage::list_all(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].used, 1);
+        assert_eq!(
+            limiter.current(indexer_id, Kind::Query, Period::Day, now),
+            1
+        );
+        assert_eq!(
+            limiter.current(indexer_id, Kind::Query, Period::Hour, now),
+            1
+        );
+
+        limiter.remove(indexer_id);
+        assert_eq!(
+            limiter.current(indexer_id, Kind::Query, Period::Day, now),
+            0
+        );
+        assert_eq!(
+            limiter.current(indexer_id, Kind::Query, Period::Hour, now),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refund_takes_back_both_windows() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let indexer_id = seed_indexer(&db).await;
+        let limiter = Limiter::load(&db).await.unwrap();
+        let now = at(1_700_000_000);
+        limiter.reserve(indexer_id, Kind::Grab, 2, Period::Day, now);
+        limiter.refund(indexer_id, Kind::Grab, Period::Day, 2, now);
+        assert_eq!(limiter.current(indexer_id, Kind::Grab, Period::Day, now), 0);
+        assert_eq!(
+            limiter.current(indexer_id, Kind::Grab, Period::Hour, now),
+            0
+        );
+        limiter.flush().await;
+        let rows = db::indexer_usage::list_all(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].used, 0);
     }
 
     #[tokio::test]

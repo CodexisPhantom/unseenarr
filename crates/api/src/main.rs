@@ -114,6 +114,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("draining background tasks");
     scheduler.shutdown().await;
     state.drain_ai_turns().await;
+    state.flush_indexer_limits().await;
     served?;
     tracing::info!("stopped");
     Ok(())

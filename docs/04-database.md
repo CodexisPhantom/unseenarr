@@ -343,13 +343,16 @@ default). The migration also creates `indexer_usage`.
 |---|---|---|
 | `indexer_usage` | `indexer_id` int FK cascade, `kind` text (`query`, `grab`), `window_start` text, `used` int default 0 | PK(`indexer_id`, `kind`); check `kind in ('query', 'grab')`; check `used >= 0` |
 
-One row holds the count of one indexer kind in the fixed UTC hour or day
-window starting at `window_start`. The server loads those rows at startup so
-a restart keeps the count, guards the live count in memory so concurrent
-requests cannot pass the limit together, and for an indexer with a limit
-writes each change through one background writer so a database lock never
-slows a search. An indexer without a limit keeps no stored row. Deleting an
-indexer deletes its rows.
+One row holds the count of one indexer kind in the configured fixed UTC hour
+or day window starting at `window_start`. The server loads those rows at
+startup so a restart keeps that configured count, guards the live counts in
+memory so concurrent requests cannot pass the limit together, and for an
+indexer with a limit writes each change through one background writer so a
+database lock never slows a search. Both the UTC hour and day windows are
+counted in memory; an indexer without a limit keeps no stored row, so its
+count starts over on restart. A period change drops the row for that limit so
+its window starts over. Graceful shutdown flushes queued counter writes.
+Deleting an indexer deletes its rows and its in-memory counters.
 
 ## Subtitle tables (M10)
 

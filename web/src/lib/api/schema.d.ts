@@ -1156,10 +1156,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Per-indexer request counts, failures, average answer time, imported grabs
-         *     and current UTC hour/day limit use (issue #727).
-         */
+        /** Per-indexer request counts, failures, average answer time, imported grabs and current limit use. */
         get: operations["get_indexer_statistics"];
         put?: never;
         post?: never;
@@ -5307,7 +5304,8 @@ export interface components {
         IndexerStat: {
             /**
              * Format: double
-             * @description Mean duration of query rows in milliseconds; zero with no queries.
+             * @description Mean duration of query rows in milliseconds, including failed rows;
+             *     zero with no queries.
              */
             averageAnswerMs: number;
             /** @description Query and grab counts in the current UTC day. */
@@ -5326,7 +5324,7 @@ export interface components {
             grabs: number;
             /**
              * Format: int64
-             * @description Grabs in the window whose download ended in `imported`.
+             * @description Grabs in the window whose download in `downloads` ended in `imported`.
              */
             imports: number;
             /** Format: int32 */
@@ -5481,6 +5479,13 @@ export interface components {
         };
         LimitUse: {
             /**
+             * Format: int32
+             * @description The configured grab limit, zero when unlimited.
+             */
+            grabLimit: number;
+            /** @description The window the grab limit counts over: `hour` or `day`. */
+            grabPeriod: string;
+            /**
              * Format: int64
              * @description Grab reservations counted against the limit in the window.
              */
@@ -5490,6 +5495,13 @@ export interface components {
              * @description Query reservations counted against the limit in the window.
              */
             queries: number;
+            /**
+             * Format: int32
+             * @description The configured query limit, zero when unlimited.
+             */
+            queryLimit: number;
+            /** @description The window the query limit counts over: `hour` or `day`. */
+            queryPeriod: string;
         };
         /** @description One structured log entry written to a daily file and returned by the API. */
         LogEntry: {

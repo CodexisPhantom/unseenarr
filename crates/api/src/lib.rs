@@ -545,6 +545,11 @@ impl AppState {
         self.ai_turns.drain().await;
     }
 
+    /// Writes the queued indexer limit counters before the runtime ends.
+    pub async fn flush_indexer_limits(&self) {
+        self.indexer_limits.flush().await;
+    }
+
     /// Sets the directory used for reading and downloading daily log files.
     #[must_use]
     pub fn with_logs_dir(mut self, dir: PathBuf) -> Self {

@@ -103,6 +103,18 @@ pub fn format_timestamp(value: DateTime<Utc>) -> String {
     value.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// Deletes one indexer's counter row for `kind`, so a changed period starts
+/// its window over.
+pub async fn remove(db: &DatabaseConnection, indexer_id: i32, kind: Kind) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "DELETE FROM indexer_usage WHERE indexer_id = ? AND kind = ?",
+        [indexer_id.into(), kind.as_str().to_owned().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// Every stored counter row, loaded when the server starts.
 pub async fn list_all(db: &DatabaseConnection) -> Result<Vec<indexer_usage::Model>, DbErr> {
     indexer_usage::Entity::find().all(db).await

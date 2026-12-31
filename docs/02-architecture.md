@@ -137,4 +137,6 @@ On SIGTERM or Ctrl-C:
    startup sweep on the next boot. Work spawned directly by request
    handlers (search-on-add, the `*arr` compat commands) is not tracked
    here: it has no task row, and the runtime dropping the remaining
-   tasks at exit is what stops it.
+   tasks at exit is what stops it. The queued indexer limit counter
+   writes are flushed before the runtime ends, so a restart keeps the
+   last counts.

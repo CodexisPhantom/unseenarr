@@ -1,7 +1,8 @@
 use sea_orm::entity::prelude::*;
 
-/// The persisted query or grab counter of one indexer window (issue #724,
-/// docs/04-database.md, "Indexer history"). One row per indexer and kind.
+/// One persisted query or grab counter of an indexer with a limit (issue #724,
+/// docs/04-database.md, "Indexer limits", docs/08-integrations.md). One row per
+/// indexer and kind, holding the window of the configured period.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "indexer_usage")]
 pub struct Model {

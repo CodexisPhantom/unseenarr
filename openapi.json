@@ -4786,7 +4786,7 @@
         "tags": [
           "indexers"
         ],
-        "summary": "Per-indexer request counts, failures, average answer time, imported grabs\nand current UTC hour/day limit use (issue #727).",
+        "summary": "Per-indexer request counts, failures, average answer time, imported grabs and current limit use.",
         "operationId": "get_indexer_statistics",
         "parameters": [
           {
@@ -8219,8 +8219,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -19784,7 +19784,7 @@
           "averageAnswerMs": {
             "type": "number",
             "format": "double",
-            "description": "Mean duration of query rows in milliseconds; zero with no queries."
+            "description": "Mean duration of query rows in milliseconds, including failed rows;\nzero with no queries."
           },
           "currentDay": {
             "$ref": "#/components/schemas/LimitUse",
@@ -19809,7 +19809,7 @@
           "imports": {
             "type": "integer",
             "format": "int64",
-            "description": "Grabs in the window whose download ended in `imported`.",
+            "description": "Grabs in the window whose download in `downloads` ended in `imported`.",
             "minimum": 0
           },
           "indexerId": {
@@ -20187,9 +20187,22 @@
         "type": "object",
         "required": [
           "queries",
-          "grabs"
+          "grabs",
+          "queryLimit",
+          "queryPeriod",
+          "grabLimit",
+          "grabPeriod"
         ],
         "properties": {
+          "grabLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The configured grab limit, zero when unlimited."
+          },
+          "grabPeriod": {
+            "type": "string",
+            "description": "The window the grab limit counts over: `hour` or `day`."
+          },
           "grabs": {
             "type": "integer",
             "format": "int64",
@@ -20201,6 +20214,15 @@
             "format": "int64",
             "description": "Query reservations counted against the limit in the window.",
             "minimum": 0
+          },
+          "queryLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The configured query limit, zero when unlimited."
+          },
+          "queryPeriod": {
+            "type": "string",
+            "description": "The window the query limit counts over: `hour` or `day`."
           }
         }
       },

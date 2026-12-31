@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use chrono::{Duration as ChronoDuration, Utc};
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -1535,6 +1537,19 @@ async fn statistics_limit_use_reads_the_live_limit_counters() {
     let indexer_id = app.add_indexer(&server, API_KEY).await;
     let (status, reply) = app
         .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({
+                "queryLimit": 10,
+                "queryLimitPeriod": "hour",
+                "grabLimit": 3,
+                "grabLimitPeriod": "day",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = app
+        .owner(
             Method::POST,
             &format!("/api/v1/indexers/{indexer_id}/test"),
             None,
@@ -1557,19 +1572,87 @@ async fn statistics_limit_use_reads_the_live_limit_counters() {
     )
     .await
     .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let history = app.history("?pageSize=10").await;
+        if history["total"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the test endpoint history row was not written: {history}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let stats = app.statistics("?period=day").await;
     let row = &stats["indexers"][0];
     assert_eq!(row["queries"], 2, "{stats}");
-    assert_eq!(
-        row["currentHour"],
-        json!({ "queries": 1, "grabs": 0 }),
-        "{stats}"
-    );
-    assert_eq!(
-        row["currentDay"],
-        json!({ "queries": 1, "grabs": 0 }),
-        "{stats}"
-    );
+    let expected = json!({
+        "queries": 1,
+        "grabs": 0,
+        "queryLimit": 10,
+        "queryPeriod": "hour",
+        "grabLimit": 3,
+        "grabPeriod": "day"
+    });
+    assert_eq!(row["currentHour"], expected, "{stats}");
+    assert_eq!(row["currentDay"], expected, "{stats}");
+    let hourly = app.statistics("?period=hour").await;
+    assert_eq!(hourly["indexers"][0]["currentDay"], expected, "{hourly}");
+}
+
+#[tokio::test]
+async fn statistics_periods_filter_the_history_window() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Alpha",
+                "url": "http://alpha.test/api",
+                "apiKey": "alpha-key",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let indexer_id = i32::try_from(reply["id"].as_i64().unwrap()).unwrap();
+    let now = Utc::now();
+    for (age, duration_ms) in [
+        (ChronoDuration::minutes(10), 10),
+        (ChronoDuration::hours(2), 20),
+        (ChronoDuration::days(3), 30),
+        (ChronoDuration::days(12), 40),
+    ] {
+        db::indexer_history::insert(
+            &app.state.db,
+            Entry {
+                indexer_id: Some(indexer_id),
+                indexer_name: "Alpha".into(),
+                kind: Kind::Search,
+                source: Source::Automatic,
+                result_count: Some(1),
+                duration_ms,
+                outcome: Outcome::Ok,
+                created_at: (now - age).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for (period, queries, average) in [
+        ("hour", 1, 10.0),
+        ("day", 2, 15.0),
+        ("week", 3, 20.0),
+        ("month", 4, 25.0),
+        ("all", 4, 25.0),
+    ] {
+        let stats = app.statistics(&format!("?period={period}")).await;
+        let row = &stats["indexers"][0];
+        assert_eq!(row["queries"], queries, "{period}: {stats}");
+        assert_eq!(row["averageAnswerMs"], average, "{period}: {stats}");
+        assert_eq!(stats["period"], period, "{period}: {stats}");
+    }
 }
 
 #[tokio::test]
@@ -1694,8 +1777,28 @@ async fn statistics_match_history_rows_and_include_idle_indexers() {
     assert_eq!(rows[0]["averageAnswerMs"], 20.0, "{stats}");
     assert_eq!(rows[0]["imports"], 1, "{stats}");
     // History rows alone do not move the live limit counters.
-    assert_eq!(rows[0]["currentHour"], json!({ "queries": 0, "grabs": 0 }));
-    assert_eq!(rows[0]["currentDay"], json!({ "queries": 0, "grabs": 0 }));
+    assert_eq!(
+        rows[0]["currentHour"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
+    assert_eq!(
+        rows[0]["currentDay"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
 
     // The idle indexer is reported with zero figures, not an error.
     assert_eq!(rows[1]["indexerId"], beta);
@@ -1704,8 +1807,28 @@ async fn statistics_match_history_rows_and_include_idle_indexers() {
     assert_eq!(rows[1]["failures"], 0, "{stats}");
     assert_eq!(rows[1]["averageAnswerMs"], 0.0, "{stats}");
     assert_eq!(rows[1]["imports"], 0, "{stats}");
-    assert_eq!(rows[1]["currentHour"], json!({ "queries": 0, "grabs": 0 }));
-    assert_eq!(rows[1]["currentDay"], json!({ "queries": 0, "grabs": 0 }));
+    assert_eq!(
+        rows[1]["currentHour"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
+    assert_eq!(
+        rows[1]["currentDay"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
 
     let all = app.statistics("?period=all").await;
     assert_eq!(all["since"], Value::Null, "{all}");
@@ -1781,6 +1904,14 @@ async fn statistics_match_history_rows_and_include_idle_indexers() {
     );
     assert!(
         metrics.contains("unseenarr_indexer_grabs_imported_total 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("# TYPE unseenarr_indexer_requests_total gauge"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("# TYPE unseenarr_indexer_grabs_imported_total gauge"),
         "{metrics}"
     );
 }

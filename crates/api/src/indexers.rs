@@ -729,6 +729,22 @@ pub async fn update_indexer(
     {
         state.indexer_caps.invalidate(id);
     }
+    if current.model.query_limit_period != updated.model.query_limit_period {
+        state
+            .indexer_limits
+            .reset(id, db::indexer_usage::Kind::Query);
+        db::indexer_usage::remove(&state.db, id, db::indexer_usage::Kind::Query)
+            .await
+            .map_err(failed)?;
+    }
+    if current.model.grab_limit_period != updated.model.grab_limit_period {
+        state
+            .indexer_limits
+            .reset(id, db::indexer_usage::Kind::Grab);
+        db::indexer_usage::remove(&state.db, id, db::indexer_usage::Kind::Grab)
+            .await
+            .map_err(failed)?;
+    }
     let before = response(&state, current)?;
     let after = response(&state, updated)?;
     let mut changes = indexer_changes(&before, &after);
@@ -765,6 +781,7 @@ pub async fn delete_indexer(
         .await
         .map_err(indexer_error)?;
     state.indexer_caps.invalidate(id);
+    state.indexer_limits.remove(id);
     let event = Event::new("indexer.deleted")
         .target("indexer", id)
         .data(json!({ "name": current.model.name }));
@@ -912,6 +929,22 @@ pub async fn bulk_update_indexers(
     let actor = Actor::of(&state, &caller).await;
     let mut changed = Vec::with_capacity(pairs.len());
     for (current, updated) in pairs {
+        if current.model.query_limit_period != updated.model.query_limit_period {
+            state
+                .indexer_limits
+                .reset(updated.model.id, db::indexer_usage::Kind::Query);
+            db::indexer_usage::remove(&state.db, updated.model.id, db::indexer_usage::Kind::Query)
+                .await
+                .map_err(failed)?;
+        }
+        if current.model.grab_limit_period != updated.model.grab_limit_period {
+            state
+                .indexer_limits
+                .reset(updated.model.id, db::indexer_usage::Kind::Grab);
+            db::indexer_usage::remove(&state.db, updated.model.id, db::indexer_usage::Kind::Grab)
+                .await
+                .map_err(failed)?;
+        }
         let before = response(&state, current)?;
         let after = response(&state, updated)?;
         let event = Event::new("indexer.updated")
@@ -984,6 +1017,7 @@ pub async fn bulk_delete_indexers(
     let mut reply = Vec::with_capacity(deleted.len());
     for indexer in deleted {
         state.indexer_caps.invalidate(indexer.id);
+        state.indexer_limits.remove(indexer.id);
         let event = Event::new("indexer.deleted")
             .target("indexer", indexer.id)
             .data(json!({ "name": &indexer.name }));

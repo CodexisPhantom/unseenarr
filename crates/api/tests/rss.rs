@@ -1944,3 +1944,39 @@ async fn rss_sync_respects_the_page_limit() {
     qbittorrent.verify().await;
     torznab.verify().await;
 }
+
+#[tokio::test]
+async fn a_query_limit_skips_rss_without_backing_the_indexer_off() {
+    let torznab = MockServer::start().await;
+    mount_torznab(&torznab, feed(&[])).await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    let indexer_id = indexer.model.id;
+    let mut active: db::entities::indexers::ActiveModel = indexer.model.into();
+    active.query_limit = Set(1);
+    active.query_limit_period = Set("hour".into());
+    active.update(&fixture.state.db).await.unwrap();
+
+    api::rss::run(&fixture.state).await.unwrap();
+    let requests = torznab.received_requests().await.unwrap().len();
+    let failure = api::rss::run(&fixture.state).await.unwrap_err();
+    assert!(
+        failure.contains("Query limit reached (1 per hour)"),
+        "{failure}"
+    );
+    assert_eq!(torznab.received_requests().await.unwrap().len(), requests);
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(indexer.model.id, indexer_id);
+    assert_eq!(indexer.model.consecutive_failures, 0);
+    assert!(indexer.model.backoff_until.is_none());
+}

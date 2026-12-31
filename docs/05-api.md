@@ -758,11 +758,13 @@ configured indexer has one entry in name order, including an indexer with no
 traffic, whose figures are all zero. Each entry carries `indexerId`,
 `indexerName`, `queries` (history rows other than grabs), `grabs` (rows of
 kind `grab`), `failures` (rows with outcome `failed`), `averageAnswerMs` (mean
-`durationMs` of query rows, zero with no queries), `imports` (grabs in the
-window whose download state is `imported`), `currentHour` and `currentDay`.
-The last two are `{ queries, grabs }` counts in the current UTC clock hour
-and day from the same live limit counters the limit enforcement uses
-(`indexer_usage`), not from history rows. The other figures read the same
+`durationMs` of query rows including failed rows, zero with no queries),
+`imports` (grabs in the window whose `downloads` row ended in `imported`),
+`currentHour` and `currentDay`. The last two are
+`{ queries, grabs, queryLimit, queryPeriod, grabLimit, grabPeriod }`: counts
+in the current UTC clock hour and day from the same live limit counters the
+limit enforcement uses (`indexer_usage`), not from history rows, with the
+configured limits and periods. The other figures read the same
 `indexer_history` rows as the history route; rows of deleted indexers are
 left out.
 

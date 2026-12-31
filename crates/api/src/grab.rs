@@ -619,6 +619,7 @@ async fn send_standalone_to_client(
         )));
     }
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
+    let contacts_indexer = delivery_contacts_indexer(release, indexer.as_ref());
     if let Some(stored) = indexer.as_ref()
         && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
     {
@@ -631,6 +632,9 @@ async fn send_standalone_to_client(
         return Err(GrabFailure::retry(problem));
     }
     if !attempts.take() {
+        if let Some(stored) = indexer.as_ref() {
+            crate::indexer_limits::refund_grab(state, &stored.model);
+        }
         return Err(GrabFailure::stop(Problem::internal()));
     }
     let started = Instant::now();
@@ -789,6 +793,12 @@ async fn send_standalone_to_client(
         })
     }
     .await;
+    if let Err(failure) = &result
+        && should_refund_grab(&failure.problem, contacts_indexer)
+        && let Some(stored) = indexer.as_ref()
+    {
+        crate::indexer_limits::refund_grab(state, &stored.model);
+    }
     crate::indexer_history::record_grab(
         &state.indexer_history,
         indexer.as_ref().map(|indexer| indexer.model.id),
@@ -1158,6 +1168,7 @@ async fn send_to_client_inner(
     // A failure to build the client is a refusal before any fetch or add
     // starts, so it neither spends an attempt nor writes a grab history row.
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
+    let contacts_indexer = delivery_contacts_indexer(release, indexer.as_ref());
     if let Some(stored) = indexer.as_ref()
         && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
     {
@@ -1170,6 +1181,9 @@ async fn send_to_client_inner(
         return Err(GrabFailure::retry(problem));
     }
     if !attempts.take() {
+        if let Some(stored) = indexer.as_ref() {
+            crate::indexer_limits::refund_grab(state, &stored.model);
+        }
         return Err(GrabFailure::stop(Problem::internal()));
     }
     // One source attempt writes one grab history row once it starts fetching
@@ -1513,6 +1527,12 @@ async fn send_to_client_inner(
     .await;
     // An existing-download conflict is a refusal, not a source attempt, even
     // when it is found after the release file was fetched.
+    if let Err(failure) = &result
+        && should_refund_grab(&failure.problem, contacts_indexer)
+        && let Some(stored) = indexer.as_ref()
+    {
+        crate::indexer_limits::refund_grab(state, &stored.model);
+    }
     let record = !matches!(
         &result,
         Err(failure) if failure.problem.code == "download_exists"
@@ -1591,6 +1611,36 @@ async fn apply_seed_goals(
             "could not set the per-torrent share limits"
         );
     }
+}
+
+/// Whether a grab will ask the indexer for the release file. A magnet chosen
+/// before the download URL never reaches the indexer.
+fn delivery_contacts_indexer(
+    release: &CachedRelease,
+    indexer: Option<&db::indexers::Indexer>,
+) -> bool {
+    let has_magnet = release
+        .magnet_url
+        .as_deref()
+        .is_some_and(|magnet| !magnet.trim().is_empty());
+    let prefer_magnet = indexer.is_none_or(|indexer| indexer.model.prefer_magnet);
+    if prefer_magnet && has_magnet {
+        return false;
+    }
+    release
+        .download_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+}
+
+/// A refusal that left the indexer without a counted grab: no request reached
+/// it, or the client refused the release.
+fn should_refund_grab(problem: &Problem, contacts_indexer: bool) -> bool {
+    !contacts_indexer
+        || matches!(
+            problem.code.as_str(),
+            "download_exists" | "release_rejected"
+        )
 }
 
 /// Fetches a release file through its indexer's own client, proxy and pacer.

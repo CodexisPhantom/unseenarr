@@ -3584,6 +3584,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m0067_indexer_limits_migrates_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0067_indexer_limits")
+            .expect("the indexer limits migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at)              VALUES (1, 'Limited', 'torznab', 'http://limited.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        for column in [
+            "query_limit",
+            "query_limit_period",
+            "grab_limit",
+            "grab_limit_period",
+            "request_timeout_seconds",
+        ] {
+            assert!(columns.contains(&column.to_owned()), "{column}");
+        }
+        assert!(tables(&db).await.iter().any(|name| name == "indexer_usage"));
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT query_limit, query_limit_period, grab_limit, grab_limit_period, \
+                        request_timeout_seconds FROM indexers WHERE id = 1"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<i32>("", "query_limit").unwrap(), 0);
+        assert_eq!(
+            row.try_get::<String>("", "query_limit_period").unwrap(),
+            "day"
+        );
+        assert_eq!(row.try_get::<i32>("", "grab_limit").unwrap(), 0);
+        assert_eq!(
+            row.try_get::<String>("", "grab_limit_period").unwrap(),
+            "day"
+        );
+        assert_eq!(
+            row.try_get::<i32>("", "request_timeout_seconds").unwrap(),
+            crate::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        for column in [
+            "query_limit",
+            "query_limit_period",
+            "grab_limit",
+            "grab_limit_period",
+            "request_timeout_seconds",
+        ] {
+            assert!(!columns.contains(&column.to_owned()), "{column}");
+        }
+        assert!(!tables(&db).await.iter().any(|name| name == "indexer_usage"));
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "indexers")
+                .await
+                .contains(&"query_limit".to_owned())
+        );
+        assert!(tables(&db).await.iter().any(|name| name == "indexer_usage"));
+    }
+
+    #[tokio::test]
     async fn m0068_indexer_seed_goals_adds_columns_with_global_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();

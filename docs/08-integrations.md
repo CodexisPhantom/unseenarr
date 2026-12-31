@@ -170,16 +170,21 @@ never slow or fail a search or grab.
 Query and grab limits (issue #724): each indexer may cap its queries and its
 grabs per fixed UTC hour or day. The windows start at the beginning of the
 hour or day; `query_limit_period` and `grab_limit_period` are `hour` or `day`
-and a limit of 0 means no limit. A query is one search request (a movie, TV
-or text search including its extra title queries and caps fetch), one RSS
-fetch (all pages) or one indexer test. A grab is one release sent to a
-download client, including fetching its release file. The current window
-counts are held in memory behind one lock, so requests that arrive together
-cannot pass a limit together and a held database write lock never slows a
-search. When a limit is set, each change is written to `indexer_usage`
-(migration `m0067_indexer_limits`), one row per indexer and kind, by one
-background writer, and startup loads those rows back, so a restart keeps
-the count. An indexer without a limit keeps no stored count.
+and a limit of 0 means no limit. A query is one Unseenarr operation: a movie,
+TV or text search including its caps fetch, extra title queries and pages,
+one RSS fetch across all pages, or one indexer test. One reservation covers
+every HTTP request that operation makes, so limits count Unseenarr operations
+and not tracker requests. A grab is one release sent to a download client,
+including fetching its release file; a refusal before any request reaches the
+indexer does not use a slot. The current window counts are held in memory
+behind one lock, so requests that arrive together cannot pass a limit
+together and a held database write lock never slows a search. Both the UTC
+hour and day windows are counted in memory. When a limit is set, each change
+is written to `indexer_usage` (migration `m0067_indexer_limits`), one row per
+indexer and kind holding the configured period, by one background writer, and
+startup loads those rows back, so a restart keeps that count. An indexer
+without a limit keeps no stored count, so its count starts over on restart.
+Graceful shutdown flushes the queued counter writes.
 
 When a query limit is reached, search flows skip that indexer without a
 request, RSS sync lists the skip as a failure message, and the indexer test
@@ -189,8 +194,10 @@ in the indexer's `indexerErrors` entry with `availableAgain` set to that
 instant. A grab limit refuses the grab before anything is sent with 429
 `indexer_grab_limit` and the same kind of detail. A reached limit is not an
 indexer failure: it adds nothing to `consecutive_failures`, never sets or
-extends `backoff_until` and never clears them either. Changing a period or
-letting the window pass starts the count over at the first request.
+extends `backoff_until` and never clears them either. Deleting an indexer
+drops its counters. Changing a limit's period drops its stored count, so the
+new window starts over at the first request; letting a window pass also starts
+over.
 
 The indexer's `request_timeout_seconds` (1 to 300, default 30) bounds every
 request made through its client: caps, search, RSS, test and the release

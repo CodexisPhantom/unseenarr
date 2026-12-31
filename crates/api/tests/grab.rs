@@ -3391,3 +3391,211 @@ async fn grab_fetches_the_torrent_file_when_the_indexer_prefers_no_magnet() {
     tracker.verify().await;
     server.verify().await;
 }
+
+#[tokio::test]
+async fn a_refused_grab_gives_back_its_grab_reservation() {
+    let server = MockServer::start().await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    app.add_client(&server).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "grabLimit": 1, "grabLimitPeriod": "day" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut release = cached_release(movie_id, profile_id, true);
+    release.indexer_id = indexer_id;
+    app.state.search_cache.insert("rel1".into(), release);
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ CATEGORY: { "name": CATEGORY, "savePath": "/downloads" } })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_rejected", "{reply}");
+
+    server.reset().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], HASH);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn concurrent_grabs_cannot_both_pass_the_grab_limit() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let folder = root_folders::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = quality_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_movie = db::movies::create(
+        &app.state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id: 604,
+                imdb_id: None,
+                title: "The Matrix Reloaded".into(),
+                original_title: None,
+                original_language: None,
+                sort_title: "matrix reloaded".into(),
+                year: 2003,
+                overview: None,
+                runtime: Some(138),
+                status: "released".into(),
+                in_cinemas: None,
+                digital_release: None,
+                physical_release: None,
+                poster_path: None,
+                genres: Vec::new(),
+            },
+            collection_id: None,
+            root_folder_id: folder.id,
+            folder_name: "The Matrix Reloaded (2003)".into(),
+            monitored: true,
+            minimum_availability: "released".into(),
+        },
+        &[profile.id],
+        &[],
+    )
+    .await
+    .unwrap();
+    let indexer_id = app.add_indexer(&server, "key").await;
+    app.add_client(&server).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "grabLimit": 1, "grabLimitPeriod": "hour" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut first = cached_release(movie_id, profile_id, true);
+    first.indexer_id = indexer_id;
+    let mut second = cached_release(second_movie.model.id, second_movie.profiles[0].id, true);
+    second.indexer_id = indexer_id;
+    second.guid = "guid:reloaded".into();
+    second.title = "The.Matrix.Reloaded.2003.1080p.BluRay".into();
+    second.info_hash = Some(HASH2.to_owned());
+    second.magnet_url = Some(format!("magnet:?xt=urn:btih:{HASH2}&dn=reloaded"));
+    app.state.search_cache.insert("rel1".into(), first);
+    app.state.search_cache.insert("rel2".into(), second);
+    let (one, two) = tokio::join!(
+        app.owner(Method::POST, GRAB, Some(json!({ "id": "rel1" }))),
+        app.owner(Method::POST, GRAB, Some(json!({ "id": "rel2" }))),
+    );
+    let statuses = [one.0, two.0];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "{one:?} {two:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+            .count(),
+        1,
+        "{one:?} {two:?}"
+    );
+    let refused = if one.0 == StatusCode::TOO_MANY_REQUESTS {
+        &one.1
+    } else {
+        &two.1
+    };
+    assert_eq!(refused["code"], "indexer_grab_limit");
+    assert_eq!(
+        downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn the_request_timeout_bounds_the_release_download() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent")
+                .set_delay(Duration::from_secs(5)),
+        )
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
+    app.add_client(&server).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "preferMagnet": false, "requestTimeoutSeconds": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = torrent_url_release(
+        movie_id,
+        profile_id,
+        indexer_id,
+        &format!("{}/dl/1.torrent", tracker.uri()),
+    );
+    app.state.search_cache.insert("rel1".into(), release);
+    let started = Instant::now();
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the grab took {elapsed:?}"
+    );
+    server.verify().await;
+}

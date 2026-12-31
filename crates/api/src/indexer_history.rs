@@ -377,6 +377,14 @@ pub struct LimitUse {
     pub queries: u64,
     /// Grab reservations counted against the limit in the window.
     pub grabs: u64,
+    /// The configured query limit, zero when unlimited.
+    pub query_limit: i32,
+    /// The window the query limit counts over: `hour` or `day`.
+    pub query_period: String,
+    /// The configured grab limit, zero when unlimited.
+    pub grab_limit: i32,
+    /// The window the grab limit counts over: `hour` or `day`.
+    pub grab_period: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -390,9 +398,10 @@ pub struct IndexerStat {
     pub grabs: u64,
     /// Failed history rows of any kind.
     pub failures: u64,
-    /// Mean duration of query rows in milliseconds; zero with no queries.
+    /// Mean duration of query rows in milliseconds, including failed rows;
+    /// zero with no queries.
     pub average_answer_ms: f64,
-    /// Grabs in the window whose download ended in `imported`.
+    /// Grabs in the window whose download in `downloads` ended in `imported`.
     pub imports: u64,
     /// Query and grab counts in the current UTC hour.
     pub current_hour: LimitUse,
@@ -422,8 +431,7 @@ fn period_delta(period: &str) -> Option<Option<TimeDelta>> {
     }
 }
 
-/// Per-indexer request counts, failures, average answer time, imported grabs
-/// and current UTC hour/day limit use (issue #727).
+/// Per-indexer request counts, failures, average answer time, imported grabs and current limit use.
 #[utoipa::path(
     get,
     path = "/api/v1/indexers/statistics",
@@ -470,7 +478,19 @@ pub async fn statistics(
         .into_iter()
         .map(|indexer| {
             let id = indexer.model.id;
+            let query_limit = indexer.model.query_limit;
+            let query_period = indexer.model.query_limit_period;
+            let grab_limit = indexer.model.grab_limit;
+            let grab_period = indexer.model.grab_limit_period;
             let totals = totals.get(&id).copied().unwrap_or_default();
+            let limit_use = |queries, grabs| LimitUse {
+                queries,
+                grabs,
+                query_limit,
+                query_period: query_period.clone(),
+                grab_limit,
+                grab_period: grab_period.clone(),
+            };
             IndexerStat {
                 indexer_id: id,
                 indexer_name: indexer.model.name,
@@ -479,30 +499,30 @@ pub async fn statistics(
                 failures: totals.failures,
                 average_answer_ms: totals.average_answer_ms,
                 imports: imports.get(&id).copied().unwrap_or(0),
-                current_hour: LimitUse {
-                    queries: usage(
+                current_hour: limit_use(
+                    usage(
                         id,
                         db::indexer_usage::Kind::Query,
                         db::indexer_usage::Period::Hour,
                     ),
-                    grabs: usage(
+                    usage(
                         id,
                         db::indexer_usage::Kind::Grab,
                         db::indexer_usage::Period::Hour,
                     ),
-                },
-                current_day: LimitUse {
-                    queries: usage(
+                ),
+                current_day: limit_use(
+                    usage(
                         id,
                         db::indexer_usage::Kind::Query,
                         db::indexer_usage::Period::Day,
                     ),
-                    grabs: usage(
+                    usage(
                         id,
                         db::indexer_usage::Kind::Grab,
                         db::indexer_usage::Period::Day,
                     ),
-                },
+                ),
             }
         })
         .collect();

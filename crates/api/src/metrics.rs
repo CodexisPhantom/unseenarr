@@ -391,8 +391,8 @@ fn render(
         }
     }
 
-    out.push_str("# HELP unseenarr_indexer_requests_total Indexer history rows, by request kind and outcome. Values come from retained history rows.\n");
-    out.push_str("# TYPE unseenarr_indexer_requests_total counter\n");
+    out.push_str("# HELP unseenarr_indexer_requests_total Indexer history rows, by request kind and outcome. Values come from retained history rows, so pruning lowers this gauge.\n");
+    out.push_str("# TYPE unseenarr_indexer_requests_total gauge\n");
     if let Some(indexer_requests) = indexer_requests {
         for ((kind, outcome), count) in indexer_requests {
             out.push_str(&format!(
@@ -403,8 +403,8 @@ fn render(
         }
     }
 
-    out.push_str("# HELP unseenarr_indexer_grabs_imported_total Grabs that ended in an import, across indexers.\n");
-    out.push_str("# TYPE unseenarr_indexer_grabs_imported_total counter\n");
+    out.push_str("# HELP unseenarr_indexer_grabs_imported_total Grabs that ended in an import, across indexers. Values come from retained downloads rows, so pruning lowers this gauge.\n");
+    out.push_str("# TYPE unseenarr_indexer_grabs_imported_total gauge\n");
     if let Some(imported_grabs) = imported_grabs {
         out.push_str(&format!(
             "unseenarr_indexer_grabs_imported_total {imported_grabs}\n"
