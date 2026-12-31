@@ -8219,8 +8219,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -9438,7 +9438,8 @@
         "tags": [
           "releases"
         ],
-        "summary": "Sends a release of the search cache to the download client that serves the\nmovie, and records the download as `queued`.",
+        "summary": "Sends a cached release to a download client.",
+        "description": "A manual search result uses the movie or show of its library target and\nrecords a download row for the importer. A free-text result with no\nlibrary target needs `queue:manage` on all libraries, goes to the\nstandalone category and writes no download row. A free-text result with\n`movieId` or `showId` is scored against that title and imported normally.",
         "operationId": "grab_release",
         "requestBody": {
           "content": {
@@ -9472,7 +9473,7 @@
             }
           },
           "404": {
-            "description": "The release id is unknown or the movie is gone",
+            "description": "The release id is unknown or the movie or show is gone",
             "content": {
               "application/json": {
                 "schema": {
@@ -9482,7 +9483,7 @@
             }
           },
           "409": {
-            "description": "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie",
+            "description": "The title profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the release",
             "content": {
               "application/json": {
                 "schema": {
@@ -9492,7 +9493,7 @@
             }
           },
           "422": {
-            "description": "The profile rejected the release",
+            "description": "The profile rejected the release or the request is invalid",
             "content": {
               "application/json": {
                 "schema": {

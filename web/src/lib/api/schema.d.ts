@@ -2329,8 +2329,12 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Sends a release of the search cache to the download client that serves the
-         *     movie, and records the download as `queued`.
+         * Sends a cached release to a download client.
+         * @description A manual search result uses the movie or show of its library target and
+         *     records a download row for the importer. A free-text result with no
+         *     library target needs `queue:manage` on all libraries, goes to the
+         *     standalone category and writes no download row. A free-text result with
+         *     `movieId` or `showId` is scored against that title and imported normally.
          */
         post: operations["grab_release"];
         delete?: never;
@@ -15662,7 +15666,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The release id is unknown or the movie is gone */
+            /** @description The release id is unknown or the movie or show is gone */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -15671,7 +15675,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie */
+            /** @description The title profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the release */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -15680,7 +15684,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The profile rejected the release */
+            /** @description The profile rejected the release or the request is invalid */
             422: {
                 headers: {
                     [name: string]: unknown;
