@@ -366,6 +366,38 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.
 
+## Matching a torrent to existing files
+
+`core::torrent` reads the info hash, name, piece size and file list of a
+`.torrent`: single file, multi-file movie or season pack, in v1, v2 or hybrid
+form. File paths are relative to the torrent's root content folder and use
+`/` between components. A path with a `.` or `..` component, an absolute
+path, a path separator inside a component or an empty component is refused.
+
+`core::torrent_match` compares every torrent file with the files of a
+completed download or library folder by size and relative path:
+
+| Result | Condition |
+|---|---|
+| `exact` | every torrent file is at the same relative path with the same size |
+| `renamed` | every torrent file has the same size as an existing file and at least one is at another relative path |
+| `partial` | some torrent files match and at least one is missing or has another size |
+| `no match` | no torrent file matches |
+
+Only `exact` and `renamed` matches can continue. A missing sample, NFO or
+subtitle makes the match `partial`. Files in the source folder that the
+torrent does not list are ignored. The torrent's root folder name takes no
+part in the comparison, so the caller passes the content root: a folder, or
+the file itself for a single-file torrent.
+
+`torrent_match::hardlink_renamed` hardlinks a `renamed` match into a separate
+target folder. The links follow the torrent's relative paths, including
+sub-folders. The source folder and the library are never changed, and no file
+is copied. The target must be absent or an empty folder. When a source file
+is on another filesystem than the target, the call fails with a clear error
+before anything is linked, and nothing is copied. A failure while linking
+removes the links and folders it created.
+
 ## Case-insensitive and Windows filesystems
 
 Supported, not best effort. The same code must be correct on ext4, on NTFS
