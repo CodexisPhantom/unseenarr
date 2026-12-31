@@ -1,12 +1,20 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import IndexerBulkDeleteDialog from '#lib/components/indexer-bulk-delete-dialog.svelte';
+	import IndexerBulkEditDialog from '#lib/components/indexer-bulk-edit-dialog.svelte';
 	import IndexerFormDialog from '#lib/components/indexer-form-dialog.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
+	import {
+		indexerBulkDeleteSummary,
+		indexerTestOutcome,
+		type IndexerDeleted
+	} from '#lib/indexer-bulk.js';
 	import { indexerKindLabel, testSummary, type Indexer } from '#lib/indexers.js';
 	import { session } from '#lib/session.svelte.js';
 	import { cn } from '#lib/utils.js';
@@ -48,6 +56,11 @@
 	let formOpen = $state(false);
 	let removing = $state<Indexer | null>(null);
 	let failure = $state('');
+	let selecting = $state(false);
+	let selected = $state<number[]>([]);
+	let bulkOpen = $state(false);
+	let deleteOpen = $state(false);
+	let deleteStatus = $state('');
 	/** The last test result per indexer id: what it learned, or the problem text. */
 	let results = $state<Record<number, { ok: boolean; text: string }>>({});
 	let testing = $state<number | null>(null);
@@ -79,6 +92,51 @@
 		onError: (error) => (failure = error.message),
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['indexers'] })
 	}));
+	const bulkTest = createMutation(() => ({
+		mutationFn: async (ids: number[]) => {
+			const { data, error } = await api.POST('/api/v1/indexers/test', {
+				body: { ids: [...ids] }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The test failed.');
+			return data;
+		},
+		onSuccess: (outcomes) => {
+			const next = { ...results };
+			for (const outcome of outcomes) next[outcome.id] = indexerTestOutcome(outcome);
+			results = next;
+		},
+		onError: (error) => (failure = error.message || 'The test failed.')
+	}));
+
+	const selectedIndexers = $derived(
+		(indexers.data ?? []).filter((indexer) => selected.includes(indexer.id))
+	);
+	const allSelected = $derived(
+		(indexers.data?.length ?? 0) > 0 &&
+			(indexers.data ?? []).every((indexer) => selected.includes(indexer.id))
+	);
+	const someSelected = $derived(selected.length > 0 && !allSelected);
+
+	function setSelecting(next: boolean) {
+		selecting = next;
+		if (!next) selected = [];
+	}
+
+	function setAllSelected(checked: boolean) {
+		selected = checked ? (indexers.data ?? []).map((indexer) => indexer.id) : [];
+	}
+
+	function toggleSelected(id: number, checked: boolean) {
+		selected = checked
+			? [...selected.filter((candidate) => candidate !== id), id]
+			: selected.filter((candidate) => candidate !== id);
+	}
+
+	function onDeleted(deleted: IndexerDeleted[]) {
+		deleteStatus = indexerBulkDeleteSummary(deleted);
+		selected = [];
+		selecting = false;
+	}
 
 	function openForm(indexer: Indexer | null) {
 		editing = indexer;
@@ -96,7 +154,16 @@
 	<div class="flex items-center justify-between gap-4">
 		<h1 class="text-2xl font-semibold">Indexers</h1>
 		{#if manage}
-			<Button onclick={() => openForm(null)}>Add indexer</Button>
+			<div class="flex items-center gap-2">
+				<Button
+					variant={selecting ? 'default' : 'outline'}
+					aria-pressed={selecting}
+					onclick={() => setSelecting(!selecting)}
+				>
+					Bulk edit
+				</Button>
+				<Button onclick={() => openForm(null)}>Add indexer</Button>
+			</div>
 		{/if}
 	</div>
 	<p class="mt-1 text-sm text-muted-foreground">
@@ -106,6 +173,44 @@
 
 	{#if failure}
 		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
+	{/if}
+	{#if deleteStatus}
+		<p role="status" class="mt-2 text-sm text-muted-foreground">{deleteStatus}</p>
+	{/if}
+
+	{#if selecting}
+		<div class="mt-4 flex flex-wrap items-center gap-2">
+			<Checkbox
+				checked={allSelected}
+				indeterminate={someSelected}
+				aria-label="Select all indexers"
+				onCheckedChange={(on) => setAllSelected(on === true)}
+			/>
+			<span class="text-sm text-muted-foreground">{selected.length} selected</span>
+			<Button size="sm" disabled={selected.length === 0} onclick={() => (bulkOpen = true)}>
+				Edit selected
+			</Button>
+			<Button
+				size="sm"
+				variant="outline"
+				disabled={selected.length === 0 || bulkTest.isPending}
+				onclick={() => bulkTest.mutate(selected)}
+			>
+				{bulkTest.isPending ? 'Testing…' : 'Test all'}
+			</Button>
+			<Button
+				size="sm"
+				variant="destructive"
+				disabled={selected.length === 0}
+				onclick={() => {
+					deleteStatus = '';
+					deleteOpen = true;
+				}}
+			>
+				Delete selected
+			</Button>
+			<Button size="sm" variant="outline" onclick={() => setSelecting(false)}>Done</Button>
+		</div>
 	{/if}
 
 	{#if indexers.isPending}
@@ -118,6 +223,7 @@
 		<Table.Root class="mt-4">
 			<Table.Header>
 				<Table.Row>
+					{#if selecting && manage}<Table.Head class="w-10" />{/if}
 					<Table.Head>Name</Table.Head>
 					<Table.Head>Kind</Table.Head>
 					<Table.Head>URL</Table.Head>
@@ -133,6 +239,15 @@
 			<Table.Body>
 				{#each indexers.data as indexer (indexer.id)}
 					<Table.Row>
+						{#if selecting && manage}
+							<Table.Cell>
+								<Checkbox
+									checked={selected.includes(indexer.id)}
+									onCheckedChange={(on) => toggleSelected(indexer.id, on === true)}
+									aria-label={`Select ${indexer.name}`}
+								/>
+							</Table.Cell>
+						{/if}
 						<Table.Cell>
 							{indexer.name}
 							{#if !indexer.enabled}<Badge variant="secondary" class="ms-2">Disabled</Badge>{/if}
@@ -212,6 +327,18 @@
 			indexer={editing}
 			tags={tags.data ?? []}
 			proxies={proxies.data ?? []}
+		/>
+		<IndexerBulkEditDialog
+			bind:open={bulkOpen}
+			ids={selected}
+			tags={tags.data ?? []}
+			proxies={proxies.data ?? []}
+			onsaved={() => setSelecting(false)}
+		/>
+		<IndexerBulkDeleteDialog
+			bind:open={deleteOpen}
+			indexers={selectedIndexers}
+			ondeleted={onDeleted}
 		/>
 	{/if}
 
