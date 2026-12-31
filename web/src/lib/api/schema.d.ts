@@ -1037,6 +1037,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deletes several indexers in one transaction. An unknown id refuses the
+         *     whole request and deletes nothing.
+         */
+        post: operations["bulk_delete_indexers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/bulk-edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Changes the same fields of several indexers in one transaction. An
+         *     unknown id, unknown tag or unknown proxy refuses the whole request and
+         *     changes nothing.
+         */
+        post: operations["bulk_update_indexers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/history": {
         parameters: {
             query?: never;
@@ -1048,6 +1089,27 @@ export interface paths {
         get: operations["list_indexer_history"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests several indexers one after another, so every request waits for the
+         *     indexer's own minimum delay. A failure in one row does not stop the
+         *     others.
+         */
+        post: operations["test_indexers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4734,6 +4796,43 @@ export interface components {
             tvCategories: number[];
             url: string;
         };
+        /**
+         * @description Changes the same fields of several indexers at once. An absent field
+         *     keeps its stored value on every selected indexer.
+         */
+        IndexerBulkPatch: {
+            /** @description Tag ids added to every selected indexer. */
+            addTags?: number[] | null;
+            enableAutomaticSearch?: boolean | null;
+            enableInteractiveSearch?: boolean | null;
+            enableRss?: boolean | null;
+            enabled?: boolean | null;
+            /** @description Ids of the indexers to change. Duplicates are ignored. */
+            ids: number[];
+            /** Format: int32 */
+            priority?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored proxy; `null` connects directly.
+             */
+            proxyId?: number | null;
+            /**
+             * @description Tag ids removed from every selected indexer. An id in both lists is
+             *     removed.
+             */
+            removeTags?: number[] | null;
+            /**
+             * @description Replaces the whole tag set. Cannot be combined with `addTags` or
+             *     `removeTags`.
+             */
+            tags?: number[] | null;
+        };
+        /** @description One indexer deleted by a bulk delete. */
+        IndexerDeleted: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
         IndexerHistoryItem: {
             createdAt: string;
             /** Format: int64 */
@@ -4766,6 +4865,11 @@ export interface components {
             pageSize: number;
             /** Format: int64 */
             total: number;
+        };
+        /** @description The indexer ids a bulk test or bulk delete acts on. */
+        IndexerIds: {
+            /** @description Ids of the indexers. Duplicates are ignored. */
+            ids: number[];
         };
         IndexerPatch: {
             /** @description Absent keeps the stored key. */
@@ -4812,6 +4916,16 @@ export interface components {
             /** Format: int32 */
             id: number;
             name: string;
+        };
+        /**
+         * @description The outcome of one indexer in a bulk test. A failed row keeps its own
+         *     problem; the other rows still return their results.
+         */
+        IndexerTestOutcome: {
+            /** Format: int32 */
+            id: number;
+            problem?: components["schemas"]["Problem"] | null;
+            result?: components["schemas"]["IndexerTestResult"] | null;
         };
         /** @description What the test learned about the indexer. */
         IndexerTestResult: {
@@ -11087,6 +11201,108 @@ export interface operations {
             };
         };
     };
+    bulk_delete_indexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerIds"];
+            };
+        };
+        responses: {
+            /** @description The deleted indexers, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerDeleted"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such indexer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    bulk_update_indexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerBulkPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed indexers, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Indexer"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such indexer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_indexer_history: {
         parameters: {
             query?: {
@@ -11116,6 +11332,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IndexerHistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_indexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerIds"];
+            };
+        };
+        responses: {
+            /** @description One outcome per indexer, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerTestOutcome"][];
                 };
             };
             /** @description Permission denied */
