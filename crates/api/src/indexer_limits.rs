@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use db::indexer_usage::{Kind, Period, Reservation};
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::mpsc;
 
 use crate::AppState;
@@ -48,7 +48,7 @@ struct Update {
 /// The live query and grab counters of every indexer.
 #[derive(Clone)]
 pub(crate) struct Limiter {
-    windows: Arc<Mutex<HashMap<(i32, Kind), Window>>>,
+    windows: Arc<Mutex<HashMap<(i32, Kind, Period), Window>>>,
     updates: mpsc::Sender<Update>,
 }
 
@@ -56,6 +56,18 @@ impl Limiter {
     /// Loads the stored counters and starts the background writer. A database
     /// error is left to the caller, which decides whether to keep serving.
     pub(crate) async fn load(db: &DatabaseConnection) -> Result<Self, sea_orm::DbErr> {
+        let indexers = db::entities::indexers::Entity::find().all(db).await?;
+        let periods: HashMap<(i32, Kind), Period> = indexers
+            .into_iter()
+            .flat_map(|model| {
+                let query = Period::parse(&model.query_limit_period).unwrap_or(Period::Day);
+                let grab = Period::parse(&model.grab_limit_period).unwrap_or(Period::Day);
+                [
+                    ((model.id, Kind::Query), query),
+                    ((model.id, Kind::Grab), grab),
+                ]
+            })
+            .collect();
         let mut windows = HashMap::new();
         for row in db::indexer_usage::list_all(db).await? {
             let Some(kind) = Kind::parse(&row.kind) else {
@@ -64,8 +76,11 @@ impl Limiter {
             let Some(window_start) = parse_timestamp(&row.window_start) else {
                 continue;
             };
+            let Some(&period) = periods.get(&(row.indexer_id, kind)) else {
+                continue;
+            };
             windows.insert(
-                (row.indexer_id, kind),
+                (row.indexer_id, kind, period),
                 Window {
                     window_start,
                     used: row.used,
@@ -113,30 +128,43 @@ impl Limiter {
         period: Period,
         now: DateTime<Utc>,
     ) -> Reservation {
-        let window_start = period.window_start(now);
         let mut windows = self
             .windows
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let key = (indexer_id, kind);
-        let used = match windows.get(&key) {
-            Some(window) if window.window_start == window_start => window.used,
-            _ => 0,
+        let current = |period: Period| -> i32 {
+            let window_start = period.window_start(now);
+            match windows.get(&(indexer_id, kind, period)) {
+                Some(window) if window.window_start == window_start => window.used,
+                _ => 0,
+            }
         };
+        let used = current(period);
         if limit > 0 && used >= limit {
             return Reservation::Limited {
                 used,
                 resets_at: period.resets_at(now),
             };
         }
-        let next = used.saturating_add(1);
-        windows.insert(
-            key,
-            Window {
-                window_start,
-                used: next,
-            },
-        );
+        let mut used = 0;
+        for window_period in Period::ALL {
+            let window_start = window_period.window_start(now);
+            let previous = match windows.get(&(indexer_id, kind, window_period)) {
+                Some(window) if window.window_start == window_start => window.used,
+                _ => 0,
+            };
+            let next = previous.saturating_add(1);
+            windows.insert(
+                (indexer_id, kind, window_period),
+                Window {
+                    window_start,
+                    used: next,
+                },
+            );
+            if window_period == period {
+                used = next;
+            }
+        }
         drop(windows);
         // Only an indexer with a limit keeps a stored count; unlimited
         // requests stay in memory and never write to the database.
@@ -144,8 +172,8 @@ impl Limiter {
             let update = Update {
                 indexer_id,
                 kind,
-                window_start,
-                used: next,
+                window_start: period.window_start(now),
+                used,
             };
             match self.updates.try_send(update) {
                 Ok(()) => {}
@@ -157,7 +185,26 @@ impl Limiter {
                 }
             }
         }
-        Reservation::Allowed { used: next }
+        Reservation::Allowed { used }
+    }
+
+    /// The count of `kind` in the current window of `period` for `indexer_id`.
+    pub(crate) fn current(
+        &self,
+        indexer_id: i32,
+        kind: Kind,
+        period: Period,
+        now: DateTime<Utc>,
+    ) -> i32 {
+        let window_start = period.window_start(now);
+        let windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match windows.get(&(indexer_id, kind, period)) {
+            Some(window) if window.window_start == window_start => window.used,
+            _ => 0,
+        }
     }
 }
 

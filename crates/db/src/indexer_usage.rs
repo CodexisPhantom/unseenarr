@@ -40,7 +40,7 @@ impl Kind {
 }
 
 /// The window a limit counts over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Period {
     Hour,
     Day,

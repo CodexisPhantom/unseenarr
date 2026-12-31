@@ -2,9 +2,11 @@
 //! history"). One row records one search, RSS, grab, login or caps request.
 //! No API key, cookie, passkey or download URL is stored.
 
+use std::collections::BTreeMap;
+
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, Value,
 };
 
 use crate::entities::indexer_history;
@@ -187,6 +189,146 @@ pub async fn list_page(
         .all(db)
         .await?;
     Ok((rows, total))
+}
+
+/// Per-indexer totals over a window (issue #727).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Totals {
+    /// History rows other than grabs.
+    pub queries: u64,
+    /// History rows of kind `grab`.
+    pub grabs: u64,
+    /// History rows with outcome `failed`, of any kind.
+    pub failures: u64,
+    /// Mean `duration_ms` of query rows, zero when there are none.
+    pub average_answer_ms: f64,
+}
+
+/// Aggregates `indexer_history` per indexer. `since` is the start of the
+/// report window in the stored timestamp format, or `None` for all retained
+/// rows. Rows with a null `indexer_id` (a deleted indexer) are left out.
+pub async fn totals(
+    db: &DatabaseConnection,
+    since: Option<&str>,
+) -> Result<BTreeMap<i32, Totals>, DbErr> {
+    let mut values: Vec<Value> = Vec::new();
+    let filter = match since {
+        Some(since) => {
+            values.push(since.to_owned().into());
+            "AND created_at >= ?"
+        }
+        None => "",
+    };
+    let sql = format!(
+        "SELECT indexer_id, \
+            SUM(CASE WHEN kind <> 'grab' THEN 1 ELSE 0 END) AS queries, \
+            SUM(CASE WHEN kind = 'grab' THEN 1 ELSE 0 END) AS grabs, \
+            SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failures, \
+            CAST(COALESCE(AVG(CASE WHEN kind <> 'grab' THEN duration_ms END), 0) AS REAL) AS average_answer_ms \
+         FROM indexer_history WHERE indexer_id IS NOT NULL {filter} GROUP BY indexer_id"
+    );
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            sql,
+            values,
+        ))
+        .await?;
+    let mut totals = BTreeMap::new();
+    for row in rows {
+        let indexer_id: i32 = row.try_get("", "indexer_id")?;
+        let count = |column: &str| -> Result<u64, DbErr> {
+            let value: i64 = row.try_get("", column)?;
+            Ok(u64::try_from(value).unwrap_or(0))
+        };
+        let average_answer_ms: f64 = row.try_get("", "average_answer_ms")?;
+        totals.insert(
+            indexer_id,
+            Totals {
+                queries: count("queries")?,
+                grabs: count("grabs")?,
+                failures: count("failures")?,
+                average_answer_ms,
+            },
+        );
+    }
+    Ok(totals)
+}
+
+/// Imported grabs per indexer whose grab is in the window (`since`), or all
+/// imported grabs when `since` is `None`.
+pub async fn imports(
+    db: &DatabaseConnection,
+    since: Option<&str>,
+) -> Result<BTreeMap<i32, u64>, DbErr> {
+    let (sql, values) = match since {
+        Some(since) => (
+            "SELECT indexer_id, COUNT(*) AS count FROM downloads \
+             WHERE state = 'imported' AND indexer_id IS NOT NULL AND grabbed_at >= ? \
+             GROUP BY indexer_id",
+            vec![Value::from(since.to_owned())],
+        ),
+        None => (
+            "SELECT indexer_id, COUNT(*) AS count FROM downloads \
+             WHERE state = 'imported' AND indexer_id IS NOT NULL \
+             GROUP BY indexer_id",
+            Vec::new(),
+        ),
+    };
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            sql,
+            values,
+        ))
+        .await?;
+    let mut imports = BTreeMap::new();
+    for row in rows {
+        let indexer_id: i32 = row.try_get("", "indexer_id")?;
+        let count: i64 = row.try_get("", "count")?;
+        imports.insert(indexer_id, u64::try_from(count).unwrap_or(0));
+    }
+    Ok(imports)
+}
+
+/// History rows per kind and outcome for the Prometheus metrics surface.
+/// Both labels come from fixed sets checked by the table constraints.
+pub async fn request_counts(
+    db: &DatabaseConnection,
+) -> Result<BTreeMap<(String, String), u64>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT kind, outcome, COUNT(*) AS count FROM indexer_history \
+             GROUP BY kind, outcome"
+                .to_owned(),
+        ))
+        .await?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let kind: String = row.try_get("", "kind")?;
+        let outcome: String = row.try_get("", "outcome")?;
+        let count: i64 = row.try_get("", "count")?;
+        counts.insert((kind, outcome), u64::try_from(count).unwrap_or_default());
+    }
+    Ok(counts)
+}
+
+/// Imported downloads that carry an indexer, for the metrics surface.
+pub async fn imported_grabs(db: &DatabaseConnection) -> Result<u64, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT COUNT(*) AS count FROM downloads \
+             WHERE state = 'imported' AND indexer_id IS NOT NULL"
+                .to_owned(),
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(0);
+    };
+    let count: i64 = row.try_get("", "count")?;
+    Ok(u64::try_from(count).unwrap_or(0))
 }
 
 /// Deletes rows created before `cutoff`, in the stored timestamp format

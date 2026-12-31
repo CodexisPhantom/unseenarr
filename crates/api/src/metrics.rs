@@ -298,6 +298,8 @@ fn write_histogram(out: &mut String, name: &str, histogram: &Histogram) {
 fn render(
     snapshot: &Snapshot,
     queue_depth: Option<&BTreeMap<String, u64>>,
+    indexer_requests: Option<&BTreeMap<(String, String), u64>>,
+    imported_grabs: Option<u64>,
     database_up: bool,
 ) -> String {
     let mut out = String::new();
@@ -388,6 +390,26 @@ fn render(
             ));
         }
     }
+
+    out.push_str("# HELP unseenarr_indexer_requests_total Indexer history rows, by request kind and outcome. Values come from retained history rows.\n");
+    out.push_str("# TYPE unseenarr_indexer_requests_total counter\n");
+    if let Some(indexer_requests) = indexer_requests {
+        for ((kind, outcome), count) in indexer_requests {
+            out.push_str(&format!(
+                "unseenarr_indexer_requests_total{{kind=\"{}\",outcome=\"{}\"}} {count}\n",
+                escape_label(kind),
+                escape_label(outcome)
+            ));
+        }
+    }
+
+    out.push_str("# HELP unseenarr_indexer_grabs_imported_total Grabs that ended in an import, across indexers.\n");
+    out.push_str("# TYPE unseenarr_indexer_grabs_imported_total counter\n");
+    if let Some(imported_grabs) = imported_grabs {
+        out.push_str(&format!(
+            "unseenarr_indexer_grabs_imported_total {imported_grabs}\n"
+        ));
+    }
     out
 }
 
@@ -404,7 +426,32 @@ async fn collect_metrics(state: &AppState) -> String {
     } else {
         None
     };
-    render(&state.metrics.snapshot(), queue_depth.as_ref(), database_up)
+    let (indexer_requests, imported_grabs) = if database_up {
+        let requests = match db::indexer_history::request_counts(&state.db).await {
+            Ok(counts) => Some(counts),
+            Err(error) => {
+                tracing::error!(%error, "read indexer request counts for metrics");
+                None
+            }
+        };
+        let imports = match db::indexer_history::imported_grabs(&state.db).await {
+            Ok(count) => Some(count),
+            Err(error) => {
+                tracing::error!(%error, "read imported indexer grabs for metrics");
+                None
+            }
+        };
+        (requests, imports)
+    } else {
+        (None, None)
+    };
+    render(
+        &state.metrics.snapshot(),
+        queue_depth.as_ref(),
+        indexer_requests.as_ref(),
+        imported_grabs,
+        database_up,
+    )
 }
 
 /// Scrapes the metrics surface: request and task counters and histograms
@@ -492,6 +539,16 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("unseenarr_downloads_by_state{"))
         );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("unseenarr_indexer_requests_total{"))
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("unseenarr_indexer_grabs_imported_total "))
+        );
     }
 
     #[test]
@@ -528,7 +585,16 @@ mod tests {
         queue.insert("importing".to_owned(), 1);
         // Terminal rows are reported per state but do not count as depth.
         queue.insert("imported".to_owned(), 5);
-        let text = render(&metrics.snapshot(), Some(&queue), true);
+        let mut indexer_requests = BTreeMap::new();
+        indexer_requests.insert(("search".to_owned(), "ok".to_owned()), 3);
+        indexer_requests.insert(("grab".to_owned(), "failed".to_owned()), 1);
+        let text = render(
+            &metrics.snapshot(),
+            Some(&queue),
+            Some(&indexer_requests),
+            Some(2),
+            true,
+        );
         assert!(
             text.contains("unseenarr_http_requests_total{method=\"GET\",status=\"200\"} 1\n"),
             "{text}"
@@ -567,6 +633,18 @@ mod tests {
         );
         assert!(
             text.contains("unseenarr_task_run_duration_seconds_count 3\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("unseenarr_indexer_requests_total{kind=\"search\",outcome=\"ok\"} 3\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("unseenarr_indexer_requests_total{kind=\"grab\",outcome=\"failed\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("unseenarr_indexer_grabs_imported_total 2\n"),
             "{text}"
         );
     }
@@ -636,7 +714,7 @@ mod tests {
     #[test]
     fn queue_samples_are_omitted_when_counts_are_unavailable() {
         let metrics = Metrics::new();
-        let text = render(&metrics.snapshot(), None, true);
+        let text = render(&metrics.snapshot(), None, None, None, true);
         assert!(text.contains("unseenarr_database_up 1\n"), "{text}");
         assert!(
             text.contains("# TYPE unseenarr_queue_depth gauge"),
