@@ -917,7 +917,11 @@ async fn an_environment_override_refuses_a_definition_setting_change() {
     assert_eq!(settings["overridden"], json!(["syncIntervalHours"]));
 
     let (status, reply) = app
-        .owner(Method::PUT, SETTINGS, Some(json!({ "syncIntervalHours": 6 })))
+        .owner(
+            Method::PUT,
+            SETTINGS,
+            Some(json!({ "syncIntervalHours": 6 })),
+        )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "setting_overridden");

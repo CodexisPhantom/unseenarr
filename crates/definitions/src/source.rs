@@ -649,9 +649,7 @@ search:
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        writer
-            .start_file("definitions/v11/a.yml", options)
-            .unwrap();
+        writer.start_file("definitions/v11/a.yml", options).unwrap();
         writer.write_all(&yaml("a").into_bytes()).unwrap();
         writer
             .start_file("definitions/v11\\a.yml", options)
@@ -676,7 +674,10 @@ search:
                 .unwrap_err()
                 .contains("leaves the archive directory")
         );
-        let nested = archive(&[("Indexers-master/definitions/v11/ok.yml", yaml("ok").as_bytes())]);
+        let nested = archive(&[(
+            "Indexers-master/definitions/v11/ok.yml",
+            yaml("ok").as_bytes(),
+        )]);
         assert_eq!(parse_archive(&nested).unwrap().candidates.len(), 1);
     }
 
@@ -694,7 +695,10 @@ search:
             .compression_method(zip::CompressionMethod::Stored);
         for index in 0..=MAX_ARCHIVE_ENTRIES {
             writer
-                .start_file(format!("Indexers-master/definitions/v11/f{index}.yml"), options)
+                .start_file(
+                    format!("Indexers-master/definitions/v11/f{index}.yml"),
+                    options,
+                )
                 .unwrap();
         }
         let too_many = writer.finish().unwrap().into_inner();

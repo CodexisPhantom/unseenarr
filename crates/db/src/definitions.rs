@@ -902,12 +902,20 @@ mod tests {
     #[tokio::test]
     async fn a_remote_sync_keeps_a_custom_previous_version() {
         let (db, _dir) = temp_db().await;
-        sync(&db, Some(input(vec![values("a", CUSTOM, "custom v1")])), None)
-            .await
-            .unwrap();
-        sync(&db, Some(input(vec![values("a", CUSTOM, "custom v2")])), None)
-            .await
-            .unwrap();
+        sync(
+            &db,
+            Some(input(vec![values("a", CUSTOM, "custom v1")])),
+            None,
+        )
+        .await
+        .unwrap();
+        sync(
+            &db,
+            Some(input(vec![values("a", CUSTOM, "custom v2")])),
+            None,
+        )
+        .await
+        .unwrap();
         let row = find(&db, "a").await.unwrap().unwrap();
         assert_eq!(row.previous_source.as_deref(), Some(CUSTOM));
         assert_eq!(row.previous_content.as_deref(), Some("custom v1"));
