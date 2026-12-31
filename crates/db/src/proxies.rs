@@ -365,6 +365,11 @@ mod tests {
                 enable_automatic_search: true,
                 enable_interactive_search: true,
                 minimum_delay_seconds: 0,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                prefer_magnet: true,
                 tags: vec![],
             },
         )

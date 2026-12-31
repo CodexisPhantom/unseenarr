@@ -148,6 +148,8 @@ struct Candidate {
     indexer_tags: Vec<i32>,
     /// Retention in days the indexer advertises in its Newznab caps.
     indexer_retention_days: Option<u32>,
+    /// The indexer's minimum seeders (issue #725).
+    indexer_minimum_seeders: Option<u32>,
     payload: Payload,
 }
 
@@ -159,6 +161,7 @@ struct Fetched {
     indexer_tags: Vec<i32>,
     /// Retention in days the indexer advertises in its Newznab caps.
     retention_days: Option<u32>,
+    indexer_minimum_seeders: Option<u32>,
     payloads: Vec<Payload>,
     /// The newest item of the feed, when the feed was not empty.
     marker: Option<(String, Option<String>)>,
@@ -278,6 +281,10 @@ async fn fetch_indexer(
         return Err(IndexerFailure::not_retryable(message));
     }
     let (items, retention_days) = fetch_feed(state, indexer).await?;
+    let indexer_minimum_seeders = indexer
+        .model
+        .minimum_seeders
+        .and_then(|value| u32::try_from(value).ok());
     let Some(newest) = newest(&items) else {
         return Ok(Fetched {
             indexer_id: indexer.model.id,
@@ -285,6 +292,7 @@ async fn fetch_indexer(
             indexer_priority: indexer.model.priority,
             indexer_tags: indexer.tags.clone(),
             retention_days,
+            indexer_minimum_seeders,
             payloads: Vec::new(),
             marker: None,
         });
@@ -304,6 +312,7 @@ async fn fetch_indexer(
         indexer_priority: indexer.model.priority,
         indexer_tags: indexer.tags.clone(),
         retention_days,
+        indexer_minimum_seeders,
         payloads,
         marker: Some(marker),
     })
@@ -443,6 +452,7 @@ async fn grab_movie(
                     indexer_priority: candidate.indexer_priority,
                     indexer_tags: &candidate.indexer_tags,
                     indexer_retention_days: candidate.indexer_retention_days,
+                    indexer_minimum_seeders: candidate.indexer_minimum_seeders,
                 };
                 (candidate, entry)
             }),
@@ -675,6 +685,7 @@ async fn grab_show_season(
                     indexer_priority: candidate.indexer_priority,
                     indexer_tags: &candidate.indexer_tags,
                     indexer_retention_days: candidate.indexer_retention_days,
+                    indexer_minimum_seeders: candidate.indexer_minimum_seeders,
                 };
                 (candidate, entry)
             }),
@@ -892,6 +903,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                     indexer_priority: feed.indexer_priority,
                     indexer_tags: feed.indexer_tags.clone(),
                     indexer_retention_days: feed.retention_days,
+                    indexer_minimum_seeders: feed.indexer_minimum_seeders,
                     payload: payload.clone(),
                 });
             }
@@ -1015,6 +1027,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                             indexer_priority: feed.indexer_priority,
                             indexer_tags: feed.indexer_tags.clone(),
                             indexer_retention_days: feed.retention_days,
+                            indexer_minimum_seeders: feed.indexer_minimum_seeders,
                             payload: payload.clone(),
                         });
                 }

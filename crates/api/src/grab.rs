@@ -23,7 +23,7 @@ use tokio::sync::{
 use unseenarr_core::indexer::{DownloadedRelease, IndexerRelease};
 use unseenarr_core::nzb;
 use unseenarr_core::permission::Permission;
-use unseenarr_core::qbittorrent::{QbClient, QbError};
+use unseenarr_core::qbittorrent::{QbClient, QbError, ShareLimits};
 use unseenarr_core::quality::{Quality, SizeCheck};
 use unseenarr_core::sabnzbd::SabError;
 use unseenarr_core::scoring::Protocol;
@@ -797,15 +797,15 @@ async fn send_to_client_inner(
         let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
         let (client_download_id, added_by_grab) = match &connected {
             ConnectedClient::Qbittorrent(qbittorrent) => {
-                let hash = match &delivery {
+                let (hash, newly_added) = match &delivery {
                     Delivery::TorrentFile { bytes, info_hash } => {
                         let filename = upload_filename(&release.title, "torrent");
                         match qbittorrent.add_file(&category, &filename, bytes).await {
-                            Ok(()) => info_hash.clone(),
+                            Ok(()) => (info_hash.clone(), true),
                             // A duplicate upload is refused with `Fails.`. A listed
                             // torrent with the same hash is reused.
                             Err(QbError::Rejected) => match existing_hash.clone() {
-                                Some(hash) => hash,
+                                Some(hash) => (hash, false),
                                 None => {
                                     return Err(qb_add_failure(
                                         QbError::Rejected,
@@ -819,27 +819,32 @@ async fn send_to_client_inner(
                         }
                     }
                     Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
-                        Ok(Some(hash)) => hash,
+                        Ok(Some(hash)) => (hash, true),
                         // A magnet without a usable btih hash gives no hash, so
                         // the torrent is found again in the list of the category.
                         Ok(None) => match existing_hash.clone() {
-                            Some(hash) => hash,
-                            None => find_added_torrent(
-                                qbittorrent,
-                                &category,
-                                &release.title,
-                                expected_hash.as_deref(),
-                                ADDED_TORRENT_ATTEMPTS,
-                                ADDED_TORRENT_DELAY,
-                            )
-                            .await
-                            .map_err(GrabFailure::stop)?,
+                            Some(hash) => (hash, false),
+                            None => (
+                                find_added_torrent(
+                                    qbittorrent,
+                                    &category,
+                                    &release.title,
+                                    expected_hash.as_deref(),
+                                    ADDED_TORRENT_ATTEMPTS,
+                                    ADDED_TORRENT_DELAY,
+                                )
+                                .await
+                                .map_err(GrabFailure::stop)?,
+                                true,
+                            ),
                         },
                         // qBittorrent refuses a duplicate magnet with `Fails.`.
                         // Only a known info hash can name the existing torrent.
                         Err(error) => {
                             match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
-                                (Some(_), Some(hash), QbError::Rejected) => hash.to_owned(),
+                                (Some(_), Some(hash), QbError::Rejected) => {
+                                    (hash.to_owned(), false)
+                                }
                                 _ => return Err(qb_add_failure(error, listing_without_expected)),
                             }
                         }
@@ -852,6 +857,9 @@ async fn send_to_client_inner(
                         )));
                     }
                 };
+                if newly_added && let Some(indexer) = indexer.as_ref() {
+                    apply_seed_goals(qbittorrent, &hash, &indexer.model, release).await;
+                }
                 let hash = db::downloads::client_item_key(QBITTORRENT, &hash);
                 // Decided on the resolved hash: the lookup above can find a torrent
                 // by name that the listing did not match by hash.
@@ -1074,6 +1082,62 @@ enum Delivery {
     NzbFile { bytes: Vec<u8> },
 }
 
+/// The share limits for a release from one indexer (issue #725). A season
+/// pack uses its own seed time when set, and no set goal leaves the client's
+/// global rule in force.
+fn seed_limits(
+    ratio: Option<f64>,
+    seed_time_minutes: Option<i32>,
+    season_pack_seed_time_minutes: Option<i32>,
+    season_pack: bool,
+) -> Option<ShareLimits> {
+    let seeding_time_minutes = if season_pack {
+        season_pack_seed_time_minutes.or(seed_time_minutes)
+    } else {
+        seed_time_minutes
+    }
+    .map(i64::from);
+    let limits = ShareLimits {
+        ratio_limit: ratio,
+        seeding_time_minutes,
+    };
+    limits.is_set().then_some(limits)
+}
+
+/// Sends the indexer's seed goals to qBittorrent for a torrent the grab just
+/// added (issue #725). A refusal is logged without failing the grab.
+async fn apply_seed_goals(
+    qbittorrent: &QbClient,
+    hash: &str,
+    indexer: &db::entities::indexers::Model,
+    release: &CachedRelease,
+) {
+    let season_pack = matches!(&release.target, CachedTarget::Tv { .. })
+        && matches!(
+            unseenarr_core::tv_release::parse(&release.title).release_type,
+            unseenarr_core::tv_release::TvReleaseType::SeasonPack
+                | unseenarr_core::tv_release::TvReleaseType::MultiSeasonPack
+        );
+    let Some(limits) = seed_limits(
+        indexer.seed_ratio,
+        indexer.seed_time_minutes,
+        indexer.season_pack_seed_time_minutes,
+        season_pack,
+    ) else {
+        return;
+    };
+    if let Err(error) = qbittorrent
+        .set_share_limits(&[hash.to_owned()], limits)
+        .await
+    {
+        tracing::warn!(
+            indexer_id = indexer.id,
+            %error,
+            "could not set the per-torrent share limits"
+        );
+    }
+}
+
 /// Fetches a release file through its indexer's own client, proxy and pacer.
 /// A torrent download may be answered with a redirect to a magnet link. A
 /// body that is not a torrent or NZB is refused before a client is asked.
@@ -1082,20 +1146,33 @@ async fn fetch_delivery(
     release: &CachedRelease,
     indexer: Option<&db::indexers::Indexer>,
 ) -> Result<Delivery, Problem> {
-    if let Some(magnet) = release
+    let magnet = release
         .magnet_url
         .as_deref()
-        .filter(|magnet| !magnet.trim().is_empty())
-    {
+        .filter(|magnet| !magnet.trim().is_empty());
+    let prefer_magnet = indexer.is_none_or(|indexer| indexer.model.prefer_magnet);
+    if prefer_magnet && let Some(magnet) = magnet {
         return Ok(Delivery::Magnet {
             link: magnet.to_owned(),
             redirected: false,
         });
     }
-    let url = release
+    let Some(url) = release
         .download_url
         .as_deref()
-        .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
+        .filter(|url| !url.trim().is_empty())
+    else {
+        return match magnet {
+            Some(magnet) => Ok(Delivery::Magnet {
+                link: magnet.to_owned(),
+                redirected: false,
+            }),
+            None => Err(Problem::validation(
+                "id",
+                "the release has no download link",
+            )),
+        };
+    };
     let indexer =
         indexer.ok_or_else(|| release_download_problem("the indexer is no longer configured"))?;
     let api_key = decrypt(&state.secrets, &indexer.model.api_key).map_err(|_| {
@@ -1651,10 +1728,11 @@ mod tests {
 
     use super::{
         AddedByGrab, choose_client, find_added_torrent, folder_lock_keys, looks_like_html,
-        settle_insert_failure,
+        seed_limits, settle_insert_failure,
     };
     use crate::download_clients::ConnectedClient;
     use sea_orm::ConnectionTrait as _;
+    use unseenarr_core::qbittorrent::ShareLimits;
 
     #[test]
     fn an_xml_comment_is_not_an_html_page() {
@@ -2018,5 +2096,35 @@ mod tests {
         assert_eq!(problem.status, 500);
         assert_eq!(problem.code, "internal");
         server.verify().await;
+    }
+
+    #[test]
+    fn seed_limits_use_the_season_pack_time_when_set() {
+        let limits = |season_pack| seed_limits(Some(1.5), Some(90), Some(240), season_pack);
+        assert_eq!(
+            limits(false),
+            Some(ShareLimits {
+                ratio_limit: Some(1.5),
+                seeding_time_minutes: Some(90),
+            })
+        );
+        assert_eq!(
+            limits(true),
+            Some(ShareLimits {
+                ratio_limit: Some(1.5),
+                seeding_time_minutes: Some(240),
+            })
+        );
+        // A season pack falls back to the normal seed time when unset.
+        assert_eq!(
+            seed_limits(None, Some(90), None, true),
+            Some(ShareLimits {
+                ratio_limit: None,
+                seeding_time_minutes: Some(90),
+            })
+        );
+        // No goal at all keeps the client's global rule.
+        assert_eq!(seed_limits(None, None, None, false), None);
+        assert_eq!(seed_limits(None, None, Some(240), false), None);
     }
 }

@@ -229,6 +229,25 @@ pub struct TorrentProperties {
     pub seeding_time: i64,
 }
 
+/// Per-torrent share limits sent when a torrent is added (issue #725). A
+/// `None` field tells qBittorrent to use its global rule for that limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShareLimits {
+    /// Stop seeding at this ratio.
+    pub ratio_limit: Option<f64>,
+    /// Stop seeding after this many minutes.
+    pub seeding_time_minutes: Option<i64>,
+}
+
+impl ShareLimits {
+    /// True when at least one limit is set; otherwise the client's global rule
+    /// needs no per-torrent call.
+    #[must_use]
+    pub const fn is_set(&self) -> bool {
+        self.ratio_limit.is_some() || self.seeding_time_minutes.is_some()
+    }
+}
+
 impl Torrent {
     /// True while qBittorrent is checking the files of the torrent.
     pub fn is_checking(&self) -> bool {
@@ -624,6 +643,34 @@ impl QbClient {
         if response.text().await.map_err(unavailable)?.trim() == "Fails." {
             return Err(QbError::Rejected);
         }
+        Ok(())
+    }
+
+    /// Sets the per-torrent share limits of `hashes` (issue #725). A limit
+    /// left `None` is sent as -2, which tells qBittorrent to use its global
+    /// setting for that limit.
+    pub async fn set_share_limits(
+        &self,
+        hashes: &[String],
+        limits: ShareLimits,
+    ) -> Result<(), QbError> {
+        let joined = hashes.join("|");
+        let ratio = limits.ratio_limit.unwrap_or(-2.0).to_string();
+        let time = limits.seeding_time_minutes.unwrap_or(-2).to_string();
+        self.call(
+            "the share limit call",
+            Method::POST,
+            "/api/v2/torrents/setShareLimits",
+            |r| {
+                r.form(&[
+                    ("hashes", joined.as_str()),
+                    ("ratioLimit", ratio.as_str()),
+                    ("seedingTimeLimit", time.as_str()),
+                    ("inactiveSeedingTimeLimit", "-2"),
+                ])
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -3215,5 +3262,48 @@ Found",
                 "{state}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn set_share_limits_sends_the_goals_and_global_markers_for_unset_limits() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setShareLimits"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+        client
+            .set_share_limits(
+                &[OURS.to_owned()],
+                ShareLimits {
+                    ratio_limit: Some(1.5),
+                    seeding_time_minutes: Some(120),
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .set_share_limits(
+                &[OURS.to_owned()],
+                ShareLimits {
+                    ratio_limit: None,
+                    seeding_time_minutes: Some(30),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requests_to(&server, "/api/v2/torrents/setShareLimits").await,
+            [
+                format!(
+                    "hashes={OURS}&ratioLimit=1.5&seedingTimeLimit=120&inactiveSeedingTimeLimit=-2"
+                ),
+                format!(
+                    "hashes={OURS}&ratioLimit=-2&seedingTimeLimit=30&inactiveSeedingTimeLimit=-2"
+                ),
+            ]
+        );
     }
 }

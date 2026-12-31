@@ -579,6 +579,8 @@ struct Fetched {
     indexer_tags: Vec<i32>,
     /// Retention in days the indexer advertises in its Newznab caps.
     retention_days: Option<u32>,
+    /// The indexer's minimum seeders (issue #725).
+    indexer_minimum_seeders: Option<u32>,
     payload: IndexerRelease,
 }
 
@@ -588,6 +590,7 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
+    indexer_minimum_seeders: Option<u32>,
     result: Result<(Vec<IndexerRelease>, Option<u32>), IndexerFailure>,
 }
 
@@ -742,6 +745,9 @@ pub(crate) async fn search_tv(
         let stored_key = model.api_key.clone();
         let indexer_priority = model.priority;
         let indexer_tags = indexer.tags.clone();
+        let indexer_minimum_seeders = model
+            .minimum_seeders
+            .and_then(|value| u32::try_from(value).ok());
         let tvdb_id = show.tvdb_id;
         let tmdb_id = show.tmdb_id;
         let imdb_id = show.imdb_id.clone();
@@ -826,6 +832,7 @@ pub(crate) async fn search_tv(
                 indexer_name,
                 indexer_priority,
                 indexer_tags,
+                indexer_minimum_seeders,
                 result,
             }
         });
@@ -845,6 +852,7 @@ pub(crate) async fn search_tv(
                             indexer_priority: outcome.indexer_priority,
                             indexer_tags: outcome.indexer_tags.clone(),
                             retention_days,
+                            indexer_minimum_seeders: outcome.indexer_minimum_seeders,
                             payload,
                         })
                         .collect();
@@ -930,6 +938,7 @@ pub(crate) async fn search_tv(
                     indexer_priority: item.indexer_priority,
                     indexer_tags: &item.indexer_tags,
                     indexer_retention_days: item.retention_days,
+                    indexer_minimum_seeders: item.indexer_minimum_seeders,
                 },
             )
         }),

@@ -4711,7 +4711,18 @@ export interface components {
              *     every back-off wait (issue #336).
              */
             minimumDelaySeconds: number;
+            /**
+             * Format: int32
+             * @description Releases from this indexer with fewer seeders are rejected (issue
+             *     #725). Null keeps the `search.minimum_seeders` setting.
+             */
+            minimumSeeders?: number | null;
             name: string;
+            /**
+             * @description Add a magnet link when a release has both a magnet and a torrent file
+             *     (issue #725).
+             */
+            preferMagnet: boolean;
             /**
              * Format: int32
              * @description 1 to 50. The lower number wins when two releases tie.
@@ -4722,6 +4733,24 @@ export interface components {
              * @description The proxy for this indexer's traffic. Null connects directly.
              */
             proxyId?: number | null;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes for season packs (issue #725). Null
+             *     falls back to `seedTimeMinutes`.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Seed ratio goal sent to qBittorrent when it adds a torrent from this
+             *     indexer (issue #725). Null keeps the client's global rule.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes sent to qBittorrent (issue #725). Null
+             *     keeps the client's global rule.
+             */
+            seedTimeMinutes?: number | null;
             /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
@@ -4777,7 +4806,13 @@ export interface components {
             enabled?: boolean | null;
             /** Format: int32 */
             minimumDelaySeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored minimum seeders; `null` clears it.
+             */
+            minimumSeeders?: number | null;
             name?: string | null;
+            preferMagnet?: boolean | null;
             /** Format: int32 */
             priority?: number | null;
             /**
@@ -4785,6 +4820,21 @@ export interface components {
              * @description Absent keeps the stored choice; `null` clears the proxy.
              */
             proxyId?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored season pack seed time; `null` clears it.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Absent keeps the stored seed ratio; `null` clears it.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored seed time; `null` clears it.
+             */
+            seedTimeMinutes?: number | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
@@ -5571,7 +5621,19 @@ export interface components {
              *     every back-off wait). Defaults to 0 (no spacing or extra floor).
              */
             minimumDelaySeconds?: number;
+            /**
+             * Format: int32
+             * @description Releases from this indexer with fewer seeders are rejected. Absent or
+             *     null keeps the `search.minimum_seeders` setting; 0 turns the check
+             *     off for this indexer.
+             */
+            minimumSeeders?: number | null;
             name: string;
+            /**
+             * @description Add a magnet link when a release has both a magnet and a torrent file.
+             *     Defaults to true.
+             */
+            preferMagnet?: boolean;
             /** Format: int32 */
             priority?: number;
             /**
@@ -5579,6 +5641,24 @@ export interface components {
              * @description The proxy for this indexer's traffic. Absent or null connects directly.
              */
             proxyId?: number | null;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes for season packs, falling back to
+             *     `seedTimeMinutes` when null.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Seed ratio goal sent to qBittorrent. Absent or null keeps the
+             *     client's global rule.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes sent to qBittorrent. Absent or null
+             *     keeps the client's global rule.
+             */
+            seedTimeMinutes?: number | null;
             tags?: number[];
             tvCategories?: number[];
             url: string;

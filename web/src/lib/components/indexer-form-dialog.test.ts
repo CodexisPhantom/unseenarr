@@ -32,6 +32,7 @@ const existing: Indexer = {
 	enableRss: true,
 	enableAutomaticSearch: true,
 	enableInteractiveSearch: true,
+	preferMagnet: true,
 	tags: [],
 	createdAt: '2026-11-25T00:00:00.000Z'
 };

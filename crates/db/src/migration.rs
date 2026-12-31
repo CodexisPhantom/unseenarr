@@ -77,6 +77,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0063RetentionIndexes),
             Box::new(M0064Proxies),
             Box::new(M0065IndexerHistory),
+            Box::new(M0066IndexerSeedGoals),
         ]
     }
 }
@@ -4506,5 +4507,70 @@ CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
              DROP TABLE IF EXISTS indexer_history",
         )
         .await
+    }
+}
+
+struct M0066IndexerSeedGoals;
+
+impl MigrationName for M0066IndexerSeedGoals {
+    fn name(&self) -> &str {
+        "m0066_indexer_seed_goals"
+    }
+}
+
+/// Per-indexer seed goals and minimum seeders (issue #725,
+/// docs/04-database.md, "Search and download tables"). A null goal keeps the
+/// download client's global rule, and a null minimum seeder count keeps the
+/// `search.minimum_seeders` setting.
+#[async_trait::async_trait]
+impl MigrationTrait for M0066IndexerSeedGoals {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "minimum_seeders",
+            "ALTER TABLE indexers ADD COLUMN minimum_seeders integer CHECK (minimum_seeders IS NULL OR minimum_seeders >= 0)",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "seed_ratio",
+            "ALTER TABLE indexers ADD COLUMN seed_ratio real CHECK (seed_ratio IS NULL OR seed_ratio >= 0)",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "seed_time_minutes",
+            "ALTER TABLE indexers ADD COLUMN seed_time_minutes integer CHECK (seed_time_minutes IS NULL OR seed_time_minutes >= 0)",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "season_pack_seed_time_minutes",
+            "ALTER TABLE indexers ADD COLUMN season_pack_seed_time_minutes integer CHECK (season_pack_seed_time_minutes IS NULL OR season_pack_seed_time_minutes >= 0)",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "prefer_magnet",
+            "ALTER TABLE indexers ADD COLUMN prefer_magnet boolean NOT NULL DEFAULT TRUE",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "indexers", "prefer_magnet").await?;
+        drop_column_if_exists(manager, "indexers", "season_pack_seed_time_minutes").await?;
+        drop_column_if_exists(manager, "indexers", "seed_time_minutes").await?;
+        drop_column_if_exists(manager, "indexers", "seed_ratio").await?;
+        drop_column_if_exists(manager, "indexers", "minimum_seeders").await
     }
 }
