@@ -17,14 +17,14 @@ mod tests;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{self, GeneralPurpose, GeneralPurposeConfig};
 use chrono::{DateTime, FixedOffset, Utc};
-use encoding_rs::Encoding;
+use encoding_rs::{EncoderResult, Encoding};
 use fancy_regex::Regex;
 use serde_json::Value as JsonValue;
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -115,6 +115,7 @@ pub struct FilterEngine {
     encoding_label: String,
     encoding: Option<&'static Encoding>,
     now: DateTime<FixedOffset>,
+    deadline: Option<Instant>,
     regexes: HashMap<String, Regex>,
     regex_applications: usize,
 }
@@ -129,6 +130,7 @@ impl FilterEngine {
             encoding_label: "UTF-8".to_owned(),
             encoding: Some(encoding_rs::UTF_8),
             now: current_utc(),
+            deadline: None,
             regexes: HashMap::new(),
             regex_applications: 0,
         }
@@ -148,6 +150,20 @@ impl FilterEngine {
     #[must_use]
     pub fn with_now(mut self, now: DateTime<FixedOffset>) -> Self {
         self.now = now;
+        self
+    }
+
+    /// Sets the deadline after which filter evaluation stops with an error.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Sets a timeout from now after which filter evaluation stops with an error.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Some(Instant::now() + timeout);
         self
     }
 
@@ -193,7 +209,9 @@ impl FilterEngine {
 
         let mut data = input.to_owned();
         for filter in filters {
+            self.check_deadline(filter.name.as_str())?;
             data = self.apply_filter(&data, filter, expander)?;
+            self.check_deadline(filter.name.as_str())?;
             if data.len() > MAX_FILTER_OUTPUT_BYTES {
                 return Err(self.error(
                     filter.name.as_str(),
@@ -268,32 +286,18 @@ impl FilterEngine {
                 let captures = regex
                     .captures(input)
                     .map_err(|error| self.regex_error(name, error))?;
-                let value = match captures {
-                    None => String::new(),
-                    Some(captures) => {
-                        if regex.captures_len() > 1 {
-                            captures
-                                .get(1)
-                                .map_or_else(String::new, |matched| matched.as_str().to_owned())
-                        } else {
-                            captures
-                                .get(0)
-                                .map_or_else(String::new, |matched| matched.as_str().to_owned())
-                        }
-                    }
-                };
+                let value = captures
+                    .and_then(|captures| captures.get(1))
+                    .map_or_else(String::new, |matched| matched.as_str().to_owned());
                 Ok(value)
             }
             FilterName::ReReplace => {
                 let items = self.list_args(name, args)?;
-                let pattern = items.first().ok_or_else(|| {
-                    self.error(name, "expected pattern and replacement arguments")
-                })?;
-                let replacement = items.get(1).ok_or_else(|| {
-                    self.error(name, "expected pattern and replacement arguments")
-                })?;
-                let pattern = arg_text(pattern);
-                let replacement = arg_text(replacement);
+                if items.len() != 2 {
+                    return Err(self.error(name, "expected pattern and replacement arguments"));
+                }
+                let pattern = arg_text(&items[0]);
+                let replacement = arg_text(&items[1]);
                 let replacement = self.expand_argument(name, expander, &replacement)?;
                 self.count_regex_application(name)?;
                 let regex = self.compiled_regex(name, &pattern)?;
@@ -302,6 +306,7 @@ impl FilterEngine {
                     input,
                     &replacement,
                     MAX_FILTER_OUTPUT_BYTES,
+                    self.deadline,
                 )
                 .map_err(|error| match error {
                     regex_replace::ReplaceError::Regex(error) => self.regex_error(name, error),
@@ -309,11 +314,14 @@ impl FilterEngine {
                         name,
                         format!("filter output exceeds {MAX_FILTER_OUTPUT_BYTES} bytes"),
                     ),
+                    regex_replace::ReplaceError::DeadlineExceeded => {
+                        self.error(name, "filter deadline exceeded")
+                    }
                 })
             }
             FilterName::Split => {
                 let items = self.list_args(name, args)?;
-                if items.len() < 2 {
+                if items.len() != 2 {
                     return Err(self.error(name, "expected separator and position arguments"));
                 }
                 let separator = arg_text(&items[0]);
@@ -349,17 +357,14 @@ impl FilterEngine {
             }
             FilterName::Replace => {
                 let items = self.list_args(name, args)?;
-                let from = items
-                    .first()
-                    .ok_or_else(|| self.error(name, "expected search and replacement arguments"))?;
-                let to = items
-                    .get(1)
-                    .ok_or_else(|| self.error(name, "expected search and replacement arguments"))?;
-                let from = arg_text(from);
+                if items.len() != 2 {
+                    return Err(self.error(name, "expected search and replacement arguments"));
+                }
+                let from = arg_text(&items[0]);
                 if from.is_empty() {
                     return Err(self.error(name, "search text must not be empty"));
                 }
-                let to = arg_text(to);
+                let to = arg_text(&items[1]);
                 let to = self.expand_argument(name, expander, &to)?;
                 replace_all_bounded(input, &from, &to, MAX_FILTER_OUTPUT_BYTES).map_err(|()| {
                     self.error(
@@ -407,8 +412,18 @@ impl FilterEngine {
                 output.push_str(&suffix);
                 Ok(output)
             }
-            FilterName::ToLower => Ok(input.to_lowercase()),
-            FilterName::ToUpper => Ok(input.to_uppercase()),
+            FilterName::ToLower => map_case(input, MAX_FILTER_OUTPUT_BYTES, false).map_err(|()| {
+                self.error(
+                    name,
+                    format!("filter output exceeds {MAX_FILTER_OUTPUT_BYTES} bytes"),
+                )
+            }),
+            FilterName::ToUpper => map_case(input, MAX_FILTER_OUTPUT_BYTES, true).map_err(|()| {
+                self.error(
+                    name,
+                    format!("filter output exceeds {MAX_FILTER_OUTPUT_BYTES} bytes"),
+                )
+            }),
             FilterName::Base64Decode => {
                 const DECODE: GeneralPurpose = GeneralPurpose::new(
                     &alphabet::STANDARD,
@@ -447,17 +462,20 @@ impl FilterEngine {
             }
             FilterName::UrlEncode => {
                 let encoding = self.resolve_encoding(name)?;
-                let output = url_encode(input, encoding);
-                if output.len() > MAX_FILTER_OUTPUT_BYTES {
-                    return Err(self.error(
+                url_encode(input, encoding, MAX_FILTER_OUTPUT_BYTES).map_err(|()| {
+                    self.error(
                         name,
                         format!("filter output exceeds {MAX_FILTER_OUTPUT_BYTES} bytes"),
-                    ));
-                }
-                Ok(output)
+                    )
+                })
             }
             FilterName::HtmlDecode => Ok(html::decode(input)),
-            FilterName::HtmlEncode => Ok(html::encode(input)),
+            FilterName::HtmlEncode => html::encode(input, MAX_FILTER_OUTPUT_BYTES).map_err(|()| {
+                self.error(
+                    name,
+                    format!("filter output exceeds {MAX_FILTER_OUTPUT_BYTES} bytes"),
+                )
+            }),
             FilterName::TimeAgo | FilterName::RelTime => date::from_time_ago(input, self.now)
                 .map(date::format_filter_date)
                 .map_err(|reason| self.error(name, reason)),
@@ -480,14 +498,11 @@ impl FilterEngine {
             }
             FilterName::JsonJoinArray => {
                 let items = self.list_args(name, args)?;
-                let path = items.first().ok_or_else(|| {
-                    self.error(name, "expected JSON path and separator arguments")
-                })?;
-                let separator = items.get(1).ok_or_else(|| {
-                    self.error(name, "expected JSON path and separator arguments")
-                })?;
-                let path = arg_text(path);
-                let separator = arg_text(separator);
+                if items.len() != 2 {
+                    return Err(self.error(name, "expected JSON path and separator arguments"));
+                }
+                let path = arg_text(&items[0]);
+                let separator = arg_text(&items[1]);
                 json_join_array(input, &path, &separator).map_err(|reason| self.error(name, reason))
             }
             FilterName::HexDump | FilterName::StrDump => Ok(input.to_owned()),
@@ -504,6 +519,16 @@ impl FilterEngine {
             filter: filter.to_owned(),
             reason: reason.into(),
         }
+    }
+
+    fn check_deadline(&self, filter: &str) -> Result<(), FilterError> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(self.error(filter, "filter deadline exceeded"));
+        }
+        Ok(())
     }
 
     fn scalar_arg<'a>(
@@ -724,30 +749,36 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn url_encode(input: &str, encoding: &'static Encoding) -> String {
-    let (encoded, _, _) = encoding.encode(input);
+fn url_encode(input: &str, encoding: &'static Encoding, limit: usize) -> Result<String, ()> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut output = String::with_capacity(encoded.len());
-    for &byte in encoded.iter() {
+    let mut output = String::new();
+    for_each_encoded_byte(input, encoding, |byte| {
         let character = char::from(byte);
         if character.is_ascii_alphanumeric()
             || matches!(character, '-' | '_' | '.' | '!' | '*' | '(' | ')')
         {
-            output.push(character);
+            push_char_bounded(&mut output, character, limit)
         } else if byte == b' ' {
-            output.push('+');
+            push_char_bounded(&mut output, '+', limit)
         } else {
+            if output.len().saturating_add(3) > limit {
+                return Err(());
+            }
             output.push('%');
             output.push(char::from(HEX[usize::from(byte >> 4)]));
             output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            Ok(())
         }
-    }
-    output
+    })?;
+    Ok(output)
 }
 
 fn url_decode(input: &str, encoding: &'static Encoding) -> String {
-    let (encoded, _, _) = encoding.encode(input);
-    let bytes = encoded.as_ref();
+    let mut bytes = Vec::with_capacity(input.len());
+    let _ = for_each_encoded_byte(input, encoding, |byte| {
+        bytes.push(byte);
+        Ok(())
+    });
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -773,6 +804,70 @@ fn url_decode(input: &str, encoding: &'static Encoding) -> String {
     }
     let (text, _) = encoding.decode_without_bom_handling(&decoded);
     text.into_owned()
+}
+
+fn for_each_encoded_byte(
+    input: &str,
+    encoding: &'static Encoding,
+    mut sink: impl FnMut(u8) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if encoding == encoding_rs::UTF_8 {
+        for &byte in input.as_bytes() {
+            sink(byte)?;
+        }
+        return Ok(());
+    }
+    let mut encoder = encoding.new_encoder();
+    let mut buffer = [0_u8; 256];
+    let mut remaining = input;
+    loop {
+        let last = remaining.is_empty();
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(remaining, &mut buffer, last);
+        for &byte in &buffer[..written] {
+            sink(byte)?;
+        }
+        remaining = &remaining[read..];
+        match result {
+            EncoderResult::InputEmpty => {
+                if last {
+                    return Ok(());
+                }
+            }
+            EncoderResult::OutputFull => {}
+            EncoderResult::Unmappable(_) => {
+                sink(b'?')?;
+                if read == 0 && !remaining.is_empty() {
+                    let character = remaining.chars().next().ok_or(())?;
+                    remaining = &remaining[character.len_utf8()..];
+                }
+            }
+        }
+    }
+}
+
+fn push_char_bounded(output: &mut String, character: char, limit: usize) -> Result<(), ()> {
+    if output.len().saturating_add(character.len_utf8()) > limit {
+        return Err(());
+    }
+    output.push(character);
+    Ok(())
+}
+
+fn map_case(input: &str, limit: usize, upper: bool) -> Result<String, ()> {
+    let mut output = String::new();
+    for character in input.chars() {
+        if upper {
+            for mapped in character.to_uppercase() {
+                push_char_bounded(&mut output, mapped, limit)?;
+            }
+        } else {
+            for mapped in character.to_lowercase() {
+                push_char_bounded(&mut output, mapped, limit)?;
+            }
+        }
+    }
+    Ok(output)
 }
 
 fn valid_file_name(input: &str) -> String {

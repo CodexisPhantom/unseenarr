@@ -65,13 +65,13 @@ pub(super) fn parse_datetime_with_layout(
                     .bytes()
                     .take_while(u8::is_ascii_alphabetic)
                     .count();
-                if !(2..=5).contains(&letters) {
+                let abbreviation = &remaining[..letters];
+                let is_zulu = letters == 1 && abbreviation.eq_ignore_ascii_case("Z");
+                if !is_zulu && !(2..=5).contains(&letters) {
                     return None;
                 }
-                let abbreviation = &remaining[..letters];
-                parsed
-                    .set_offset(i64::from(timezone_abbreviation_offset(abbreviation)))
-                    .ok()?;
+                let offset = timezone_abbreviation_offset(abbreviation)?;
+                parsed.set_offset(i64::from(offset)).ok()?;
                 remaining = &remaining[letters..];
             }
             Token::OffsetHours { allow_zulu } => {
@@ -130,6 +130,7 @@ pub fn parse_unknown_date(
     if trimmed.bytes().all(|byte| byte.is_ascii_digit())
         && let Ok(seconds) = trimmed.parse::<i64>()
         && let Some(utc) = DateTime::from_timestamp(seconds, 0)
+        && (1..=9999).contains(&utc.year())
     {
         return Some(utc.with_timezone(now.offset()));
     }
@@ -357,6 +358,9 @@ fn match_fraction(rest: &str) -> Option<(usize, Token)> {
         let digit = bytes[1];
         if digit == b'0' || digit == b'9' {
             let run = bytes[1..].iter().take_while(|byte| **byte == digit).count();
+            if bytes.get(run + 1).is_some_and(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
             return Some((
                 run + 1,
                 Token::Fraction {
@@ -424,6 +428,7 @@ fn match_token(rest: &str) -> Option<(usize, Token)> {
         ("Z07:00", Token::Item(Item::Fixed(Fixed::TimezoneOffsetZ))),
         ("Z0700", Token::Item(Item::Fixed(Fixed::TimezoneOffsetZ))),
         ("Z07", Token::OffsetHours { allow_zulu: true }),
+        ("Z", Token::Item(Item::Fixed(Fixed::TimezoneOffsetZ))),
         ("2006", Token::Item(Item::Numeric(Numeric::Year, Pad::Zero))),
         (
             "06",
@@ -512,34 +517,34 @@ fn parse_fraction(
     Some((after_dot + count, value))
 }
 
-fn timezone_abbreviation_offset(abbreviation: &str) -> i32 {
+fn timezone_abbreviation_offset(abbreviation: &str) -> Option<i32> {
     const HOUR: i32 = 3_600;
     let upper = abbreviation.to_ascii_uppercase();
     match upper.as_str() {
-        "UTC" | "GMT" | "UT" | "Z" | "WET" => 0,
-        "CST" => -6 * HOUR,
-        "EST" => -5 * HOUR,
-        "MST" | "PDT" => -7 * HOUR,
-        "PST" => -8 * HOUR,
-        "EDT" | "CDT" | "AST" => -4 * HOUR,
-        "AKST" => -9 * HOUR,
-        "AKDT" => -8 * HOUR,
-        "HST" => -10 * HOUR,
-        "NST" => -3 * HOUR - 30 * 60,
-        "NDT" => -2 * HOUR - 30 * 60,
-        "BST" | "WEST" | "CET" => HOUR,
-        "CEST" | "EET" | "SAST" => 2 * HOUR,
-        "EEST" | "MSK" | "EAT" => 3 * HOUR,
-        "IST" => 5 * HOUR + 30 * 60,
-        "SGT" | "HKT" | "AWST" | "CST-CHINA" => 8 * HOUR,
-        "JST" | "KST" => 9 * HOUR,
-        "ACST" => 9 * HOUR + 30 * 60,
-        "ACDT" => 10 * HOUR + 30 * 60,
-        "AEST" => 10 * HOUR,
-        "AEDT" => 11 * HOUR,
-        "NZST" => 12 * HOUR,
-        "NZDT" => 13 * HOUR,
-        _ => 0,
+        "UTC" | "GMT" | "UT" | "Z" | "WET" => Some(0),
+        "CST" | "MDT" => Some(-6 * HOUR),
+        "EST" => Some(-5 * HOUR),
+        "MST" | "PDT" => Some(-7 * HOUR),
+        "PST" => Some(-8 * HOUR),
+        "EDT" | "CDT" | "AST" => Some(-4 * HOUR),
+        "AKST" => Some(-9 * HOUR),
+        "AKDT" => Some(-8 * HOUR),
+        "HST" => Some(-10 * HOUR),
+        "NST" => Some(-3 * HOUR - 30 * 60),
+        "NDT" => Some(-2 * HOUR - 30 * 60),
+        "BST" | "WEST" | "CET" => Some(HOUR),
+        "CEST" | "EET" | "SAST" => Some(2 * HOUR),
+        "EEST" | "MSK" | "EAT" => Some(3 * HOUR),
+        "IST" => Some(5 * HOUR + 30 * 60),
+        "SGT" | "HKT" | "AWST" => Some(8 * HOUR),
+        "JST" | "KST" => Some(9 * HOUR),
+        "ACST" => Some(9 * HOUR + 30 * 60),
+        "ACDT" => Some(10 * HOUR + 30 * 60),
+        "AEST" => Some(10 * HOUR),
+        "AEDT" => Some(11 * HOUR),
+        "NZST" => Some(12 * HOUR),
+        "NZDT" => Some(13 * HOUR),
+        _ => None,
     }
 }
 
@@ -737,7 +742,7 @@ fn parse_time_remainder(input: &str, now: DateTime<FixedOffset>) -> Option<Parse
         "hh:mm:ss tt",
         "hh:mm:sstt",
         "h tt",
-        "hht tt",
+        "hh tt",
     ];
     for base in BASE_LAYOUTS {
         for suffix in ["", " zzz", " z", " MST"] {
@@ -832,21 +837,47 @@ fn has_ago_word(input: &str) -> bool {
 }
 
 fn add_missing_year(input: &str, now: DateTime<FixedOffset>) -> String {
+    let reference_year = reference_year_for(input, now);
     if let Some((prefix, rest)) = input.split_once(char::is_whitespace) {
         if let Some(enough) = split_two_digit_date(prefix) {
-            return format!("{}-{enough} {rest}", now.year());
+            return format!("{}-{enough} {rest}", reference_year);
         }
     } else if let Some(enough) = split_two_digit_date(input) {
-        return format!("{}-{enough}", now.year());
+        return format!("{}-{enough}", reference_year);
     }
 
     if let Some(regex) = MISSING_YEAR_TWO.as_ref()
         && let Some(captures) = regex.captures(input)
         && let (Some(date), Some(time)) = (captures.get(1), captures.get(2))
     {
-        return format!("{} {} {}", date.as_str(), now.year(), time.as_str());
+        return format!("{} {} {}", date.as_str(), reference_year, time.as_str());
     }
     input.to_owned()
+}
+
+fn reference_year_for(input: &str, now: DateTime<FixedOffset>) -> i32 {
+    let offset = find_time_in(input)
+        .and_then(|parsed| parsed.offset)
+        .or_else(|| trailing_timezone(input))
+        .unwrap_or(*now.offset());
+    now.with_timezone(&offset).year()
+}
+
+fn trailing_timezone(input: &str) -> Option<FixedOffset> {
+    let trimmed = input.trim();
+    if let Some(offset) = parse_trailing_timezone(trimmed) {
+        return Some(offset);
+    }
+    let regex = TIMEZONE.as_ref()?;
+    for captures in regex.captures_iter(trimmed) {
+        let Some(zone) = captures.name("tz") else {
+            continue;
+        };
+        if zone.end() == trimmed.len() {
+            return parse_timezone(zone.as_str());
+        }
+    }
+    None
 }
 
 fn split_two_digit_date(prefix: &str) -> Option<&str> {
@@ -868,8 +899,7 @@ fn parse_fuzzy(input: &str, now: DateTime<FixedOffset>) -> Option<DateTime<Fixed
         &MONTH_DAY,
         &DAY_MONTH,
     ];
-    let reference_year = now.year();
-
+    let mut saw_date_candidate = false;
     for pattern in patterns {
         let Some(regex) = pattern.as_ref() else {
             continue;
@@ -878,10 +908,7 @@ fn parse_fuzzy(input: &str, now: DateTime<FixedOffset>) -> Option<DateTime<Fixed
             let Some(full) = captures.get(0) else {
                 continue;
             };
-            let Some(date) = parse_fuzzy_capture(&captures, reference_year) else {
-                continue;
-            };
-
+            saw_date_candidate = true;
             let remainder = format!("{}{}", &input[..full.start()], &input[full.end()..]);
             let (time, offset) = if let Some(parsed_time) = find_time_in(&remainder) {
                 (
@@ -893,10 +920,17 @@ fn parse_fuzzy(input: &str, now: DateTime<FixedOffset>) -> Option<DateTime<Fixed
             } else {
                 (NaiveTime::MIN, *now.offset())
             };
+            let reference_year = now.with_timezone(&offset).year();
+            let Some(date) = parse_fuzzy_capture(&captures, reference_year) else {
+                continue;
+            };
             return offset.from_local_datetime(&date.and_time(time)).single();
         }
     }
 
+    if saw_date_candidate {
+        return None;
+    }
     let parsed_time = find_time_in(input)?;
     let offset = parsed_time.offset.unwrap_or(*now.offset());
     let date = now.with_timezone(&offset).date_naive();
@@ -907,13 +941,6 @@ fn parse_fuzzy(input: &str, now: DateTime<FixedOffset>) -> Option<DateTime<Fixed
 
 fn parse_fuzzy_capture(captures: &regex::Captures<'_>, reference_year: i32) -> Option<NaiveDate> {
     if let (Some(month), Some(day)) = (captures.name("month"), captures.name("day")) {
-        if let Some(sep1) = captures.name("sep1")
-            && captures
-                .name("sep2")
-                .is_none_or(|sep2| sep2.as_str() != sep1.as_str())
-        {
-            return None;
-        }
         let year = match captures.name("year") {
             Some(year) => parse_year(year.as_str())?,
             None => reference_year,
@@ -927,6 +954,13 @@ fn parse_fuzzy_capture(captures: &regex::Captures<'_>, reference_year: i32) -> O
         captures.name("second"),
         captures.name("year"),
     ) {
+        if let Some(sep1) = captures.name("sep1")
+            && captures
+                .name("sep2")
+                .is_none_or(|sep2| sep2.as_str() != sep1.as_str())
+        {
+            return None;
+        }
         let first_value: u32 = first.as_str().parse().ok()?;
         let second_value: u32 = second.as_str().parse().ok()?;
         let (month, day) = if first_value > 12 && second_value <= 12 {
@@ -1088,5 +1122,5 @@ fn parse_timezone(text: &str) -> Option<FixedOffset> {
         }
         return FixedOffset::east_opt(sign * (hours * 3_600 + minutes * 60));
     }
-    FixedOffset::east_opt(timezone_abbreviation_offset(text))
+    timezone_abbreviation_offset(text).and_then(FixedOffset::east_opt)
 }

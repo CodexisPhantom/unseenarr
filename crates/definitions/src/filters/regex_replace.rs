@@ -1,6 +1,7 @@
 //! Regular expression helpers for the value filters.
 
 use std::borrow::Cow;
+use std::time::Instant;
 
 use fancy_regex::{Captures, Regex};
 
@@ -11,6 +12,8 @@ pub(super) enum ReplaceError {
     Regex(fancy_regex::Error),
     /// The result grew past the filter output limit.
     OutputTooLarge,
+    /// The filter deadline passed.
+    DeadlineExceeded,
 }
 
 /// Translates the .NET Unicode property names real definitions use.
@@ -41,6 +44,7 @@ pub(super) fn translate_pattern(pattern: &str) -> Cow<'_, str> {
     let mut index = 0;
     let mut changed = false;
     let mut in_class = false;
+    let mut class_start = false;
     let mut last_class_escape = false;
 
     while index < pattern.len() {
@@ -57,6 +61,7 @@ pub(super) fn translate_pattern(pattern: &str) -> Cow<'_, str> {
             if next == '\\' {
                 output.push_str("\\\\");
                 index += 2;
+                class_start = false;
                 last_class_escape = false;
                 continue;
             }
@@ -77,33 +82,46 @@ pub(super) fn translate_pattern(pattern: &str) -> Cow<'_, str> {
                     output.push_str(&pattern[index..index + consumed]);
                 }
                 index += consumed;
+                class_start = false;
                 last_class_escape = in_class;
                 continue;
             }
             output.push('\\');
             output.push(next);
             index += 1 + next.len_utf8();
+            class_start = false;
             last_class_escape =
                 in_class && matches!(next, 's' | 'S' | 'd' | 'D' | 'w' | 'W' | 'x' | 'u' | 'U');
             continue;
         }
 
         if in_class {
-            if character == ']' {
+            if class_start && character == '^' {
+                output.push(character);
+            } else if character == ']' && class_start {
+                output.push_str("\\]");
+                changed = true;
+                class_start = false;
+            } else if character == ']' {
                 in_class = false;
+                class_start = false;
                 output.push(character);
             } else if character == '[' {
                 output.push_str("\\[");
                 changed = true;
+                class_start = false;
             } else if character == '-' && last_class_escape {
                 output.push_str("\\-");
                 changed = true;
+                class_start = false;
             } else {
                 output.push(character);
+                class_start = false;
             }
             last_class_escape = false;
         } else if character == '[' {
             in_class = true;
+            class_start = true;
             last_class_escape = false;
             output.push(character);
         } else {
@@ -124,11 +142,13 @@ pub(super) fn replace_all_bounded(
     input: &str,
     replacement: &str,
     limit: usize,
+    deadline: Option<Instant>,
 ) -> Result<String, ReplaceError> {
     let mut output = String::new();
     let mut last_end = 0;
 
     for captures in regex.captures_iter(input) {
+        check_deadline(deadline)?;
         let captures = captures.map_err(ReplaceError::Regex)?;
         let Some(full) = captures.get(0) else {
             continue;
@@ -139,12 +159,20 @@ pub(super) fn replace_all_bounded(
             continue;
         }
         append_limited(&mut output, &input[last_end..start], limit)?;
-        append_replacement(&mut output, replacement, &captures, limit)?;
+        append_replacement(regex, &mut output, replacement, &captures, limit)?;
         last_end = end;
     }
 
+    check_deadline(deadline)?;
     append_limited(&mut output, &input[last_end..], limit)?;
     Ok(output)
+}
+
+fn check_deadline(deadline: Option<Instant>) -> Result<(), ReplaceError> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(ReplaceError::DeadlineExceeded);
+    }
+    Ok(())
 }
 
 /// Expands a .NET replacement template into `output`.
@@ -152,6 +180,7 @@ pub(super) fn replace_all_bounded(
 /// Unlike `fancy-regex`'s own expansion, .NET reads `$1S` as group 1 followed
 /// by `S`. Definitions use that form in titles such as `$1S$2E$3`.
 fn append_replacement(
+    regex: &Regex,
     output: &mut String,
     template: &str,
     captures: &Captures<'_, str>,
@@ -178,7 +207,7 @@ fn append_replacement(
         {
             let name = &inner[..close];
             let consumed = 1 + 1 + close + 1;
-            if let Some(value) = group_value(captures, name) {
+            if let Some(value) = group_value(regex, captures, name) {
                 append_limited(output, value, limit)?;
             } else {
                 append_limited(output, &rest[..consumed], limit)?;
@@ -195,7 +224,8 @@ fn append_replacement(
             let consumed = 1 + digit_count;
             let digits = &after[..digit_count];
             if let Ok(index) = digits.parse::<usize>() {
-                if let Some(value) = captures.get(index).map(|matched| matched.as_str()) {
+                if index < captures.len() {
+                    let value = captures.get(index).map_or("", |matched| matched.as_str());
                     append_limited(output, value, limit)?;
                 } else {
                     append_limited(output, &rest[..consumed], limit)?;
@@ -221,12 +251,20 @@ fn append_replacement(
     Ok(())
 }
 
-fn group_value<'c>(captures: &'c Captures<'_, str>, name: &str) -> Option<&'c str> {
+fn group_value<'c>(regex: &Regex, captures: &'c Captures<'_, str>, name: &str) -> Option<&'c str> {
     if let Ok(index) = name.parse::<usize>() {
-        captures.get(index).map(|matched| matched.as_str())
-    } else {
-        captures.name(name).map(|matched| matched.as_str())
+        if index >= captures.len() {
+            return None;
+        }
+        return Some(captures.get(index).map_or("", |matched| matched.as_str()));
     }
+    if !regex
+        .capture_names()
+        .any(|candidate| candidate == Some(name))
+    {
+        return None;
+    }
+    Some(captures.name(name).map_or("", |matched| matched.as_str()))
 }
 
 fn append_limited(output: &mut String, text: &str, limit: usize) -> Result<(), ReplaceError> {

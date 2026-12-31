@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset};
 
@@ -381,6 +382,75 @@ fn re_replace_follows_dotnet_replacement_and_lookaround() {
         .expect("swap"),
         "BA"
     );
+    // Existing groups that did not participate expand to empty. Missing
+    // groups and names stay literal.
+    assert_eq!(
+        apply(
+            "dummy",
+            "a",
+            &[list(
+                FilterName::ReReplace,
+                vec![text("(a)|(b)"), text("<$1><$2>")]
+            )]
+        )
+        .expect("unmatched numeric group"),
+        "<a><>"
+    );
+    assert_eq!(
+        apply(
+            "dummy",
+            "a",
+            &[list(
+                FilterName::ReReplace,
+                vec![text("(?P<x>a)|(?P<y>b)"), text("<${x}><${y}>")]
+            )]
+        )
+        .expect("unmatched named group"),
+        "<a><>"
+    );
+    assert_eq!(
+        apply(
+            "dummy",
+            "a",
+            &[list(FilterName::ReReplace, vec![text("(a)"), text("$2")])]
+        )
+        .expect("missing numeric group"),
+        "$2"
+    );
+    assert_eq!(
+        apply(
+            "dummy",
+            "a",
+            &[list(
+                FilterName::ReReplace,
+                vec![text("(a)"), text("${missing}")]
+            )]
+        )
+        .expect("missing named group"),
+        "${missing}"
+    );
+    // .NET treats a leading ] after [ or [^ as a class member.
+    assert_eq!(
+        apply(
+            "dummy",
+            "a]b[c",
+            &[list(FilterName::ReReplace, vec![text("[]a[b]"), text(".")])]
+        )
+        .expect("leading bracket class"),
+        "....c"
+    );
+    assert_eq!(
+        apply(
+            "dummy",
+            "a]b[c",
+            &[list(
+                FilterName::ReReplace,
+                vec![text("[^]a[b]"), text(".")]
+            )]
+        )
+        .expect("negated leading bracket class"),
+        "a]b[."
+    );
 
     // Lookaround from arabp2p and animetosho-xyz.
     assert_eq!(
@@ -484,18 +554,38 @@ fn re_replace_follows_dotnet_replacement_and_lookaround() {
     assert_eq!(
         engine
             .apply_filters_with(
-                "Title (RU)",
+                "Title (Привет)",
                 &[list(
                     FilterName::ReReplace,
                     vec![
-                        text("(\\([\\p{IsCyrillic}\\W]+\\))"),
+                        text("(\\([\\p{IsCyrillic}\\W]+\\))|(^[\\p{IsCyrillic}\\W\\d]+\\/ )|([\\p{IsCyrillic} \\-]+,+)|([\\p{IsCyrillic}]+)"),
                         text("{{ if .Config.stripcyrillic }}{{ else }}$1$2$3$4{{ end }}"),
                     ]
                 )],
                 &expander
             )
             .expect("templated re_replace"),
-        "Title (RU)"
+        "Title (Привет)"
+    );
+    let strip = MapExpander::new(&[(
+        "{{ if .Config.stripcyrillic }}{{ else }}$1$2$3$4{{ end }}",
+        "",
+    )]);
+    assert_eq!(
+        engine
+            .apply_filters_with(
+                "Title (Привет)",
+                &[list(
+                    FilterName::ReReplace,
+                    vec![
+                        text("(\\([\\p{IsCyrillic}\\W]+\\))|(^[\\p{IsCyrillic}\\W\\d]+\\/ )|([\\p{IsCyrillic} \\-]+,+)|([\\p{IsCyrillic}]+)"),
+                        text("{{ if .Config.stripcyrillic }}{{ else }}$1$2$3$4{{ end }}"),
+                    ]
+                )],
+                &strip
+            )
+            .expect("templated strip"),
+        "Title "
     );
 }
 
@@ -531,8 +621,8 @@ fn regexp_takes_capture_one_and_handles_no_match() {
     );
     assert_eq!(
         apply("dummy", "an ova", &[single(FilterName::Regexp, "(?i)OVA")])
-            .expect("group zero fallback"),
-        "ova"
+            .expect("no capture group"),
+        ""
     );
     let invalid = apply("bad", "x", &[single(FilterName::Regexp, "(")]).expect_err("bad regex");
     assert_eq!(invalid.definition, "bad");
@@ -589,7 +679,7 @@ fn regex_pattern_and_session_limits_are_enforced() {
     assert!(error.reason.contains("64"));
 
     let mut engine = new_engine("limits");
-    let filter = single(FilterName::Regexp, "a");
+    let filter = single(FilterName::Regexp, "(a)");
     for _ in 0..MAX_REGEX_APPLICATIONS {
         assert_eq!(
             engine
@@ -772,6 +862,28 @@ fn dateparse_and_timeparse_keep_the_definition_timezone() {
             "2023-05-10 14:30:00 +08",
             "2023-05-10T14:30:00+08:00",
         ),
+        ("2006.01.02", "2023.05.10", "2023-05-10T00:00:00+00:00"),
+        ("02.01.2006", "10.05.2023", "2023-05-10T00:00:00+00:00"),
+        (
+            "2006-01-02 15:04:05Z",
+            "2023-05-10 14:30:00Z",
+            "2023-05-10T14:30:00+00:00",
+        ),
+        (
+            "2006-01-02 15:04:05 Z",
+            "2023-05-10 14:30:00 Z",
+            "2023-05-10T14:30:00+00:00",
+        ),
+        (
+            "2006-01-02 15:04:05 MST",
+            "2023-05-10 14:30:00 MDT",
+            "2023-05-10T14:30:00-06:00",
+        ),
+        (
+            "2006-01-02 15:04:05 MST",
+            "2023-05-10 14:30:00 Z",
+            "2023-05-10T14:30:00+00:00",
+        ),
     ];
     for (layout, input, expected) in go_cases {
         let output =
@@ -823,6 +935,27 @@ fn dateparse_and_timeparse_keep_the_definition_timezone() {
             apply("dummy", input, &[single(FilterName::DateParse, layout)]).expect("date layout");
         assert_eq!(output, formatted(expected), "{layout} {input}");
     }
+
+    let plus_two = DateTime::parse_from_rfc3339("2024-01-10T12:00:00+02:00").expect("fixed time");
+    assert_eq!(
+        new_engine("dummy")
+            .with_now(plus_two)
+            .apply_filters(
+                "2023-05-10 14:30:00Z",
+                &[single(FilterName::DateParse, "yyyy-MM-dd HH:mm:ssZ")],
+            )
+            .expect("zulu suffix"),
+        formatted("2023-05-10T14:30:00+00:00")
+    );
+    assert_eq!(
+        apply(
+            "dummy",
+            "2023-05-10 14:30:00 XYZ",
+            &[single(FilterName::DateParse, "yyyy-MM-dd HH:mm:ss MST")]
+        )
+        .expect("unknown timezone"),
+        "2023-05-10 14:30:00 XYZ"
+    );
 
     // timeparse from comicat uses the current date with the stated offset.
     let output = new_engine("comicat")
@@ -984,6 +1117,52 @@ fn timeago_reltime_and_fuzzytime_follow_prowlarr() {
 }
 
 #[test]
+fn fuzzytime_rejects_invalid_dates_and_respects_offsets() {
+    for input in ["15-05 14:00", "05/10-2023", "05/10-2023 14:00"] {
+        let error = new_engine("fuzzy")
+            .apply_filters(input, &[no_args(FilterName::FuzzyTime)])
+            .expect_err(input);
+        assert_eq!(error.filter, "fuzzytime", "{input}");
+        assert!(error.reason.contains("cannot parse date"), "{input}");
+    }
+    assert_eq!(
+        new_engine("fuzzy")
+            .apply_filters("05/10/2023", &[no_args(FilterName::FuzzyTime)])
+            .expect("same separators"),
+        formatted("2023-05-10T00:00:00+00:00")
+    );
+
+    // The reference year for a date without a year follows the parsed offset.
+    let boundary = DateTime::parse_from_rfc3339("2024-12-31T23:30:00+00:00").expect("fixed time");
+    assert_eq!(
+        new_engine("fuzzy")
+            .with_now(boundary)
+            .apply_filters("01-01 10:00 +02:00", &[no_args(FilterName::FuzzyTime)])
+            .expect("offset reference year"),
+        formatted("2025-01-01T10:00:00+02:00")
+    );
+
+    // hh tt in relative time parsing.
+    assert_eq!(
+        new_engine("fuzzy")
+            .apply_filters("Today at 01 PM", &[no_args(FilterName::FuzzyTime)])
+            .expect("hour with am/pm"),
+        formatted("2024-01-10T13:00:00+00:00")
+    );
+
+    // Unix timestamps are limited to years 1 through 9999.
+    let now = fixed_now();
+    assert!(parse_unknown_date("253402300799", now).is_some());
+    assert!(parse_unknown_date("253402300800", now).is_none());
+    // Prowlarr FromUnknown reads every all-digit value as Unix seconds,
+    // including an eight-digit YYYYMMDD value.
+    assert_eq!(
+        parse_unknown_date("20230510", now),
+        DateTime::from_timestamp(20230510, 0).map(|utc| utc.with_timezone(now.offset()))
+    );
+}
+
+#[test]
 fn html_filters_decode_and_encode_like_webutility() {
     assert_eq!(
         apply(
@@ -1024,6 +1203,15 @@ fn html_filters_decode_and_encode_like_webutility() {
         )
         .expect("encode"),
         "A &amp; &lt;B&gt; &quot;c&quot; &#39;d&#39; &#233; &#128512; Ā"
+    );
+    assert_eq!(
+        apply(
+            "dummy",
+            "&#+65; &#x+41;",
+            &[no_args(FilterName::HtmlDecode)]
+        )
+        .expect("signed numeric entities"),
+        "&#+65; &#x+41;"
     );
 }
 
@@ -1082,6 +1270,22 @@ fn url_filters_use_the_definition_encoding() {
             .apply_filters("A_Z-9.!*()", &[no_args(FilterName::UrlEncode)])
             .expect("safe characters"),
         "A_Z-9.!*()"
+    );
+    // Characters outside the definition code page become ? like .NET
+    // Encoding.GetBytes, not an HTML numeric character reference.
+    assert_eq!(
+        new_engine("0daykiev")
+            .with_encoding("windows-1251")
+            .apply_filters("😀", &[no_args(FilterName::UrlDecode)])
+            .expect("unmappable urldecode"),
+        "?"
+    );
+    assert_eq!(
+        new_engine("0daykiev")
+            .with_encoding("windows-1251")
+            .apply_filters("😀", &[no_args(FilterName::UrlEncode)])
+            .expect("unmappable urlencode"),
+        "%3F"
     );
 }
 
@@ -1382,10 +1586,25 @@ fn bad_arguments_name_the_filter_and_definition() {
         ("regexp", no_args(FilterName::Regexp)),
         ("re_replace", no_args(FilterName::ReReplace)),
         ("re_replace", list(FilterName::ReReplace, vec![text("a")])),
+        (
+            "re_replace",
+            list(FilterName::ReReplace, vec![text("a"), text("b"), text("c")]),
+        ),
         ("split", no_args(FilterName::Split)),
         ("split", list(FilterName::Split, vec![text("|")])),
+        (
+            "split",
+            list(
+                FilterName::Split,
+                vec![text("|"), FilterArg::Integer(0), text("extra")],
+            ),
+        ),
         ("replace", no_args(FilterName::Replace)),
         ("replace", list(FilterName::Replace, vec![text("a")])),
+        (
+            "replace",
+            list(FilterName::Replace, vec![text("a"), text("b"), text("c")]),
+        ),
         ("trim", list(FilterName::Trim, vec![text("a"), text("b")])),
         ("prepend", no_args(FilterName::Prepend)),
         ("append", no_args(FilterName::Append)),
@@ -1395,6 +1614,13 @@ fn bad_arguments_name_the_filter_and_definition() {
         (
             "jsonjoinarray",
             list(FilterName::JsonJoinArray, vec![text("$.a")]),
+        ),
+        (
+            "jsonjoinarray",
+            list(
+                FilterName::JsonJoinArray,
+                vec![text("$.a"), text(","), text("extra")],
+            ),
         ),
         ("validate", no_args(FilterName::Validate)),
         ("regexp", single(FilterName::Regexp, "(")),
@@ -1444,6 +1670,30 @@ fn filter_chain_limits_are_enforced() {
     )
     .expect_err("filter output limit");
     assert_eq!(error.filter, "trim");
+    assert!(error.reason.contains("65536"));
+
+    let html_too_long = "😀".repeat(MAX_FILTER_OUTPUT_BYTES / 9 + 1);
+    let error = apply("dummy", &html_too_long, &[no_args(FilterName::HtmlEncode)])
+        .expect_err("htmlencode output limit");
+    assert_eq!(error.filter, "htmlencode");
+    assert!(error.reason.contains("65536"));
+
+    let url_too_long = "😀".repeat(MAX_FILTER_OUTPUT_BYTES / 12 + 1);
+    let error = apply("dummy", &url_too_long, &[no_args(FilterName::UrlEncode)])
+        .expect_err("urlencode output limit");
+    assert_eq!(error.filter, "urlencode");
+    assert!(error.reason.contains("65536"));
+
+    let upper_too_long = "ß".repeat(MAX_FILTER_OUTPUT_BYTES / 2 + 1);
+    let error = apply("dummy", &upper_too_long, &[no_args(FilterName::ToUpper)])
+        .expect_err("toupper output limit");
+    assert_eq!(error.filter, "toupper");
+    assert!(error.reason.contains("65536"));
+
+    let lower_too_long = "İ".repeat(MAX_FILTER_OUTPUT_BYTES / 3 + 1);
+    let error = apply("dummy", &lower_too_long, &[no_args(FilterName::ToLower)])
+        .expect_err("tolower output limit");
+    assert_eq!(error.filter, "tolower");
     assert!(error.reason.contains("65536"));
 
     let row_filters: Vec<RowFilter> = (0..=MAX_FILTERS_PER_FIELD)
@@ -1527,4 +1777,40 @@ search:
             )
             .expect("row filters")
     );
+}
+
+#[test]
+fn filter_deadline_stops_evaluation() {
+    let expired = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut engine = new_engine("deadline").with_deadline(expired);
+    let error = engine
+        .apply_filters("x", &[no_args(FilterName::Trim)])
+        .expect_err("expired deadline");
+    assert_eq!(error.definition, "deadline");
+    assert_eq!(error.filter, "trim");
+    assert!(error.reason.contains("deadline"));
+
+    let mut engine = new_engine("deadline").with_timeout(Duration::from_secs(60));
+    assert_eq!(
+        engine
+            .apply_filters(" value ", &[no_args(FilterName::Trim)])
+            .expect("within deadline"),
+        "value"
+    );
+
+    let regex = fancy_regex::Regex::new("a").expect("regex");
+    let error = regex_replace::replace_all_bounded(
+        &regex,
+        "a",
+        "b",
+        MAX_FILTER_OUTPUT_BYTES,
+        Some(expired),
+    )
+    .expect_err("deadline inside replace");
+    assert!(matches!(
+        error,
+        regex_replace::ReplaceError::DeadlineExceeded
+    ));
 }

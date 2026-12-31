@@ -44,9 +44,15 @@ pub(super) fn decode(input: &str) -> String {
             let number = if entity.as_bytes().get(1) == Some(&b'x')
                 || entity.as_bytes().get(1) == Some(&b'X')
             {
-                u32::from_str_radix(&entity[2..], 16).ok()
+                let digits = &entity[2..];
+                (digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .then(|| u32::from_str_radix(digits, 16).ok())
+                    .flatten()
             } else {
-                entity[1..].parse::<u32>().ok()
+                let digits = &entity[1..];
+                (digits.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then(|| digits.parse::<u32>().ok())
+                    .flatten()
             };
             if let Some(character) = number.and_then(char::from_u32) {
                 output.push(character);
@@ -76,24 +82,38 @@ pub(super) fn decode(input: &str) -> String {
 }
 
 /// Encodes the characters `WebUtility.HtmlEncode` encodes.
-pub(super) fn encode(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+pub(super) fn encode(input: &str, limit: usize) -> Result<String, ()> {
+    let mut output = String::new();
     for character in input.chars() {
         match character {
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&#39;"),
-            '&' => output.push_str("&amp;"),
+            '<' => push_bounded(&mut output, "&lt;", limit)?,
+            '>' => push_bounded(&mut output, "&gt;", limit)?,
+            '"' => push_bounded(&mut output, "&quot;", limit)?,
+            '\'' => push_bounded(&mut output, "&#39;", limit)?,
+            '&' => push_bounded(&mut output, "&amp;", limit)?,
             character
                 if ('\u{a0}'..='\u{ff}').contains(&character) || u32::from(character) > 0xffff =>
             {
-                output.push_str("&#");
-                output.push_str(&u32::from(character).to_string());
-                output.push(';');
+                let numeric = u32::from(character).to_string();
+                push_bounded(&mut output, "&#", limit)?;
+                push_bounded(&mut output, &numeric, limit)?;
+                push_bounded(&mut output, ";", limit)?;
             }
-            character => output.push(character),
+            character => {
+                if output.len().saturating_add(character.len_utf8()) > limit {
+                    return Err(());
+                }
+                output.push(character);
+            }
         }
     }
-    output
+    Ok(output)
+}
+
+fn push_bounded(output: &mut String, text: &str, limit: usize) -> Result<(), ()> {
+    if output.len().saturating_add(text.len()) > limit {
+        return Err(());
+    }
+    output.push_str(text);
+    Ok(())
 }
