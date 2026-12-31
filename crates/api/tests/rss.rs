@@ -992,6 +992,85 @@ async fn a_release_download_failure_keeps_the_rss_marker() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_client_add_stops_rss_without_trying_another_release() {
+    let torznab = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><title>Test</title>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-BEST</title>
+  <guid>guid-best</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="50"/>
+  <torznab:attr name="peers" value="60"/>
+  <torznab:attr name="infohash" value="{HASH}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}"/>
+</item>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-SECOND</title>
+  <guid>guid-second</guid>
+  <pubDate>Mon, 30 Nov 2026 09:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH2}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH2}"/>
+</item>
+</channel></rss>"#
+    );
+    mount_torznab(&torznab, feed_body).await;
+    let qbittorrent = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
+        .expect(1)
+        .mount(&qbittorrent)
+        .await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    assert_eq!(
+        marker(&fixture).await,
+        None,
+        "a rate-limited client add keeps the feed marker"
+    );
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(indexer.model.rss_last_seen_guid, None);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn rss_sync_falls_back_to_the_next_accepted_release_after_a_404() {
     let torznab = MockServer::start().await;
     let feed_body = format!(

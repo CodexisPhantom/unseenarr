@@ -7,7 +7,7 @@
 //! profile and every accepted TV release whose episodes are not yet covered
 //! in the run.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use db::entities::movies;
@@ -24,9 +24,7 @@ use unseenarr_core::search::{CachedRelease, CachedTarget};
 use crate::AppState;
 use crate::download_clients::connect;
 use crate::error::Problem;
-use crate::grab::{
-    MAX_GRAB_ATTEMPTS, active_download, choose_client, download_link, send_to_client,
-};
+use crate::grab::{GrabAttempts, active_download, choose_client, download_link, send_to_client};
 use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
 use crate::indexer_factory::IndexerFactory;
 use crate::releases::scoring_input;
@@ -449,12 +447,12 @@ async fn grab_movie(
                 (candidate, entry)
             }),
         );
-        let mut attempts = 0usize;
+        let mut attempts = GrabAttempts::new();
         for (best, decision) in ranked {
             if !decision.accepted() {
                 continue;
             }
-            if attempts >= MAX_GRAB_ATTEMPTS {
+            if attempts.exhausted() {
                 break;
             }
             let cached = best.payload.cached(
@@ -483,7 +481,6 @@ async fn grab_movie(
                     movie_profile_id = profile.id,
                     "RSS sync skipped the grab because the release has no download link"
                 );
-                attempts += 1;
                 continue;
             }
             let Some(client_id) = clients.chosen(cached.protocol == "usenet", &movie.tags) else {
@@ -493,15 +490,14 @@ async fn grab_movie(
                     "RSS sync skipped the grab because no usable download client serves the release"
                 );
                 retry_indexers.insert(best.indexer_id);
-                attempts += 1;
                 continue;
             };
-            attempts += 1;
             match send_to_client(
                 state,
                 &cached,
                 crate::events::SYSTEM_ACTOR,
                 db::indexer_history::Source::Rss,
+                &mut attempts,
             )
             .await
             {
@@ -685,7 +681,7 @@ async fn grab_show_season(
         );
         let mut covered: HashSet<i32> = HashSet::new();
         let mut blocked: HashSet<i32> = HashSet::new();
-        let mut attempts = 0usize;
+        let mut episode_attempts: BTreeMap<Vec<i32>, GrabAttempts> = BTreeMap::new();
         for (candidate, decision) in ranked {
             if !decision.accepted() {
                 continue;
@@ -697,8 +693,13 @@ async fn grab_show_season(
             {
                 continue;
             }
-            if attempts >= MAX_GRAB_ATTEMPTS {
-                break;
+            let mut episode_set = decision.covered_episode_ids.clone();
+            episode_set.sort_unstable();
+            let attempts = episode_attempts
+                .entry(episode_set)
+                .or_insert_with(GrabAttempts::new);
+            if attempts.exhausted() {
+                continue;
             }
             let cached = candidate.payload.cached_tv(
                 CachedTarget::Tv {
@@ -718,7 +719,6 @@ async fn grab_show_season(
                     season,
                     "RSS sync skipped the grab because the release has no download link"
                 );
-                attempts += 1;
                 continue;
             }
             let active_message = match active_download(state, &cached).await {
@@ -733,7 +733,6 @@ async fn grab_show_season(
                     );
                     retry_indexers.insert(candidate.indexer_id);
                     blocked.extend(decision.covered_episode_ids.iter().copied());
-                    attempts += 1;
                     continue;
                 }
             };
@@ -745,7 +744,6 @@ async fn grab_show_season(
                     message,
                     "RSS sync skipped the grab because an episode in the release already has an active download"
                 );
-                attempts += 1;
                 continue;
             }
             let Some(client_id) = clients.chosen(cached.protocol == "usenet", &show_tags) else {
@@ -756,15 +754,14 @@ async fn grab_show_season(
                 );
                 retry_indexers.insert(candidate.indexer_id);
                 blocked.extend(decision.covered_episode_ids.iter().copied());
-                attempts += 1;
                 continue;
             };
-            attempts += 1;
             match send_to_client(
                 state,
                 &cached,
                 crate::events::SYSTEM_ACTOR,
                 db::indexer_history::Source::Rss,
+                attempts,
             )
             .await
             {
@@ -793,7 +790,7 @@ async fn grab_show_season(
                         }
                     }
                     if !failure.retry {
-                        blocked.extend(decision.covered_episode_ids.iter().copied());
+                        break;
                     }
                 }
             }
