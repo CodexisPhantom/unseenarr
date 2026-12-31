@@ -410,8 +410,8 @@ fn xml(body: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_string(body)
 }
 
-async fn indexer_at(app: &App, server: &MockServer, key: &str) -> i64 {
-    let mut request = body("Local");
+async fn indexer_at(app: &App, name: &str, server: &MockServer, key: &str) -> i64 {
+    let mut request = body(name);
     request["url"] = json!(server.uri());
     request["apiKey"] = json!(key);
     let (status, reply) = app.owner(Method::POST, PATH, Some(request)).await;
@@ -434,7 +434,7 @@ async fn the_test_button_reports_what_the_indexer_can_do() {
         .respond_with(xml(FEED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "good-key").await;
+    let id = indexer_at(&app, "Local", &server, "good-key").await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
@@ -461,7 +461,7 @@ async fn the_test_button_names_a_wrong_api_key() {
         .respond_with(xml(REJECTED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "wrong-key").await;
+    let id = indexer_at(&app, "Local", &server, "wrong-key").await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
@@ -474,7 +474,7 @@ async fn the_test_button_names_a_wrong_api_key() {
 async fn the_test_button_reports_an_unreachable_indexer_and_unknown_ids() {
     let app = App::new().await;
     let server = MockServer::start().await;
-    let id = indexer_at(&app, &server, "k").await;
+    let id = indexer_at(&app, "Local", &server, "k").await;
     drop(server);
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
@@ -497,7 +497,7 @@ async fn the_test_button_names_a_rate_limited_indexer() {
         .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "k").await;
+    let id = indexer_at(&app, "Local", &server, "k").await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
@@ -529,7 +529,7 @@ async fn a_successful_test_clears_a_backoff() {
         .respond_with(xml(FEED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "good-key").await;
+    let id = indexer_at(&app, "Local", &server, "good-key").await;
 
     // Simulate an earlier rate-limited search: a test is explicit enough
     // to run anyway, and its success resets the back-off (issue #336).
@@ -557,7 +557,7 @@ async fn a_successful_test_clears_a_backoff() {
 async fn an_unreadable_stored_key_must_be_entered_again() {
     let app = App::new().await;
     let server = MockServer::start().await;
-    let id = indexer_at(&app, &server, "k").await;
+    let id = indexer_at(&app, "Local", &server, "k").await;
     let other = db::secret::SecretKey::derive("another root secret");
     let foreign = db::secret::encrypt(&other, &db::secret::Secret::new("k"));
     let mut model: db::entities::indexers::ActiveModel =
@@ -1038,13 +1038,13 @@ async fn bulk_test_reports_each_indexer_and_keeps_going_after_a_failure() {
         .respond_with(xml(FEED))
         .mount(&good_server)
         .await;
-    let good = indexer_at(&app, &good_server, "good-key").await;
+    let good = indexer_at(&app, "GoodLocal", &good_server, "good-key").await;
     let bad_server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(xml(REJECTED))
         .mount(&bad_server)
         .await;
-    let bad = indexer_at(&app, &bad_server, "bad-key").await;
+    let bad = indexer_at(&app, "BadLocal", &bad_server, "bad-key").await;
 
     let (status, reply) = app
         .owner(

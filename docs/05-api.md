@@ -28,7 +28,7 @@ This document explains the conventions. The compat APIs are in
 | Metrics | `/metrics` (Prometheus text, `system:metrics`) | #382 |
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
-| Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/history` | M3 |
+| Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history` | M3, #729 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
@@ -518,6 +518,32 @@ added (the same limitation as the compat `PUT /movie`,
 docs/14-compatibility.md). Moving a title folder to another root folder is
 the separate `POST /movies/{id}/move` and `POST /shows/{id}/move` action, so
 no edit route, single or bulk, changes `rootFolderId`.
+
+## Bulk indexer actions
+
+`POST /api/v1/indexers/bulk-edit` (`indexers:manage`, #729) applies one
+change to several indexers in one transaction. The body carries `ids`
+(positive ids; duplicates are ignored) plus any of `enabled`, `priority`,
+`proxyId`, `enableRss`, `enableAutomaticSearch`,
+`enableInteractiveSearch` and the tag fields `tags`, `addTags` and
+`removeTags`. An absent field keeps the stored value on every indexer.
+`proxyId: null` connects directly. `priority` must be from 1 to 50. `tags`
+replaces the whole tag set and cannot be combined with `addTags` or
+`removeTags`; an id in both is removed. An unknown id answers 404, and a bad
+field, unknown tag or unknown proxy answers 422; the request changes
+nothing. The response is the changed indexers in the order of `ids`. Each
+changed indexer records an `indexer.updated` audit event.
+
+`POST /api/v1/indexers/bulk-delete` (`indexers:manage`, #729) deletes the
+indexers named in `ids` in one transaction. An unknown id answers 404 and
+deletes nothing. The response lists `{ id, name }` in the order of `ids`.
+Each deleted indexer records an `indexer.deleted` audit event.
+
+`POST /api/v1/indexers/test` (`indexers:manage`, #729) tests the indexers
+named in `ids` one after another, so each request waits for the indexer's
+minimum delay. Each outcome carries `id` and either `result`, the same
+object as `POST /indexers/{id}/test`, or `problem`. One failed indexer does
+not stop the others. The response keeps the order of `ids`.
 
 ## Renaming files and moving titles
 
