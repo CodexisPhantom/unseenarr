@@ -101,7 +101,7 @@ impl GrabAttempts {
         self.remaining == 0
     }
 
-    fn take(&mut self) -> bool {
+    pub(crate) fn take(&mut self) -> bool {
         if self.remaining == 0 {
             false
         } else {
@@ -139,11 +139,11 @@ impl GrabFailure {
     }
 }
 
-fn qb_add_failure(error: QbError) -> GrabFailure {
-    if matches!(error, QbError::Rejected | QbError::Release(_)) {
-        GrabFailure::retry(qb_error(error))
-    } else {
-        GrabFailure::stop(qb_error(error))
+fn qb_add_failure(error: QbError, listing_without_expected: bool) -> GrabFailure {
+    match error {
+        QbError::Release(_) => GrabFailure::retry(qb_error(error)),
+        QbError::Rejected if listing_without_expected => GrabFailure::retry(qb_error(error)),
+        error => GrabFailure::stop(qb_error(error)),
     }
 }
 
@@ -422,7 +422,7 @@ async fn grab_group(
     let primary = state
         .search_cache
         .get(id)
-        .ok_or_else(|| GrabFailure::stop(Problem::not_found()))?;
+        .ok_or_else(|| GrabFailure::retry(Problem::not_found()))?;
     if !primary.accepted {
         return Err(GrabFailure::stop(Problem::validation(
             "id",
@@ -443,13 +443,13 @@ async fn grab_group(
     }
     let mut last = None;
     for candidate_id in candidate_ids {
-        if !attempts.take() {
+        if attempts.exhausted() {
             break;
         }
         let Some(release) = state.search_cache.get(&candidate_id) else {
             continue;
         };
-        match send_to_client(state, &release, actor, source).await {
+        match send_to_client(state, &release, actor, source, attempts).await {
             Ok(grabbed) => {
                 let _ = state.search_cache.remove(id);
                 let _ = state.search_cache.remove(&candidate_id);
@@ -467,7 +467,7 @@ async fn grab_group(
     }
     Err(match last {
         Some(problem) => GrabFailure::retry(problem),
-        None => GrabFailure::stop(Problem::not_found()),
+        None => GrabFailure::retry(Problem::not_found()),
     })
 }
 
@@ -479,11 +479,12 @@ pub(crate) async fn send_to_client(
     release: &CachedRelease,
     actor: &str,
     source: db::indexer_history::Source,
+    attempts: &mut GrabAttempts,
 ) -> Result<Grabbed, GrabFailure> {
     let indexer = db::indexers::find(&state.db, release.indexer_id)
         .await
         .map_err(|error| GrabFailure::stop(failed(error)))?;
-    send_to_client_inner(state, release, actor, indexer, source).await
+    send_to_client_inner(state, release, actor, indexer, source, attempts).await
 }
 
 async fn send_to_client_inner(
@@ -492,6 +493,7 @@ async fn send_to_client_inner(
     actor: &str,
     indexer: Option<db::indexers::Indexer>,
     source: db::indexer_history::Source,
+    attempts: &mut GrabAttempts,
 ) -> Result<Grabbed, GrabFailure> {
     enum Resolved {
         Movie(db::movies::Movie),
@@ -712,6 +714,12 @@ async fn send_to_client_inner(
             "the release has no download link",
         )));
     }
+    // A failure to build the client is a refusal before any fetch or add
+    // starts, so it neither spends an attempt nor writes a grab history row.
+    let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
+    if !attempts.take() {
+        return Err(GrabFailure::stop(Problem::internal()));
+    }
     // One source attempt writes one grab history row once it starts fetching
     // the release file or adding it to the client. The title and profile (or
     // show) locks stay held across the fetch below: narrowing them to the
@@ -747,7 +755,6 @@ async fn send_to_client_inner(
             }
             Delivery::NzbFile { .. } => None,
         };
-        let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
         // The per-client lock serializes the listing, add, insert and rollback.
         // Grabs for different profiles hold different profile locks, so without
         // this lock one could delete a torrent another grab is recording.
@@ -787,6 +794,7 @@ async fn send_to_client_inner(
             }),
             _ => None,
         };
+        let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
         let (client_download_id, added_by_grab) = match &connected {
             ConnectedClient::Qbittorrent(qbittorrent) => {
                 let hash = match &delivery {
@@ -798,9 +806,16 @@ async fn send_to_client_inner(
                             // torrent with the same hash is reused.
                             Err(QbError::Rejected) => match existing_hash.clone() {
                                 Some(hash) => hash,
-                                None => return Err(qb_add_failure(QbError::Rejected)),
+                                None => {
+                                    return Err(qb_add_failure(
+                                        QbError::Rejected,
+                                        listing_without_expected,
+                                    ));
+                                }
                             },
-                            Err(error) => return Err(qb_add_failure(error)),
+                            Err(error) => {
+                                return Err(qb_add_failure(error, listing_without_expected));
+                            }
                         }
                     }
                     Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
@@ -825,7 +840,7 @@ async fn send_to_client_inner(
                         Err(error) => {
                             match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
                                 (Some(_), Some(hash), QbError::Rejected) => hash.to_owned(),
-                                _ => return Err(qb_add_failure(error)),
+                                _ => return Err(qb_add_failure(error, listing_without_expected)),
                             }
                         }
                     },
@@ -1033,14 +1048,22 @@ async fn send_to_client_inner(
         })
     }
     .await;
-    crate::indexer_history::record_grab(
-        &state.indexer_history,
-        indexer_id,
-        &release.indexer_name,
-        source,
-        started,
-        result.is_ok(),
+    // An existing-download conflict is a refusal, not a source attempt, even
+    // when it is found after the release file was fetched.
+    let record = !matches!(
+        &result,
+        Err(failure) if failure.problem.code == "download_exists"
     );
+    if record {
+        crate::indexer_history::record_grab(
+            &state.indexer_history,
+            indexer_id,
+            &release.indexer_name,
+            source,
+            started,
+            result.is_ok(),
+        );
+    }
     result
 }
 

@@ -617,12 +617,15 @@ null for the other kinds), `durationMs`, `outcome` (`ok` or `failed`) and
 One row is written per caps fetch, search request, RSS fetch, grab source
 attempt and indexer test (`caps` with source `test`, after the test's caps
 request and one-item feed request). Indexers make no login request. A grab
-attempt starts when the release file fetch or the client add starts, so a
-failed release file fetch writes a failed grab row; refusals before that (no
-client, no download link, a rejected, blocklisted or cutoff release, or an
-existing download) write no row. Each source or release tried by a grab
-writes its own row. A failed history write, or a full history queue, never
-fails or slows the search or grab. A page past the last returns an empty
+attempt starts when the release file fetch or the client add starts. A failed
+release file fetch, a refused client login, a failed add or a failed download
+row insert writes a `failed` grab row. A successful grab writes an `ok` row.
+Refusals before the client add write no row: no client, no download link, a
+client whose stored secret cannot be read, a rejected, blocklisted or cutoff
+release, or an existing download. An existing-download conflict found after
+the release file was fetched also writes no row. Each source or release tried
+by a grab writes its own row. A failed history write, or a full history queue,
+never fails or slows the search or grab. A page past the last returns an empty
 `items` list and the full `total`. The daily
 `indexer_history.prune` task prunes rows older than
 `indexer_history.retention_days`.

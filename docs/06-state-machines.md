@@ -98,7 +98,8 @@ release.
   next attempt.
 - An unclear client answer, or any failure after the client accepted the
   release, stops the grab so two downloads cannot start.
-- Each source attempt writes one row in the indexer history.
+- Each source attempt writes one row in the indexer history once its release
+  file fetch or client add starts.
 
 ## Blocklist
 

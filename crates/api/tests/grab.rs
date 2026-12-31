@@ -2906,3 +2906,233 @@ async fn a_grab_stops_after_the_attempt_limit() {
     tracker.verify().await;
     client.verify().await;
 }
+
+#[tokio::test]
+async fn a_grouped_grab_falls_back_to_the_next_source_after_a_client_refusal() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(415).set_body_string("no"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    app.add_client(&server).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let mut first = base.clone();
+    first.indexer_id = indexer_id;
+    first.guid = "guid:first".into();
+    first.group = vec!["first".into(), "second".into()];
+    let mut second = base;
+    second.indexer_id = indexer_id;
+    second.guid = "guid:second".into();
+    second.group = first.group.clone();
+    app.state.search_cache.insert("first".into(), first);
+    app.state.search_cache.insert("second".into(), second);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "first" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], HASH);
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].client_download_id, HASH);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_usenet_grab_falls_back_to_the_next_source_after_a_client_refusal() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            b"<?xml version=\"1.0\"?><nzb><file/></nzb>".to_vec(),
+            "application/x-nzb",
+        ))
+        .expect(2)
+        .mount(&tracker)
+        .await;
+    let sab = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .and(query_param("mode", "addfile"))
+        .and(query_param("apikey", "sabkey"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("bad"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&sab)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .and(query_param("mode", "addfile"))
+        .and(query_param("apikey", "sabkey"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_1"],
+        })))
+        .expect(1)
+        .mount(&sab)
+        .await;
+
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer_kind(&tracker, "key", "newznab").await;
+    app.add_sab_client(&sab).await;
+    let base = cached_release(movie_id, profile_id, true);
+    let mut first = base.clone();
+    first.indexer_id = indexer_id;
+    first.protocol = "usenet".into();
+    first.magnet_url = None;
+    first.info_hash = None;
+    first.download_url = Some(format!("{}/dl/1.nzb", tracker.uri()));
+    first.guid = "guid:first".into();
+    first.group = vec!["first".into(), "second".into()];
+    let mut second = first.clone();
+    second.guid = "guid:second".into();
+    app.state.search_cache.insert("first".into(), first);
+    app.state.search_cache.insert("second".into(), second);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "first" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], "SABnzbd_nzo_1");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].client_download_id, "SABnzbd_nzo_1");
+    tracker.verify().await;
+    sab.verify().await;
+}
+
+#[tokio::test]
+async fn a_rejected_add_after_a_failed_listing_stops_the_grab() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("listing failed"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    app.add_client(&server).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let mut first = base.clone();
+    first.indexer_id = indexer_id;
+    first.guid = "guid:first".into();
+    first.group = vec!["first".into(), "second".into()];
+    let mut second = base;
+    second.indexer_id = indexer_id;
+    second.guid = "guid:second".into();
+    second.group = first.group.clone();
+    app.state.search_cache.insert("first".into(), first);
+    app.state.search_cache.insert("second".into(), second);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "first" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_rejected", "{reply}");
+    assert!(app.state.search_cache.get("first").is_some());
+    assert!(app.state.search_cache.get("second").is_some());
+    assert!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rows = wait_for_indexer_rows(&app, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].outcome, "failed");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn pre_flight_skips_do_not_spend_the_attempt_budget() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    app.add_client(&server).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let group: Vec<String> = (0..6).map(|index| format!("source-{index}")).collect();
+    for index in 0..6 {
+        let mut release = base.clone();
+        release.indexer_id = indexer_id;
+        release.guid = format!("guid:source-{index}");
+        release.group = group.clone();
+        if index < 5 {
+            release.magnet_url = None;
+            release.download_url = None;
+            release.info_hash = None;
+        }
+        app.state.search_cache.insert(group[index].clone(), release);
+    }
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "source-0" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], HASH);
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(app.state.search_cache.get("source-0").is_none());
+    assert!(app.state.search_cache.get("source-5").is_none());
+    server.verify().await;
+}

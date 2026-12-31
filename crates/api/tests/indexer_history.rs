@@ -18,8 +18,10 @@ use db::settings::Overrides;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use unseenarr_core::search::{CachedRelease, CachedTarget};
-use wiremock::matchers::{body_string_contains, method, path, query_param, query_param_is_missing};
+use unseenarr_core::search::{CachedRelease, CachedTarget, SearchCache};
+use wiremock::matchers::{
+    body_string_contains, method, path, path_regex, query_param, query_param_is_missing,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -57,10 +59,19 @@ impl App {
         Self::with_overrides(Overrides::default()).await
     }
 
+    async fn with_cache(cache: SearchCache) -> Self {
+        Self::build(Overrides::default(), cache).await
+    }
+
     async fn with_overrides(overrides: Overrides) -> Self {
+        Self::build(overrides, SearchCache::new()).await
+    }
+
+    async fn build(overrides: Overrides, cache: SearchCache) -> Self {
         let (db, dir) = db::testing::temp_db().await;
         let mut state = AppState::new(db, "test secret", None).await.unwrap();
         state.settings_overrides = overrides;
+        state.search_cache = cache;
         let mut app = Self {
             router: router(state.clone()),
             state,
@@ -1074,6 +1085,242 @@ async fn an_unclear_client_answer_stops_an_automatic_grab_after_one_attempt() {
     assert_eq!(grabs.len(), 1, "{rows:?}");
     assert_eq!(grabs[0].source, "automatic");
     assert_eq!(grabs[0].outcome, "failed");
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn an_existing_item_conflict_writes_no_grab_row() {
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 0).await;
+    let app = App::new().await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&client, API_KEY).await;
+    app.add_client(&client).await;
+    let client_id = db::download_clients::list(&app.state.db)
+        .await
+        .unwrap()
+        .remove(0)
+        .model
+        .id;
+    db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: Some(indexer_id),
+            download_client_id: Some(client_id),
+            client_download_id: HASH.into(),
+            release_title: "Existing.Release".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 4_000_000_000,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.state.search_cache.insert(
+        "conflict".into(),
+        cached_release(
+            movie_id,
+            profile_id,
+            indexer_id,
+            "The.Matrix.1999.1080p.BluRay.x264-GRP",
+        ),
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "conflict" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists", "{reply}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (rows, total) = db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        total, 0,
+        "an existing conflict writes no grab row: {rows:?}"
+    );
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_client_secret_writes_no_grab_row() {
+    let app = App::new().await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer = MockServer::start().await;
+    let indexer_id = app.add_indexer(&indexer, API_KEY).await;
+    db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Sab".into(),
+            kind: "sabnzbd".into(),
+            url: "http://sab.test".into(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut release = cached_release(
+        movie_id,
+        profile_id,
+        indexer_id,
+        "The.Matrix.1999.1080p.BluRay.x264-GRP",
+    );
+    release.protocol = "usenet".into();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some("http://tracker.test/1.nzb".into());
+    app.state.search_cache.insert("rel".into(), release);
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "rel" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "client_api_key_missing", "{reply}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (rows, total) = db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "a connect refusal writes no grab row: {rows:?}");
+}
+
+#[tokio::test]
+async fn an_automatic_search_stops_after_five_source_attempts_across_releases() {
+    let server = MockServer::start().await;
+    let mut body = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+"#,
+    );
+    for index in 1..=6 {
+        body.push_str(&format!(
+            r#"    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-R{index}</title>
+      <guid>guid-r{index}</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>8589934592</size>
+      <enclosure url="{}/dl/{index}.torrent" length="8589934592" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="{seeders}" />
+      <torznab:attr name="peers" value="45" />
+    </item>
+"#,
+            server.uri(),
+            seeders = 100 - index,
+        ));
+    }
+    body.push_str("  </channel>\n</rss>\n");
+    mount_indexer(&server, API_KEY, body).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/dl/[0-9]+\.torrent$"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(5)
+        .mount(&server)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 0).await;
+    let app = App::new().await;
+    let (movie_id, _) = app.seed_movie().await;
+    app.add_indexer(&server, API_KEY).await;
+    app.add_client(&client).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1, "{reply}");
+    assert_eq!(reply["grabbed"], 0, "{reply}");
+    let rows = wait_for_rows(&app, 7).await;
+    assert_eq!(rows.len(), 7, "{rows:?}");
+    let grabs: Vec<_> = rows.iter().filter(|row| row.kind == "grab").collect();
+    assert_eq!(grabs.len(), 5, "{rows:?}");
+    assert!(grabs.iter().all(|row| row.outcome == "failed"), "{grabs:?}");
+    server.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn an_evicted_release_is_skipped_by_an_automatic_search() {
+    let server = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-BEST</title>
+      <guid>guid-best</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>8589934592</size>
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="120" />
+      <torznab:attr name="peers" value="140" />
+      <torznab:attr name="infohash" value="{HASH}" />
+      <torznab:attr name="magneturl" value="{MAGNET}" />
+    </item>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-SECOND</title>
+      <guid>guid-second</guid>
+      <pubDate>Sun, 22 Nov 2026 18:00:00 +0000</pubDate>
+      <size>8589934592</size>
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="10" />
+      <torznab:attr name="peers" value="20" />
+      <torznab:attr name="infohash" value="{HASH}" />
+      <torznab:attr name="magneturl" value="{MAGNET}" />
+    </item>
+  </channel>
+</rss>"#
+    );
+    mount_indexer(&server, API_KEY, feed_body).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::with_cache(SearchCache::with_config(Duration::from_secs(900), 1)).await;
+    let (movie_id, _) = app.seed_movie().await;
+    app.add_indexer(&server, API_KEY).await;
+    app.add_client(&client).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1, "{reply}");
+    assert_eq!(reply["grabbed"], 1, "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].release_title.ends_with("-SECOND"),
+        "{}",
+        rows[0].release_title
+    );
+    server.verify().await;
     client.verify().await;
 }
 
