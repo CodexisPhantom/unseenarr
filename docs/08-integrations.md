@@ -303,6 +303,45 @@ overwrites local edits.
   use the same snapshot shape per kind, so the browser can diff them field by
   field. Other items carry `null` to keep the list payload small.
 
+## Indexer definitions (issue #712)
+
+| | |
+|---|---|
+| Source | The `Prowlarr/Indexers` Git repository at a pinned commit (`definitions/v12` and `definitions/v11`), a user-supplied custom folder, and definitions imported by migration (#735) |
+| Auth | None |
+| Rate limits | One conditional commits request and one archive download per update when the commit changed; off by default until the licence answer in ADR 0016 |
+| Failure | Keep the stored definitions and the recorded commit; report the error on the task and as 502 `definitions_unavailable` on the manual route |
+| Mock | A small archive and folder of definitions in the tests |
+
+Definitions live in the `definitions` table; the app reads them from there at
+startup and for searches, so a run without network uses the stored files. The
+update sends `Unseenarr/<version>` as its User-Agent.
+
+When the remote source is enabled, the updater sends one conditional request
+to the commits endpoint (`If-None-Match` from the stored ETag), then, when the
+commit changed, downloads `{archiveUrl}/{commit}` once. The commit id must be
+40 hex characters. The archive has the repository layout; a file under
+`definitions/v12` is parsed with schema 12 and a file under `definitions/v11`
+with schema 11. An id present in both uses the v12 file; v11 covers the ids
+with no v12 file. The archive is refused when it is corrupt, holds more than
+2,000 entries, unpacks past 64 MiB, has an entry over 1 MiB, or holds a
+symlink, a duplicate entry or an entry that leaves the archive directory. A
+downloaded archive is capped at 16 MiB and the stored definitions at 32 MiB.
+A failed or partial download changes nothing.
+
+The custom folder, when set, is read on every update. Files under `v12` are
+parsed with schema 12 and files under `v11` with schema 11; a flat file is
+tried as v11 and then as v12. A custom definition with the same id as a
+downloaded one wins and the definition list reports `source: "custom"`. When
+the custom file is removed, the latest downloaded copy takes over.
+
+A file that fails to parse is reported in `definition_errors` with its file
+and reason, and the stored definition stays in use. A definition that
+disappears from a refreshed source keeps its stored copy and is marked
+`removed`. A definition named in another definition's `replaces` is marked
+`replaced`. Both report the indexers that still use them. The last working
+version of each definition is kept for rollback.
+
 ## Newznab (M9)
 
 | | |

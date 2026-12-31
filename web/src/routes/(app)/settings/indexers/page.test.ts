@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
+import type { DefinitionItem } from '#lib/definitions.js';
 import type { Indexer } from '#lib/indexers.js';
 import { session } from '#lib/session.svelte.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
@@ -36,6 +37,21 @@ const indexer: Indexer = {
 	createdAt: '2026-11-25T00:00:00.000Z'
 };
 
+const definition: DefinitionItem = {
+	id: 'tracker',
+	name: 'Tracker',
+	description: 'A tracker',
+	schemaVersion: 11,
+	source: 'custom',
+	status: 'active',
+	replacedBy: null,
+	contentHash: 'abc',
+	sourceCommit: null,
+	updatedAt: '2026-12-27T00:00:00.000Z',
+	canRollback: false,
+	indexers: []
+};
+
 beforeEach(async () => {
 	await setup();
 	session.me = {
@@ -64,6 +80,8 @@ describe('IndexersPage', () => {
 		get.mockImplementation((async (path: string) => {
 			if (path === '/api/v1/indexers') return { data: [indexer], error: undefined };
 			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/definitions')
+				return { data: { definitions: [], errors: [], lastSyncAt: null }, error: undefined };
 			throw new Error(`Unexpected GET ${path}`);
 		}) as never);
 		post.mockRejectedValue(new Error('Network unavailable'));
@@ -77,5 +95,38 @@ describe('IndexersPage', () => {
 
 		expect(await screen.findByText('Network unavailable')).toBeTruthy();
 		expect(screen.getByRole('status').textContent).toContain('Network unavailable');
+	});
+
+	it('shows a custom definition and updates on demand', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/indexers') return { data: [], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/definitions')
+				return {
+					data: { definitions: [definition], errors: [], lastSyncAt: null },
+					error: undefined
+				};
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		post.mockResolvedValue({
+			data: {
+				changed: true,
+				added: 1,
+				updated: 0,
+				removed: 0,
+				replaced: 0,
+				unchanged: 0,
+				errors: 0,
+				commit: null,
+				lastSyncAt: '2026-12-27T00:00:00.000Z'
+			},
+			error: undefined
+		} as never);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText('Custom')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Update now' }));
+
+		expect(await screen.findByText('1 added')).toBeTruthy();
 	});
 });

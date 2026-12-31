@@ -298,6 +298,33 @@ dropped, so recording never slows or fails a search or grab. The daily
 `indexer_history.retention_days` in batches of 500 when that setting is
 above zero (default 0 keeps every row).
 
+## Indexer definitions
+
+Created by migration `m0066_indexer_definitions` (issue #712).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `definitions` | `definition_id` text PK, `name` text, `description` text, `schema_version` int, `source` text (`custom`, `downloaded`, `imported`), `content` text, `content_hash` text, `source_commit` text null, `replaces` json default `[]`, `updated_at`, `status` text (`active`, `removed`, `replaced`) default `active`, `replaced_by` text null, `previous_name` text null, `previous_description` text null, `previous_schema_version` int null, `previous_source` text null, `previous_content` text null, `previous_content_hash` text null, `previous_source_commit` text null, `previous_replaces` json null, `previous_updated_at` text null | check `source in ('custom', 'downloaded', 'imported')`; check `status in ('active', 'removed', 'replaced')`; check `previous_source` is null or in the same source list |
+| `definition_errors` | `id` int PK, `source` text (`custom`, `downloaded`), `file` text, `definition_id` text null, `message` text, `created_at` | check `source in ('custom', 'downloaded')`; index(`source`) |
+
+One row per definition id holds the active YAML, the schema version it was
+parsed with and the source that supplied it. A custom definition in the
+user-supplied folder wins over a downloaded one with the same id: `source` is
+`custom`, and the downloaded copy stays in the `previous_*` columns for the
+fallback when the custom file is removed. The `previous_*` columns also hold
+the last working version, so `POST /definitions/{id}/rollback` swaps the two.
+A valid file replaces the stored copy only when its hash, source or metadata
+changed; a file that fails to parse never replaces it. A definition that
+disappears from a refreshed source keeps its stored copy and is marked
+`removed`. A definition listed in another active definition's `replaces` is
+marked `replaced` with `replaced_by`. Both are reported with the indexers
+that use them.
+
+`indexers.definition_id` (text null, index) names the definition a Cardigann
+indexer runs; issue #713 fills it. `definition_errors` keeps the last parse
+errors of each refreshed source so the list endpoint can report a file that
+failed to parse.
+
 ## Subtitle tables (M10)
 
 Designed in the subtitles design. Created by migration `m0010_subtitles`.

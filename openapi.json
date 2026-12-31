@@ -3027,6 +3027,143 @@
         "x-permission": "profiles:read"
       }
     },
+    "/api/v1/definitions": {
+      "get": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "The stored definitions, the source errors and when the last update ran.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "The stored definitions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:read"
+      }
+    },
+    "/api/v1/definitions/sync": {
+      "post": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Runs a definition update now, reading the custom folder and, when the\nremote source is enabled, downloading a new archive.",
+        "operationId": "sync_definitions",
+        "responses": {
+          "200": {
+            "description": "The update result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionSyncResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The archive download failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/definitions/{id}/rollback": {
+      "post": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Swaps a definition with its previous working version.",
+        "operationId": "rollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Definition id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The definition after the rollback",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such definition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No previous version is stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
     "/api/v1/download-clients": {
       "get": {
         "tags": [
@@ -10491,6 +10628,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/definitions": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The definition source settings.",
+        "operationId": "get_definition_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the definition source settings.",
+        "operationId": "update_definition_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefinitionSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/downloads": {
       "get": {
         "tags": [
@@ -17014,6 +17243,289 @@
           "ok",
           "error"
         ]
+      },
+      "DefinitionErrorItem": {
+        "type": "object",
+        "description": "A file that could not be parsed or read.",
+        "required": [
+          "source",
+          "file",
+          "message",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`custom` or `downloaded`."
+          }
+        }
+      },
+      "DefinitionIndexer": {
+        "type": "object",
+        "description": "An indexer that names a definition.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "DefinitionItem": {
+        "type": "object",
+        "description": "One stored definition.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "schemaVersion",
+          "source",
+          "status",
+          "contentHash",
+          "updatedAt",
+          "canRollback",
+          "indexers"
+        ],
+        "properties": {
+          "canRollback": {
+            "type": "boolean",
+            "description": "True when a previous working version is stored for rollback."
+          },
+          "contentHash": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "The definition id from the YAML."
+          },
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionIndexer"
+            },
+            "description": "Indexers that use this definition. A removed or replaced definition\nreports the indexers still pointing at it."
+          },
+          "name": {
+            "type": "string"
+          },
+          "replacedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The definition that replaces this one, when `status` is `replaced`."
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The schema version the stored file was parsed with (11 or 12).",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "description": "`custom`, `downloaded` or `imported`. A custom definition wins over a\ndownloaded one with the same id and reports `custom` here."
+          },
+          "sourceCommit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The source commit the stored copy came from, when downloaded."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `removed` or `replaced`."
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "DefinitionList": {
+        "type": "object",
+        "description": "The stored definitions and the errors of the last update.",
+        "required": [
+          "definitions",
+          "errors"
+        ],
+        "properties": {
+          "definitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionItem"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionErrorItem"
+            }
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DefinitionSettings": {
+        "type": "object",
+        "description": "The definition source settings.",
+        "required": [
+          "remoteEnabled",
+          "commitsUrl",
+          "archiveUrl",
+          "customFolder",
+          "syncIntervalHours",
+          "overridden"
+        ],
+        "properties": {
+          "archiveUrl": {
+            "type": "string",
+            "description": "The archive base URL; the updater fetches `{archiveUrl}/{commit}`."
+          },
+          "commitsUrl": {
+            "type": "string",
+            "description": "The commits endpoint that names the commit to pin."
+          },
+          "customFolder": {
+            "type": "string",
+            "description": "The user-supplied definitions folder. Empty means none."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "remoteEnabled": {
+            "type": "boolean",
+            "description": "Off by default: no update archive is downloaded until it is turned on."
+          },
+          "syncIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between scheduled updates."
+          }
+        }
+      },
+      "DefinitionSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "archiveUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commitsUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "customFolder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remoteEnabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "syncIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "DefinitionSyncResult": {
+        "type": "object",
+        "description": "What one update run changed.",
+        "required": [
+          "changed",
+          "added",
+          "updated",
+          "removed",
+          "replaced",
+          "unchanged",
+          "errors"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit of the active downloaded definitions, when known."
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "replaced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       },
       "DenyRequest": {
         "type": "object",

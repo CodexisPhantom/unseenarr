@@ -20,6 +20,7 @@ pub mod compat;
 mod compat_addresses;
 mod custom_formats;
 mod dashboard;
+pub mod definitions;
 mod download_clients;
 pub mod downloads;
 mod downloads_settings;
@@ -178,6 +179,11 @@ pub struct AppState {
     pub trash_source: unseenarr_core::trash::Source,
     /// Serializes syncs from the scheduled task and the sync endpoint.
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Where definition updates are downloaded from. Tests point this at a
+    /// mock; `None` uses the settings.
+    pub definitions_source: Option<definitions::UpdateSource>,
+    /// Serializes definition updates from the scheduled task and the endpoint.
+    pub(crate) definitions_sync: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
     /// Parsed indexer capabilities cached between searches (issue #702).
@@ -471,6 +477,8 @@ impl AppState {
             shutdown: shutdown::ShutdownToken::new(),
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
+            definitions_source: None,
+            definitions_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             indexer_history,
@@ -488,6 +496,14 @@ impl AppState {
     #[must_use]
     pub fn with_trash_source(mut self, source: unseenarr_core::trash::Source) -> Self {
         self.trash_source = source;
+        self
+    }
+
+    /// Sets where definition updates are downloaded from. Tests use this to
+    /// point the updater at a mock server.
+    #[must_use]
+    pub fn with_definitions_source(mut self, source: definitions::UpdateSource) -> Self {
+        self.definitions_source = Some(source);
         self
     }
 
@@ -1095,6 +1111,14 @@ pub fn routes() -> ApiRouter {
             routes!(indexers::create_indexer),
         )
         .require(Permission::IndexersRead, routes!(indexers::get_indexer))
+        .require(Permission::IndexersRead, routes!(definitions::list))
+        .require(Permission::IndexersManage, routes!(definitions::sync_now))
+        .require(Permission::IndexersManage, routes!(definitions::rollback))
+        .require(Permission::SettingsRead, routes!(definitions::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(definitions::update_settings),
+        )
         .require(
             Permission::IndexersManage,
             routes!(

@@ -19,9 +19,11 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_yaml.workspace = true
 sha1.workspace = true
+sha2.workspace = true
 unicode-general-category = "1"
 unicode-normalization = "0.1"
 url.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

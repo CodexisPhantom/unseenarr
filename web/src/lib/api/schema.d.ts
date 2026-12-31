@@ -690,6 +690,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/definitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The stored definitions, the source errors and when the last update ran. */
+        get: operations["list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/definitions/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Runs a definition update now, reading the custom folder and, when the
+         *     remote source is enabled, downloading a new archive.
+         */
+        post: operations["sync_definitions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/definitions/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Swaps a definition with its previous working version. */
+        post: operations["rollback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/download-clients": {
         parameters: {
             query?: never;
@@ -2536,6 +2590,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/definitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The definition source settings. */
+        get: operations["get_definition_settings"];
+        /** Changes the definition source settings. */
+        put: operations["update_definition_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/downloads": {
         parameters: {
             query?: never;
@@ -4258,6 +4330,102 @@ export interface components {
         };
         /** @enum {string} */
         DatabaseStatus: "ok" | "error";
+        /** @description A file that could not be parsed or read. */
+        DefinitionErrorItem: {
+            createdAt: string;
+            definitionId?: string | null;
+            file: string;
+            message: string;
+            /** @description `custom` or `downloaded`. */
+            source: string;
+        };
+        /** @description An indexer that names a definition. */
+        DefinitionIndexer: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
+        /** @description One stored definition. */
+        DefinitionItem: {
+            /** @description True when a previous working version is stored for rollback. */
+            canRollback: boolean;
+            contentHash: string;
+            description: string;
+            /** @description The definition id from the YAML. */
+            id: string;
+            /**
+             * @description Indexers that use this definition. A removed or replaced definition
+             *     reports the indexers still pointing at it.
+             */
+            indexers: components["schemas"]["DefinitionIndexer"][];
+            name: string;
+            /** @description The definition that replaces this one, when `status` is `replaced`. */
+            replacedBy?: string | null;
+            /**
+             * Format: int32
+             * @description The schema version the stored file was parsed with (11 or 12).
+             */
+            schemaVersion: number;
+            /**
+             * @description `custom`, `downloaded` or `imported`. A custom definition wins over a
+             *     downloaded one with the same id and reports `custom` here.
+             */
+            source: string;
+            /** @description The source commit the stored copy came from, when downloaded. */
+            sourceCommit?: string | null;
+            /** @description `active`, `removed` or `replaced`. */
+            status: string;
+            updatedAt: string;
+        };
+        /** @description The stored definitions and the errors of the last update. */
+        DefinitionList: {
+            definitions: components["schemas"]["DefinitionItem"][];
+            errors: components["schemas"]["DefinitionErrorItem"][];
+            lastSyncAt?: string | null;
+        };
+        /** @description The definition source settings. */
+        DefinitionSettings: {
+            /** @description The archive base URL; the updater fetches `{archiveUrl}/{commit}`. */
+            archiveUrl: string;
+            /** @description The commits endpoint that names the commit to pin. */
+            commitsUrl: string;
+            /** @description The user-supplied definitions folder. Empty means none. */
+            customFolder: string;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description Off by default: no update archive is downloaded until it is turned on. */
+            remoteEnabled: boolean;
+            /**
+             * Format: int64
+             * @description Hours between scheduled updates.
+             */
+            syncIntervalHours: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        DefinitionSettingsPatch: {
+            archiveUrl?: string | null;
+            commitsUrl?: string | null;
+            customFolder?: string | null;
+            remoteEnabled?: boolean | null;
+            /** Format: int64 */
+            syncIntervalHours?: number | null;
+        };
+        /** @description What one update run changed. */
+        DefinitionSyncResult: {
+            added: number;
+            changed: boolean;
+            /** @description The commit of the active downloaded definitions, when known. */
+            commit?: string | null;
+            errors: number;
+            lastSyncAt?: string | null;
+            removed: number;
+            replaced: number;
+            unchanged: number;
+            updated: number;
+        };
         DenyRequest: {
             /** @description Optional reason the requester can read on the request. */
             reason?: string | null;
@@ -9981,6 +10149,123 @@ export interface operations {
             };
             /** @description No such custom format */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stored definitions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionList"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_definitions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The update result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionSyncResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The archive download failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Definition id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The definition after the rollback */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionItem"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such definition */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No previous version is stored */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15802,6 +16087,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BackupSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_definition_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_definition_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DefinitionSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionSettings"];
                 };
             };
             /** @description Permission denied */

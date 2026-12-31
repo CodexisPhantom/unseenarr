@@ -29,6 +29,7 @@ This document explains the conventions. The compat APIs are in
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/history` | M3 |
+| Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
@@ -39,7 +40,7 @@ This document explains the conventions. The compat APIs are in
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -629,6 +630,41 @@ never fails or slows the search or grab. A page past the last returns an empty
 `items` list and the full `total`. The daily
 `indexer_history.prune` task prunes rows older than
 `indexer_history.retention_days`.
+
+## Indexer definitions
+
+`GET /api/v1/definitions` (`indexers:read`) returns the stored definitions
+and the parse errors of the last update: `{ definitions, errors, lastSyncAt }`.
+Each definition carries `id`, `name`, `description`, `schemaVersion`,
+`source` (`custom`, `downloaded` or `imported`), `status` (`active`,
+`removed` or `replaced`), `replacedBy`, `contentHash`, `sourceCommit`,
+`updatedAt`, `canRollback` and `indexers` (the id and name of every indexer
+that names it). A custom definition with the same id as a downloaded one
+wins and reports `source: "custom"`. A definition that disappeared from its
+source keeps its stored copy and reports `removed`; one listed in another
+definition's `replaces` reports `replaced` with `replacedBy`. Both list the
+indexers that still use them. Each error carries `source`, `file`,
+`definitionId` (null when the id is unknown), `message` and `createdAt`.
+
+`POST /api/v1/definitions/sync` (`indexers:manage`) runs one update now: the
+custom folder when one is set, then the remote archive when the source is
+enabled and its commit changed. It returns
+`{ changed, added, updated, removed, replaced, unchanged, errors, commit,
+lastSyncAt }`. A failed archive download answers 502
+`definitions_unavailable` and leaves the stored definitions, the recorded
+commit and the update stamp unchanged. The scheduled task `definitions.sync`
+runs the same update every `definitions.sync_interval_hours` hours.
+
+`POST /api/v1/definitions/{id}/rollback` (`indexers:manage`) swaps the active
+copy with the stored previous working version and answers the definition.
+The version left behind becomes the previous one, so a second rollback
+returns to it. A missing definition answers 404, and one with no stored
+previous version answers 409 `no_previous_version`.
+
+`GET /api/v1/settings/definitions` (`settings:read`) and
+`PUT /api/v1/settings/definitions` (`settings:manage`) read and change
+`remoteEnabled`, `commitsUrl`, `archiveUrl`, `customFolder` and
+`syncIntervalHours`. See [10-configuration.md](10-configuration.md).
 
 ## Requests (ADR 0013)
 

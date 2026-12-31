@@ -77,6 +77,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0063RetentionIndexes),
             Box::new(M0064Proxies),
             Box::new(M0065IndexerHistory),
+            Box::new(M0066IndexerDefinitions),
         ]
     }
 }
@@ -4506,5 +4507,89 @@ CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
              DROP TABLE IF EXISTS indexer_history",
         )
         .await
+    }
+}
+
+struct M0066IndexerDefinitions;
+
+impl MigrationName for M0066IndexerDefinitions {
+    fn name(&self) -> &str {
+        "m0066_indexer_definitions"
+    }
+}
+
+/// Stored Cardigann definitions, their source errors and the definition each
+/// indexer uses (issue #712, docs/04-database.md). `definitions` holds the
+/// active copy per definition id plus the last working version for rollback.
+#[async_trait::async_trait]
+impl MigrationTrait for M0066IndexerDefinitions {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS definitions (
+    definition_id text PRIMARY KEY,
+    name text NOT NULL,
+    description text NOT NULL,
+    schema_version integer NOT NULL,
+    source text NOT NULL CHECK (source IN ('custom', 'downloaded', 'imported')),
+    content text NOT NULL,
+    content_hash text NOT NULL,
+    source_commit text,
+    replaces json NOT NULL DEFAULT '[]',
+    updated_at text NOT NULL,
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed', 'replaced')),
+    replaced_by text,
+    previous_name text,
+    previous_description text,
+    previous_schema_version integer,
+    previous_source text CHECK (previous_source IS NULL OR previous_source IN ('custom', 'downloaded', 'imported')),
+    previous_content text,
+    previous_content_hash text,
+    previous_source_commit text,
+    previous_replaces json,
+    previous_updated_at text
+);
+CREATE TABLE IF NOT EXISTS definition_errors (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    source text NOT NULL CHECK (source IN ('custom', 'downloaded')),
+    file text NOT NULL,
+    definition_id text,
+    message text NOT NULL,
+    created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS definition_errors_source_idx
+    ON definition_errors (source);
+"#,
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "definition_id",
+            "ALTER TABLE indexers ADD COLUMN definition_id text",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "CREATE INDEX IF NOT EXISTS indexers_definition_id_idx ON indexers (definition_id)",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS indexers_definition_id_idx; \
+             DROP INDEX IF EXISTS definition_errors_source_idx; \
+             DROP TABLE IF EXISTS definition_errors; \
+             DROP TABLE IF EXISTS definitions",
+        )
+        .await?;
+        drop_column_if_exists(manager, "indexers", "definition_id").await
     }
 }

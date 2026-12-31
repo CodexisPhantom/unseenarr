@@ -26,6 +26,7 @@ pub mod backfill;
 pub mod collections;
 pub mod compat_addresses;
 pub mod custom_formats;
+pub mod definitions;
 pub mod download_clients;
 pub mod downloads;
 pub mod entities;
@@ -3171,7 +3172,9 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
 
-        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        // Apply the rest of the migrations too: the indexer entity carries
+        // columns added after m0064.
+        migration::Migrator::up(&db, None).await.unwrap();
         let proxies = crate::proxies::list(&db).await.unwrap();
         assert_eq!(proxies.len(), 1);
         let proxy = &proxies[0];
@@ -3217,9 +3220,10 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0, "the old settings keys are removed");
 
-        // Rolling the migration back restores the legacy shape and the one
-        // global proxy.
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        // Rolling the migrations back to before m0064 restores the legacy
+        // shape and the one global proxy.
+        let applied = migration::Migrator::migrations().len() as u32 - before;
+        migration::Migrator::down(&db, Some(applied)).await.unwrap();
         assert!(!tables(&db).await.iter().any(|table| table == "proxies"));
         let columns = table_columns(&db, "indexers").await;
         assert!(columns.contains(&"use_proxy".to_owned()));
@@ -3288,7 +3292,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
         assert!(crate::proxies::list(&db).await.unwrap().is_empty());
         assert_eq!(
             crate::indexers::find(&db, 1)
@@ -3329,7 +3333,7 @@ mod tests {
         let (db, _dir) = open_before_proxies_migration().await;
         insert_legacy_indexer(&db, 1, true).await;
         insert_legacy_indexer(&db, 2, false).await;
-        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
 
         // The migration preserves the use switch as a placeholder until the
         // startup environment is available.
@@ -3425,7 +3429,7 @@ mod tests {
             .await
             .unwrap();
         insert_legacy_indexer(&db, 1, true).await;
-        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
 
         let after_migration = crate::proxies::list(&db).await.unwrap();
         assert_eq!(after_migration.len(), 1);
@@ -3509,7 +3513,7 @@ mod tests {
         let (db, _dir) = open_before_proxies_migration().await;
         insert_legacy_indexer(&db, 1, true).await;
         insert_legacy_indexer(&db, 2, false).await;
-        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
         assert_eq!(crate::proxies::list(&db).await.unwrap().len(), 1);
 
         let key = crate::secret::SecretKey::derive("test secret");

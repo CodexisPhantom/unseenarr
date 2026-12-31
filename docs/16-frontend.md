@@ -72,7 +72,8 @@ src/routes/
                             (ai:manage); the thread owner decides with ai:chat
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
-                            custom formats, TRaSH guides, indexers, clients,
+                            custom formats, TRaSH guides, indexers (with
+                            definitions), clients,
                             notifications, language profiles, subtitles, tags,
                             AI limits, AI providers, import lists (design,
                             ADR 0014)

@@ -14,6 +14,8 @@ pub mod collections;
 pub mod compat_address_profiles;
 pub mod compat_addresses;
 pub mod custom_formats;
+pub mod definition_errors;
+pub mod definitions;
 pub mod download_client_tags;
 pub mod download_clients;
 pub mod download_episodes;
