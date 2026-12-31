@@ -50,6 +50,9 @@ pub struct CachedRelease {
     pub custom_format_score: i32,
     pub protocol: String,
     pub accepted: bool,
+    /// Cache ids of every source of the release group, chosen source first.
+    /// Empty when the release was not produced by a grouped search.
+    pub group: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +246,7 @@ mod tests {
             custom_format_score: 0,
             protocol: "torrent".to_owned(),
             accepted: true,
+            group: Vec::new(),
         }
     }
 

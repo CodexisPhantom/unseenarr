@@ -25,6 +25,7 @@ use unseenarr_core::nzb;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::{QbClient, QbError};
 use unseenarr_core::quality::{Quality, SizeCheck};
+use unseenarr_core::sabnzbd::SabError;
 use unseenarr_core::scoring::Protocol;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use unseenarr_core::torrent;
@@ -81,6 +82,78 @@ const USENET: &str = "usenet";
 const ADDED_TORRENT_ATTEMPTS: usize = 10;
 /// Pause between two listings of the category.
 const ADDED_TORRENT_DELAY: Duration = Duration::from_millis(500);
+/// Most sources or releases one logical grab tries before it stops.
+pub(crate) const MAX_GRAB_ATTEMPTS: usize = 5;
+
+/// Remaining source attempts in one logical grab.
+pub(crate) struct GrabAttempts {
+    remaining: usize,
+}
+
+impl GrabAttempts {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: MAX_GRAB_ATTEMPTS,
+        }
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub(crate) fn take(&mut self) -> bool {
+        if self.remaining == 0 {
+            false
+        } else {
+            self.remaining -= 1;
+            true
+        }
+    }
+}
+
+/// A failed grab attempt. `retry` is true only when the source can be
+/// replaced by another source or release without risking a second download.
+#[derive(Debug)]
+pub(crate) struct GrabFailure {
+    pub(crate) problem: Problem,
+    pub(crate) retry: bool,
+}
+
+impl GrabFailure {
+    fn retry(problem: Problem) -> Self {
+        Self {
+            problem,
+            retry: true,
+        }
+    }
+
+    fn stop(problem: Problem) -> Self {
+        Self {
+            problem,
+            retry: false,
+        }
+    }
+
+    pub(crate) fn into_problem(self) -> Problem {
+        self.problem
+    }
+}
+
+fn qb_add_failure(error: QbError, listing_without_expected: bool) -> GrabFailure {
+    match error {
+        QbError::Release(_) => GrabFailure::retry(qb_error(error)),
+        QbError::Rejected if listing_without_expected => GrabFailure::retry(qb_error(error)),
+        error => GrabFailure::stop(qb_error(error)),
+    }
+}
+
+fn sab_add_failure(error: SabError) -> GrabFailure {
+    if matches!(error, SabError::Release(_)) {
+        GrabFailure::retry(sab_error(error))
+    } else {
+        GrabFailure::stop(sab_error(error))
+    }
+}
 
 /// Lock key for one movie title, shared by grabs and deletes of that movie.
 /// The `title:` prefix keeps it apart from the profile and client keys.
@@ -297,11 +370,105 @@ pub(crate) async fn grab_cached(
     actor: &str,
     source: db::indexer_history::Source,
 ) -> Result<Grabbed, Problem> {
-    let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
-    let grabbed = send_to_client(state, &release, actor, source).await?;
-    // The grab is recorded, so the id is spent: only now is it dropped.
-    let _ = state.search_cache.remove(id);
-    Ok(grabbed)
+    let mut attempts = GrabAttempts::new();
+    grab_group(state, id, actor, source, &mut attempts)
+        .await
+        .map_err(GrabFailure::into_problem)
+}
+
+/// Tries accepted releases in ranked order, each with the other accepted
+/// sources of its group, within one attempt budget. Returns the index of the
+/// release that succeeded.
+pub(crate) async fn grab_first_accepted(
+    state: &AppState,
+    release_ids: &[&str],
+    actor: &str,
+    source: db::indexer_history::Source,
+) -> Result<Option<(usize, Grabbed)>, Problem> {
+    let mut attempts = GrabAttempts::new();
+    let mut last = None;
+    for (index, id) in release_ids.iter().enumerate() {
+        match grab_group(state, id, actor, source, &mut attempts).await {
+            Ok(grabbed) => return Ok(Some((index, grabbed))),
+            Err(GrabFailure {
+                problem,
+                retry: true,
+            }) => last = Some(problem),
+            Err(GrabFailure {
+                problem,
+                retry: false,
+            }) => return Err(problem),
+        }
+        if attempts.exhausted() {
+            break;
+        }
+    }
+    match last {
+        Some(problem) => Err(problem),
+        None => Ok(None),
+    }
+}
+
+/// Tries the requested cached source, then the other accepted sources of its
+/// group in order, until one succeeds, an attempt stops the chain, or the
+/// budget runs out. A successful grab spends the requested and used ids.
+async fn grab_group(
+    state: &AppState,
+    id: &str,
+    actor: &str,
+    source: db::indexer_history::Source,
+    attempts: &mut GrabAttempts,
+) -> Result<Grabbed, GrabFailure> {
+    let primary = state
+        .search_cache
+        .get(id)
+        .ok_or_else(|| GrabFailure::retry(Problem::not_found()))?;
+    if !primary.accepted {
+        return Err(GrabFailure::stop(Problem::validation(
+            "id",
+            "the quality profile rejected this release",
+        )));
+    }
+    let mut candidate_ids = Vec::with_capacity(primary.group.len().max(1));
+    candidate_ids.push(id.to_owned());
+    for sibling in &primary.group {
+        if candidate_ids.iter().any(|seen| seen == sibling) {
+            continue;
+        }
+        if let Some(release) = state.search_cache.get(sibling)
+            && release.accepted
+        {
+            candidate_ids.push(sibling.clone());
+        }
+    }
+    let mut last = None;
+    for candidate_id in candidate_ids {
+        if attempts.exhausted() {
+            break;
+        }
+        let Some(release) = state.search_cache.get(&candidate_id) else {
+            continue;
+        };
+        match send_to_client(state, &release, actor, source, attempts).await {
+            Ok(grabbed) => {
+                let _ = state.search_cache.remove(id);
+                let _ = state.search_cache.remove(&candidate_id);
+                return Ok(grabbed);
+            }
+            Err(GrabFailure {
+                problem,
+                retry: true,
+            }) => last = Some(problem),
+            Err(GrabFailure {
+                problem,
+                retry: false,
+            }) => return Err(GrabFailure::stop(problem)),
+        }
+    }
+    Err(match last {
+        Some(problem) => GrabFailure::retry(problem),
+        None => GrabFailure::retry(Problem::not_found()),
+    })
 }
 
 /// Sends an accepted cached release of a movie to the download client that
@@ -312,11 +479,12 @@ pub(crate) async fn send_to_client(
     release: &CachedRelease,
     actor: &str,
     source: db::indexer_history::Source,
-) -> Result<Grabbed, Problem> {
+    attempts: &mut GrabAttempts,
+) -> Result<Grabbed, GrabFailure> {
     let indexer = db::indexers::find(&state.db, release.indexer_id)
         .await
-        .map_err(failed)?;
-    send_to_client_inner(state, release, actor, indexer, source).await
+        .map_err(|error| GrabFailure::stop(failed(error)))?;
+    send_to_client_inner(state, release, actor, indexer, source, attempts).await
 }
 
 async fn send_to_client_inner(
@@ -325,7 +493,8 @@ async fn send_to_client_inner(
     actor: &str,
     indexer: Option<db::indexers::Indexer>,
     source: db::indexer_history::Source,
-) -> Result<Grabbed, Problem> {
+    attempts: &mut GrabAttempts,
+) -> Result<Grabbed, GrabFailure> {
     enum Resolved {
         Movie(db::movies::Movie),
         Tv(db::entities::shows::Model),
@@ -342,21 +511,21 @@ async fn send_to_client_inner(
         CachedTarget::Movie { movie_id, .. } => Resolved::Movie(
             db::movies::find(&state.db, *movie_id)
                 .await
-                .map_err(failed)?
-                .ok_or_else(Problem::not_found)?,
+                .map_err(|error| GrabFailure::stop(failed(error)))?
+                .ok_or_else(|| GrabFailure::stop(Problem::not_found()))?,
         ),
         CachedTarget::Tv { show_id, .. } => Resolved::Tv(
             db::shows::find(&state.db, *show_id)
                 .await
-                .map_err(failed)?
-                .ok_or_else(Problem::not_found)?,
+                .map_err(|error| GrabFailure::stop(failed(error)))?
+                .ok_or_else(|| GrabFailure::stop(Problem::not_found()))?,
         ),
     };
     if !release.accepted {
-        return Err(Problem::validation(
+        return Err(GrabFailure::stop(Problem::validation(
             "id",
             "the quality profile rejected this release",
-        ));
+        )));
     }
     // The check, the add and the insert happen under the profile's (or
     // show's) lock, so a second grab cannot pass the guard in between.
@@ -374,8 +543,14 @@ async fn send_to_client_inner(
         },
     };
     let _guard = state.grabs.acquire(&lock_key).await;
-    if let Some(message) = active_download(state, release).await? {
-        return Err(Problem::conflict("download_exists", message));
+    if let Some(message) = active_download(state, release)
+        .await
+        .map_err(GrabFailure::stop)?
+    {
+        return Err(GrabFailure::stop(Problem::conflict(
+            "download_exists",
+            message,
+        )));
     }
     // The cached `accepted` flag is a snapshot from search time and can be
     // stale within the cache TTL: the release may have been blocklisted
@@ -393,14 +568,19 @@ async fn send_to_client_inner(
             .iter()
             .any(|profile| profile.id == *movie_profile_id)
     {
-        let input = crate::releases::scoring_input(state, movie, Some(*movie_profile_id)).await?;
+        let input = crate::releases::scoring_input(state, movie, Some(*movie_profile_id))
+            .await
+            .map_err(GrabFailure::stop)?;
         let normalized = unseenarr_core::scoring::normalize_release_title(&release.title);
         if input
             .blocklisted
             .iter()
             .any(|title| unseenarr_core::scoring::normalize_release_title(title) == normalized)
         {
-            return Err(Problem::validation("id", "the release is on the blocklist"));
+            return Err(GrabFailure::stop(Problem::validation(
+                "id",
+                "the release is on the blocklist",
+            )));
         }
         let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
         if let (Some(limits), Some(size)) = (input.size_limits.get(&quality), release.size) {
@@ -411,25 +591,25 @@ async fn send_to_client_inner(
             match limits.check(size, runtime) {
                 SizeCheck::Within => {}
                 SizeCheck::TooSmall => {
-                    return Err(Problem::validation(
+                    return Err(GrabFailure::stop(Problem::validation(
                         "id",
                         "the release is below the profile's minimum size",
-                    ));
+                    )));
                 }
                 SizeCheck::TooLarge => {
-                    return Err(Problem::validation(
+                    return Err(GrabFailure::stop(Problem::validation(
                         "id",
                         "the release is above the profile's maximum size",
-                    ));
+                    )));
                 }
             }
         }
         if let Some(existing) = input.existing {
             if !input.upgrade_allowed {
-                return Err(Problem::validation(
+                return Err(GrabFailure::stop(Problem::validation(
                     "id",
                     "the movie profile does not allow upgrades",
-                ));
+                )));
             }
             let parsed = unseenarr_core::release::parse(&release.title);
             let version = parsed.version;
@@ -468,7 +648,7 @@ async fn send_to_client_inner(
                 } else {
                     "the movie profile already meets its cutoff"
                 };
-                return Err(Problem::validation("id", message));
+                return Err(GrabFailure::stop(Problem::validation("id", message)));
             }
         }
     }
@@ -482,13 +662,16 @@ async fn send_to_client_inner(
     {
         let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, *show_id)
             .await
-            .map_err(failed)?;
+            .map_err(|error| GrabFailure::stop(failed(error)))?;
         let normalized = unseenarr_core::scoring::normalize_release_title(&release.title);
         if blocklisted
             .iter()
             .any(|title| unseenarr_core::scoring::normalize_release_title(title) == normalized)
         {
-            return Err(Problem::validation("id", "the release is on the blocklist"));
+            return Err(GrabFailure::stop(Problem::validation(
+                "id",
+                "the release is on the blocklist",
+            )));
         }
         ensure_tv_release_is_wanted(
             state,
@@ -498,21 +681,22 @@ async fn send_to_client_inner(
             *show_profile_id,
             release,
         )
-        .await?;
+        .await
+        .map_err(GrabFailure::stop)?;
     }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
     let show_tag_ids = match &resolved {
         Resolved::Tv(show) => db::shows::tag_ids_of(&state.db, show.id)
             .await
-            .map_err(failed)?,
+            .map_err(|error| GrabFailure::stop(failed(error)))?,
         Resolved::Movie(_) => Vec::new(),
     };
     let indexer_id = indexer.as_ref().map(|indexer| indexer.model.id);
     let usenet = release.protocol == USENET;
     let clients = db::download_clients::list(&state.db)
         .await
-        .map_err(failed)?;
+        .map_err(|error| GrabFailure::stop(failed(error)))?;
     let target_tag_ids = match &resolved {
         Resolved::Movie(movie) => &movie.tags,
         Resolved::Tv(_) => &show_tag_ids,
@@ -522,81 +706,95 @@ async fn send_to_client_inner(
             Resolved::Movie(_) => "No enabled download client serves this movie",
             Resolved::Tv(_) => "No enabled download client serves this show",
         };
-        Problem::conflict("no_download_client", message)
+        GrabFailure::stop(Problem::conflict("no_download_client", message))
     })?;
-    // The title and profile (or show) locks stay held across the release-file
-    // fetch below. Narrowing them to the client add would let another grab
-    // pass the active-download recheck while the file is in flight and let a
-    // delete of the same title remove the row this grab later inserts.
-    let delivery = fetch_delivery(state, release, indexer.as_ref()).await?;
-    let category = client.model.category.clone();
-    let expected_hash = match &delivery {
-        Delivery::TorrentFile { info_hash, .. } => {
-            Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
-        }
-        Delivery::Magnet { link, redirected } => {
-            let from_magnet = || {
-                unseenarr_core::qbittorrent::magnet_hash(link)
-                    .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
-            };
-            let from_release = || {
-                release
-                    .info_hash
-                    .as_deref()
-                    .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
-            };
-            if *redirected {
-                from_magnet().or_else(from_release)
-            } else {
-                from_release().or_else(from_magnet)
-            }
-        }
-        Delivery::NzbFile { .. } => None,
-    };
-    let connected = connect(state, &client.model)?;
-    // The per-client lock serializes the listing, add, insert and rollback.
-    // Grabs for different profiles hold different profile locks, so without
-    // this lock one could delete a torrent another grab is recording.
-    let client_guard = state.grabs.acquire(&client_lock_key(client.model.id)).await;
-    if let ConnectedClient::Qbittorrent(_) = &connected
-        && let Some(hash) = expected_hash.as_deref()
-    {
-        let rows = db::downloads::list_for_client_item(&state.db, client.model.id, hash)
-            .await
-            .map_err(failed)?;
-        if let Some(conflict) = existing_item_conflict(&rows) {
-            return Err(conflict);
-        }
+    if download_link(release).is_none() {
+        return Err(GrabFailure::retry(Problem::validation(
+            "id",
+            "the release has no download link",
+        )));
     }
-    // A refused login or key while listing the category is about the client,
-    // not a release the client was asked to add, so it is not a grab attempt.
-    let listed = match &connected {
-        ConnectedClient::Qbittorrent(qbittorrent) => match qbittorrent.torrents(&category).await {
-            Ok(torrents) => Some(Ok(torrents)),
-            Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
-                return Err(qb_error(error));
-            }
-            Err(error) => Some(Err(error)),
-        },
-        ConnectedClient::Sabnzbd(_) => None,
-    };
-    // Only a known info hash can identify a torrent before the add. A
-    // name-only match could be another torrent with the same name.
-    let existing_hash = match &listed {
-        Some(Ok(torrents)) => expected_hash.as_deref().and_then(|hash| {
-            torrents
-                .iter()
-                .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
-                .map(|torrent| torrent.hash.clone())
-        }),
-        _ => None,
-    };
-    // The add is attempted from here on: only this path records a grab row,
-    // and a failed add or insert is recorded as a failed grab. Refusals
-    // before this point (no client, no download link, a failed release file
-    // fetch, a login refusal, an existing download) write no row.
+    // A failure to build the client is a refusal before any fetch or add
+    // starts, so it neither spends an attempt nor writes a grab history row.
+    let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
+    if !attempts.take() {
+        return Err(GrabFailure::stop(Problem::internal()));
+    }
+    // One source attempt writes one grab history row once it starts fetching
+    // the release file or adding it to the client. The title and profile (or
+    // show) locks stay held across the fetch below: narrowing them to the
+    // client add would let another grab pass the active-download recheck while
+    // the file is in flight and let a delete of the same title remove the row
+    // this grab later inserts.
     let started = Instant::now();
-    let result: Result<Grabbed, Problem> = async {
+    let result: Result<Grabbed, GrabFailure> = async {
+        let delivery = fetch_delivery(state, release, indexer.as_ref())
+            .await
+            .map_err(GrabFailure::retry)?;
+        let category = client.model.category.clone();
+        let expected_hash = match &delivery {
+            Delivery::TorrentFile { info_hash, .. } => {
+                Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
+            }
+            Delivery::Magnet { link, redirected } => {
+                let from_magnet = || {
+                    unseenarr_core::qbittorrent::magnet_hash(link)
+                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
+                };
+                let from_release = || {
+                    release
+                        .info_hash
+                        .as_deref()
+                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
+                };
+                if *redirected {
+                    from_magnet().or_else(from_release)
+                } else {
+                    from_release().or_else(from_magnet)
+                }
+            }
+            Delivery::NzbFile { .. } => None,
+        };
+        // The per-client lock serializes the listing, add, insert and rollback.
+        // Grabs for different profiles hold different profile locks, so without
+        // this lock one could delete a torrent another grab is recording.
+        let client_guard = state.grabs.acquire(&client_lock_key(client.model.id)).await;
+        if let ConnectedClient::Qbittorrent(_) = &connected
+            && let Some(hash) = expected_hash.as_deref()
+        {
+            let rows = db::downloads::list_for_client_item(&state.db, client.model.id, hash)
+                .await
+                .map_err(|error| GrabFailure::stop(failed(error)))?;
+            if let Some(conflict) = existing_item_conflict(&rows) {
+                return Err(GrabFailure::stop(conflict));
+            }
+        }
+        // A refused login or key while listing the category is about the client,
+        // not a release the client was asked to add.
+        let listed = match &connected {
+            ConnectedClient::Qbittorrent(qbittorrent) => {
+                match qbittorrent.torrents(&category).await {
+                    Ok(torrents) => Some(Ok(torrents)),
+                    Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
+                        return Err(GrabFailure::stop(qb_error(error)));
+                    }
+                    Err(error) => Some(Err(error)),
+                }
+            }
+            ConnectedClient::Sabnzbd(_) => None,
+        };
+        // Only a known info hash can identify a torrent before the add. A
+        // name-only match could be another torrent with the same name.
+        let existing_hash = match &listed {
+            Some(Ok(torrents)) => expected_hash.as_deref().and_then(|hash| {
+                torrents
+                    .iter()
+                    .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
+                    .map(|torrent| torrent.hash.clone())
+            }),
+            _ => None,
+        };
+        let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
         let (client_download_id, added_by_grab) = match &connected {
             ConnectedClient::Qbittorrent(qbittorrent) => {
                 let hash = match &delivery {
@@ -608,9 +806,16 @@ async fn send_to_client_inner(
                             // torrent with the same hash is reused.
                             Err(QbError::Rejected) => match existing_hash.clone() {
                                 Some(hash) => hash,
-                                None => return Err(qb_error(QbError::Rejected)),
+                                None => {
+                                    return Err(qb_add_failure(
+                                        QbError::Rejected,
+                                        listing_without_expected,
+                                    ));
+                                }
                             },
-                            Err(error) => return Err(qb_error(error)),
+                            Err(error) => {
+                                return Err(qb_add_failure(error, listing_without_expected));
+                            }
                         }
                     }
                     Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
@@ -619,33 +824,32 @@ async fn send_to_client_inner(
                         // the torrent is found again in the list of the category.
                         Ok(None) => match existing_hash.clone() {
                             Some(hash) => hash,
-                            None => {
-                                find_added_torrent(
-                                    qbittorrent,
-                                    &category,
-                                    &release.title,
-                                    expected_hash.as_deref(),
-                                    ADDED_TORRENT_ATTEMPTS,
-                                    ADDED_TORRENT_DELAY,
-                                )
-                                .await?
-                            }
+                            None => find_added_torrent(
+                                qbittorrent,
+                                &category,
+                                &release.title,
+                                expected_hash.as_deref(),
+                                ADDED_TORRENT_ATTEMPTS,
+                                ADDED_TORRENT_DELAY,
+                            )
+                            .await
+                            .map_err(GrabFailure::stop)?,
                         },
                         // qBittorrent refuses a duplicate magnet with `Fails.`.
                         // Only a known info hash can name the existing torrent.
                         Err(error) => {
-                            match (expected_hash.as_deref(), existing_hash.as_deref(), error) {
+                            match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
                                 (Some(_), Some(hash), QbError::Rejected) => hash.to_owned(),
-                                (_, _, error) => return Err(qb_error(error)),
+                                _ => return Err(qb_add_failure(error, listing_without_expected)),
                             }
                         }
                     },
                     Delivery::NzbFile { .. } => {
-                        return Err(Problem::new(
+                        return Err(GrabFailure::stop(Problem::new(
                             StatusCode::BAD_GATEWAY,
                             "release_rejected",
                             "The download client refused the release",
-                        ));
+                        )));
                     }
                 };
                 let hash = db::downloads::client_item_key(QBITTORRENT, &hash);
@@ -666,11 +870,11 @@ async fn send_to_client_inner(
             }
             ConnectedClient::Sabnzbd(sabnzbd) => {
                 let Delivery::NzbFile { bytes } = &delivery else {
-                    return Err(Problem::new(
+                    return Err(GrabFailure::stop(Problem::new(
                         StatusCode::BAD_GATEWAY,
                         "release_rejected",
                         "The download client refused the release",
-                    ));
+                    )));
                 };
                 let id = sabnzbd
                     .add_file(
@@ -680,13 +884,13 @@ async fn send_to_client_inner(
                         Some(&release.title),
                     )
                     .await
-                    .map_err(sab_error)?
+                    .map_err(sab_add_failure)?
                     .ok_or_else(|| {
-                        Problem::new(
+                        GrabFailure::stop(Problem::new(
                             StatusCode::BAD_GATEWAY,
                             "client_download_id_missing",
                             "SABnzbd accepted the NZB but returned no id",
-                        )
+                        ))
                     })?;
                 (id, AddedByGrab::Yes)
             }
@@ -696,9 +900,9 @@ async fn send_to_client_inner(
         let existing =
             db::downloads::list_for_client_item(&state.db, client.model.id, &client_download_id)
                 .await
-                .map_err(failed)?;
+                .map_err(|error| GrabFailure::stop(failed(error)))?;
         if let Some(conflict) = existing_item_conflict(&existing) {
-            return Err(conflict);
+            return Err(GrabFailure::stop(conflict));
         }
         let size = i64::try_from(release.size.unwrap_or(0)).unwrap_or(i64::MAX);
         let client_item_added = added_by_grab == AddedByGrab::Yes;
@@ -759,16 +963,18 @@ async fn send_to_client_inner(
                 download
             }
             Err(error) => {
-                return Err(settle_insert_failure(
-                    state,
-                    &connected,
-                    client.model.id,
-                    &category,
-                    &client_download_id,
-                    added_by_grab,
-                    error,
-                )
-                .await);
+                return Err(GrabFailure::stop(
+                    settle_insert_failure(
+                        state,
+                        &connected,
+                        client.model.id,
+                        &category,
+                        &client_download_id,
+                        added_by_grab,
+                        error,
+                    )
+                    .await,
+                ));
             }
         };
         let data = serde_json::json!({
@@ -842,14 +1048,22 @@ async fn send_to_client_inner(
         })
     }
     .await;
-    crate::indexer_history::record_grab(
-        &state.indexer_history,
-        indexer_id,
-        &release.indexer_name,
-        source,
-        started,
-        result.is_ok(),
+    // An existing-download conflict is a refusal, not a source attempt, even
+    // when it is found after the release file was fetched.
+    let record = !matches!(
+        &result,
+        Err(failure) if failure.problem.code == "download_exists"
     );
+    if record {
+        crate::indexer_history::record_grab(
+            &state.indexer_history,
+            indexer_id,
+            &release.indexer_name,
+            source,
+            started,
+            result.is_ok(),
+        );
+    }
     result
 }
 

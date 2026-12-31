@@ -970,9 +970,13 @@ pub(crate) async fn search_tv(
     let mut releases = Vec::with_capacity(groups.len());
     let mut cache_entries = Vec::with_capacity(ranked.len());
     for (group_index, group) in groups.into_iter().enumerate() {
+        let source_ids: Vec<String> = group
+            .iter()
+            .map(|_| hex(&rand::random::<[u8; 16]>()))
+            .collect();
         let mut sources = Vec::with_capacity(group.len());
-        for member in &group {
-            let release_id = hex(&rand::random::<[u8; 16]>());
+        for (source_index, member) in group.iter().enumerate() {
+            let release_id = source_ids[source_index].clone();
             let (fetched_item, decision) = &ranked[*member];
             let release = &fetched_item.payload;
             cache_entries.push((
@@ -997,6 +1001,7 @@ pub(crate) async fn search_tv(
                     custom_format_score: decision.custom_format_score(),
                     protocol: decision.protocol().as_str().to_owned(),
                     accepted: decision.accepted(),
+                    group: source_ids.clone(),
                 },
             ));
             sources.push(release_source(

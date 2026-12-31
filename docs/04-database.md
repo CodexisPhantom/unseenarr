@@ -267,14 +267,17 @@ Created by migration `m0065_indexer_history` (issue #723).
 
 One row records one indexer request or grab attempt: a caps fetch, a search
 request (a TV search with alternative titles writes one row per title
-request), an RSS feed fetch, a client add attempt and a `caps` row for an
+request), an RSS feed fetch, a grab source attempt and a `caps` row for an
 indexer test. The schema allows `login` for definition indexers, but no
 indexer login exists, so no `login` row is written. A grab row is written
-only once a qBittorrent or SABnzbd add is attempted: refusals before the add
-(no client, no download link, a failed release file fetch, a rejected,
-blocklisted or cutoff release, an existing download, or a refused client
-login) write no grab row, while a failed add or a failed download row insert
-records `failed`. `source` names
+once a source attempt starts fetching the release file or adding it to the
+client. A failed release file fetch, a refused client login, a failed add or
+a failed download row insert records `failed`. A successful grab records
+`ok`. Refusals before a source is contacted write no grab row: no client, no
+download link, a client whose stored secret cannot be read, a rejected,
+blocklisted or cutoff release, or an existing download. An existing-download
+conflict found after the release file was fetched also writes no grab row.
+Every source or release tried by a grab writes its own row. `source` names
 the flow that asked: `interactive` for a release list opened by a user or a
 manual grab, `automatic` for a missing search, search on add, retry after a
 failed download, compat search command or wanted selection, `rss` for the

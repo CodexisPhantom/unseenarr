@@ -431,6 +431,7 @@ fn cached_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
         custom_format_score: 0,
         protocol: "torrent".to_owned(),
         accepted: true,
+        group: Vec::new(),
     }
 }
 
@@ -455,6 +456,7 @@ fn cached_tv_release(show_id: i32, episode_id: i32, quality_id: i32, title: &str
         custom_format_score: 0,
         protocol: "torrent".to_owned(),
         accepted: true,
+        group: Vec::new(),
     }
 }
 

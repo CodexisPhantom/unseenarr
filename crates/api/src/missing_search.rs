@@ -27,7 +27,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::error::Problem;
-use crate::grab::grab_cached;
+use crate::grab::grab_first_accepted;
 use crate::releases::{MovieScoringGlobals, search_movie_profile};
 use crate::tv_releases::{
     TvRelease, TvScoringGlobals, TvScoringInput, existing_episode_files,
@@ -1250,19 +1250,13 @@ async fn grab_best_tv_release<'a>(
     releases: &'a [TvRelease],
     actor: &str,
 ) -> Option<&'a TvRelease> {
-    let release = releases.iter().find(|release| release.accepted)?;
-    match grab_cached(
-        state,
-        &release.id,
-        actor,
-        db::indexer_history::Source::Automatic,
-    )
-    .await
-    {
-        Ok(_) => Some(release),
+    let accepted: Vec<&'a TvRelease> = releases.iter().filter(|release| release.accepted).collect();
+    let ids: Vec<&str> = accepted.iter().map(|release| release.id.as_str()).collect();
+    match grab_first_accepted(state, &ids, actor, db::indexer_history::Source::Automatic).await {
+        Ok(Some((index, _))) => Some(accepted[index]),
+        Ok(None) => None,
         Err(problem) => {
             tracing::warn!(
-                release_id = %release.id,
                 detail = %problem.title,
                 "could not grab an automatic episode search result"
             );
@@ -1521,21 +1515,16 @@ pub(crate) async fn search_movie_for_profiles(
 /// Grabs the best accepted release, if any. A failure is logged and does not
 /// stop the other profiles.
 async fn grab_best(state: &AppState, releases: &[crate::releases::Release], actor: &str) -> u32 {
-    let Some(release) = releases.iter().find(|release| release.accepted) else {
-        return 0;
-    };
-    match grab_cached(
-        state,
-        &release.id,
-        actor,
-        db::indexer_history::Source::Automatic,
-    )
-    .await
-    {
-        Ok(_) => 1,
+    let ids: Vec<&str> = releases
+        .iter()
+        .filter(|release| release.accepted)
+        .map(|release| release.id.as_str())
+        .collect();
+    match grab_first_accepted(state, &ids, actor, db::indexer_history::Source::Automatic).await {
+        Ok(Some(_)) => 1,
+        Ok(None) => 0,
         Err(problem) => {
             tracing::warn!(
-                release_id = %release.id,
                 detail = %problem.title,
                 "could not grab an automatic search result"
             );

@@ -366,6 +366,51 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.
 
+## Matching a torrent to existing files
+
+`core::torrent` reads the info hash, name, piece size and file list of a
+`.torrent`: single file, multi-file movie or season pack, in v1, v2 or hybrid
+form. File paths are relative to the torrent's root content folder and use
+`/` between components. A path with a `.` or `..` component, an absolute
+path, a path separator inside a component, an empty component, a trailing
+dot or space, a control character, a drive prefix, a character Windows
+forbids (`<>:"|?*`) or a Windows device name is refused on every platform. A
+BEP 47 padding file, marked by an `attr` with `p`, is skipped. A hybrid
+torrent with meta version 2 uses its v2 file tree. A torrent may list at
+most 10000 files, 4096 bytes per path and 1048576 bytes of paths in total.
+
+`core::torrent_match` compares every torrent file with the files of a
+completed download or library folder by size and relative path. Paths and
+duplicate or file-and-folder collisions compare without regard to case.
+
+| Result | Condition |
+|---|---|
+| `exact` | every torrent file is at the same relative path with the same size |
+| `renamed` | every torrent file has the same size as an existing file, at least one is at another relative path, and every pairing is unambiguous |
+| `partial` | some torrent files match and at least one is missing or has another size |
+| `no match` | no torrent file matches |
+
+Only `exact` and `renamed` matches can continue. A same-size pairing is
+unambiguous when the file name is unique on both sides, or when one torrent
+file and one existing file remain. Ambiguous same-size files stay unmatched,
+so the match cannot continue. A missing sample, NFO or subtitle makes the
+match `partial`. Files in the source folder that the torrent does not list
+are ignored. The torrent's root folder name takes no part in the comparison,
+so the caller passes the content root: a folder, or the file itself for a
+single-file torrent.
+
+`torrent_match::hardlink_renamed` hardlinks a `renamed` match into a separate
+target folder. The links follow the torrent's relative paths, including
+sub-folders. The source folder and the library are never changed, and no file
+is copied. The target must be absent or an empty folder and must not lie
+inside the source folder. A source path that is a symbolic link is refused,
+and a symbolic link target is refused even with a trailing separator. On
+Unix, a source file on another filesystem than the target fails before
+anything is linked. On Windows the check compares volume prefixes, so a
+volume mounted inside a folder is caught by the hardlink call itself and the
+call rolls back. A failure while linking removes only the links and folders
+that the call created, including parent folders it created for the target.
+
 ## Case-insensitive and Windows filesystems
 
 Supported, not best effort. The same code must be correct on ext4, on NTFS
