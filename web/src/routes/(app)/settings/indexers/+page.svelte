@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import DefinitionsSection from '#lib/components/definitions-section.svelte';
 	import IndexerFormDialog from '#lib/components/indexer-form-dialog.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
@@ -236,4 +237,6 @@
 			</AlertDialog.Footer>
 		</AlertDialog.Content>
 	</AlertDialog.Root>
+
+	<DefinitionsSection />
 {/if}
