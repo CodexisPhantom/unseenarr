@@ -56,6 +56,7 @@ mod radarr_movies;
 mod radarr_recyclarr;
 mod radarr_status_profile_rootfolder;
 mod recycle_bin;
+mod release_search;
 mod releases;
 mod requests;
 mod retention;

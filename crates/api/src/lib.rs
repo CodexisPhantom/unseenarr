@@ -63,6 +63,7 @@ mod radarr_dashboard;
 mod radarr_movies;
 mod radarr_recyclarr;
 mod recycle_bin;
+mod release_search;
 mod releases;
 mod requests;
 mod requests_settings;
@@ -630,7 +631,16 @@ impl FromRef<AppState> for auth::Auth {
 }
 
 #[derive(OpenApi)]
-#[openapi(info(title = "Unseenarr API"), components(schemas(Problem)))]
+#[openapi(
+    info(title = "Unseenarr API"),
+    components(schemas(
+        Problem,
+        release_search::FreeTextRelease,
+        release_search::IndexerStreamEvent,
+        release_search::SearchDoneEvent,
+        release_search::LibraryMatch
+    ))
+)]
 struct ApiDoc;
 
 /// Every API route is registered here once with its access rule, so the
@@ -826,6 +836,14 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::LibraryDelete,
             routes!(shows::delete_episode_file),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(release_search::search_options),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(release_search::search_releases),
         )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(

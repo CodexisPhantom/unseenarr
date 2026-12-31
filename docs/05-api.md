@@ -31,7 +31,7 @@ This document explains the conventions. The compat APIs are in
 | Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history`, `/indexers/statistics` | M3, #729 |
 | Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
-| Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
+| Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
 | Events | `/events` (SSE) | M4 |
@@ -578,6 +578,42 @@ shared or nested folder name, at the source or the target, with 409
 `folder_taken`. `GET /root-folders/move-targets`
 (`library:edit`, query `mediaKind=movie` or `show`) lists the root folders of
 that kind in libraries where the caller holds `library:edit`.
+
+## Free-text search
+
+`GET /api/v1/releases/search/options` (`search:run`) returns the enabled
+indexers with interactive search on and the standard Newznab category
+choices. `GET /api/v1/releases/search` (`search:run`) takes `query` (1 to 256
+characters after trimming), optional `categories` and optional `indexerIds`,
+both comma-separated lists of positive ids. An invalid id, or an indexer that
+is disabled or has interactive search off, answers 422. Empty `categories`
+searches every category; empty `indexerIds` queries every eligible indexer.
+
+The search answers as a server-sent event stream. One `indexer` event arrives
+for each indexer as it answers, with `indexerId`, `indexerName`, `releases`
+and `error`. The error has the same shape as a per-indexer failure of a
+manual release search. A `done` event with the number of indexers ends the
+stream. A failing indexer does not fail the search, and the same back-off
+rules, query limit skips (the error carries `availableAgain`), minimum
+seeders filter and indexer history rows apply as for other interactive
+searches. Each release carries a short-lived cache `id`, size, seeders, leechers, age,
+protocol, categories and the library movies or shows it can be matched to
+(`libraryMatches`). Download URLs, magnet links and indexer keys are never
+sent. The result id is spent by a successful grab, as for a manual search.
+The page sorts and filters the results by size, age, seeders and indexer.
+
+`POST /api/v1/releases/grab` accepts this `id` and optional `movieId` or
+`showId` (not both). A grab with a library match scores the release against
+the target's primary profile, uses that movie or show's client category and
+download row, and is imported normally. It needs `release:grab` in the
+target's library. A grab without a match also needs `queue:manage`: the
+release is added to the chosen download client under the standalone category
+`unseenarr-search`, no download row is written, the importer never picks it
+up and the response has no `downloadId`. A grab respects the indexer grab
+limit and records its indexer history row like any other grab. Every grab records a
+`release.grabbed` audit row with the release title, indexer, client id,
+standalone flag and any matched movie or show id. It never includes a download
+URL or indexer key.
 
 ## Release search and grab
 

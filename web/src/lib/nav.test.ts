@@ -48,6 +48,14 @@ describe('entryFor', () => {
 		});
 	});
 
+	it('guards the free-text search page with search:run', () => {
+		expect(entryFor('search')).toEqual({
+			title: 'Search',
+			path: 'search',
+			anyOf: ['search:run']
+		});
+	});
+
 	it('lists the subtitle pages for library:read only', () => {
 		for (const path of ['settings/language-profiles', 'settings/subtitles']) {
 			const entry = navEntries.find((candidate) => candidate.path === path);

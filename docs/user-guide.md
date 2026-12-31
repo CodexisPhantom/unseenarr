@@ -231,6 +231,14 @@ takes `replacementProxyId`. See [08-integrations.md](08-integrations.md).
    releases from your indexers with a score for each one. Press Grab on a
    release to send it to the download client. Searching needs
    `search:run`. Grabbing needs `release:grab`.
+
+Open Search in the sidebar to search every indexer by text, category and
+indexer without picking a movie or show first. Results stream in as each
+indexer answers, with its error when one fails. Sort or filter by size, age,
+seeders and indexer. Press Grab for a matched library movie or show to import
+the result normally. Press Grab on an unmatched result to send it to a
+download client under the `unseenarr-search` category, which the importer
+never reads; that needs `queue:manage`.
 4. Watch progress under Activity. Unseenarr polls the download client and
    tracks only torrents and jobs in the client's category.
 5. When the download completes, Unseenarr imports it into the root

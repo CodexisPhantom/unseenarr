@@ -704,6 +704,16 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/releases/search/options",
+                Permission::SearchRun
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/releases/search",
+                Permission::SearchRun
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/movies/{id}/releases",
                 Permission::SearchRun
             ),
