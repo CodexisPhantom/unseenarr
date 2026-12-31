@@ -7,7 +7,7 @@ use std::fmt;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait, sea_query::Expr,
+    QueryFilter, QueryOrder, Set, SqlErr, Statement, sea_query::Expr,
 };
 
 use crate::entities::{indexers, proxies};
@@ -102,11 +102,19 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<Proxy>, DbErr> {
         .order_by_asc(proxies::Column::Name)
         .all(db)
         .await?;
+    // Only `proxy_id` is read, so the count works on any schema version that
+    // has the proxy column, including the schema a migration test stops at.
     let mut counts: HashMap<i32, i64> = HashMap::new();
-    for indexer in indexers::Entity::find().all(db).await? {
-        if let Some(id) = indexer.proxy_id {
-            *counts.entry(id).or_default() += 1;
-        }
+    for row in db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT proxy_id, COUNT(*) AS count FROM indexers \
+             WHERE proxy_id IS NOT NULL GROUP BY proxy_id"
+                .to_owned(),
+        ))
+        .await?
+    {
+        counts.insert(row.try_get("", "proxy_id")?, row.try_get("", "count")?);
     }
     Ok(models
         .into_iter()
@@ -123,11 +131,17 @@ pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<proxies::
 
 /// How many indexers are assigned to `id`.
 pub async fn usage_count(db: &impl ConnectionTrait, id: i32) -> Result<i64, DbErr> {
-    Ok(indexers::Entity::find()
-        .filter(indexers::Column::ProxyId.eq(id))
-        .all(db)
-        .await?
-        .len() as i64)
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT COUNT(*) AS count FROM indexers WHERE proxy_id = ?",
+            [id.into()],
+        ))
+        .await?;
+    match row {
+        Some(row) => row.try_get("", "count"),
+        None => Ok(0),
+    }
 }
 
 pub async fn create(db: &DatabaseConnection, values: Values) -> Result<proxies::Model, ProxyError> {
@@ -150,7 +164,7 @@ pub async fn update(
     values: Values,
 ) -> Result<proxies::Model, ProxyError> {
     check_url(&values.url)?;
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let result = update_in(&txn, id, values).await;
     match result {
         Ok(model) => {
@@ -365,6 +379,16 @@ mod tests {
                 enable_automatic_search: true,
                 enable_interactive_search: true,
                 minimum_delay_seconds: 0,
+                query_limit: 0,
+                query_limit_period: "day".into(),
+                grab_limit: 0,
+                grab_limit_period: "day".into(),
+                request_timeout_seconds: crate::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                prefer_magnet: true,
                 tags: vec![],
             },
         )

@@ -30,6 +30,8 @@ pub enum CachedTarget {
         /// default TV profile.
         show_profile_id: Option<i32>,
     },
+    /// A free-text result with no library target yet.
+    Standalone,
 }
 
 /// Everything a later grab needs for one searched release.

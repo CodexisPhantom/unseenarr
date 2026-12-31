@@ -473,6 +473,16 @@ impl Scheduler {
             Box::pin(async move { crate::ai_rules::run(&state).await.map(|()| None) })
         });
 
+        let definitions_state = state.clone();
+        let definitions_update: TaskHandler = Arc::new(move || {
+            let state = definitions_state.clone();
+            Box::pin(async move {
+                crate::definitions::run_scheduled(&state)
+                    .await
+                    .map(|()| None)
+            })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -548,6 +558,16 @@ impl Scheduler {
                         max_seconds: None,
                     },
                     trash,
+                ),
+                Task::new(
+                    crate::definitions::SYNC_TASK,
+                    Interval::Setting {
+                        key: crate::definitions::SYNC_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: crate::definitions::DEFAULT_SYNC_INTERVAL_HOURS as u64,
+                        max_seconds: None,
+                    },
+                    definitions_update,
                 ),
                 Task::new(
                     crate::recycle_bin::CLEANUP_TASK,

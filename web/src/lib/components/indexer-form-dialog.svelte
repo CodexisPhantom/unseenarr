@@ -14,9 +14,11 @@
 		draftOf,
 		draftProblem,
 		INDEXER_KINDS,
+		INDEXER_LIMIT_PERIODS,
 		indexerKindLabel,
 		indexerUrlPlaceholder,
 		isIndexerKind,
+		limitPeriodLabel,
 		requestBody,
 		type Draft,
 		type Indexer
@@ -81,6 +83,7 @@
 			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
 			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
 			open = false;
 		},
@@ -97,6 +100,16 @@
 					'priority',
 					'proxyId',
 					'minimumDelaySeconds',
+					'queryLimit',
+					'queryLimitPeriod',
+					'grabLimit',
+					'grabLimitPeriod',
+					'requestTimeoutSeconds',
+					'minimumSeeders',
+					'seedRatio',
+					'seedTimeMinutes',
+					'seasonPackSeedTimeMinutes',
+					'preferMagnet',
 					'enableRss',
 					'enableAutomaticSearch',
 					'enableInteractiveSearch'
@@ -244,6 +257,157 @@
 					</p>
 				</div>
 			</div>
+			<div class="grid gap-4 sm:grid-cols-2">
+				<div class="grid gap-2">
+					<Label for="indexer-query-limit">Query limit</Label>
+					<Input
+						id="indexer-query-limit"
+						type="number"
+						min={0}
+						max={1000000}
+						required
+						bind:value={draft.queryLimit}
+					/>
+					<FieldError message={fieldErrors.queryLimit} />
+					<p class="text-xs text-muted-foreground">
+						Maximum queries per period. 0 means no limit. One query counts an Unseenarr operation (a search with its extra requests, an RSS sync or a test), not each tracker request.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-query-limit-period">Query limit period</Label>
+					<Select.Root
+						type="single"
+						bind:value={draft.queryLimitPeriod}
+					>
+						<Select.Trigger id="indexer-query-limit-period" class="w-full">
+							{limitPeriodLabel(draft.queryLimitPeriod)}
+						</Select.Trigger>
+						<Select.Content>
+							{#each INDEXER_LIMIT_PERIODS as option (option.value)}
+								<Select.Item value={option.value} label={option.label} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<FieldError message={fieldErrors.queryLimitPeriod} />
+					<p class="text-xs text-muted-foreground">
+						The window the query limit counts over.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-grab-limit">Grab limit</Label>
+					<Input
+						id="indexer-grab-limit"
+						type="number"
+						min={0}
+						max={1000000}
+						required
+						bind:value={draft.grabLimit}
+					/>
+					<FieldError message={fieldErrors.grabLimit} />
+					<p class="text-xs text-muted-foreground">
+						Maximum grabs per period. 0 means no limit. One grab counts one release sent to a download client.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-grab-limit-period">Grab limit period</Label>
+					<Select.Root
+						type="single"
+						bind:value={draft.grabLimitPeriod}
+					>
+						<Select.Trigger id="indexer-grab-limit-period" class="w-full">
+							{limitPeriodLabel(draft.grabLimitPeriod)}
+						</Select.Trigger>
+						<Select.Content>
+							{#each INDEXER_LIMIT_PERIODS as option (option.value)}
+								<Select.Item value={option.value} label={option.label} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<FieldError message={fieldErrors.grabLimitPeriod} />
+					<p class="text-xs text-muted-foreground">
+						The window the grab limit counts over.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-request-timeout">Request timeout (seconds)</Label>
+					<Input
+						id="indexer-request-timeout"
+						type="number"
+						min={1}
+						max={300}
+						required
+						bind:value={draft.requestTimeoutSeconds}
+					/>
+					<FieldError message={fieldErrors.requestTimeoutSeconds} />
+					<p class="text-xs text-muted-foreground">
+						Seconds before a request to this indexer is given up, 1 to 300.
+					</p>
+				</div>
+			</div>
+			<fieldset class="grid gap-4 sm:grid-cols-2">
+				<legend class="mb-1 text-sm font-medium">Seed goals</legend>
+				<div class="grid gap-2">
+					<Label for="indexer-minimum-seeders">Minimum seeders</Label>
+					<Input
+						id="indexer-minimum-seeders"
+						type="number"
+						min={0}
+						step={1}
+						placeholder="Search setting"
+						bind:value={draft.minimumSeeders}
+					/>
+					<FieldError message={fieldErrors.minimumSeeders} />
+					<p class="text-xs text-muted-foreground">
+						Reject torrents with fewer seeders. Empty uses the search setting; 0 turns the check
+						off for this indexer.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-seed-ratio">Seed ratio</Label>
+					<Input
+						id="indexer-seed-ratio"
+						type="number"
+						min={0}
+						step="any"
+						placeholder="Client default"
+						bind:value={draft.seedRatio}
+					/>
+					<FieldError message={fieldErrors.seedRatio} />
+					<p class="text-xs text-muted-foreground">
+						Stop seeding at this ratio. Empty keeps the download client's global rule.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-seed-time">Seed time (minutes)</Label>
+					<Input
+						id="indexer-seed-time"
+						type="number"
+						min={0}
+						step={1}
+						placeholder="Client default"
+						bind:value={draft.seedTimeMinutes}
+					/>
+					<FieldError message={fieldErrors.seedTimeMinutes} />
+					<p class="text-xs text-muted-foreground">
+						Stop seeding after this many minutes. Empty keeps the download client's global rule.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-season-pack-seed-time">Season pack seed time (minutes)</Label>
+					<Input
+						id="indexer-season-pack-seed-time"
+						type="number"
+						min={0}
+						step={1}
+						placeholder="Seed time"
+						bind:value={draft.seasonPackSeedTimeMinutes}
+					/>
+					<FieldError message={fieldErrors.seasonPackSeedTimeMinutes} />
+					<p class="text-xs text-muted-foreground">
+						Use this seed time for season packs. Empty uses the seed time above.
+					</p>
+				</div>
+			</fieldset>
 			{#if tags.length > 0}
 				<fieldset class="grid gap-2">
 					<legend class="mb-1 text-sm font-medium">Tags</legend>
@@ -322,6 +486,20 @@
 					/>
 				</div>
 				<FieldError message={fieldErrors.enableInteractiveSearch} />
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-prefer-magnet">Prefer magnet link</Label>
+						<p id="indexer-prefer-magnet-description" class="text-xs text-muted-foreground">
+							Add a magnet link when a release has both a magnet and a torrent file.
+						</p>
+					</div>
+					<Switch
+						id="indexer-prefer-magnet"
+						aria-describedby="indexer-prefer-magnet-description"
+						bind:checked={draft.preferMagnet}
+					/>
+				</div>
+				<FieldError message={fieldErrors.preferMagnet} />
 				<div class="grid gap-2">
 					<Label for="indexer-proxy">Proxy</Label>
 					<Select.Root

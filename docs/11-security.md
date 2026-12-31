@@ -373,7 +373,7 @@ and custom formats; create, change, reorder, delete, run and failed run of
 import sources; create, change, delete and sync of import lists and the adds a
 sync makes (design, ADR 0014: the adds are the normal `movie.created` /
 `show.created` rows with the list id in `data`, and the Trakt client id is
-never in a row); movie deletion with files; backup and restore;
+never in a row); movie deletion with files; every release grab, including free-text grabs and the matched movie or show id; backup and restore;
 and every request transition (M11, ADR 0013): created, approved, denied,
 cancelled, fulfilled, failed and expired, with the target ids, library and
 deny or failure reason where there is one. An Owner approving their own
@@ -397,7 +397,9 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (M11, ADR 0013;
-the expiry task's actor is the system), `import_source.created`,
+the expiry task's actor is the system), `release.grabbed` (library and
+free-text grabs; `data` carries `standalone` and any matched `movieId` or
+`showId`), `import_source.created`,
 `import_source.updated`, `import_source.deleted`, `import_source.reordered`,
 `import_source.run`, `import_source.run_failed` (created, deleted and run rows
 carry the source name and kind; an updated row carries changed fields with old

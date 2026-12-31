@@ -3,10 +3,16 @@ import {
   createRequestBody,
   draftOf,
   draftProblem,
+  formatAnswerMs,
+  formatLimitUse,
   INDEXER_KINDS,
+  INDEXER_LIMIT_PERIODS,
+  INDEXER_PERIODS,
   indexerKindLabel,
   indexerUrlPlaceholder,
   isIndexerKind,
+  isLimitPeriod,
+  limitPeriodLabel,
   parseCategories,
   requestBody,
   testSummary,
@@ -26,12 +32,22 @@ const indexer: Indexer = {
   priority: 10,
   proxyId: 3,
   minimumDelaySeconds: 0,
+  queryLimit: 0,
+  queryLimitPeriod: 'day',
+  grabLimit: 0,
+  grabLimitPeriod: 'day',
+  requestTimeoutSeconds: 30,
+  minimumSeeders: 3,
+  seedRatio: 1.5,
+  seedTimeMinutes: 120,
+  seasonPackSeedTimeMinutes: 240,
   consecutiveFailures: 0,
   backoffUntil: null,
   enabled: false,
   enableRss: true,
   enableAutomaticSearch: true,
   enableInteractiveSearch: true,
+  preferMagnet: true,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
 };
@@ -61,6 +77,50 @@ describe('kind helpers', () => {
     expect(indexerUrlPlaceholder('torznab')).toContain('prowlarr');
     expect(indexerUrlPlaceholder('newznab')).toContain('nzbgeek');
   });
+
+  it('lists the limit periods', () => {
+    expect(INDEXER_LIMIT_PERIODS).toEqual([
+      { value: 'hour', label: 'Per hour' },
+      { value: 'day', label: 'Per day' }
+    ]);
+    expect(isLimitPeriod('hour')).toBe(true);
+    expect(isLimitPeriod('day')).toBe(true);
+    expect(isLimitPeriod('week')).toBe(false);
+    expect(limitPeriodLabel('hour')).toBe('Per hour');
+    expect(limitPeriodLabel('day')).toBe('Per day');
+  });
+});
+
+describe('statistics helpers', () => {
+  it('lists the reporting periods', () => {
+    expect(INDEXER_PERIODS.map((period) => period.value)).toEqual([
+      'hour',
+      'day',
+      'week',
+      'month',
+      'all'
+    ]);
+  });
+
+  it('formats average answer time and limit use', () => {
+    expect(formatAnswerMs(0)).toBe('0 ms');
+    expect(formatAnswerMs(42.5)).toBe('42.5 ms');
+    expect(formatAnswerMs(999.96)).toBe('1 s');
+    expect(formatAnswerMs(1000)).toBe('1 s');
+    expect(formatAnswerMs(1250)).toBe('1.3 s');
+    const unlimited = { queries: 1, grabs: 0, queryLimit: 0, queryPeriod: 'day', grabLimit: 0, grabPeriod: 'day' };
+    expect(formatLimitUse(unlimited)).toBe('1 query, 0 grabs');
+    expect(
+      formatLimitUse({
+        queries: 4,
+        grabs: 2,
+        queryLimit: 10,
+        queryPeriod: 'day',
+        grabLimit: 5,
+        grabPeriod: 'hour'
+      })
+    ).toBe('4 queries (10/day), 2 grabs (5/hour)');
+  });
 });
 
 describe('draftOf', () => {
@@ -71,6 +131,16 @@ describe('draftOf', () => {
       priority: 25,
       proxyId: null,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
+      minimumSeeders: null,
+      seedRatio: null,
+      seedTimeMinutes: null,
+      seasonPackSeedTimeMinutes: null,
+      preferMagnet: true,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -91,6 +161,16 @@ describe('draftOf', () => {
       priority: 10,
       proxyId: 3,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true,
       enabled: false,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -107,6 +187,16 @@ describe('draftOf', () => {
       priority: 15,
       proxyId: 3,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -118,6 +208,25 @@ describe('draftOf', () => {
   it('copies the stored proxy assignment', () => {
     expect(draftOf({ ...indexer, proxyId: 7 }).proxyId).toBe(7);
     expect(draftOf({ ...indexer, proxyId: null }).proxyId).toBeNull();
+  });
+
+  it('keeps unset seed goals empty and copies the magnet preference', () => {
+    expect(
+      draftOf({
+        ...indexer,
+        minimumSeeders: null,
+        seedRatio: null,
+        seedTimeMinutes: null,
+        seasonPackSeedTimeMinutes: null,
+        preferMagnet: false
+      })
+    ).toMatchObject({
+      minimumSeeders: null,
+      seedRatio: null,
+      seedTimeMinutes: null,
+      seasonPackSeedTimeMinutes: null,
+      preferMagnet: false
+    });
   });
 });
 
@@ -152,6 +261,64 @@ describe('draftProblem', () => {
     expect(draftProblem({ ...draft, minimumDelaySeconds: 86400 }, true)).toBe('');
     expect(draftProblem({ ...draft, minimumDelaySeconds: 0 }, true)).toBe('');
   });
+
+  it('refuses limits outside their bounds and a timeout outside 1 to 300', () => {
+    const draft = draftOf(indexer);
+    for (const queryLimit of [-1, 1_000_001, 2.5, null]) {
+      expect(draftProblem({ ...draft, queryLimit }, true)).not.toBe('');
+    }
+    for (const grabLimit of [-1, 1_000_001, 2.5, null]) {
+      expect(draftProblem({ ...draft, grabLimit }, true)).not.toBe('');
+    }
+    for (const requestTimeoutSeconds of [0, 301, 2.5, null]) {
+      expect(draftProblem({ ...draft, requestTimeoutSeconds }, true)).not.toBe('');
+    }
+    expect(draftProblem({ ...draft, queryLimit: 0, grabLimit: 0 }, true)).toBe('');
+    expect(draftProblem({ ...draft, queryLimit: 100, grabLimit: 5 }, true)).toBe('');
+    expect(draftProblem({ ...draft, requestTimeoutSeconds: 30 }, true)).toBe('');
+  });
+  it('refuses invalid seed goals and accepts empty ones', () => {
+    const draft = draftOf(indexer);
+    expect(draftProblem({ ...draft, minimumSeeders: -1 }, true)).toContain('Minimum seeders');
+    expect(draftProblem({ ...draft, minimumSeeders: 2.5 }, true)).toContain('Minimum seeders');
+    expect(draftProblem({ ...draft, minimumSeeders: 2_147_483_648 }, true)).toContain(
+      'Minimum seeders'
+    );
+    expect(draftProblem({ ...draft, seedRatio: -0.5 }, true)).toContain('Seed ratio');
+    expect(draftProblem({ ...draft, seedRatio: Number.NaN }, true)).toContain('Seed ratio');
+    expect(draftProblem({ ...draft, seedTimeMinutes: -1 }, true)).toContain('Seed time');
+    expect(draftProblem({ ...draft, seedTimeMinutes: 2_147_483_648 }, true)).toContain('Seed time');
+    expect(draftProblem({ ...draft, seasonPackSeedTimeMinutes: -1 }, true)).toContain(
+      'Season pack seed time'
+    );
+    expect(
+      draftProblem({ ...draft, seasonPackSeedTimeMinutes: 2_147_483_648 }, true)
+    ).toContain('Season pack seed time');
+    expect(
+      draftProblem(
+        {
+          ...draft,
+          minimumSeeders: null,
+          seedRatio: null,
+          seedTimeMinutes: null,
+          seasonPackSeedTimeMinutes: null
+        },
+        true
+      )
+    ).toBe('');
+    expect(
+      draftProblem(
+        {
+          ...draft,
+          minimumSeeders: 0,
+          seedRatio: 0,
+          seedTimeMinutes: 0,
+          seasonPackSeedTimeMinutes: 0
+        },
+        true
+      )
+    ).toBe('');
+  });
 });
 
 describe('requestBody and createRequestBody', () => {
@@ -170,6 +337,13 @@ describe('requestBody and createRequestBody', () => {
     expect(() =>
       requestBody({ ...draftOf(indexer), minimumDelaySeconds: -1 })
     ).toThrow('Minimum delay');
+    expect(() => requestBody({ ...draftOf(indexer), queryLimit: null })).toThrow('Query limit');
+    expect(() => requestBody({ ...draftOf(indexer), grabLimit: -1 })).toThrow('Grab limit');
+    expect(() => requestBody({ ...draftOf(indexer), requestTimeoutSeconds: 0 })).toThrow(
+      'Request timeout'
+    );
+    expect(() => requestBody({ ...draftOf(indexer), seedRatio: -1 })).toThrow('Seed ratio');
+    expect(() => requestBody({ ...draftOf(indexer), seedTimeMinutes: -1 })).toThrow('Seed time');
   });
 
   it('sends numbers and trims text, and includes kind on create', () => {
@@ -179,13 +353,23 @@ describe('requestBody and createRequestBody', () => {
         name: ' A ',
         priority: 5,
         proxyId: 7,
-        minimumDelaySeconds: 300
+        minimumDelaySeconds: 300,
+        queryLimit: 100,
+        queryLimitPeriod: 'hour',
+        grabLimit: 10,
+        grabLimitPeriod: 'day',
+        requestTimeoutSeconds: 45
       })
     ).toMatchObject({
       name: 'A',
       priority: 5,
       proxyId: 7,
       minimumDelaySeconds: 300,
+      queryLimit: 100,
+      queryLimitPeriod: 'hour',
+      grabLimit: 10,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 45,
       categories: [2000, 2040],
       enabled: false,
       enableRss: true,
@@ -205,10 +389,47 @@ describe('requestBody and createRequestBody', () => {
       priority: 15,
       proxyId: 3,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
       enableInteractiveSearch: true
+    });
+  });
+
+  it('sends seed goals, null for empty fields and the magnet preference', () => {
+    const draft = draftOf(indexer);
+    expect(requestBody(draft)).toMatchObject({
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true
+    });
+    expect(
+      requestBody({
+        ...draft,
+        minimumSeeders: null,
+        seedRatio: null,
+        seedTimeMinutes: null,
+        seasonPackSeedTimeMinutes: null,
+        preferMagnet: false
+      })
+    ).toMatchObject({
+      minimumSeeders: null,
+      seedRatio: null,
+      seedTimeMinutes: null,
+      seasonPackSeedTimeMinutes: null,
+      preferMagnet: false
     });
   });
 

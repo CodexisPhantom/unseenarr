@@ -187,6 +187,9 @@ pub struct IndexerSearchError {
     pub backoff_until: Option<String>,
     /// Consecutive failures behind the back-off, under the same rule.
     pub consecutive_failures: Option<i32>,
+    /// The instant the query limit opens again, when this skip came from a
+    /// reached query limit (issue #724).
+    pub available_again: Option<String>,
 }
 
 impl IndexerSearchError {
@@ -197,6 +200,7 @@ impl IndexerSearchError {
             message,
             backoff_until: None,
             consecutive_failures: None,
+            available_again: None,
         }
     }
 
@@ -207,6 +211,17 @@ impl IndexerSearchError {
                 .then_some(model.consecutive_failures),
             backoff_until: model.backoff_until.clone(),
             ..Self::plain(model.id, model.name.clone(), message)
+        }
+    }
+
+    /// The skip of an indexer whose query limit is reached (issue #724).
+    pub(crate) fn limit_reached(
+        model: &db::entities::indexers::Model,
+        limit: crate::indexer_limits::LimitReached,
+    ) -> Self {
+        Self {
+            available_again: Some(limit.available_again),
+            ..Self::plain(model.id, model.name.clone(), limit.message)
         }
     }
 }
@@ -265,6 +280,8 @@ struct FetchedRelease {
     indexer_tags: Vec<i32>,
     /// Retention in days the indexer advertises in its Newznab caps.
     indexer_retention_days: Option<u32>,
+    /// The indexer's minimum seeders (issue #725).
+    indexer_minimum_seeders: Option<u32>,
     payload: IndexerRelease,
 }
 
@@ -274,6 +291,7 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
+    indexer_minimum_seeders: Option<u32>,
     result: Result<(Vec<IndexerRelease>, Option<u32>), IndexerFailure>,
 }
 
@@ -762,6 +780,10 @@ pub(crate) async fn search_movie_profile(
                 continue;
             }
         };
+        if let Some(limit) = crate::indexer_limits::reserve_query(&state, &model) {
+            ordered_errors.push((order, IndexerSearchError::limit_reached(&model, limit)));
+            continue;
+        }
 
         let indexer_id = model.id;
         let indexer_name = model.name;
@@ -777,6 +799,9 @@ pub(crate) async fn search_movie_profile(
         let stored_key = model.api_key;
         let indexer_priority = model.priority;
         let indexer_tags = indexer.tags;
+        let indexer_minimum_seeders = model
+            .minimum_seeders
+            .and_then(|value| u32::try_from(value).ok());
         let tmdb_id = Some(movie.model.tmdb_id);
         let imdb_id = movie.model.imdb_id.clone();
         let title = movie.model.title.clone();
@@ -813,6 +838,7 @@ pub(crate) async fn search_movie_profile(
                 indexer_name,
                 indexer_priority,
                 indexer_tags,
+                indexer_minimum_seeders,
                 result,
             }
         });
@@ -832,6 +858,7 @@ pub(crate) async fn search_movie_profile(
                             indexer_priority: outcome.indexer_priority,
                             indexer_tags: outcome.indexer_tags.clone(),
                             indexer_retention_days: retention_days,
+                            indexer_minimum_seeders: outcome.indexer_minimum_seeders,
                             payload,
                         })
                         .collect();
@@ -906,6 +933,7 @@ pub(crate) async fn search_movie_profile(
                 indexer_priority: item.indexer_priority,
                 indexer_tags: &item.indexer_tags,
                 indexer_retention_days: item.indexer_retention_days,
+                indexer_minimum_seeders: item.indexer_minimum_seeders,
             };
             (item, candidate)
         }),

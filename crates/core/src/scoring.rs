@@ -280,7 +280,9 @@ pub struct Context<'a> {
     /// unlimited). Torrents ignore this limit.
     pub retention_days: Option<u32>,
     /// Minimum reported seeders for a torrent (`0` turns the check off).
-    /// Usenet releases and torrents without a seeder count skip the check.
+    /// The indexer's own minimum in [`Candidate::indexer_minimum_seeders`]
+    /// wins when set. Usenet releases and torrents without a seeder count
+    /// skip the check.
     pub minimum_seeders: u32,
     /// Reference timestamp used to compute release age for Usenet retention
     /// and age scoring. `None` skips age-based rules.
@@ -301,6 +303,10 @@ pub struct Candidate<'a> {
     /// it: the smaller positive limit wins. Only ever set for Usenet
     /// releases.
     pub indexer_retention_days: Option<u32>,
+    /// Minimum seeders the indexer sets for its releases (issue #725).
+    /// `None` keeps [`Context::minimum_seeders`]; `Some(0)` turns the check
+    /// off for this indexer.
+    pub indexer_minimum_seeders: Option<u32>,
 }
 
 /// Why a release is rejected. The variants are in the order of the rules in
@@ -333,8 +339,8 @@ pub enum Rejection {
     ProtocolNotAllowed,
     /// The Usenet release is older than the configured retention limit.
     RetentionExceeded,
-    /// The torrent reports fewer seeders than the configured minimum.
-    TooFewSeeders,
+    /// The torrent reports fewer seeders than the applicable minimum.
+    TooFewSeeders { minimum: u32, from_indexer: bool },
     /// The title or the year does not match the show (TV searches).
     WrongShow,
     /// The release name matches no episode of the show, or none of the
@@ -372,7 +378,7 @@ impl Rejection {
             Self::IndexerTags => "indexer_tags_mismatch",
             Self::ProtocolNotAllowed => "protocol_not_allowed",
             Self::RetentionExceeded => "retention_exceeded",
-            Self::TooFewSeeders => "too_few_seeders",
+            Self::TooFewSeeders { .. } => "too_few_seeders",
             Self::WrongShow => "wrong_show",
             Self::WrongEpisode => "wrong_episode",
             Self::MultiSeasonPack => "multi_season_pack",
@@ -385,7 +391,7 @@ impl Rejection {
 
     /// Human-readable explanation of why the release was rejected.
     #[must_use]
-    pub const fn reason(self) -> &'static str {
+    pub fn reason(self) -> String {
         match self {
             Self::WrongMovie => "Title or year does not match the movie",
             Self::QualityNotAllowed => "Quality is not allowed in the quality profile",
@@ -400,7 +406,18 @@ impl Rejection {
             Self::IndexerTags => "Indexer tags do not match any tag on the movie or show",
             Self::ProtocolNotAllowed => "Protocol is not allowed by the protocol preference",
             Self::RetentionExceeded => "Release age exceeds the configured Usenet retention limit",
-            Self::TooFewSeeders => "Torrent has fewer seeders than the configured minimum",
+            Self::TooFewSeeders {
+                minimum,
+                from_indexer: true,
+            } => return format!("Torrent has fewer seeders than the indexer minimum of {minimum}"),
+            Self::TooFewSeeders {
+                minimum,
+                from_indexer: false,
+            } => {
+                return format!(
+                    "Torrent has fewer seeders than the configured minimum of {minimum}"
+                );
+            }
             Self::WrongShow => "Title or year does not match the show",
             Self::WrongEpisode => "Release matches no episode of the show",
             Self::MultiSeasonPack => "A multi-season pack can only be grabbed by hand",
@@ -409,12 +426,13 @@ impl Rejection {
             Self::AlreadyDownloading => "An episode this release covers is already downloading",
             Self::PasswordProtected => "Release is password protected",
         }
+        .to_owned()
     }
 }
 
 impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.reason())
+        f.write_str(&self.reason())
     }
 }
 
@@ -810,8 +828,12 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     {
         rejections.push(Rejection::RetentionExceeded);
     }
-    if too_few_seeders(release, ctx.minimum_seeders) {
-        rejections.push(Rejection::TooFewSeeders);
+    let minimum_seeders = effective_minimum_seeders(ctx.minimum_seeders, candidate);
+    if too_few_seeders(release, minimum_seeders) {
+        rejections.push(Rejection::TooFewSeeders {
+            minimum: minimum_seeders,
+            from_indexer: candidate.indexer_minimum_seeders.is_some(),
+        });
     }
     if release.password_protected() == Some(true) {
         rejections.push(Rejection::PasswordProtected);
@@ -839,6 +861,12 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         age_bucket,
         preferred_distance,
     }
+}
+
+/// The minimum seeders that applies to one candidate: the indexer's own
+/// minimum when it is set, else the configured `search.minimum_seeders`.
+fn effective_minimum_seeders(configured: u32, candidate: Candidate<'_>) -> u32 {
+    candidate.indexer_minimum_seeders.unwrap_or(configured)
 }
 
 /// Whether a torrent reports fewer seeders than the configured minimum.
@@ -1527,8 +1555,12 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         rejections.push(Rejection::RetentionExceeded);
     }
     // 16. Minimum seeders (torrents only; a hand grab does not override it).
-    if too_few_seeders(release, ctx.minimum_seeders) {
-        rejections.push(Rejection::TooFewSeeders);
+    let minimum_seeders = effective_minimum_seeders(ctx.minimum_seeders, candidate);
+    if too_few_seeders(release, minimum_seeders) {
+        rejections.push(Rejection::TooFewSeeders {
+            minimum: minimum_seeders,
+            from_indexer: candidate.indexer_minimum_seeders.is_some(),
+        });
     }
     // 17. Password protected NZB. The indexer gives no password to pass
     // to SABnzbd, as for movies.

@@ -195,4 +195,75 @@ describe('MovieSearchDialog', () => {
 			})
 		);
 	});
+
+	it('shows the reason when a release is under the indexer minimum seeders', async () => {
+		signIn(['release:grab']);
+		const rejected = release('few-seeders', {
+			accepted: false,
+			rejections: [
+				{
+					code: 'too_few_seeders',
+					reason: 'Torrent has fewer seeders than the configured minimum'
+				}
+			]
+		});
+		get.mockResolvedValue({
+			data: movieReleases([rejected]),
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+
+		render(
+			MovieSearchDialog,
+			{
+				props: {
+					open: true,
+					movie,
+					profileNames: [{ id: 5, name: 'HD-1080p' }]
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+
+		expect(
+			await screen.findByText('Torrent has fewer seeders than the configured minimum')
+		).toBeTruthy();
+		expect(screen.getAllByText('Rejected').length).toBeGreaterThan(0);
+		const grab = screen.getByRole('button', { name: /^Grab / });
+		expect(grab.hasAttribute('disabled')).toBe(true);
+	});
+
+	it('shows the limit reset time in local time', async () => {
+		signIn([]);
+		const availableAgain = '2026-12-31T12:00:00.000Z';
+		get.mockResolvedValue({
+			data: {
+				...movieReleases([]),
+				indexerErrors: [
+					{
+						indexerId: 1,
+						indexerName: 'Alpha',
+						message: 'Query limit reached',
+						availableAgain
+					}
+				]
+			},
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			MovieSearchDialog,
+			{
+				props: {
+					open: true,
+					movie,
+					profileNames: [{ id: 5, name: 'HD-1080p' }]
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(
+			await screen.findByText(`Available again ${new Date(availableAgain).toLocaleString()}`)
+		).toBeTruthy();
+	});
 });

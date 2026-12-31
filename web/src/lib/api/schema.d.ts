@@ -690,6 +690,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/definitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The stored definitions, the source errors and when the last update ran. */
+        get: operations["list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/definitions/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Runs a definition update now, reading the custom folder and, when the
+         *     remote source is enabled, downloading a new archive.
+         */
+        post: operations["sync_definitions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/definitions/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Swaps a definition with its previous working version. */
+        post: operations["rollback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/download-clients": {
         parameters: {
             query?: never;
@@ -1037,6 +1091,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deletes several indexers in one transaction. An unknown id refuses the
+         *     whole request and deletes nothing.
+         */
+        post: operations["bulk_delete_indexers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/bulk-edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Changes the same fields of several indexers in one transaction. An
+         *     unknown id, unknown tag or unknown proxy refuses the whole request and
+         *     changes nothing.
+         */
+        post: operations["bulk_update_indexers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/history": {
         parameters: {
             query?: never;
@@ -1048,6 +1143,44 @@ export interface paths {
         get: operations["list_indexer_history"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/statistics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Per-indexer request counts, failures, average answer time, imported grabs and current limit use. */
+        get: operations["get_indexer_statistics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests several indexers one after another, so every request waits for the
+         *     indexer's own minimum delay. A failure in one row does not stop the
+         *     others.
+         */
+        post: operations["test_indexers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2196,10 +2329,51 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Sends a release of the search cache to the download client that serves the
-         *     movie, and records the download as `queued`.
+         * Sends a cached release to a download client.
+         * @description A manual search result uses the movie or show of its library target and
+         *     records a download row for the importer. A free-text result with no
+         *     library target needs `queue:manage` on all libraries, goes to the
+         *     standalone category and writes no download row. A free-text result with
+         *     `movieId` or `showId` is scored against that title and imported normally.
          */
         post: operations["grab_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/releases/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Free-text search across indexers. Results arrive as server-sent events:
+         *     `indexer` once per indexer with its releases or error, then `done`.
+         */
+        get: operations["search_releases"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/releases/search/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Options for the free-text search form. */
+        get: operations["search_options"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2529,6 +2703,24 @@ export interface paths {
         get: operations["get_backup_settings"];
         /** Changes the backup settings. */
         put: operations["update_backup_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/definitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The definition source settings. */
+        get: operations["get_definition_settings"];
+        /** Changes the definition source settings. */
+        put: operations["update_definition_settings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -4258,6 +4450,104 @@ export interface components {
         };
         /** @enum {string} */
         DatabaseStatus: "ok" | "error";
+        /** @description A file that could not be parsed or read. */
+        DefinitionErrorItem: {
+            createdAt: string;
+            definitionId?: string | null;
+            file: string;
+            message: string;
+            /** @description `custom` or `downloaded`. */
+            source: string;
+        };
+        /** @description An indexer that names a definition. */
+        DefinitionIndexer: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
+        /** @description One stored definition. */
+        DefinitionItem: {
+            /** @description True when a previous working version is stored for rollback. */
+            canRollback: boolean;
+            contentHash: string;
+            description: string;
+            /** @description The definition id from the YAML. */
+            id: string;
+            /**
+             * @description Indexers that use this definition. A removed or replaced definition
+             *     reports the indexers still pointing at it.
+             */
+            indexers: components["schemas"]["DefinitionIndexer"][];
+            name: string;
+            /** @description The definition that replaces this one, when `status` is `replaced`. */
+            replacedBy?: string | null;
+            /**
+             * Format: int32
+             * @description The schema version the stored file was parsed with (11 or 12).
+             */
+            schemaVersion: number;
+            /** @description True when a custom definition shadows a downloaded definition with the same id. */
+            shadowsDownloaded: boolean;
+            /**
+             * @description `custom`, `downloaded` or `imported`. A custom definition wins over a
+             *     downloaded one with the same id and reports `custom` here.
+             */
+            source: string;
+            /** @description The source commit the stored copy came from, when downloaded. */
+            sourceCommit?: string | null;
+            /** @description `active`, `removed` or `replaced`. */
+            status: string;
+            updatedAt: string;
+        };
+        /** @description The stored definitions and the errors of the last update. */
+        DefinitionList: {
+            definitions: components["schemas"]["DefinitionItem"][];
+            errors: components["schemas"]["DefinitionErrorItem"][];
+            lastSyncAt?: string | null;
+        };
+        /** @description The definition source settings. */
+        DefinitionSettings: {
+            /** @description The archive base URL; the updater fetches `{archiveUrl}/{commit}`. */
+            archiveUrl: string;
+            /** @description The commits endpoint that names the commit to pin. */
+            commitsUrl: string;
+            /** @description The user-supplied definitions folder. Empty means none. */
+            customFolder: string;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description Off by default: no update archive is downloaded until it is turned on. */
+            remoteEnabled: boolean;
+            /**
+             * Format: int64
+             * @description Hours between scheduled updates.
+             */
+            syncIntervalHours: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        DefinitionSettingsPatch: {
+            archiveUrl?: string | null;
+            commitsUrl?: string | null;
+            customFolder?: string | null;
+            remoteEnabled?: boolean | null;
+            /** Format: int64 */
+            syncIntervalHours?: number | null;
+        };
+        /** @description What one update run changed. */
+        DefinitionSyncResult: {
+            added: number;
+            changed: boolean;
+            /** @description The commit of the active downloaded definitions, when known. */
+            commit?: string | null;
+            errors: number;
+            lastSyncAt?: string | null;
+            removed: number;
+            replaced: number;
+            unchanged: number;
+            updated: number;
+        };
         DenyRequest: {
             /** @description Optional reason the requester can read on the request. */
             reason?: string | null;
@@ -4461,19 +4751,73 @@ export interface components {
             /** Format: int32 */
             score: number;
         };
+        /** @description One free-text search result. Download URLs stay on the server. */
+        FreeTextRelease: {
+            /** Format: double */
+            ageHours?: number | null;
+            categories: number[];
+            /** Format: int32 */
+            files?: number | null;
+            freeleech: boolean;
+            /** Format: int32 */
+            grabs?: number | null;
+            guid: string;
+            /** @description Short-lived cache id to pass to grab. */
+            id: string;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /** Format: int32 */
+            leechers?: number | null;
+            /** @description Library movies and shows this result can be grabbed for. */
+            libraryMatches: components["schemas"]["LibraryMatch"][];
+            passwordProtected: boolean;
+            /** @description `torrent` or `usenet`. */
+            protocol: string;
+            /** @description UTC ISO 8601 publish timestamp, if reported by the indexer. */
+            publishedAt?: string | null;
+            /** Format: int32 */
+            seeders?: number | null;
+            /** Format: int64 */
+            size?: number | null;
+            title: string;
+        };
+        /** @description Options for the free-text search form. */
+        FreeTextSearchOptions: {
+            categories: components["schemas"]["SearchCategory"][];
+            indexers: components["schemas"]["SearchIndexer"][];
+        };
         /** @description Body of `POST /api/v1/releases/grab`. */
         GrabRequest: {
-            /** @description Release id from a manual search. */
+            /** @description Release id from a manual search or a free-text search result. */
             id: string;
+            /**
+             * Format: int32
+             * @description Match a free-text result to this library movie. The grab then uses
+             *     the movie's client category and profile and is imported normally.
+             */
+            movieId?: number | null;
+            /**
+             * Format: int32
+             * @description Match a free-text result to this library show. The grab then uses
+             *     the show's client category and profile and is imported normally.
+             */
+            showId?: number | null;
         };
-        /** @description The download row a grab created. */
+        /**
+         * @description The download row a grab created, or the client id for a free-text grab
+         *     with no library match.
+         */
         Grabbed: {
             /** @description The torrent hash, or the nzo id SABnzbd assigned. */
             clientDownloadId: string;
             /** Format: int32 */
             downloadClientId: number;
-            /** Format: int32 */
-            downloadId: number;
+            /**
+             * Format: int32
+             * @description The download row created; absent for a grab with no library match.
+             */
+            downloadId?: number | null;
         };
         GuideItem: {
             /** @description The snapshot taken when the item was last applied, when present. */
@@ -4699,6 +5043,13 @@ export interface components {
             /** @description Use this indexer for RSS sync (issue #722). */
             enableRss: boolean;
             enabled: boolean;
+            /**
+             * Format: int32
+             * @description Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+             */
+            grabLimit: number;
+            /** @description The window of `grabLimit`: `hour` or `day` (issue #724). */
+            grabLimitPeriod: string;
             /** @description The key itself is never returned. */
             hasApiKey: boolean;
             /** Format: int32 */
@@ -4711,7 +5062,18 @@ export interface components {
              *     every back-off wait (issue #336).
              */
             minimumDelaySeconds: number;
+            /**
+             * Format: int32
+             * @description Releases from this indexer with fewer seeders are rejected (issue
+             *     #725). Null keeps the `search.minimum_seeders` setting.
+             */
+            minimumSeeders?: number | null;
             name: string;
+            /**
+             * @description Add a magnet link when a release has both a magnet and a torrent file
+             *     (issue #725).
+             */
+            preferMagnet: boolean;
             /**
              * Format: int32
              * @description 1 to 50. The lower number wins when two releases tie.
@@ -4723,6 +5085,36 @@ export interface components {
              */
             proxyId?: number | null;
             /**
+             * Format: int32
+             * @description Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+             */
+            queryLimit: number;
+            /** @description The window of `queryLimit`: `hour` or `day` (issue #724). */
+            queryLimitPeriod: string;
+            /**
+             * Format: int32
+             * @description Request timeout in seconds for every request to this indexer (issue #724).
+             */
+            requestTimeoutSeconds: number;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes for season packs (issue #725). Null
+             *     falls back to `seedTimeMinutes`.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Seed ratio goal sent to qBittorrent when it adds a torrent from this
+             *     indexer (issue #725). Null keeps the client's global rule.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes sent to qBittorrent (issue #725). Null
+             *     keeps the client's global rule.
+             */
+            seedTimeMinutes?: number | null;
+            /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
              */
@@ -4733,6 +5125,72 @@ export interface components {
              */
             tvCategories: number[];
             url: string;
+        };
+        /**
+         * @description Changes the same fields of several indexers at once. An absent field
+         *     keeps its stored value on every selected indexer.
+         */
+        IndexerBulkPatch: {
+            /** @description Tag ids added to every selected indexer. */
+            addTags?: number[] | null;
+            enableAutomaticSearch?: boolean | null;
+            enableInteractiveSearch?: boolean | null;
+            enableRss?: boolean | null;
+            enabled?: boolean | null;
+            /** Format: int32 */
+            grabLimit?: number | null;
+            grabLimitPeriod?: string | null;
+            /** @description Ids of the indexers to change. Duplicates are ignored. */
+            ids: number[];
+            /**
+             * Format: int32
+             * @description Absent keeps the stored value; `null` clears it.
+             */
+            minimumSeeders?: number | null;
+            preferMagnet?: boolean | null;
+            /** Format: int32 */
+            priority?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored proxy; `null` connects directly.
+             */
+            proxyId?: number | null;
+            /** Format: int32 */
+            queryLimit?: number | null;
+            queryLimitPeriod?: string | null;
+            /**
+             * @description Tag ids removed from every selected indexer. An id in both lists is
+             *     removed.
+             */
+            removeTags?: number[] | null;
+            /** Format: int32 */
+            requestTimeoutSeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored value; `null` clears it.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Absent keeps the stored value; `null` clears it.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored value; `null` clears it.
+             */
+            seedTimeMinutes?: number | null;
+            /**
+             * @description Replaces the whole tag set. Cannot be combined with `addTags` or
+             *     `removeTags`.
+             */
+            tags?: number[] | null;
+        };
+        /** @description One indexer deleted by a bulk delete. */
+        IndexerDeleted: {
+            /** Format: int32 */
+            id: number;
+            name: string;
         };
         IndexerHistoryItem: {
             createdAt: string;
@@ -4767,6 +5225,11 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        /** @description The indexer ids a bulk test or bulk delete acts on. */
+        IndexerIds: {
+            /** @description Ids of the indexers. Duplicates are ignored. */
+            ids: number[];
+        };
         IndexerPatch: {
             /** @description Absent keeps the stored key. */
             apiKey?: string | null;
@@ -4776,8 +5239,17 @@ export interface components {
             enableRss?: boolean | null;
             enabled?: boolean | null;
             /** Format: int32 */
+            grabLimit?: number | null;
+            grabLimitPeriod?: string | null;
+            /** Format: int32 */
             minimumDelaySeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored minimum seeders; `null` clears it.
+             */
+            minimumSeeders?: number | null;
             name?: string | null;
+            preferMagnet?: boolean | null;
             /** Format: int32 */
             priority?: number | null;
             /**
@@ -4785,6 +5257,26 @@ export interface components {
              * @description Absent keeps the stored choice; `null` clears the proxy.
              */
             proxyId?: number | null;
+            /** Format: int32 */
+            queryLimit?: number | null;
+            queryLimitPeriod?: string | null;
+            /** Format: int32 */
+            requestTimeoutSeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored season pack seed time; `null` clears it.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Absent keeps the stored seed ratio; `null` clears it.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored seed time; `null` clears it.
+             */
+            seedTimeMinutes?: number | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
@@ -4792,6 +5284,11 @@ export interface components {
         };
         /** @description A failure from one indexer during a manual search. */
         IndexerSearchError: {
+            /**
+             * @description The instant the query limit opens again, when this skip came from a
+             *     reached query limit (issue #724).
+             */
+            availableAgain?: string | null;
             /**
              * @description The instant until which the indexer is backed off, when this
              *     failure backed it off or it was skipped for an active back-off
@@ -4808,10 +5305,71 @@ export interface components {
             indexerName: string;
             message: string;
         };
+        IndexerStat: {
+            /**
+             * Format: double
+             * @description Mean duration of query rows in milliseconds, including failed rows;
+             *     zero with no queries.
+             */
+            averageAnswerMs: number;
+            /** @description Query and grab counts in the current UTC day. */
+            currentDay: components["schemas"]["LimitUse"];
+            /** @description Query and grab counts in the current UTC hour. */
+            currentHour: components["schemas"]["LimitUse"];
+            /**
+             * Format: int64
+             * @description Failed history rows of any kind.
+             */
+            failures: number;
+            /**
+             * Format: int64
+             * @description History rows of kind `grab`.
+             */
+            grabs: number;
+            /**
+             * Format: int64
+             * @description Grabs in the window whose download in `downloads` ended in `imported`.
+             */
+            imports: number;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /**
+             * Format: int64
+             * @description History rows other than grabs.
+             */
+            queries: number;
+        };
+        IndexerStatistics: {
+            /** @description One entry per configured indexer, in name order. */
+            indexers: components["schemas"]["IndexerStat"][];
+            /** @description The requested period. */
+            period: string;
+            /** @description Window start in UTC ISO 8601, or null for `all`. */
+            since?: string | null;
+        };
+        /** @description One indexer's answer in the search stream. */
+        IndexerStreamEvent: {
+            error?: components["schemas"]["IndexerSearchError"] | null;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            releases: components["schemas"]["FreeTextRelease"][];
+        };
         IndexerTestCategory: {
             /** Format: int32 */
             id: number;
             name: string;
+        };
+        /**
+         * @description The outcome of one indexer in a bulk test. A failed row keeps its own
+         *     problem; the other rows still return their results.
+         */
+        IndexerTestOutcome: {
+            /** Format: int32 */
+            id: number;
+            problem?: components["schemas"]["Problem"] | null;
+            result?: components["schemas"]["IndexerTestResult"] | null;
         };
         /** @description What the test learned about the indexer. */
         IndexerTestResult: {
@@ -4864,6 +5422,16 @@ export interface components {
         LibraryBody: {
             name: string;
         };
+        /** @description One library movie or show a result may be matched to. */
+        LibraryMatch: {
+            /** Format: int32 */
+            id: number;
+            /** @description `movie` or `show`. */
+            kind: string;
+            title: string;
+            /** Format: int32 */
+            year: number;
+        };
         /** @description The request limits of a library: the stored overrides and the limits in force. */
         LibraryRequestLimits: {
             /**
@@ -4912,6 +5480,32 @@ export interface components {
              * @description Absent keeps the override; null removes it.
              */
             maxOpenPerUser?: number | null;
+        };
+        LimitUse: {
+            /**
+             * Format: int32
+             * @description The configured grab limit, zero when unlimited.
+             */
+            grabLimit: number;
+            /** @description The window the grab limit counts over: `hour` or `day`. */
+            grabPeriod: string;
+            /**
+             * Format: int64
+             * @description Grab reservations counted against the limit in the window.
+             */
+            grabs: number;
+            /**
+             * Format: int64
+             * @description Query reservations counted against the limit in the window.
+             */
+            queries: number;
+            /**
+             * Format: int32
+             * @description The configured query limit, zero when unlimited.
+             */
+            queryLimit: number;
+            /** @description The window the query limit counts over: `hour` or `day`. */
+            queryPeriod: string;
         };
         /** @description One structured log entry written to a daily file and returned by the API. */
         LogEntry: {
@@ -5563,6 +6157,13 @@ export interface components {
             enableInteractiveSearch?: boolean;
             enableRss?: boolean;
             enabled?: boolean;
+            /**
+             * Format: int32
+             * @description Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+             */
+            grabLimit?: number;
+            /** @description `hour` or `day`. Defaults to `day` (issue #724). */
+            grabLimitPeriod?: string;
             /** @description `torznab` or `newznab`. Defaults to `torznab`. */
             kind?: string;
             /**
@@ -5571,7 +6172,19 @@ export interface components {
              *     every back-off wait). Defaults to 0 (no spacing or extra floor).
              */
             minimumDelaySeconds?: number;
+            /**
+             * Format: int32
+             * @description Releases from this indexer with fewer seeders are rejected. Absent or
+             *     null keeps the `search.minimum_seeders` setting; 0 turns the check
+             *     off for this indexer.
+             */
+            minimumSeeders?: number | null;
             name: string;
+            /**
+             * @description Add a magnet link when a release has both a magnet and a torrent file.
+             *     Defaults to true.
+             */
+            preferMagnet?: boolean;
             /** Format: int32 */
             priority?: number;
             /**
@@ -5579,6 +6192,36 @@ export interface components {
              * @description The proxy for this indexer's traffic. Absent or null connects directly.
              */
             proxyId?: number | null;
+            /**
+             * Format: int32
+             * @description Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+             */
+            queryLimit?: number;
+            /** @description `hour` or `day`. Defaults to `day` (issue #724). */
+            queryLimitPeriod?: string;
+            /**
+             * Format: int32
+             * @description Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724).
+             */
+            requestTimeoutSeconds?: number;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes for season packs, falling back to
+             *     `seedTimeMinutes` when null.
+             */
+            seasonPackSeedTimeMinutes?: number | null;
+            /**
+             * Format: double
+             * @description Seed ratio goal sent to qBittorrent. Absent or null keeps the
+             *     client's global rule.
+             */
+            seedRatio?: number | null;
+            /**
+             * Format: int32
+             * @description Seeding time goal in minutes sent to qBittorrent. Absent or null
+             *     keeps the client's global rule.
+             */
+            seedTimeMinutes?: number | null;
             tags?: number[];
             tvCategories?: number[];
             url: string;
@@ -6727,6 +7370,22 @@ export interface components {
              * @description Configured Usenet retention limit in days. Zero sets no limit.
              */
             retentionDays: number;
+        };
+        /** @description One standard Newznab category choice in the search form. */
+        SearchCategory: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
+        /** @description Final event of the search stream. */
+        SearchDoneEvent: {
+            indexers: number;
+        };
+        /** @description One indexer choice in the search form. */
+        SearchIndexer: {
+            /** Format: int32 */
+            id: number;
+            name: string;
         };
         /** @description The search settings. */
         SearchSettings: {
@@ -9990,6 +10649,123 @@ export interface operations {
             };
         };
     };
+    list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stored definitions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionList"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_definitions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The update result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionSyncResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The archive download failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Definition id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The definition after the rollback */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionItem"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such definition */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No previous version is stored */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_clients: {
         parameters: {
             query?: never;
@@ -11087,6 +11863,108 @@ export interface operations {
             };
         };
     };
+    bulk_delete_indexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerIds"];
+            };
+        };
+        responses: {
+            /** @description The deleted indexers, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerDeleted"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such indexer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    bulk_update_indexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerBulkPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed indexers, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Indexer"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such indexer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_indexer_history: {
         parameters: {
             query?: {
@@ -11116,6 +11994,89 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IndexerHistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_indexer_statistics: {
+        parameters: {
+            query?: {
+                /** @description Window to aggregate: `hour`, `day`, `week`, `month` or `all`. Default `day`. */
+                period?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-indexer statistics for the period */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerStatistics"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_indexers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerIds"];
+            };
+        };
+        responses: {
+            /** @description One outcome per indexer, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerTestOutcome"][];
                 };
             };
             /** @description Permission denied */
@@ -11322,6 +12283,15 @@ export interface operations {
             };
             /** @description The stored API key cannot be read */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The indexer query limit is reached */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14696,7 +15666,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The release id is unknown or the movie is gone */
+            /** @description The release id is unknown or the movie or show is gone */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -14705,7 +15675,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie */
+            /** @description The title profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the release */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14714,8 +15684,17 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The profile rejected the release */
+            /** @description The profile rejected the release or the request is invalid */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The indexer grab limit is reached */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14725,6 +15704,83 @@ export interface operations {
             };
             /** @description The indexer did not return a usable release file, or the download client did not accept the release */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_releases: {
+        parameters: {
+            query?: {
+                /** @description Text to search for, 1 to 256 characters after trimming. */
+                query?: string;
+                /** @description Comma-separated Newznab category ids. Empty searches every category. */
+                categories?: string;
+                /**
+                 * @description Comma-separated indexer ids. Empty searches every enabled indexer
+                 *     with interactive search on.
+                 */
+                indexerIds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A server-sent event stream of indexer answers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_options: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Interactive indexers and categories */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreeTextSearchOptions"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15802,6 +16858,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BackupSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_definition_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_definition_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DefinitionSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionSettings"];
                 };
             };
             /** @description Permission denied */

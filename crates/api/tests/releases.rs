@@ -2707,6 +2707,84 @@ async fn manual_search_rejects_torrents_below_the_minimum_seeders() {
     assert_eq!(results[0].0, "seeders-3");
 }
 
+#[tokio::test]
+async fn manual_search_uses_the_indexer_minimum_seeders() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    let items: Vec<MockItem<'_>> = [0u32, 1, 2, 3]
+        .into_iter()
+        .map(|seeders| MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SEED",
+            guid: Box::leak(format!("seeders-{seeders}").into_boxed_str()),
+            size: 8000 * MIB,
+            seeders,
+            peers: seeders + 2,
+            download_url: Some("http://idx.test/dl"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        })
+        .collect();
+    mount_torznab(&server, "key", torznab_feed(&items)).await;
+    fx.add_indexer(json!({
+        "name": "Idx",
+        "url": server.uri(),
+        "apiKey": "key",
+        "minimumSeeders": 3
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let results: Vec<(String, bool, Vec<String>)> = reply["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|release| {
+            (
+                release["guid"].as_str().unwrap().to_owned(),
+                release["accepted"].as_bool().unwrap(),
+                release["rejections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["code"].as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect();
+    for guid in ["seeders-0", "seeders-1", "seeders-2"] {
+        let entry = results.iter().find(|(g, _, _)| g == guid).unwrap();
+        assert!(!entry.1, "{guid} should be rejected");
+        assert_eq!(entry.2, ["too_few_seeders"], "{guid}");
+    }
+    let accepted = results.iter().find(|(g, _, _)| g == "seeders-3").unwrap();
+    assert!(accepted.1, "seeders-3 is at the indexer minimum");
+    let reason_text = reply["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|release| release["guid"] == "seeders-2")
+        .unwrap()["rejections"][0]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason_text.contains("indexer minimum of 3"),
+        "{reason_text}"
+    );
+}
+
 fn nzb_feed(usenet_date: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -3089,6 +3167,140 @@ async fn a_rate_limited_indexer_is_skipped_until_the_wait_passes_then_resets_on_
     assert_eq!(status, StatusCode::OK, "{indexer}");
     assert_eq!(indexer["consecutiveFailures"], 0);
     assert!(indexer["backoffUntil"].is_null(), "{indexer}");
+}
+
+#[tokio::test]
+async fn a_query_limit_skips_the_indexer_and_says_when_it_opens_again() {
+    use chrono::{DateTime, Utc};
+
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    mount_torznab(
+        &server,
+        "capped-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-OK",
+            guid: "ok-1",
+            size: 8000 * MIB,
+            seeders: 30,
+            peers: 35,
+            download_url: Some("http://healthy.test/dl/1"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        }]),
+    )
+    .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Capped",
+            "url": server.uri(),
+            "apiKey": "capped-key",
+            "queryLimit": 1,
+            "queryLimitPeriod": "hour",
+        }))
+        .await;
+
+    // The first search uses the one query of the hour.
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(reply["releases"].as_array().unwrap().len(), 1);
+
+    let (status, indexer) = fx
+        .app
+        .owner(Method::GET, &format!("/api/v1/indexers/{indexer_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{indexer}");
+    assert_eq!(indexer["queryLimit"], 1);
+    assert_eq!(indexer["queryLimitPeriod"], "hour");
+    assert_eq!(indexer["consecutiveFailures"], 0);
+
+    // The second search is skipped without a request and is not a failure.
+    let requests = server.received_requests().await.unwrap().len();
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert_eq!(errors[0]["indexerId"], indexer_id);
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Query limit reached (1 per hour)"),
+        "{reply}"
+    );
+    assert!(errors[0]["backoffUntil"].is_null(), "{reply}");
+    assert!(errors[0]["consecutiveFailures"].is_null(), "{reply}");
+    let available_again = errors[0]["availableAgain"].as_str().unwrap();
+    let resets = DateTime::parse_from_rfc3339(available_again)
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(resets > Utc::now(), "{available_again}");
+    assert!(resets <= Utc::now() + chrono::Duration::hours(1));
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+
+    let (status, indexer) = fx
+        .app
+        .owner(Method::GET, &format!("/api/v1/indexers/{indexer_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{indexer}");
+    assert_eq!(indexer["consecutiveFailures"], 0);
+    assert!(indexer["backoffUntil"].is_null(), "{indexer}");
+}
+
+#[tokio::test]
+async fn simultaneous_searches_cannot_both_pass_a_query_limit() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    mount_torznab(&server, "once-key", torznab_feed(&[])).await;
+    fx.add_indexer(json!({
+        "name": "Once",
+        "url": server.uri(),
+        "apiKey": "once-key",
+        "queryLimit": 1,
+        "queryLimitPeriod": "day",
+    }))
+    .await;
+
+    let path = format!("/api/v1/movies/{movie_id}/releases");
+    let (first, second) = tokio::join!(
+        fx.app.owner(Method::GET, &path, None),
+        fx.app.owner(Method::GET, &path, None),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    let errors = |reply: &Value| reply["indexerErrors"].as_array().unwrap().len();
+    assert_eq!(errors(&first.1) + errors(&second.1), 1, "one is skipped");
+    let skipped = if errors(&first.1) == 1 {
+        &first.1
+    } else {
+        &second.1
+    };
+    assert!(
+        skipped["indexerErrors"][0]["availableAgain"].is_string(),
+        "{skipped}"
+    );
+    let searches = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "movie")
+        })
+        .count();
+    assert_eq!(searches, 1, "only one search reached the indexer");
 }
 
 #[tokio::test]

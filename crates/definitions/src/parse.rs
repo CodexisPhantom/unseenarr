@@ -70,6 +70,19 @@ fn file_label(path: &Path) -> String {
     )
 }
 
+/// Best-effort definition id of a file that failed validation, taken from
+/// its YAML when a top-level `id` string is readable.
+pub(crate) fn definition_id_hint(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > MAX_DEFINITION_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    reject_yaml_anchors_and_aliases("", text).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    value.get("id")?.as_str().map(str::to_owned)
+}
+
 /// Parses a definition from UTF-8 text with the chosen schema version.
 pub fn parse_definition(
     file: &str,

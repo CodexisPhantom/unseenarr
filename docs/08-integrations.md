@@ -99,7 +99,12 @@ Implementation notes (`torznab.rs`):
   do not filter by show identity.
   RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
-  shows requests both category sets. Configured ids are sent as given and
+  shows requests both category sets. Free-text search sends `t=search` with
+  `q` and the query's category ids, or no `cat` when every category is
+  searched. Free-text results are cached with their download links on the
+  server, at most 100 per indexer answer. A grab with no library match goes
+  to the download client under its own `unseenarr-search` category and is
+  never read by the importer. Configured ids are sent as given and
   are not filtered against the caps category list.
 - Paging (issue #726): the caps `<limits max= default=/>` sets the page size.
   A positive default is clamped to the max; when only one is set, that value
@@ -162,6 +167,43 @@ grab and is not a separate history row.
 Indexers make no login request. No key, cookie, passkey or download URL is
 stored. Writes pass through a bounded queue to one background writer and
 never slow or fail a search or grab.
+
+Query and grab limits (issue #724): each indexer may cap its queries and its
+grabs per fixed UTC hour or day. The windows start at the beginning of the
+hour or day; `query_limit_period` and `grab_limit_period` are `hour` or `day`
+and a limit of 0 means no limit. A query is one Unseenarr operation: a movie,
+TV or text search including its caps fetch, extra title queries and pages,
+one RSS fetch across all pages, or one indexer test. One reservation covers
+every HTTP request that operation makes, so limits count Unseenarr operations
+and not tracker requests. A grab is one release sent to a download client,
+including fetching its release file; a refusal before any request reaches the
+indexer does not use a slot. The current window counts are held in memory
+behind one lock, so requests that arrive together cannot pass a limit
+together and a held database write lock never slows a search. Both the UTC
+hour and day windows are counted in memory. When a limit is set, each change
+is written to `indexer_usage` (migration `m0067_indexer_limits`), one row per
+indexer and kind holding the configured period, by one background writer, and
+startup loads those rows back, so a restart keeps that count. An indexer
+without a limit keeps no stored count, so its count starts over on restart.
+Graceful shutdown flushes the queued counter writes.
+
+When a query limit is reached, search flows skip that indexer without a
+request, RSS sync lists the skip as a failure message, and the indexer test
+answers 429 `indexer_query_limit`; the message names the limit, the period
+and the UTC instant the window ends. A movie or TV search reports the skip
+in the indexer's `indexerErrors` entry with `availableAgain` set to that
+instant. A grab limit refuses the grab before anything is sent with 429
+`indexer_grab_limit` and the same kind of detail. A reached limit is not an
+indexer failure: it adds nothing to `consecutive_failures`, never sets or
+extends `backoff_until` and never clears them either. Deleting an indexer
+drops its counters. Changing a limit's period drops its stored count, so the
+new window starts over at the first request; letting a window pass also starts
+over.
+
+The indexer's `request_timeout_seconds` (1 to 300, default 30) bounds every
+request made through its client: caps, search, RSS, test and the release
+file download. A request that times out fails as unavailable and follows
+the back-off rules above.
 
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
@@ -303,6 +345,47 @@ overwrites local edits.
   use the same snapshot shape per kind, so the browser can diff them field by
   field. Other items carry `null` to keep the list payload small.
 
+## Indexer definitions (issue #712)
+
+| | |
+|---|---|
+| Source | The `Prowlarr/Indexers` Git repository at a pinned commit (`definitions/v12` and `definitions/v11`), a user-supplied custom folder, and definitions imported by migration (#735) |
+| Auth | None |
+| Rate limits | One conditional commits request and one archive download per update when the commit changed; off by default until the licence answer in ADR 0016 |
+| Failure | Keep the stored definitions and the recorded commit; report the error on the task and as 502 `definitions_unavailable` on the manual route |
+| Mock | A small archive and folder of definitions in the tests |
+
+Definitions live in the `definitions` table; the app reads them from there at
+startup and for searches, so a run without network uses the stored files. The
+update sends `Unseenarr/<version>` as its User-Agent.
+
+When the remote source is enabled, the updater sends one conditional request
+to the commits endpoint (`If-None-Match` from the stored ETag), then, when the
+commit changed, downloads `{archiveUrl}/{commit}` once. The commit id must be
+40 hex characters. The archive has the repository layout; a file under
+`definitions/v12` is parsed with schema 12 and a file under `definitions/v11`
+with schema 11. An id present in both uses the v12 file; v11 covers the ids
+with no v12 file. The archive is refused when it is corrupt, holds more than
+2,000 entries, unpacks past 64 MiB, has an entry over 1 MiB, or holds a
+symlink, a duplicate entry or an entry that leaves the archive directory. A
+downloaded archive is capped at 16 MiB and the stored definitions at 32 MiB.
+A failed or partial download changes nothing.
+
+The custom folder, when set, is read on every update, at most 8 levels deep
+and up to 2,000 definition files. Files under `v12` are parsed with schema 12
+and files under `v11` with schema 11; a flat file is tried as v11 and then as
+v12. A custom definition with the same id as a downloaded one wins and the
+definition list reports `source: "custom"`. When the custom file is removed,
+the latest downloaded copy takes over. A rollback of a custom definition
+holds until the custom file content changes.
+
+A file that cannot be read or fails to parse is reported in
+`definition_errors` with its file and reason, and the stored definition stays
+in use. A definition that disappears from a refreshed source keeps its stored
+copy and is marked `removed`. A definition named in another definition's
+`replaces` is marked `replaced`. Both report the indexers that still use
+them. The last working version of each definition is kept for rollback.
+
 ## Newznab (M9)
 
 | | |
@@ -439,6 +522,15 @@ Rules of the client in `core` (`qbittorrent.rs`):
   this flow starts a torrent that is not complete, so it never downloads
   data. The recheck and start calls use the hash from the category listing,
   never the caller's text.
+- A release with both a magnet link and a torrent address uses the magnet
+  link by default. An indexer with `prefer_magnet` on also uses its magnet
+  link when a torrent address is present, and an indexer with it off fetches
+  the torrent file instead.
+- After adding a torrent, a grab sends the indexer's `seed_ratio` and
+  `seed_time_minutes` (or `season_pack_seed_time_minutes` for a season pack
+  when set) to qBittorrent with `torrents/setShareLimits`. An unset goal is
+  sent as -2, which keeps the client's global limit, and an indexer with no
+  goal sends no share limit call.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.

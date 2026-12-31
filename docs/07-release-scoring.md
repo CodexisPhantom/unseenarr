@@ -203,9 +203,12 @@ is implemented.
     `scoring.retention_days` setting and the retention the indexer
     advertises in its Newznab caps. Zero or an absent value sets no limit
     on that side. A release with no posting date skips this rule.
-12. The torrent reports fewer seeders than `search.minimum_seeders`
+12. The torrent reports fewer seeders than the configured minimum
     (`too_few_seeders`, see [10-configuration.md](10-configuration.md)).
-    Usenet releases and torrents with no seeder count skip this rule.
+    An indexer's own `minimumSeeders` wins over the configured
+    `search.minimum_seeders` when set, and `0` turns the check off for that
+    indexer. Usenet releases and torrents with no seeder count skip this
+    rule.
 13. The NZB is password protected (`password_protected`, see the Usenet
     note below). Torrents and NZBs without the flag skip this rule.
 

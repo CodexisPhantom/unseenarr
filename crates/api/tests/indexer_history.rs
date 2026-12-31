@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use chrono::{Duration as ChronoDuration, Utc};
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -281,6 +283,33 @@ impl App {
             .await;
         assert_eq!(status, StatusCode::OK, "{reply}");
         reply
+    }
+
+    async fn statistics(&self, query: &str) -> Value {
+        let (status, reply) = self
+            .owner(
+                Method::GET,
+                &format!("/api/v1/indexers/statistics{query}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    }
+
+    async fn text(&self, path: &str, cookie: &str) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -1492,6 +1521,399 @@ async fn history_route_pages_filters_checks_permission_and_deleted_indexers() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["name"], "Alpha");
+}
+
+#[tokio::test]
+async fn statistics_limit_use_reads_the_live_limit_counters() {
+    let server = MockServer::start().await;
+    mount_caps(&server, API_KEY, CAPS).await;
+    mount_feed(
+        &server,
+        API_KEY,
+        feed("The.Matrix.1999.1080p.BluRay.x264-GRP", "guid:matrix"),
+    )
+    .await;
+    let app = App::new().await;
+    let indexer_id = app.add_indexer(&server, API_KEY).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({
+                "queryLimit": 10,
+                "queryLimitPeriod": "hour",
+                "grabLimit": 3,
+                "grabLimitPeriod": "day",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexers/{indexer_id}/test"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let now = db::now();
+    db::indexer_history::insert(
+        &app.state.db,
+        Entry {
+            indexer_id: Some(indexer_id),
+            indexer_name: "Mock".into(),
+            kind: Kind::Search,
+            source: Source::Interactive,
+            result_count: Some(2),
+            duration_ms: 10,
+            outcome: Outcome::Ok,
+            created_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let history = app.history("?pageSize=10").await;
+        if history["total"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the test endpoint history row was not written: {history}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stats = app.statistics("?period=day").await;
+    let row = &stats["indexers"][0];
+    assert_eq!(row["queries"], 2, "{stats}");
+    let expected = json!({
+        "queries": 1,
+        "grabs": 0,
+        "queryLimit": 10,
+        "queryPeriod": "hour",
+        "grabLimit": 3,
+        "grabPeriod": "day"
+    });
+    assert_eq!(row["currentHour"], expected, "{stats}");
+    assert_eq!(row["currentDay"], expected, "{stats}");
+    let hourly = app.statistics("?period=hour").await;
+    assert_eq!(hourly["indexers"][0]["currentDay"], expected, "{hourly}");
+}
+
+#[tokio::test]
+async fn statistics_periods_filter_the_history_window() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Alpha",
+                "url": "http://alpha.test/api",
+                "apiKey": "alpha-key",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let indexer_id = i32::try_from(reply["id"].as_i64().unwrap()).unwrap();
+    let now = Utc::now();
+    for (age, duration_ms) in [
+        (ChronoDuration::minutes(10), 10),
+        (ChronoDuration::hours(2), 20),
+        (ChronoDuration::days(3), 30),
+        (ChronoDuration::days(12), 40),
+    ] {
+        db::indexer_history::insert(
+            &app.state.db,
+            Entry {
+                indexer_id: Some(indexer_id),
+                indexer_name: "Alpha".into(),
+                kind: Kind::Search,
+                source: Source::Automatic,
+                result_count: Some(1),
+                duration_ms,
+                outcome: Outcome::Ok,
+                created_at: (now - age).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for (period, queries, average) in [
+        ("hour", 1, 10.0),
+        ("day", 2, 15.0),
+        ("week", 3, 20.0),
+        ("month", 4, 25.0),
+        ("all", 4, 25.0),
+    ] {
+        let stats = app.statistics(&format!("?period={period}")).await;
+        let row = &stats["indexers"][0];
+        assert_eq!(row["queries"], queries, "{period}: {stats}");
+        assert_eq!(row["averageAnswerMs"], average, "{period}: {stats}");
+        assert_eq!(stats["period"], period, "{period}: {stats}");
+    }
+}
+
+#[tokio::test]
+async fn statistics_match_history_rows_and_include_idle_indexers() {
+    let app = App::new().await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let alpha = {
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                "/api/v1/indexers",
+                Some(json!({
+                    "name": "Alpha",
+                    "url": "http://alpha.test/api",
+                    "apiKey": "alpha-key",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
+    };
+    let beta = {
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                "/api/v1/indexers",
+                Some(json!({
+                    "name": "Beta",
+                    "url": "http://beta.test/api",
+                    "apiKey": "beta-key",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
+    };
+    let now = db::now();
+    let insert =
+        |kind: Kind, source: Source, outcome: Outcome, duration_ms: i64, created_at: &str| {
+            let db = app.state.db.clone();
+            let created_at = created_at.to_owned();
+            async move {
+                db::indexer_history::insert(
+                    &db,
+                    Entry {
+                        indexer_id: Some(alpha),
+                        indexer_name: "Alpha".into(),
+                        kind,
+                        source,
+                        result_count: matches!(kind, Kind::Search | Kind::Rss).then_some(2),
+                        duration_ms,
+                        outcome,
+                        created_at,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+    insert(Kind::Search, Source::Interactive, Outcome::Ok, 10, &now).await;
+    insert(Kind::Rss, Source::Rss, Outcome::Failed, 30, &now).await;
+    insert(Kind::Caps, Source::Automatic, Outcome::Ok, 20, &now).await;
+    insert(Kind::Grab, Source::Automatic, Outcome::Ok, 0, &now).await;
+    insert(Kind::Search, Source::Automatic, Outcome::Ok, 100, OLD).await;
+    insert(Kind::Grab, Source::Automatic, Outcome::Failed, 0, OLD).await;
+
+    let mut modern = db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: Some(alpha),
+            download_client_id: None,
+            client_download_id: "modern".into(),
+            release_title: "Modern".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap();
+    modern.imported_at = Some(now.clone());
+    db::entities::downloads::ActiveModel::from(modern)
+        .update(&app.state.db)
+        .await
+        .unwrap();
+
+    let old_download = db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: Some(alpha),
+            download_client_id: None,
+            client_download_id: "old".into(),
+            release_title: "Old".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut old_download: db::entities::downloads::ActiveModel = old_download.into();
+    old_download.grabbed_at = Set(OLD.into());
+    old_download.imported_at = Set(Some(OLD.into()));
+    old_download.update(&app.state.db).await.unwrap();
+
+    let stats = app.statistics("?period=day").await;
+    assert_eq!(stats["period"], "day", "{stats}");
+    assert!(stats["since"].is_string(), "{stats}");
+    let rows = stats["indexers"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{stats}");
+    assert_eq!(rows[0]["indexerId"], alpha);
+    assert_eq!(rows[0]["indexerName"], "Alpha");
+    assert_eq!(rows[0]["queries"], 3, "{stats}");
+    assert_eq!(rows[0]["grabs"], 1, "{stats}");
+    assert_eq!(rows[0]["failures"], 1, "{stats}");
+    assert_eq!(rows[0]["averageAnswerMs"], 20.0, "{stats}");
+    assert_eq!(rows[0]["imports"], 1, "{stats}");
+    // History rows alone do not move the live limit counters.
+    assert_eq!(
+        rows[0]["currentHour"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
+    assert_eq!(
+        rows[0]["currentDay"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
+
+    // The idle indexer is reported with zero figures, not an error.
+    assert_eq!(rows[1]["indexerId"], beta);
+    assert_eq!(rows[1]["queries"], 0, "{stats}");
+    assert_eq!(rows[1]["grabs"], 0, "{stats}");
+    assert_eq!(rows[1]["failures"], 0, "{stats}");
+    assert_eq!(rows[1]["averageAnswerMs"], 0.0, "{stats}");
+    assert_eq!(rows[1]["imports"], 0, "{stats}");
+    assert_eq!(
+        rows[1]["currentHour"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
+    assert_eq!(
+        rows[1]["currentDay"],
+        json!({
+            "queries": 0,
+            "grabs": 0,
+            "queryLimit": 0,
+            "queryPeriod": "day",
+            "grabLimit": 0,
+            "grabPeriod": "day"
+        })
+    );
+
+    let all = app.statistics("?period=all").await;
+    assert_eq!(all["since"], Value::Null, "{all}");
+    let alpha_all = &all["indexers"][0];
+    assert_eq!(alpha_all["queries"], 4, "{all}");
+    assert_eq!(alpha_all["grabs"], 2, "{all}");
+    assert_eq!(alpha_all["failures"], 2, "{all}");
+    assert_eq!(alpha_all["averageAnswerMs"], 40.0, "{all}");
+    assert_eq!(alpha_all["imports"], 2, "{all}");
+
+    // The figures agree with the history listing.
+    let history = app
+        .history(&format!("?indexerId={alpha}&pageSize=500"))
+        .await;
+    assert_eq!(history["total"], 6, "{history}");
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(
+        items.iter().filter(|item| item["kind"] != "grab").count(),
+        4
+    );
+    assert_eq!(
+        items.iter().filter(|item| item["kind"] == "grab").count(),
+        2
+    );
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["outcome"] == "failed")
+            .count(),
+        2
+    );
+
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/indexers/statistics?period=year", None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation", "{reply}");
+
+    let reader = app
+        .member("reader-stat@example.com", &["indexers:read"])
+        .await;
+    let (status, _, reply) = app
+        .send(
+            Method::GET,
+            "/api/v1/indexers/statistics",
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let other = app
+        .member("other-stat@example.com", &["library:read"])
+        .await;
+    let (status, _, reply) = app
+        .send(
+            Method::GET,
+            "/api/v1/indexers/statistics",
+            Some(&other),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+
+    let (status, metrics) = app.text("/api/v1/metrics", &app.owner).await;
+    assert_eq!(status, StatusCode::OK, "{metrics}");
+    assert!(
+        metrics.contains("unseenarr_indexer_requests_total{kind=\"search\",outcome=\"ok\"} 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("unseenarr_indexer_requests_total{kind=\"grab\",outcome=\"failed\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("unseenarr_indexer_grabs_imported_total 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("# TYPE unseenarr_indexer_requests_total gauge"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("# TYPE unseenarr_indexer_grabs_imported_total gauge"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]

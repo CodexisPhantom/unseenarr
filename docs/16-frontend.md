@@ -61,6 +61,8 @@ src/routes/
     wanted/                 missing movies and episodes and below-cutoff
                             items, paged on the server, with single and
                             selection search
+    search/                 free-text search across indexers with streaming
+                            results, filters, library matches and grabs
     add/                    search TMDB and add; the add dialog remembers the
                             last root folder and profile in localStorage
     assistant/              AI chat threads with streaming replies, owned by
@@ -72,7 +74,8 @@ src/routes/
                             (ai:manage); the thread owner decides with ai:chat
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
-                            custom formats, TRaSH guides, indexers, clients,
+                            custom formats, TRaSH guides, indexers (with
+                            definitions), clients,
                             notifications, language profiles, subtitles, tags,
                             AI limits, AI providers, import lists (design,
                             ADR 0014)

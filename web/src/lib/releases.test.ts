@@ -7,6 +7,7 @@ import {
 	grabProblemMessage,
 	isGrabDisabled,
 	otherSources,
+	availableAgainText,
 	qualityChoices,
 	rejectionText,
 	sortReleases,
@@ -308,5 +309,14 @@ describe('TV releases', () => {
 		expect(ids(sortReleases([rejected, first], 'title', 'asc'))).toEqual(['first', 'rejected']);
 		expect(rejectionText(rejected)).toBe('Quality is not allowed');
 		expect(isGrabDisabled(rejected, false, false)).toBe(true);
+	});
+});
+
+describe('available again', () => {
+	it('shows the reset time in local time when the error carries one', () => {
+		expect(availableAgainText(null)).toBe('');
+		expect(availableAgainText('not a date')).toBe('');
+		const iso = '2026-12-31T12:00:00.000Z';
+		expect(availableAgainText(iso)).toBe(new Date(iso).toLocaleString());
 	});
 });

@@ -28,9 +28,10 @@ This document explains the conventions. The compat APIs are in
 | Metrics | `/metrics` (Prometheus text, `system:metrics`) | #382 |
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
-| Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/history` | M3 |
+| Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history`, `/indexers/statistics` | M3, #729 |
+| Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
-| Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
+| Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
 | Events | `/events` (SSE) | M4 |
@@ -39,7 +40,7 @@ This document explains the conventions. The compat APIs are in
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -519,6 +520,36 @@ docs/14-compatibility.md). Moving a title folder to another root folder is
 the separate `POST /movies/{id}/move` and `POST /shows/{id}/move` action, so
 no edit route, single or bulk, changes `rootFolderId`.
 
+## Bulk indexer actions
+
+`POST /api/v1/indexers/bulk-edit` (`indexers:manage`, #729) applies one
+change to several indexers in one transaction. The body carries `ids`
+(positive ids; duplicates are ignored) plus any of `enabled`, `priority`,
+`proxyId`, `enableRss`, `enableAutomaticSearch`,
+`enableInteractiveSearch`, `queryLimit`, `queryLimitPeriod`, `grabLimit`,
+`grabLimitPeriod`, `requestTimeoutSeconds`, `minimumSeeders`, `seedRatio`,
+`seedTimeMinutes`, `seasonPackSeedTimeMinutes`, `preferMagnet` and the tag
+fields `tags`, `addTags` and `removeTags`. An absent field keeps the stored
+value on every indexer. `proxyId: null` connects directly and a null seed
+goal clears it. `priority` must be from 1 to 50, limits and timeout follow
+the range checks of the single indexer routes. `tags`
+replaces the whole tag set and cannot be combined with `addTags` or
+`removeTags`; an id in both is removed. An unknown id answers 404, and a bad
+field, unknown tag or unknown proxy answers 422; the request changes
+nothing. The response is the changed indexers in the order of `ids`. Each
+changed indexer records an `indexer.updated` audit event.
+
+`POST /api/v1/indexers/bulk-delete` (`indexers:manage`, #729) deletes the
+indexers named in `ids` in one transaction. An unknown id answers 404 and
+deletes nothing. The response lists `{ id, name }` in the order of `ids`.
+Each deleted indexer records an `indexer.deleted` audit event.
+
+`POST /api/v1/indexers/test` (`indexers:manage`, #729) tests the indexers
+named in `ids` one after another, so each request waits for the indexer's
+minimum delay. Each outcome carries `id` and either `result`, the same
+object as `POST /indexers/{id}/test`, or `problem`. One failed indexer does
+not stop the others. The response keeps the order of `ids`.
+
 ## Renaming files and moving titles
 
 `POST /movies/{id}/rename` and `POST /shows/{id}/rename` (`library:edit`)
@@ -547,6 +578,42 @@ shared or nested folder name, at the source or the target, with 409
 `folder_taken`. `GET /root-folders/move-targets`
 (`library:edit`, query `mediaKind=movie` or `show`) lists the root folders of
 that kind in libraries where the caller holds `library:edit`.
+
+## Free-text search
+
+`GET /api/v1/releases/search/options` (`search:run`) returns the enabled
+indexers with interactive search on and the standard Newznab category
+choices. `GET /api/v1/releases/search` (`search:run`) takes `query` (1 to 256
+characters after trimming), optional `categories` and optional `indexerIds`,
+both comma-separated lists of positive ids. An invalid id, or an indexer that
+is disabled or has interactive search off, answers 422. Empty `categories`
+searches every category; empty `indexerIds` queries every eligible indexer.
+
+The search answers as a server-sent event stream. One `indexer` event arrives
+for each indexer as it answers, with `indexerId`, `indexerName`, `releases`
+and `error`. The error has the same shape as a per-indexer failure of a
+manual release search. A `done` event with the number of indexers ends the
+stream. A failing indexer does not fail the search, and the same back-off
+rules, query limit skips (the error carries `availableAgain`), minimum
+seeders filter and indexer history rows apply as for other interactive
+searches. Each indexer answer caches at most 100 releases. Each release carries a short-lived cache `id`, size, seeders, leechers, age,
+protocol, categories and the library movies or shows it can be matched to
+(`libraryMatches`). Download URLs, magnet links and indexer keys are never
+sent. The result id is spent by a successful grab, as for a manual search.
+The page sorts and filters the results by size, age, seeders and indexer.
+
+`POST /api/v1/releases/grab` accepts this `id` and optional `movieId` or
+`showId` (not both). A grab with a library match scores the release against
+the target's primary profile, uses that movie or show's client category and
+download row, and is imported normally. It needs `release:grab` in the
+target's library. A grab without a match also needs `queue:manage` on all libraries: the
+release is added to the chosen download client under the standalone category
+`unseenarr-search`, no download row is written, the importer never picks it
+up and the response has no `downloadId`. A grab respects the indexer grab
+limit and records its indexer history row like any other grab. Every grab records a
+`release.grabbed` audit row with the release title, indexer, client id,
+standalone flag and any matched movie or show id. It never includes a download
+URL or indexer key.
 
 ## Release search and grab
 
@@ -629,6 +696,77 @@ never fails or slows the search or grab. A page past the last returns an empty
 `items` list and the full `total`. The daily
 `indexer_history.prune` task prunes rows older than
 `indexer_history.retention_days`.
+
+## Indexer definitions
+
+`GET /api/v1/definitions` (`indexers:read`) returns the stored definitions
+and the parse errors of the last update: `{ definitions, errors, lastSyncAt }`.
+Each definition carries `id`, `name`, `description`, `schemaVersion`,
+`source` (`custom`, `downloaded` or `imported`), `status` (`active`,
+`removed` or `replaced`), `replacedBy`, `contentHash`, `sourceCommit`,
+`updatedAt`, `canRollback` and `indexers` (the id and name of every indexer
+that names it). A custom definition with the same id as a downloaded one
+wins and reports `source: "custom"`. A definition that disappeared from its
+source keeps its stored copy and reports `removed`; one listed in another
+definition's `replaces` reports `replaced` with `replacedBy`. Both list the
+indexers that still use them. Each error carries `source`, `file`,
+`definitionId` (null when the id is unknown), `message` and `createdAt`.
+
+`POST /api/v1/definitions/sync` (`indexers:manage`) runs one update now: the
+custom folder when one is set, then the remote archive when the source is
+enabled and its commit changed. It returns
+`{ changed, added, updated, removed, replaced, unchanged, errors, commit,
+lastSyncAt }`. A failed archive download answers 502
+`definitions_unavailable` and leaves the stored definitions, the recorded
+commit and the update stamp unchanged. The scheduled task `definitions.sync`
+runs the same update every `definitions.sync_interval_hours` hours.
+
+`POST /api/v1/definitions/{id}/rollback` (`indexers:manage`) swaps the active
+copy with the stored previous working version and answers the definition.
+The version left behind becomes the previous one, so a second rollback
+returns to it. A missing definition answers 404, and one with no stored
+previous version answers 409 `no_previous_version`.
+
+`GET /api/v1/settings/definitions` (`settings:read`) and
+`PUT /api/v1/settings/definitions` (`settings:manage`) read and change
+`remoteEnabled`, `commitsUrl`, `archiveUrl`, `customFolder` and
+`syncIntervalHours`. See [10-configuration.md](10-configuration.md).
+## Indexer limits (#724)
+
+Indexer responses carry `queryLimit`, `queryLimitPeriod` (`hour` or `day`),
+`grabLimit`, `grabLimitPeriod` and `requestTimeoutSeconds` (1 to 300,
+default 30). Limits are 0 to 1000000, where 0 means no limit.
+`POST /api/v1/indexers` and `PATCH /api/v1/indexers/{id}` accept the same
+fields and answer 422 on an out-of-range limit, an unknown period or a
+timeout outside 1 to 300. When a query limit is reached,
+`POST /api/v1/indexers/{id}/test` answers 429 `indexer_query_limit` with the
+reset instant in `detail`. A manual search reports the skipped indexer in
+`indexerErrors` with the reset instant in `availableAgain` and in
+`message`; no request is sent and the back-off state is untouched. A grab
+of a release whose indexer has reached its grab limit answers 429
+`indexer_grab_limit` with the reset instant in `detail` and sends nothing
+to a download client. See [08-integrations.md](08-integrations.md) for the
+limits and [04-database.md](04-database.md) for the stored counters.
+
+## Indexer statistics
+
+`GET /api/v1/indexers/statistics` (`indexers:read`) returns
+`{ period, since, indexers }` for one period. `?period=` accepts `hour`,
+`day`, `week`, `month` or `all` and defaults to `day`; another value answers
+422. `since` is the window start in UTC ISO 8601, or null for `all`. Every
+configured indexer has one entry in name order, including an indexer with no
+traffic, whose figures are all zero. Each entry carries `indexerId`,
+`indexerName`, `queries` (history rows other than grabs), `grabs` (rows of
+kind `grab`), `failures` (rows with outcome `failed`), `averageAnswerMs` (mean
+`durationMs` of query rows including failed rows, zero with no queries),
+`imports` (grabs in the window whose `downloads` row ended in `imported`),
+`currentHour` and `currentDay`. The last two are
+`{ queries, grabs, queryLimit, queryPeriod, grabLimit, grabPeriod }`: counts
+in the current UTC clock hour and day from the same live limit counters the
+limit enforcement uses (`indexer_usage`), not from history rows, with the
+configured limits and periods. The other figures read the same
+`indexer_history` rows as the history route; rows of deleted indexers are
+left out.
 
 ## Requests (ADR 0013)
 

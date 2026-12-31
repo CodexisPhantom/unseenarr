@@ -9,9 +9,9 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import * as Tooltip from '#lib/components/ui/tooltip/index.js';
 	import type { Movie } from '#lib/library.js';
 	import {
+		availableAgainText,
 		filterByQuality,
 		formatAge,
 		formatScore,
@@ -195,7 +195,14 @@
 		{#if search.data && search.data.indexerErrors.length > 0}
 			<ul role="alert" class="grid gap-1 rounded-md border border-destructive/40 p-3 text-sm text-destructive">
 				{#each search.data.indexerErrors as problem (problem.indexerId)}
-					<li><strong>{problem.indexerName}</strong>: {problem.message}</li>
+					<li>
+						<strong>{problem.indexerName}</strong>: {problem.message}
+						{#if problem.availableAgain}
+							<span class="block text-xs">
+								Available again {availableAgainText(problem.availableAgain)}
+							</span>
+						{/if}
+					</li>
 				{/each}
 			</ul>
 		{/if}
@@ -209,121 +216,115 @@
 		{#if search.isFetching}
 			<p class="text-sm text-muted-foreground">Searching…</p>
 		{:else if search.data}
-			<Tooltip.Provider>
-				<Table.Root>
-					<Table.Header>
-						<Table.Row>
-							{#each columns as column (column.key)}
-								<Table.Head class={column.end ? 'text-end' : ''} aria-sort={ariaSort(column.key)}>
-									<Button
-										variant="ghost"
-										size="xs"
-										class="-mx-2"
-										onclick={() => sortBy(column.key)}
-									>
-										{column.label}
-										{#if sortKey === column.key}
-											{#if direction === 'asc'}<ArrowUpIcon />{:else}<ArrowDownIcon />{/if}
-										{/if}
-									</Button>
-								</Table.Head>
-							{/each}
+			<Table.Root>
+				<Table.Header>
+					<Table.Row>
+						{#each columns as column (column.key)}
+							<Table.Head class={column.end ? 'text-end' : ''} aria-sort={ariaSort(column.key)}>
+								<Button
+									variant="ghost"
+									size="xs"
+									class="-mx-2"
+									onclick={() => sortBy(column.key)}
+								>
+									{column.label}
+									{#if sortKey === column.key}
+										{#if direction === 'asc'}<ArrowUpIcon />{:else}<ArrowDownIcon />{/if}
+									{/if}
+								</Button>
+							</Table.Head>
+						{/each}
+						{#if canGrab}
+							<Table.Head><span class="sr-only">Grab</span></Table.Head>
+						{/if}
+					</Table.Row>
+				</Table.Header>
+				<Table.Body>
+					{#each rows as release (release.id)}
+						{@const others = otherSources(release)}
+						<Table.Row class={release.accepted ? '' : 'opacity-60'}>
+							<Table.Cell class="max-w-md whitespace-normal break-all">
+								{release.title}
+								<div class="mt-1 flex flex-wrap gap-1">
+									{#if !release.accepted}
+										<Badge variant="destructive">Rejected</Badge>
+									{/if}
+									{#each release.customFormats as format (format.name)}
+										<Badge variant="secondary">{format.name} {formatScore(format.score)}</Badge>
+									{/each}
+								</div>
+								{#if !release.accepted && release.rejections.length > 0}
+									<p class="mt-1 whitespace-pre-line text-xs text-destructive">
+										{rejectionText(release)}
+									</p>
+								{/if}
+								{#if grabFailures[release.id]}
+									<p role="alert" class="mt-1 text-xs text-destructive">
+										{grabFailures[release.id]}
+									</p>
+								{/if}
+							</Table.Cell>
+							<Table.Cell>
+								{release.indexerName}
+								{#if others.length > 0}
+									<ul class="mt-1 grid gap-1 text-xs text-muted-foreground">
+										{#each others as source (source.id)}
+											<li>
+												<div class="flex flex-wrap items-center gap-1">
+													<span>Also on {source.indexerName}</span>
+													{#if !source.accepted}
+														<Badge variant="destructive" class="px-1 py-0 text-[10px]">
+															Rejected
+														</Badge>
+													{/if}
+												</div>
+												{#if !source.accepted && source.rejections.length > 0}
+													<p class="whitespace-pre-line text-destructive">
+														{rejectionText(source)}
+													</p>
+												{/if}
+											</li>
+										{/each}
+									</ul>
+								{/if}
+							</Table.Cell>
+							<Table.Cell>{release.qualityName}</Table.Cell>
+							<Table.Cell class="text-end">{formatBytes(release.size)}</Table.Cell>
+							<Table.Cell class="text-end">{release.seeders ?? '—'}</Table.Cell>
+							<Table.Cell class="text-end">{formatAge(release.ageHours)}</Table.Cell>
+							<Table.Cell class="text-end">{formatScore(release.score.customFormatScore)}</Table.Cell>
 							{#if canGrab}
-								<Table.Head><span class="sr-only">Grab</span></Table.Head>
+								<Table.Cell class="text-end">
+									{@const grabbed = grabbedIds.includes(release.id)}
+									<Button
+										size="xs"
+										disabled={isGrabDisabled(release, grabbed, grab.isPending)}
+										aria-label={`Grab ${release.title}`}
+										onclick={() => {
+											grabFailures[release.id] = '';
+											grab.mutate(release);
+										}}
+									>
+										{grabLabel(grabbed, grab.isPending && grab.variables?.id === release.id)}
+									</Button>
+									{#if !release.accepted}
+										<p class="mt-1 text-xs text-muted-foreground">Rejected</p>
+									{/if}
+								</Table.Cell>
 							{/if}
 						</Table.Row>
-					</Table.Header>
-					<Table.Body>
-						{#each rows as release (release.id)}
-							{@const others = otherSources(release)}
-							<Table.Row class={release.accepted ? '' : 'opacity-60'}>
-								<Table.Cell class="max-w-md whitespace-normal break-all">
-									{release.title}
-									<div class="mt-1 flex flex-wrap gap-1">
-										{#if !release.accepted}
-											<Tooltip.Root>
-												<Tooltip.Trigger>
-													{#snippet child({ props })}
-														<Badge variant="destructive" {...props} tabindex={0}>Rejected</Badge>
-													{/snippet}
-												</Tooltip.Trigger>
-												<Tooltip.Content class="whitespace-pre-line">
-													{rejectionText(release)}
-												</Tooltip.Content>
-											</Tooltip.Root>
-										{/if}
-										{#each release.customFormats as format (format.name)}
-											<Badge variant="secondary">{format.name} {formatScore(format.score)}</Badge>
-										{/each}
-									</div>
-									{#if grabFailures[release.id]}
-										<p role="alert" class="mt-1 text-xs text-destructive">
-											{grabFailures[release.id]}
-										</p>
-									{/if}
-								</Table.Cell>
-								<Table.Cell>
-									{release.indexerName}
-									{#if others.length > 0}
-										<ul class="mt-1 grid gap-1 text-xs text-muted-foreground">
-											{#each others as source (source.id)}
-												<li>
-													<div class="flex flex-wrap items-center gap-1">
-														<span>Also on {source.indexerName}</span>
-														{#if !source.accepted}
-															<Badge variant="destructive" class="px-1 py-0 text-[10px]">
-																Rejected
-															</Badge>
-														{/if}
-													</div>
-													{#if !source.accepted && source.rejections.length > 0}
-														<p class="whitespace-pre-line text-destructive">
-															{rejectionText(source)}
-														</p>
-													{/if}
-												</li>
-											{/each}
-										</ul>
-									{/if}
-								</Table.Cell>
-								<Table.Cell>{release.qualityName}</Table.Cell>
-								<Table.Cell class="text-end">{formatBytes(release.size)}</Table.Cell>
-								<Table.Cell class="text-end">{release.seeders ?? '—'}</Table.Cell>
-								<Table.Cell class="text-end">{formatAge(release.ageHours)}</Table.Cell>
-								<Table.Cell class="text-end">{formatScore(release.score.customFormatScore)}</Table.Cell>
-								{#if canGrab}
-									<Table.Cell class="text-end">
-										{@const grabbed = grabbedIds.includes(release.id)}
-										<Button
-											size="xs"
-											disabled={isGrabDisabled(release, grabbed, grab.isPending)}
-											aria-label={`Grab ${release.title}`}
-											onclick={() => {
-												grabFailures[release.id] = '';
-												grab.mutate(release);
-											}}
-										>
-											{grabLabel(grabbed, grab.isPending && grab.variables?.id === release.id)}
-										</Button>
-										{#if !release.accepted}
-											<p class="mt-1 text-xs text-muted-foreground">Rejected</p>
-										{/if}
-									</Table.Cell>
-								{/if}
-							</Table.Row>
-						{:else}
-							<Table.Row>
-								<Table.Cell
-									colspan={columns.length + (canGrab ? 1 : 0)}
-									class="text-center text-muted-foreground"
-								>
-									{qualityId === null ? 'No release found.' : 'No release of this quality.'}
-								</Table.Cell>
-							</Table.Row>
-						{/each}
-					</Table.Body>
-				</Table.Root>
-			</Tooltip.Provider>
+					{:else}
+						<Table.Row>
+							<Table.Cell
+								colspan={columns.length + (canGrab ? 1 : 0)}
+								class="text-center text-muted-foreground"
+							>
+								{qualityId === null ? 'No release found.' : 'No release of this quality.'}
+							</Table.Cell>
+						</Table.Row>
+					{/each}
+				</Table.Body>
+			</Table.Root>
 		{/if}
 	</Dialog.Content>
 </Dialog.Root>

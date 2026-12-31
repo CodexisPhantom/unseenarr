@@ -143,7 +143,7 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
@@ -240,6 +240,13 @@ those indexers to it. Startup fills that placeholder from
 `UNSEENARR_SETTING_PROXY_URL`, or removes it and clears the assignments when
 no environment proxy is set.
 
+Migration `m0068_indexer_seed_goals` (issue #725) adds the per-indexer
+`minimum_seeders`, `seed_ratio`, `seed_time_minutes`,
+`season_pack_seed_time_minutes` and `prefer_magnet` columns. A null
+`minimum_seeders` keeps the `search.minimum_seeders` setting, a null seed
+goal keeps the download client's global rule, and existing indexers keep
+`prefer_magnet` on.
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -278,7 +285,7 @@ download link, a client whose stored secret cannot be read, a rejected,
 blocklisted or cutoff release, or an existing download. An existing-download
 conflict found after the release file was fetched also writes no grab row.
 Every source or release tried by a grab writes its own row. `source` names
-the flow that asked: `interactive` for a release list opened by a user or a
+the flow that asked: `interactive` for a release list or free-text search opened by a user or a
 manual grab, `automatic` for a missing search, search on add, retry after a
 failed download, compat search command or wanted selection, `rss` for the
 RSS sync and its grabs, and `test` for the indexer test endpoint. The test
@@ -297,6 +304,55 @@ dropped, so recording never slows or fails a search or grab. The daily
 `indexer_history.prune` task deletes rows older than
 `indexer_history.retention_days` in batches of 500 when that setting is
 above zero (default 0 keeps every row).
+
+## Indexer definitions
+
+Created by migration `m0066_indexer_definitions` (issue #712).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `definitions` | `definition_id` text PK, `name` text, `description` text, `schema_version` int, `source` text (`custom`, `downloaded`, `imported`), `content` text, `content_hash` text, `source_commit` text null, `replaces` json default `[]`, `updated_at`, `status` text (`active`, `removed`, `replaced`) default `active`, `replaced_by` text null, `previous_name` text null, `previous_description` text null, `previous_schema_version` int null, `previous_source` text null, `previous_content` text null, `previous_content_hash` text null, `previous_source_commit` text null, `previous_replaces` json null, `previous_updated_at` text null, `rolled_back_hash` text null (migration `m0069_definition_rollback_hash`) | check `source in ('custom', 'downloaded', 'imported')`; check `status in ('active', 'removed', 'replaced')`; check `previous_source` is null or in the same source list |
+| `definition_errors` | `id` int PK, `source` text (`custom`, `downloaded`), `file` text, `definition_id` text null, `message` text, `created_at` | check `source in ('custom', 'downloaded')`; index(`source`) |
+
+One row per definition id holds the active YAML, the schema version it was
+parsed with and the source that supplied it. A custom definition in the
+user-supplied folder wins over a downloaded one with the same id: `source` is
+`custom`, and the downloaded copy stays in the `previous_*` columns for the
+fallback when the custom file is removed. The `previous_*` columns also hold
+the last working version, so `POST /definitions/{id}/rollback` swaps the two.
+A valid file replaces the stored copy only when its hash, source or metadata
+changed; a file that fails to parse never replaces it. A definition that
+disappears from a refreshed source keeps its stored copy and is marked
+`removed`. A definition listed in another active definition's `replaces` is
+marked `replaced` with `replaced_by`. Both are reported with the indexers
+that use them.
+
+`indexers.definition_id` (text null, index) names the definition a Cardigann
+indexer runs; issue #713 fills it. `definition_errors` keeps the last parse
+errors of each refreshed source so the list endpoint can report a file that
+failed to parse.
+## Indexer limits
+
+`query_limit`, `query_limit_period`, `grab_limit`, `grab_limit_period` and
+`request_timeout_seconds` on `indexers` came with migration
+`m0067_indexer_limits` (issue #724). Limits of 0 mean no limit, periods are
+`hour` or `day`, and the request timeout is 1 to 300 seconds (30 by
+default). The migration also creates `indexer_usage`.
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_usage` | `indexer_id` int FK cascade, `kind` text (`query`, `grab`), `window_start` text, `used` int default 0 | PK(`indexer_id`, `kind`); check `kind in ('query', 'grab')`; check `used >= 0` |
+
+One row holds the count of one indexer kind in the configured fixed UTC hour
+or day window starting at `window_start`. The server loads those rows at
+startup so a restart keeps that configured count, guards the live counts in
+memory so concurrent requests cannot pass the limit together, and for an
+indexer with a limit writes each change through one background writer so a
+database lock never slows a search. Both the UTC hour and day windows are
+counted in memory; an indexer without a limit keeps no stored row, so its
+count starts over on restart. A period change drops the row for that limit so
+its window starts over. Graceful shutdown flushes queued counter writes.
+Deleting an indexer deletes its rows and its in-memory counters.
 
 ## Subtitle tables (M10)
 

@@ -20,6 +20,7 @@ pub mod compat;
 mod compat_addresses;
 mod custom_formats;
 mod dashboard;
+pub mod definitions;
 mod download_clients;
 pub mod downloads;
 mod downloads_settings;
@@ -36,6 +37,7 @@ mod indexer_backoff;
 mod indexer_caps;
 mod indexer_factory;
 mod indexer_history;
+mod indexer_limits;
 mod indexers;
 mod libraries;
 mod library;
@@ -61,6 +63,7 @@ mod radarr_dashboard;
 mod radarr_movies;
 mod radarr_recyclarr;
 mod recycle_bin;
+mod release_search;
 mod releases;
 mod requests;
 mod requests_settings;
@@ -178,6 +181,11 @@ pub struct AppState {
     pub trash_source: unseenarr_core::trash::Source,
     /// Serializes syncs from the scheduled task and the sync endpoint.
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Where definition updates are downloaded from. Tests point this at a
+    /// mock; `None` uses the settings.
+    pub definitions_source: Option<definitions::UpdateSource>,
+    /// Serializes definition updates from the scheduled task and the endpoint.
+    pub(crate) definitions_sync: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
     /// Parsed indexer capabilities cached between searches (issue #702).
@@ -185,6 +193,8 @@ pub struct AppState {
     /// Queues indexer request history rows for one background writer
     /// (issue #723).
     pub(crate) indexer_history: crate::indexer_history::HistoryWriter,
+    /// Per-indexer query and grab counters for the limits (issue #724).
+    pub(crate) indexer_limits: crate::indexer_limits::Limiter,
     /// Wakes open AI chat stream followers when a part is stored.
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
@@ -436,6 +446,9 @@ impl AppState {
             policy.disable(id);
         }
         let indexer_history = crate::indexer_history::HistoryWriter::start(db.clone());
+        let indexer_limits = crate::indexer_limits::Limiter::load(&db)
+            .await
+            .map_err(|error| AuthError::internal(format!("load indexer limits: {error}")))?;
         let state = Self {
             events: events::EventBus::new(),
             db,
@@ -471,9 +484,12 @@ impl AppState {
             shutdown: shutdown::ShutdownToken::new(),
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
+            definitions_source: None,
+            definitions_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             indexer_history,
+            indexer_limits,
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),
@@ -488,6 +504,14 @@ impl AppState {
     #[must_use]
     pub fn with_trash_source(mut self, source: unseenarr_core::trash::Source) -> Self {
         self.trash_source = source;
+        self
+    }
+
+    /// Sets where definition updates are downloaded from. Tests use this to
+    /// point the updater at a mock server.
+    #[must_use]
+    pub fn with_definitions_source(mut self, source: definitions::UpdateSource) -> Self {
+        self.definitions_source = Some(source);
         self
     }
 
@@ -519,6 +543,11 @@ impl AppState {
     /// after `shutdown` is cancelled.
     pub async fn drain_ai_turns(&self) {
         self.ai_turns.drain().await;
+    }
+
+    /// Writes the queued indexer limit counters before the runtime ends.
+    pub async fn flush_indexer_limits(&self) {
+        self.indexer_limits.flush().await;
     }
 
     /// Sets the directory used for reading and downloading daily log files.
@@ -607,7 +636,16 @@ impl FromRef<AppState> for auth::Auth {
 }
 
 #[derive(OpenApi)]
-#[openapi(info(title = "Unseenarr API"), components(schemas(Problem)))]
+#[openapi(
+    info(title = "Unseenarr API"),
+    components(schemas(
+        Problem,
+        release_search::FreeTextRelease,
+        release_search::IndexerStreamEvent,
+        release_search::SearchDoneEvent,
+        release_search::LibraryMatch
+    ))
+)]
 struct ApiDoc;
 
 /// Every API route is registered here once with its access rule, so the
@@ -803,6 +841,14 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::LibraryDelete,
             routes!(shows::delete_episode_file),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(release_search::search_options),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(release_search::search_releases),
         )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
@@ -1091,18 +1137,36 @@ pub fn routes() -> ApiRouter {
             routes!(indexer_history::list_history),
         )
         .require(
+            Permission::IndexersRead,
+            routes!(indexer_history::statistics),
+        )
+        .require(
             Permission::IndexersManage,
             routes!(indexers::create_indexer),
         )
         .require(Permission::IndexersRead, routes!(indexers::get_indexer))
+        .require(Permission::IndexersRead, routes!(definitions::list))
+        .require(Permission::IndexersManage, routes!(definitions::sync_now))
+        .require(Permission::IndexersManage, routes!(definitions::rollback))
+        .require(Permission::SettingsRead, routes!(definitions::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(definitions::update_settings),
+        )
         .require(
             Permission::IndexersManage,
-            routes!(
-                indexers::update_indexer,
-                indexers::delete_indexer,
-                indexers::test_indexer
-            ),
+            routes!(indexers::update_indexer, indexers::delete_indexer),
         )
+        .require(Permission::IndexersManage, routes!(indexers::test_indexer))
+        .require(
+            Permission::IndexersManage,
+            routes!(indexers::bulk_update_indexers),
+        )
+        .require(
+            Permission::IndexersManage,
+            routes!(indexers::bulk_delete_indexers),
+        )
+        .require(Permission::IndexersManage, routes!(indexers::test_indexers))
         .require(
             Permission::ClientsRead,
             routes!(download_clients::list_clients),

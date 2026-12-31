@@ -9,8 +9,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{
-    custom_formats, downloads, episode_files, episodes, history, quality_profile_custom_formats,
-    quality_profiles, root_folders, seasons, show_aliases, show_tags, shows,
+    custom_formats, downloads, episode_files, episodes, history, indexers,
+    quality_profile_custom_formats, quality_profiles, root_folders, seasons, show_aliases,
+    show_tags, shows,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -316,6 +317,18 @@ async fn seed_custom_show(
     (show.id, episode_ids)
 }
 
+async fn update_indexer(state: &AppState, change: impl FnOnce(&mut indexers::ActiveModel)) {
+    let stored = db::indexers::list(&state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("an indexer");
+    let mut model: indexers::ActiveModel = stored.model.into();
+    change(&mut model);
+    model.update(&state.db).await.unwrap();
+}
+
 async fn set_series_type(state: &AppState, show_id: i32, series_type: &str) {
     let show = shows::Entity::find_by_id(show_id)
         .one(&state.db)
@@ -344,6 +357,16 @@ async fn add_tagged_indexer(state: &AppState, server: &MockServer, tags: Vec<i32
             priority: 25,
             proxy_id: None,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -374,6 +397,16 @@ async fn add_indexer_kind(
             priority: 25,
             proxy_id: None,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -398,6 +431,16 @@ async fn add_spaced_indexer(state: &AppState, server: &MockServer, seconds: i32)
             priority: 25,
             proxy_id: None,
             minimum_delay_seconds: seconds,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -1719,6 +1762,16 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
             priority: 10,
             proxy_id: None,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -1808,6 +1861,16 @@ async fn manual_season_search_groups_same_pack_and_grabs_the_alternate_source() 
             priority: 10,
             proxy_id: None,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -1939,6 +2002,16 @@ async fn tv_proper_and_v2_do_not_group_with_the_original() {
             priority: 25,
             proxy_id: None,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,
@@ -2121,6 +2194,105 @@ async fn a_season_search_grabs_a_pack_covering_every_episode() {
         episode_ids,
         "a pack grab links every episode of the season"
     );
+}
+
+#[tokio::test]
+async fn a_season_pack_grab_sends_the_season_pack_seed_time() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01.1080p.WEBDL.x264-GRP",
+            "guid-pack-seed",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .and(body_string_contains(format!("hashes={HASH}")))
+        .and(body_string_contains("seedingTimeLimit=240"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&qbittorrent)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, _) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    update_indexer(&app.state, |model| {
+        model.seed_time_minutes = Set(Some(90));
+        model.season_pack_seed_time_minutes = Set(Some(240));
+    })
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn tv_search_uses_the_indexer_minimum_seeders() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-seeders",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_, episode_ids) = seed_show(&app.state, "/shows-minimum-seeders").await;
+    add_indexer(&app.state, &torznab).await;
+    update_indexer(&app.state, |model| {
+        model.minimum_seeders = Set(Some(100));
+    })
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[1]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(
+        release["rejections"][0]["code"], "too_few_seeders",
+        "{reply}"
+    );
+    let reason = release["rejections"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("indexer minimum of 100"), "{reason}");
 }
 
 #[tokio::test]
@@ -3823,6 +3995,39 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
         linked.iter().map(|e| e.id).collect::<Vec<_>>(),
         [episode_ids[0]]
     );
+}
+
+#[tokio::test]
+async fn rss_sync_uses_the_indexer_minimum_seeders() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-seeders",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let (state, _dir) = direct_state().await;
+    seed_show(&state, "/shows-rss-seeders").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+    update_indexer(&state, |model| {
+        model.minimum_seeders = Set(Some(100));
+    })
+    .await;
+
+    api::rss::run(&state).await.unwrap();
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert!(
+        rows.is_empty(),
+        "the feed item is below the indexer minimum"
+    );
+    qbittorrent.verify().await;
 }
 
 #[tokio::test]
@@ -9205,6 +9410,16 @@ async fn a_failed_tv_download_retry_skips_an_indexer_with_automatic_search_off()
             priority: 25,
             proxy_id: None,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             enabled: true,
             enable_rss: true,
             enable_automatic_search: false,
@@ -9494,4 +9709,59 @@ async fn two_tv_searches_share_one_caps_request() {
         assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
     }
     assert_eq!(caps_requests(&torznab).await, 1);
+}
+
+#[tokio::test]
+async fn a_query_limit_skips_a_tv_search_without_backing_the_indexer_off() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-ep1",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let app = App::new().await;
+    let (_show_id, episode_ids) = seed_show(&app.state, "/shows-query-limit").await;
+    add_indexer(&app.state, &torznab).await;
+    let indexer = db::indexers::list(&app.state.db).await.unwrap().remove(0);
+    let indexer_id = indexer.model.id;
+    let mut active: db::entities::indexers::ActiveModel = indexer.model.into();
+    active.query_limit = Set(1);
+    active.query_limit_period = Set("hour".into());
+    active.update(&app.state.db).await.unwrap();
+
+    let path = format!("/api/v1/episodes/{}/releases", episode_ids[0]);
+    let (status, first) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["releases"].as_array().unwrap().len(), 1, "{first}");
+    let requests = torznab.received_requests().await.unwrap().len();
+
+    let (status, second) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["releases"], json!([]), "{second}");
+    let errors = second["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{second}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Query limit reached (1 per hour)"),
+        "{second}"
+    );
+    assert!(errors[0]["availableAgain"].is_string(), "{second}");
+    assert!(errors[0]["backoffUntil"].is_null(), "{second}");
+    assert!(errors[0]["consecutiveFailures"].is_null(), "{second}");
+    assert_eq!(torznab.received_requests().await.unwrap().len(), requests);
+    let indexer = db::indexers::list(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.model.id == indexer_id)
+        .unwrap();
+    assert_eq!(indexer.model.consecutive_failures, 0);
+    assert!(indexer.model.backoff_until.is_none());
 }

@@ -475,6 +475,12 @@ impl TorznabClient {
         self
     }
 
+    /// Sets the request timeout for every request made through this client.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.http = self.http.with_timeout(timeout);
+        self
+    }
+
     async fn get(&self, params: &[(&'static str, String)]) -> Result<String, TorznabError> {
         self.http
             .get(params)

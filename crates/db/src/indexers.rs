@@ -47,6 +47,31 @@ pub struct Values {
     /// every back-off wait (issue #336). The API validates the range;
     /// imports pass 0.
     pub minimum_delay_seconds: i32,
+    /// Maximum queries per `query_limit_period` (issue #724). Zero: no limit.
+    pub query_limit: i32,
+    /// The window of `query_limit`: `hour` or `day` (issue #724).
+    pub query_limit_period: String,
+    /// Maximum grabs per `grab_limit_period` (issue #724). Zero: no limit.
+    pub grab_limit: i32,
+    /// The window of `grab_limit`: `hour` or `day` (issue #724).
+    pub grab_limit_period: String,
+    /// Request timeout in seconds for every request to this indexer
+    /// (issue #724).
+    pub request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected (issue
+    /// #725). Null keeps the global minimum seeders setting.
+    pub minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to the client when it adds a torrent from this
+    /// indexer (issue #725). Null keeps the client's global rule.
+    pub seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes (issue #725). Null keeps the client's
+    /// global rule.
+    pub seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs (issue #725).
+    pub season_pack_seed_time_minutes: Option<i32>,
+    /// Add a magnet link when the release has both a magnet and a torrent
+    /// file (issue #725).
+    pub prefer_magnet: bool,
     pub tags: Vec<i32>,
 }
 
@@ -67,6 +92,19 @@ impl fmt::Debug for Values {
             .field("enable_automatic_search", &self.enable_automatic_search)
             .field("enable_interactive_search", &self.enable_interactive_search)
             .field("minimum_delay_seconds", &self.minimum_delay_seconds)
+            .field("query_limit", &self.query_limit)
+            .field("query_limit_period", &self.query_limit_period)
+            .field("grab_limit", &self.grab_limit)
+            .field("grab_limit_period", &self.grab_limit_period)
+            .field("request_timeout_seconds", &self.request_timeout_seconds)
+            .field("minimum_seeders", &self.minimum_seeders)
+            .field("seed_ratio", &self.seed_ratio)
+            .field("seed_time_minutes", &self.seed_time_minutes)
+            .field(
+                "season_pack_seed_time_minutes",
+                &self.season_pack_seed_time_minutes,
+            )
+            .field("prefer_magnet", &self.prefer_magnet)
             .field("tags", &self.tags)
             .finish()
     }
@@ -212,6 +250,16 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         enable_automatic_search: Set(values.enable_automatic_search),
         enable_interactive_search: Set(values.enable_interactive_search),
         minimum_delay_seconds: Set(checked_minimum_delay(values.minimum_delay_seconds)),
+        query_limit: Set(checked_limit(values.query_limit)),
+        query_limit_period: Set(checked_period(&values.query_limit_period)),
+        grab_limit: Set(checked_limit(values.grab_limit)),
+        grab_limit_period: Set(checked_period(&values.grab_limit_period)),
+        request_timeout_seconds: Set(checked_request_timeout(values.request_timeout_seconds)),
+        minimum_seeders: Set(values.minimum_seeders),
+        seed_ratio: Set(values.seed_ratio),
+        seed_time_minutes: Set(values.seed_time_minutes),
+        season_pack_seed_time_minutes: Set(values.season_pack_seed_time_minutes),
+        prefer_magnet: Set(values.prefer_magnet),
         created_at: Set(crate::now()),
         ..Default::default()
     }
@@ -265,6 +313,16 @@ pub async fn update_in(
     indexer.enable_automatic_search = Set(values.enable_automatic_search);
     indexer.enable_interactive_search = Set(values.enable_interactive_search);
     indexer.minimum_delay_seconds = Set(checked_minimum_delay(values.minimum_delay_seconds));
+    indexer.query_limit = Set(checked_limit(values.query_limit));
+    indexer.query_limit_period = Set(checked_period(&values.query_limit_period));
+    indexer.grab_limit = Set(checked_limit(values.grab_limit));
+    indexer.grab_limit_period = Set(checked_period(&values.grab_limit_period));
+    indexer.request_timeout_seconds = Set(checked_request_timeout(values.request_timeout_seconds));
+    indexer.minimum_seeders = Set(values.minimum_seeders);
+    indexer.seed_ratio = Set(values.seed_ratio);
+    indexer.seed_time_minutes = Set(values.seed_time_minutes);
+    indexer.season_pack_seed_time_minutes = Set(values.season_pack_seed_time_minutes);
+    indexer.prefer_magnet = Set(values.prefer_magnet);
     if identity_changed {
         indexer.consecutive_failures = Set(0);
         indexer.backoff_until = Set(None);
@@ -275,6 +333,11 @@ pub async fn update_in(
 }
 
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), IndexerError> {
+    delete_in(db, id).await
+}
+
+/// [`delete`] on an existing transaction. The caller commits or rolls back.
+pub async fn delete_in(db: &impl ConnectionTrait, id: i32) -> Result<(), IndexerError> {
     if indexers::Entity::delete_by_id(id)
         .exec(db)
         .await?
@@ -315,9 +378,30 @@ pub const MAX_BACKOFF_SECONDS: u64 = 86_400;
 pub const BACKOFF_BASE_SECONDS: u64 = 60;
 /// The largest configurable per-indexer minimum delay, in seconds (a day).
 pub const MAX_MINIMUM_DELAY_SECONDS: i32 = MAX_BACKOFF_SECONDS as i32;
+/// The largest configurable query or grab limit per window (issue #724).
+pub const MAX_LIMIT_PER_WINDOW: i32 = 1_000_000;
+/// The request timeout an indexer gets when none is configured (issue #724).
+pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: i32 = 30;
+/// The largest configurable per-indexer request timeout, in seconds (issue #724).
+pub const MAX_REQUEST_TIMEOUT_SECONDS: i32 = 300;
 
 fn checked_minimum_delay(seconds: i32) -> i32 {
     seconds.clamp(0, MAX_MINIMUM_DELAY_SECONDS)
+}
+
+fn checked_limit(limit: i32) -> i32 {
+    limit.clamp(0, MAX_LIMIT_PER_WINDOW)
+}
+
+fn checked_period(period: &str) -> String {
+    crate::indexer_usage::Period::parse(period)
+        .unwrap_or(crate::indexer_usage::Period::Day)
+        .as_str()
+        .to_owned()
+}
+
+fn checked_request_timeout(seconds: i32) -> i32 {
+    seconds.clamp(1, MAX_REQUEST_TIMEOUT_SECONDS)
 }
 
 /// How long to wait before using an indexer again after a retryable
@@ -482,6 +566,16 @@ mod tests {
             enable_automatic_search: true,
             enable_interactive_search: true,
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             tags: vec![],
         }
     }
@@ -647,6 +741,17 @@ mod tests {
             consecutive_failures: 0,
             backoff_until: None,
             minimum_delay_seconds: values.minimum_delay_seconds,
+            definition_id: None,
+            query_limit: values.query_limit,
+            query_limit_period: values.query_limit_period,
+            grab_limit: values.grab_limit,
+            grab_limit_period: values.grab_limit_period,
+            request_timeout_seconds: values.request_timeout_seconds,
+            minimum_seeders: values.minimum_seeders,
+            seed_ratio: values.seed_ratio,
+            seed_time_minutes: values.seed_time_minutes,
+            season_pack_seed_time_minutes: values.season_pack_seed_time_minutes,
+            prefer_magnet: values.prefer_magnet,
         }
     }
 

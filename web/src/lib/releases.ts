@@ -98,6 +98,13 @@ export function otherSources(
 	return (release.sources ?? []).filter((source) => source.id !== release.id);
 }
 
+/** The local time an indexer limit opens again, when the error carries one. */
+export function availableAgainText(availableAgain: string | null | undefined): string {
+	if (!availableAgain) return '';
+	const date = new Date(availableAgain);
+	return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
+}
+
 /** `45 min`, `5 h`, `12 d` or `3 y`, or a dash. */
 export function formatAge(hours: number | null | undefined): string {
 	if (hours === null || hours === undefined || !Number.isFinite(hours) || hours < 0) return '—';

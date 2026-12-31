@@ -46,6 +46,31 @@ pub struct Indexer {
     /// Minimum seconds between requests to this indexer, and a floor under
     /// every back-off wait (issue #336).
     minimum_delay_seconds: i32,
+    /// Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+    query_limit: i32,
+    /// The window of `queryLimit`: `hour` or `day` (issue #724).
+    query_limit_period: String,
+    /// Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+    grab_limit: i32,
+    /// The window of `grabLimit`: `hour` or `day` (issue #724).
+    grab_limit_period: String,
+    /// Request timeout in seconds for every request to this indexer (issue #724).
+    request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected (issue
+    /// #725). Null keeps the `search.minimum_seeders` setting.
+    minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to qBittorrent when it adds a torrent from this
+    /// indexer (issue #725). Null keeps the client's global rule.
+    seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes sent to qBittorrent (issue #725). Null
+    /// keeps the client's global rule.
+    seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs (issue #725). Null
+    /// falls back to `seedTimeMinutes`.
+    season_pack_seed_time_minutes: Option<i32>,
+    /// Add a magnet link when a release has both a magnet and a torrent file
+    /// (issue #725).
+    prefer_magnet: bool,
     /// Consecutive retryable failures since the last success.
     consecutive_failures: i32,
     /// Until when the indexer is backed off and skipped, when set.
@@ -77,6 +102,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_period() -> String {
+    db::indexer_usage::Period::Day.as_str().to_owned()
+}
+
+fn default_request_timeout() -> i32 {
+    db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewIndexer {
@@ -99,6 +132,42 @@ pub struct NewIndexer {
     /// every back-off wait). Defaults to 0 (no spacing or extra floor).
     #[serde(default)]
     minimum_delay_seconds: i32,
+    /// Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+    #[serde(default)]
+    query_limit: i32,
+    /// `hour` or `day`. Defaults to `day` (issue #724).
+    #[serde(default = "default_period")]
+    query_limit_period: String,
+    /// Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+    #[serde(default)]
+    grab_limit: i32,
+    /// `hour` or `day`. Defaults to `day` (issue #724).
+    #[serde(default = "default_period")]
+    grab_limit_period: String,
+    /// Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724).
+    #[serde(default = "default_request_timeout")]
+    request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected. Absent or
+    /// null keeps the `search.minimum_seeders` setting; 0 turns the check
+    /// off for this indexer.
+    #[serde(default)]
+    minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to qBittorrent. Absent or null keeps the
+    /// client's global rule.
+    #[serde(default)]
+    seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes sent to qBittorrent. Absent or null
+    /// keeps the client's global rule.
+    #[serde(default)]
+    seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs, falling back to
+    /// `seedTimeMinutes` when null.
+    #[serde(default)]
+    season_pack_seed_time_minutes: Option<i32>,
+    /// Add a magnet link when a release has both a magnet and a torrent file.
+    /// Defaults to true.
+    #[serde(default = "default_true")]
+    prefer_magnet: bool,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default = "default_true")]
@@ -126,6 +195,28 @@ pub struct IndexerPatch {
     #[schema(value_type = Option<i32>, nullable = true)]
     proxy_id: Option<Option<i32>>,
     minimum_delay_seconds: Option<i32>,
+    query_limit: Option<i32>,
+    query_limit_period: Option<String>,
+    grab_limit: Option<i32>,
+    grab_limit_period: Option<String>,
+    request_timeout_seconds: Option<i32>,
+    /// Absent keeps the stored minimum seeders; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    minimum_seeders: Option<Option<i32>>,
+    /// Absent keeps the stored seed ratio; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<f64>, nullable = true)]
+    seed_ratio: Option<Option<f64>>,
+    /// Absent keeps the stored seed time; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    seed_time_minutes: Option<Option<i32>>,
+    /// Absent keeps the stored season pack seed time; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    season_pack_seed_time_minutes: Option<Option<i32>>,
+    prefer_magnet: Option<bool>,
     enabled: Option<bool>,
     enable_rss: Option<bool>,
     enable_automatic_search: Option<bool>,
@@ -134,9 +225,140 @@ pub struct IndexerPatch {
     tags: Option<Vec<i32>>,
 }
 
+/// The indexer ids a bulk test or bulk delete acts on.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerIds {
+    /// Ids of the indexers. Duplicates are ignored.
+    ids: Vec<i32>,
+}
+
+/// Changes the same fields of several indexers at once. An absent field
+/// keeps its stored value on every selected indexer.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerBulkPatch {
+    /// Ids of the indexers to change. Duplicates are ignored.
+    ids: Vec<i32>,
+    enabled: Option<bool>,
+    priority: Option<i32>,
+    /// Absent keeps the stored proxy; `null` connects directly.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    proxy_id: Option<Option<i32>>,
+    enable_rss: Option<bool>,
+    enable_automatic_search: Option<bool>,
+    enable_interactive_search: Option<bool>,
+    query_limit: Option<i32>,
+    query_limit_period: Option<String>,
+    grab_limit: Option<i32>,
+    grab_limit_period: Option<String>,
+    request_timeout_seconds: Option<i32>,
+    /// Absent keeps the stored value; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    minimum_seeders: Option<Option<i32>>,
+    /// Absent keeps the stored value; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<f64>, nullable = true)]
+    seed_ratio: Option<Option<f64>>,
+    /// Absent keeps the stored value; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    seed_time_minutes: Option<Option<i32>>,
+    /// Absent keeps the stored value; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    season_pack_seed_time_minutes: Option<Option<i32>>,
+    prefer_magnet: Option<bool>,
+    /// Replaces the whole tag set. Cannot be combined with `addTags` or
+    /// `removeTags`.
+    tags: Option<Vec<i32>>,
+    /// Tag ids added to every selected indexer.
+    add_tags: Option<Vec<i32>>,
+    /// Tag ids removed from every selected indexer. An id in both lists is
+    /// removed.
+    remove_tags: Option<Vec<i32>>,
+}
+
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "indexers");
     Problem::internal()
+}
+
+async fn check_tags_for(state: &AppState, ids: &[i32], field: &str) -> Result<(), Problem> {
+    for id in ids {
+        if db::tags::find(&state.db, *id)
+            .await
+            .map_err(failed)?
+            .is_none()
+        {
+            return Err(Problem::validation(field, "must be ids of existing tags"));
+        }
+    }
+    Ok(())
+}
+
+fn indexer_changes(before: &Indexer, after: &Indexer) -> Changes {
+    Changes::new()
+        .field("name", &before.name, &after.name)
+        .field("url", &before.url, &after.url)
+        .field("categories", &before.categories, &after.categories)
+        .field("tvCategories", &before.tv_categories, &after.tv_categories)
+        .field("priority", before.priority, after.priority)
+        .field("proxyId", before.proxy_id, after.proxy_id)
+        .field(
+            "minimumDelaySeconds",
+            before.minimum_delay_seconds,
+            after.minimum_delay_seconds,
+        )
+        .field("queryLimit", before.query_limit, after.query_limit)
+        .field(
+            "queryLimitPeriod",
+            &before.query_limit_period,
+            &after.query_limit_period,
+        )
+        .field("grabLimit", before.grab_limit, after.grab_limit)
+        .field(
+            "grabLimitPeriod",
+            &before.grab_limit_period,
+            &after.grab_limit_period,
+        )
+        .field(
+            "requestTimeoutSeconds",
+            before.request_timeout_seconds,
+            after.request_timeout_seconds,
+        )
+        .field(
+            "minimumSeeders",
+            before.minimum_seeders,
+            after.minimum_seeders,
+        )
+        .field("seedRatio", before.seed_ratio, after.seed_ratio)
+        .field(
+            "seedTimeMinutes",
+            before.seed_time_minutes,
+            after.seed_time_minutes,
+        )
+        .field(
+            "seasonPackSeedTimeMinutes",
+            before.season_pack_seed_time_minutes,
+            after.season_pack_seed_time_minutes,
+        )
+        .field("preferMagnet", before.prefer_magnet, after.prefer_magnet)
+        .field("enabled", before.enabled, after.enabled)
+        .field("enableRss", before.enable_rss, after.enable_rss)
+        .field(
+            "enableAutomaticSearch",
+            before.enable_automatic_search,
+            after.enable_automatic_search,
+        )
+        .field(
+            "enableInteractiveSearch",
+            before.enable_interactive_search,
+            after.enable_interactive_search,
+        )
+        .field("tags", &before.tags, &after.tags)
 }
 
 fn indexer_error(error: IndexerError) -> Problem {
@@ -173,6 +395,16 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         priority: model.priority,
         proxy_id: model.proxy_id,
         minimum_delay_seconds: model.minimum_delay_seconds,
+        query_limit: model.query_limit,
+        query_limit_period: model.query_limit_period,
+        grab_limit: model.grab_limit,
+        grab_limit_period: model.grab_limit_period,
+        request_timeout_seconds: model.request_timeout_seconds,
+        minimum_seeders: model.minimum_seeders,
+        seed_ratio: model.seed_ratio,
+        seed_time_minutes: model.seed_time_minutes,
+        season_pack_seed_time_minutes: model.season_pack_seed_time_minutes,
+        prefer_magnet: model.prefer_magnet,
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
         enabled: model.enabled,
@@ -234,6 +466,67 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
             ),
         ));
     }
+    if !(0..=db::indexers::MAX_LIMIT_PER_WINDOW).contains(&new.query_limit) {
+        return Err(Problem::validation(
+            "queryLimit",
+            &format!("must be from 0 to {}", db::indexers::MAX_LIMIT_PER_WINDOW),
+        ));
+    }
+    if !(0..=db::indexers::MAX_LIMIT_PER_WINDOW).contains(&new.grab_limit) {
+        return Err(Problem::validation(
+            "grabLimit",
+            &format!("must be from 0 to {}", db::indexers::MAX_LIMIT_PER_WINDOW),
+        ));
+    }
+    let period = |field: &str, value: &str| {
+        if db::indexer_usage::Period::parse(value).is_some() {
+            Ok(value.to_owned())
+        } else {
+            Err(Problem::validation(field, "must be hour or day"))
+        }
+    };
+    let query_limit_period = period("queryLimitPeriod", &new.query_limit_period)?;
+    let grab_limit_period = period("grabLimitPeriod", &new.grab_limit_period)?;
+    if !(1..=db::indexers::MAX_REQUEST_TIMEOUT_SECONDS).contains(&new.request_timeout_seconds) {
+        return Err(Problem::validation(
+            "requestTimeoutSeconds",
+            &format!(
+                "must be from 1 to {}",
+                db::indexers::MAX_REQUEST_TIMEOUT_SECONDS
+            ),
+        ));
+    }
+    if let Some(minimum) = new.minimum_seeders
+        && minimum < 0
+    {
+        return Err(Problem::validation(
+            "minimumSeeders",
+            "must not be negative",
+        ));
+    }
+    if let Some(ratio) = new.seed_ratio
+        && (!ratio.is_finite() || ratio < 0.0)
+    {
+        return Err(Problem::validation("seedRatio", "must be zero or more"));
+    }
+    let seed_ratio = new
+        .seed_ratio
+        .map(|ratio| if ratio == 0.0 { 0.0 } else { ratio });
+    if new.seed_time_minutes.is_some_and(|minutes| minutes < 0) {
+        return Err(Problem::validation(
+            "seedTimeMinutes",
+            "must not be negative",
+        ));
+    }
+    if new
+        .season_pack_seed_time_minutes
+        .is_some_and(|minutes| minutes < 0)
+    {
+        return Err(Problem::validation(
+            "seasonPackSeedTimeMinutes",
+            "must not be negative",
+        ));
+    }
     Ok(Values {
         name,
         kind: new.kind,
@@ -244,6 +537,16 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         priority: new.priority,
         proxy_id: new.proxy_id,
         minimum_delay_seconds: new.minimum_delay_seconds,
+        query_limit: new.query_limit,
+        query_limit_period,
+        grab_limit: new.grab_limit,
+        grab_limit_period,
+        request_timeout_seconds: new.request_timeout_seconds,
+        minimum_seeders: new.minimum_seeders,
+        seed_ratio,
+        seed_time_minutes: new.seed_time_minutes,
+        season_pack_seed_time_minutes: new.season_pack_seed_time_minutes,
+        prefer_magnet: new.prefer_magnet,
         enabled: new.enabled,
         enable_rss: new.enable_rss,
         enable_automatic_search: new.enable_automatic_search,
@@ -386,6 +689,28 @@ pub async fn update_indexer(
             minimum_delay_seconds: body
                 .minimum_delay_seconds
                 .unwrap_or(current.model.minimum_delay_seconds),
+            query_limit: body.query_limit.unwrap_or(current.model.query_limit),
+            query_limit_period: body
+                .query_limit_period
+                .unwrap_or_else(|| current.model.query_limit_period.clone()),
+            grab_limit: body.grab_limit.unwrap_or(current.model.grab_limit),
+            grab_limit_period: body
+                .grab_limit_period
+                .unwrap_or_else(|| current.model.grab_limit_period.clone()),
+            request_timeout_seconds: body
+                .request_timeout_seconds
+                .unwrap_or(current.model.request_timeout_seconds),
+            minimum_seeders: body
+                .minimum_seeders
+                .unwrap_or(current.model.minimum_seeders),
+            seed_ratio: body.seed_ratio.unwrap_or(current.model.seed_ratio),
+            seed_time_minutes: body
+                .seed_time_minutes
+                .unwrap_or(current.model.seed_time_minutes),
+            season_pack_seed_time_minutes: body
+                .season_pack_seed_time_minutes
+                .unwrap_or(current.model.season_pack_seed_time_minutes),
+            prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),
             enabled: body.enabled.unwrap_or(current.model.enabled),
             enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
             enable_automatic_search: body
@@ -420,33 +745,25 @@ pub async fn update_indexer(
     {
         state.indexer_caps.invalidate(id);
     }
+    if current.model.query_limit_period != updated.model.query_limit_period {
+        state
+            .indexer_limits
+            .reset(id, db::indexer_usage::Kind::Query);
+        db::indexer_usage::remove(&state.db, id, db::indexer_usage::Kind::Query)
+            .await
+            .map_err(failed)?;
+    }
+    if current.model.grab_limit_period != updated.model.grab_limit_period {
+        state
+            .indexer_limits
+            .reset(id, db::indexer_usage::Kind::Grab);
+        db::indexer_usage::remove(&state.db, id, db::indexer_usage::Kind::Grab)
+            .await
+            .map_err(failed)?;
+    }
     let before = response(&state, current)?;
     let after = response(&state, updated)?;
-    let mut changes = Changes::new()
-        .field("name", &before.name, &after.name)
-        .field("url", &before.url, &after.url)
-        .field("categories", &before.categories, &after.categories)
-        .field("tvCategories", &before.tv_categories, &after.tv_categories)
-        .field("priority", before.priority, after.priority)
-        .field("proxyId", before.proxy_id, after.proxy_id)
-        .field(
-            "minimumDelaySeconds",
-            before.minimum_delay_seconds,
-            after.minimum_delay_seconds,
-        )
-        .field("enabled", before.enabled, after.enabled)
-        .field("enableRss", before.enable_rss, after.enable_rss)
-        .field(
-            "enableAutomaticSearch",
-            before.enable_automatic_search,
-            after.enable_automatic_search,
-        )
-        .field(
-            "enableInteractiveSearch",
-            before.enable_interactive_search,
-            after.enable_interactive_search,
-        )
-        .field("tags", &before.tags, &after.tags);
+    let mut changes = indexer_changes(&before, &after);
     if key_changed {
         changes = changes.secret("apiKey");
     }
@@ -480,11 +797,260 @@ pub async fn delete_indexer(
         .await
         .map_err(indexer_error)?;
     state.indexer_caps.invalidate(id);
+    state.indexer_limits.remove(id);
     let event = Event::new("indexer.deleted")
         .target("indexer", id)
         .data(json!({ "name": current.model.name }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Changes the same fields of several indexers in one transaction. An
+/// unknown id, unknown tag or unknown proxy refuses the whole request and
+/// changes nothing.
+#[utoipa::path(
+    post,
+    path = "/api/v1/indexers/bulk-edit",
+    tag = "indexers",
+    request_body = IndexerBulkPatch,
+    responses(
+        (status = 200, description = "The changed indexers, in the order of `ids`", body = Vec<Indexer>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such indexer", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn bulk_update_indexers(
+    caller: Require<IndexersManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<IndexerBulkPatch>,
+) -> Result<Json<Vec<Indexer>>, Problem> {
+    let ids = crate::movies::checked_bulk_delete_ids(&body.ids, "indexer")?;
+    let add_tags = body.add_tags.clone().unwrap_or_default();
+    let remove_tags = body.remove_tags.clone().unwrap_or_default();
+    if body.tags.is_some() && (!add_tags.is_empty() || !remove_tags.is_empty()) {
+        return Err(Problem::validation(
+            "tags",
+            "cannot be combined with `addTags` or `removeTags`",
+        ));
+    }
+    if let Some(priority) = body.priority
+        && !(1..=50).contains(&priority)
+    {
+        return Err(Problem::validation("priority", "must be from 1 to 50"));
+    }
+    if let Some(tags) = &body.tags {
+        check_tags_for(&state, tags, "tags").await?;
+    }
+    if !add_tags.is_empty() {
+        check_tags_for(&state, &add_tags, "addTags").await?;
+    }
+    if !remove_tags.is_empty() {
+        check_tags_for(&state, &remove_tags, "removeTags").await?;
+    }
+    if let Some(Some(proxy_id)) = body.proxy_id
+        && db::proxies::find(&state.db, proxy_id)
+            .await
+            .map_err(failed)?
+            .is_none()
+    {
+        return Err(Problem::validation("proxyId", "must be an existing proxy"));
+    }
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<Vec<(Stored, Stored)>, Problem> = async {
+        let mut pairs = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let current = load(&txn, *id).await?;
+            let tags = if let Some(tags) = &body.tags {
+                tags.clone()
+            } else if !add_tags.is_empty() || !remove_tags.is_empty() {
+                let mut kept: Vec<i32> = current
+                    .tags
+                    .iter()
+                    .copied()
+                    .filter(|tag| !remove_tags.contains(tag))
+                    .collect();
+                for tag in &add_tags {
+                    if !remove_tags.contains(tag) && !kept.contains(tag) {
+                        kept.push(*tag);
+                    }
+                }
+                kept
+            } else {
+                current.tags.clone()
+            };
+            let merged = NewIndexer {
+                name: current.model.name.clone(),
+                kind: current.model.kind.clone(),
+                url: current.model.url.clone(),
+                api_key: String::new(),
+                categories: serde_json::from_value(current.model.categories.clone())
+                    .map_err(failed)?,
+                tv_categories: serde_json::from_value(current.model.tv_categories.clone())
+                    .map_err(failed)?,
+                priority: body.priority.unwrap_or(current.model.priority),
+                proxy_id: body.proxy_id.unwrap_or(current.model.proxy_id),
+                minimum_delay_seconds: current.model.minimum_delay_seconds,
+                query_limit: body.query_limit.unwrap_or(current.model.query_limit),
+                query_limit_period: body
+                    .query_limit_period
+                    .clone()
+                    .unwrap_or_else(|| current.model.query_limit_period.clone()),
+                grab_limit: body.grab_limit.unwrap_or(current.model.grab_limit),
+                grab_limit_period: body
+                    .grab_limit_period
+                    .clone()
+                    .unwrap_or_else(|| current.model.grab_limit_period.clone()),
+                request_timeout_seconds: body
+                    .request_timeout_seconds
+                    .unwrap_or(current.model.request_timeout_seconds),
+                minimum_seeders: body
+                    .minimum_seeders
+                    .unwrap_or(current.model.minimum_seeders),
+                seed_ratio: body.seed_ratio.unwrap_or(current.model.seed_ratio),
+                seed_time_minutes: body
+                    .seed_time_minutes
+                    .unwrap_or(current.model.seed_time_minutes),
+                season_pack_seed_time_minutes: body
+                    .season_pack_seed_time_minutes
+                    .unwrap_or(current.model.season_pack_seed_time_minutes),
+                prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),
+                enabled: body.enabled.unwrap_or(current.model.enabled),
+                enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
+                enable_automatic_search: body
+                    .enable_automatic_search
+                    .unwrap_or(current.model.enable_automatic_search),
+                enable_interactive_search: body
+                    .enable_interactive_search
+                    .unwrap_or(current.model.enable_interactive_search),
+                tags,
+            };
+            let updated =
+                db::indexers::update_in(&txn, *id, checked(merged, current.model.api_key.clone())?)
+                    .await
+                    .map_err(indexer_error)?;
+            pairs.push((current, updated));
+        }
+        Ok(pairs)
+    }
+    .await;
+    let pairs = match result {
+        Ok(pairs) => {
+            txn.commit().await.map_err(failed)?;
+            pairs
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback indexer bulk update");
+            }
+            return Err(problem);
+        }
+    };
+    let actor = Actor::of(&state, &caller).await;
+    let mut changed = Vec::with_capacity(pairs.len());
+    for (current, updated) in pairs {
+        if current.model.query_limit_period != updated.model.query_limit_period {
+            state
+                .indexer_limits
+                .reset(updated.model.id, db::indexer_usage::Kind::Query);
+            db::indexer_usage::remove(&state.db, updated.model.id, db::indexer_usage::Kind::Query)
+                .await
+                .map_err(failed)?;
+        }
+        if current.model.grab_limit_period != updated.model.grab_limit_period {
+            state
+                .indexer_limits
+                .reset(updated.model.id, db::indexer_usage::Kind::Grab);
+            db::indexer_usage::remove(&state.db, updated.model.id, db::indexer_usage::Kind::Grab)
+                .await
+                .map_err(failed)?;
+        }
+        let before = response(&state, current)?;
+        let after = response(&state, updated)?;
+        let data = indexer_changes(&before, &after).into_data();
+        if data.as_object().is_some_and(|object| object.is_empty()) {
+            changed.push(after);
+            continue;
+        }
+        let event = Event::new("indexer.updated")
+            .target("indexer", after.id)
+            .data(data);
+        record(&state, &actor, &ip, event).await;
+        changed.push(after);
+    }
+    Ok(Json(changed))
+}
+
+/// One indexer deleted by a bulk delete.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerDeleted {
+    id: i32,
+    name: String,
+}
+
+/// Deletes several indexers in one transaction. An unknown id refuses the
+/// whole request and deletes nothing.
+#[utoipa::path(
+    post,
+    path = "/api/v1/indexers/bulk-delete",
+    tag = "indexers",
+    request_body = IndexerIds,
+    responses(
+        (status = 200, description = "The deleted indexers, in the order of `ids`", body = Vec<IndexerDeleted>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such indexer", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn bulk_delete_indexers(
+    caller: Require<IndexersManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<IndexerIds>,
+) -> Result<Json<Vec<IndexerDeleted>>, Problem> {
+    let ids = crate::movies::checked_bulk_delete_ids(&body.ids, "indexer")?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<Vec<IndexerDeleted>, Problem> = async {
+        let mut deleted = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let current = load(&txn, *id).await?;
+            db::indexers::delete_in(&txn, *id)
+                .await
+                .map_err(indexer_error)?;
+            deleted.push(IndexerDeleted {
+                id: *id,
+                name: current.model.name,
+            });
+        }
+        Ok(deleted)
+    }
+    .await;
+    let deleted = match result {
+        Ok(deleted) => {
+            txn.commit().await.map_err(failed)?;
+            deleted
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback indexer bulk delete");
+            }
+            return Err(problem);
+        }
+    };
+    let actor = Actor::of(&state, &caller).await;
+    let mut reply = Vec::with_capacity(deleted.len());
+    for indexer in deleted {
+        state.indexer_caps.invalidate(indexer.id);
+        state.indexer_limits.remove(indexer.id);
+        let event = Event::new("indexer.deleted")
+            .target("indexer", indexer.id)
+            .data(json!({ "name": &indexer.name }));
+        record(&state, &actor, &ip, event).await;
+        reply.push(indexer);
+    }
+    Ok(Json(reply))
 }
 
 /// What the test learned about the indexer.
@@ -555,6 +1121,7 @@ fn test_error(error: CoreIndexerError) -> Problem {
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such indexer", body = Problem),
         (status = 409, description = "The stored API key cannot be read", body = Problem),
+        (status = 429, description = "The indexer query limit is reached", body = Problem),
         (status = 502, description = "The indexer refused the key or did not answer", body = Problem),
     )
 )]
@@ -563,8 +1130,11 @@ pub async fn test_indexer(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<IndexerTestResult>, Problem> {
+    run_test(&state, id).await.map(Json)
+}
+
+async fn run_test(state: &AppState, id: i32) -> Result<IndexerTestResult, Problem> {
     let model = load(&state.db, id).await?.model;
-    state.indexer_caps.invalidate(id);
     let key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
         Problem::conflict(
             "indexer_api_key_unreadable",
@@ -572,14 +1142,23 @@ pub async fn test_indexer(
         )
     })?;
     let indexer_id = model.id;
-    let factory = IndexerFactory::new(&state, [model.proxy_id]).await;
-    let client = match factory.build(&state, &model, key.expose()) {
+    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    let client = match factory.build(state, &model, key.expose()) {
         Ok(client) => client,
         Err(BuildError::Proxy(problem)) => return Err(problem),
         Err(error) => {
             return Err(test_error(CoreIndexerError::Unsupported(error.message())));
         }
     };
+    if let Some(limit) = crate::indexer_limits::reserve_query(state, &model) {
+        let mut problem = Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "indexer_query_limit",
+            "The indexer query limit is reached",
+        );
+        problem.detail = Some(limit.message);
+        return Err(problem);
+    }
     let client = crate::indexer_history::recorded_client(
         state.indexer_history.clone(),
         client,
@@ -587,20 +1166,21 @@ pub async fn test_indexer(
         model.name.clone(),
         db::indexer_history::Source::Test,
     );
+    state.indexer_caps.invalidate(id);
     let tested = client.test().await;
     state.indexer_caps.invalidate(id);
     let caps = match tested {
         Ok(caps) => caps,
         Err(error) => {
             let failure = IndexerFailure::from_indexer(&error);
-            record_failure(&state, indexer_id, &failure).await;
+            record_failure(state, indexer_id, &failure).await;
             return Err(test_error(error));
         }
     };
-    record_success(&state, indexer_id).await;
+    record_success(state, indexer_id).await;
     let movie = caps.movie_search.as_ref();
     let tv = caps.tv_search.as_ref();
-    Ok(Json(IndexerTestResult {
+    Ok(IndexerTestResult {
         movie_search: movie.is_some(),
         tv_search: tv.is_some(),
         text_search: caps.search.is_some(),
@@ -615,5 +1195,54 @@ pub async fn test_indexer(
                 name: c.name,
             })
             .collect(),
-    }))
+    })
+}
+
+/// The outcome of one indexer in a bulk test. A failed row keeps its own
+/// problem; the other rows still return their results.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerTestOutcome {
+    id: i32,
+    /// Present when the indexer answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<IndexerTestResult>,
+    /// Present when the test failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<Problem>,
+}
+
+/// Tests several indexers one after another, so every request waits for the
+/// indexer's own minimum delay. A failure in one row does not stop the
+/// others.
+#[utoipa::path(
+    post,
+    path = "/api/v1/indexers/test",
+    tag = "indexers",
+    request_body = IndexerIds,
+    responses(
+        (status = 200, description = "One outcome per indexer, in the order of `ids`", body = Vec<IndexerTestOutcome>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn test_indexers(
+    _: Require<IndexersManage>,
+    State(state): State<AppState>,
+    Json(body): Json<IndexerIds>,
+) -> Result<Json<Vec<IndexerTestOutcome>>, Problem> {
+    let ids = crate::movies::checked_bulk_delete_ids(&body.ids, "indexer")?;
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (result, problem) = match run_test(&state, id).await {
+            Ok(result) => (Some(result), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        outcomes.push(IndexerTestOutcome {
+            id,
+            result,
+            problem,
+        });
+    }
+    Ok(Json(outcomes))
 }

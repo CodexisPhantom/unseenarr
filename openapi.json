@@ -3027,6 +3027,143 @@
         "x-permission": "profiles:read"
       }
     },
+    "/api/v1/definitions": {
+      "get": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "The stored definitions, the source errors and when the last update ran.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "The stored definitions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:read"
+      }
+    },
+    "/api/v1/definitions/sync": {
+      "post": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Runs a definition update now, reading the custom folder and, when the\nremote source is enabled, downloading a new archive.",
+        "operationId": "sync_definitions",
+        "responses": {
+          "200": {
+            "description": "The update result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionSyncResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The archive download failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/definitions/{id}/rollback": {
+      "post": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Swaps a definition with its previous working version.",
+        "operationId": "rollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Definition id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The definition after the rollback",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such definition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No previous version is stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
     "/api/v1/download-clients": {
       "get": {
         "tags": [
@@ -4411,6 +4548,136 @@
         "x-permission": "indexers:manage"
       }
     },
+    "/api/v1/indexers/bulk-delete": {
+      "post": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Deletes several indexers in one transaction. An unknown id refuses the\nwhole request and deletes nothing.",
+        "operationId": "bulk_delete_indexers",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerIds"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The deleted indexers, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IndexerDeleted"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such indexer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexers/bulk-edit": {
+      "post": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Changes the same fields of several indexers in one transaction. An\nunknown id, unknown tag or unknown proxy refuses the whole request and\nchanges nothing.",
+        "operationId": "bulk_update_indexers",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerBulkPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed indexers, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Indexer"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such indexer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
     "/api/v1/indexers/history": {
       "get": {
         "tags": [
@@ -4512,6 +4779,114 @@
           }
         },
         "x-permission": "indexers:read"
+      }
+    },
+    "/api/v1/indexers/statistics": {
+      "get": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Per-indexer request counts, failures, average answer time, imported grabs and current limit use.",
+        "operationId": "get_indexer_statistics",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Window to aggregate: `hour`, `day`, `week`, `month` or `all`. Default `day`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-indexer statistics for the period",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerStatistics"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:read"
+      }
+    },
+    "/api/v1/indexers/test": {
+      "post": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Tests several indexers one after another, so every request waits for the\nindexer's own minimum delay. A failure in one row does not stop the\nothers.",
+        "operationId": "test_indexers",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerIds"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One outcome per indexer, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IndexerTestOutcome"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
       }
     },
     "/api/v1/indexers/{id}": {
@@ -4747,6 +5122,16 @@
           },
           "409": {
             "description": "The stored API key cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The indexer query limit is reached",
             "content": {
               "application/json": {
                 "schema": {
@@ -7834,8 +8219,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -9053,7 +9438,8 @@
         "tags": [
           "releases"
         ],
-        "summary": "Sends a release of the search cache to the download client that serves the\nmovie, and records the download as `queued`.",
+        "summary": "Sends a cached release to a download client.",
+        "description": "A manual search result uses the movie or show of its library target and\nrecords a download row for the importer. A free-text result with no\nlibrary target needs `queue:manage` on all libraries, goes to the\nstandalone category and writes no download row. A free-text result with\n`movieId` or `showId` is scored against that title and imported normally.",
         "operationId": "grab_release",
         "requestBody": {
           "content": {
@@ -9087,7 +9473,7 @@
             }
           },
           "404": {
-            "description": "The release id is unknown or the movie is gone",
+            "description": "The release id is unknown or the movie or show is gone",
             "content": {
               "application/json": {
                 "schema": {
@@ -9097,7 +9483,7 @@
             }
           },
           "409": {
-            "description": "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie",
+            "description": "The title profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the release",
             "content": {
               "application/json": {
                 "schema": {
@@ -9107,7 +9493,17 @@
             }
           },
           "422": {
-            "description": "The profile rejected the release",
+            "description": "The profile rejected the release or the request is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The indexer grab limit is reached",
             "content": {
               "application/json": {
                 "schema": {
@@ -9128,6 +9524,105 @@
           }
         },
         "x-permission": "release:grab"
+      }
+    },
+    "/api/v1/releases/search": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Free-text search across indexers. Results arrive as server-sent events:\n`indexer` once per indexer with its releases or error, then `done`.",
+        "operationId": "search_releases",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Text to search for, 1 to 256 characters after trimming.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "categories",
+            "in": "query",
+            "description": "Comma-separated Newznab category ids. Empty searches every category.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "indexerIds",
+            "in": "query",
+            "description": "Comma-separated indexer ids. Empty searches every enabled indexer\nwith interactive search on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A server-sent event stream of indexer answers",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
+      }
+    },
+    "/api/v1/releases/search/options": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Options for the free-text search form.",
+        "operationId": "search_options",
+        "responses": {
+          "200": {
+            "description": "Interactive indexers and categories",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreeTextSearchOptions"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
       }
     },
     "/api/v1/requests": {
@@ -10453,6 +10948,98 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BackupSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/definitions": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The definition source settings.",
+        "operationId": "get_definition_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the definition source settings.",
+        "operationId": "update_definition_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefinitionSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionSettings"
                 }
               }
             }
@@ -17015,6 +17602,294 @@
           "error"
         ]
       },
+      "DefinitionErrorItem": {
+        "type": "object",
+        "description": "A file that could not be parsed or read.",
+        "required": [
+          "source",
+          "file",
+          "message",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`custom` or `downloaded`."
+          }
+        }
+      },
+      "DefinitionIndexer": {
+        "type": "object",
+        "description": "An indexer that names a definition.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "DefinitionItem": {
+        "type": "object",
+        "description": "One stored definition.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "schemaVersion",
+          "source",
+          "status",
+          "contentHash",
+          "shadowsDownloaded",
+          "updatedAt",
+          "canRollback",
+          "indexers"
+        ],
+        "properties": {
+          "canRollback": {
+            "type": "boolean",
+            "description": "True when a previous working version is stored for rollback."
+          },
+          "contentHash": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "The definition id from the YAML."
+          },
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionIndexer"
+            },
+            "description": "Indexers that use this definition. A removed or replaced definition\nreports the indexers still pointing at it."
+          },
+          "name": {
+            "type": "string"
+          },
+          "replacedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The definition that replaces this one, when `status` is `replaced`."
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The schema version the stored file was parsed with (11 or 12).",
+            "minimum": 0
+          },
+          "shadowsDownloaded": {
+            "type": "boolean",
+            "description": "True when a custom definition shadows a downloaded definition with the same id."
+          },
+          "source": {
+            "type": "string",
+            "description": "`custom`, `downloaded` or `imported`. A custom definition wins over a\ndownloaded one with the same id and reports `custom` here."
+          },
+          "sourceCommit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The source commit the stored copy came from, when downloaded."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `removed` or `replaced`."
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "DefinitionList": {
+        "type": "object",
+        "description": "The stored definitions and the errors of the last update.",
+        "required": [
+          "definitions",
+          "errors"
+        ],
+        "properties": {
+          "definitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionItem"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionErrorItem"
+            }
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DefinitionSettings": {
+        "type": "object",
+        "description": "The definition source settings.",
+        "required": [
+          "remoteEnabled",
+          "commitsUrl",
+          "archiveUrl",
+          "customFolder",
+          "syncIntervalHours",
+          "overridden"
+        ],
+        "properties": {
+          "archiveUrl": {
+            "type": "string",
+            "description": "The archive base URL; the updater fetches `{archiveUrl}/{commit}`."
+          },
+          "commitsUrl": {
+            "type": "string",
+            "description": "The commits endpoint that names the commit to pin."
+          },
+          "customFolder": {
+            "type": "string",
+            "description": "The user-supplied definitions folder. Empty means none."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "remoteEnabled": {
+            "type": "boolean",
+            "description": "Off by default: no update archive is downloaded until it is turned on."
+          },
+          "syncIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between scheduled updates."
+          }
+        }
+      },
+      "DefinitionSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "archiveUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commitsUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "customFolder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remoteEnabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "syncIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "DefinitionSyncResult": {
+        "type": "object",
+        "description": "What one update run changed.",
+        "required": [
+          "changed",
+          "added",
+          "updated",
+          "removed",
+          "replaced",
+          "unchanged",
+          "errors"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit of the active downloaded definitions, when known."
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "replaced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "DenyRequest": {
         "type": "object",
         "properties": {
@@ -17545,6 +18420,142 @@
           }
         }
       },
+      "FreeTextRelease": {
+        "type": "object",
+        "description": "One free-text search result. Download URLs stay on the server.",
+        "required": [
+          "id",
+          "guid",
+          "title",
+          "indexerId",
+          "indexerName",
+          "protocol",
+          "categories",
+          "freeleech",
+          "passwordProtected",
+          "libraryMatches"
+        ],
+        "properties": {
+          "ageHours": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "freeleech": {
+            "type": "boolean"
+          },
+          "grabs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "guid": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Short-lived cache id to pass to grab."
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "libraryMatches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryMatch"
+            },
+            "description": "Library movies and shows this result can be grabbed for."
+          },
+          "passwordProtected": {
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`torrent` or `usenet`."
+          },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UTC ISO 8601 publish timestamp, if reported by the indexer."
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "FreeTextSearchOptions": {
+        "type": "object",
+        "description": "Options for the free-text search form.",
+        "required": [
+          "indexers",
+          "categories"
+        ],
+        "properties": {
+          "categories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchCategory"
+            }
+          },
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchIndexer"
+            }
+          }
+        }
+      },
       "GrabRequest": {
         "type": "object",
         "description": "Body of `POST /api/v1/releases/grab`.",
@@ -17554,15 +18565,30 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Release id from a manual search."
+            "description": "Release id from a manual search or a free-text search result."
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Match a free-text result to this library movie. The grab then uses\nthe movie's client category and profile and is imported normally."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Match a free-text result to this library show. The grab then uses\nthe show's client category and profile and is imported normally."
           }
         }
       },
       "Grabbed": {
         "type": "object",
-        "description": "The download row a grab created.",
+        "description": "The download row a grab created, or the client id for a free-text grab\nwith no library match.",
         "required": [
-          "downloadId",
           "downloadClientId",
           "clientDownloadId"
         ],
@@ -17576,8 +18602,12 @@
             "format": "int32"
           },
           "downloadId": {
-            "type": "integer",
-            "format": "int32"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The download row created; absent for a grab with no library match."
           }
         }
       },
@@ -18071,6 +19101,12 @@
           "tvCategories",
           "priority",
           "minimumDelaySeconds",
+          "queryLimit",
+          "queryLimitPeriod",
+          "grabLimit",
+          "grabLimitPeriod",
+          "requestTimeoutSeconds",
+          "preferMagnet",
           "consecutiveFailures",
           "enabled",
           "enableRss",
@@ -18122,6 +19158,15 @@
           "enabled": {
             "type": "boolean"
           },
+          "grabLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "grabLimitPeriod": {
+            "type": "string",
+            "description": "The window of `grabLimit`: `hour` or `day` (issue #724)."
+          },
           "hasApiKey": {
             "type": "boolean",
             "description": "The key itself is never returned."
@@ -18139,8 +19184,20 @@
             "format": "int32",
             "description": "Minimum seconds between requests to this indexer, and a floor under\nevery back-off wait (issue #336)."
           },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Releases from this indexer with fewer seeders are rejected (issue\n#725). Null keeps the `search.minimum_seeders` setting."
+          },
           "name": {
             "type": "string"
+          },
+          "preferMagnet": {
+            "type": "boolean",
+            "description": "Add a magnet link when a release has both a magnet and a torrent file\n(issue #725)."
           },
           "priority": {
             "type": "integer",
@@ -18154,6 +19211,44 @@
             ],
             "format": "int32",
             "description": "The proxy for this indexer's traffic. Null connects directly."
+          },
+          "queryLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "queryLimitPeriod": {
+            "type": "string",
+            "description": "The window of `queryLimit`: `hour` or `day` (issue #724)."
+          },
+          "requestTimeoutSeconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Request timeout in seconds for every request to this indexer (issue #724)."
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes for season packs (issue #725). Null\nfalls back to `seedTimeMinutes`."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Seed ratio goal sent to qBittorrent when it adds a torrent from this\nindexer (issue #725). Null keeps the client's global rule."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes sent to qBittorrent (issue #725). Null\nkeeps the client's global rule."
           },
           "tags": {
             "type": "array",
@@ -18172,6 +19267,183 @@
             "description": "Torznab category ids to search for shows, for example `[5000]`.\nEmpty: TV search uses `categories`."
           },
           "url": {
+            "type": "string"
+          }
+        }
+      },
+      "IndexerBulkPatch": {
+        "type": "object",
+        "description": "Changes the same fields of several indexers at once. An absent field\nkeeps its stored value on every selected indexer.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "addTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids added to every selected indexer."
+          },
+          "enableAutomaticSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableInteractiveSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableRss": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "grabLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "grabLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the indexers to change. Duplicates are ignored."
+          },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "preferMagnet": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored proxy; `null` connects directly."
+          },
+          "queryLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "queryLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removeTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids removed from every selected indexer. An id in both lists is\nremoved."
+          },
+          "requestTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Replaces the whole tag set. Cannot be combined with `addTags` or\n`removeTags`."
+          }
+        }
+      },
+      "IndexerDeleted": {
+        "type": "object",
+        "description": "One indexer deleted by a bulk delete.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
             "type": "string"
           }
         }
@@ -18264,6 +19536,23 @@
           }
         }
       },
+      "IndexerIds": {
+        "type": "object",
+        "description": "The indexer ids a bulk test or bulk delete acts on.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the indexers. Duplicates are ignored."
+          }
+        }
+      },
       "IndexerPatch": {
         "type": "object",
         "properties": {
@@ -18308,6 +19597,19 @@
               "null"
             ]
           },
+          "grabLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "grabLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "minimumDelaySeconds": {
             "type": [
               "integer",
@@ -18315,9 +19617,23 @@
             ],
             "format": "int32"
           },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored minimum seeders; `null` clears it."
+          },
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "preferMagnet": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -18335,6 +19651,50 @@
             ],
             "format": "int32",
             "description": "Absent keeps the stored choice; `null` clears the proxy."
+          },
+          "queryLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "queryLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requestTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored season pack seed time; `null` clears it."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Absent keeps the stored seed ratio; `null` clears it."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored seed time; `null` clears it."
           },
           "tags": {
             "type": [
@@ -18374,6 +19734,13 @@
           "message"
         ],
         "properties": {
+          "availableAgain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instant the query limit opens again, when this skip came from a\nreached query limit (issue #724)."
+          },
           "backoffUntil": {
             "type": [
               "string",
@@ -18401,6 +19768,128 @@
           }
         }
       },
+      "IndexerStat": {
+        "type": "object",
+        "required": [
+          "indexerId",
+          "indexerName",
+          "queries",
+          "grabs",
+          "failures",
+          "averageAnswerMs",
+          "imports",
+          "currentHour",
+          "currentDay"
+        ],
+        "properties": {
+          "averageAnswerMs": {
+            "type": "number",
+            "format": "double",
+            "description": "Mean duration of query rows in milliseconds, including failed rows;\nzero with no queries."
+          },
+          "currentDay": {
+            "$ref": "#/components/schemas/LimitUse",
+            "description": "Query and grab counts in the current UTC day."
+          },
+          "currentHour": {
+            "$ref": "#/components/schemas/LimitUse",
+            "description": "Query and grab counts in the current UTC hour."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Failed history rows of any kind.",
+            "minimum": 0
+          },
+          "grabs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "History rows of kind `grab`.",
+            "minimum": 0
+          },
+          "imports": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Grabs in the window whose download in `downloads` ended in `imported`.",
+            "minimum": 0
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "History rows other than grabs.",
+            "minimum": 0
+          }
+        }
+      },
+      "IndexerStatistics": {
+        "type": "object",
+        "required": [
+          "period",
+          "indexers"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerStat"
+            },
+            "description": "One entry per configured indexer, in name order."
+          },
+          "period": {
+            "type": "string",
+            "description": "The requested period."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Window start in UTC ISO 8601, or null for `all`."
+          }
+        }
+      },
+      "IndexerStreamEvent": {
+        "type": "object",
+        "description": "One indexer's answer in the search stream.",
+        "required": [
+          "indexerId",
+          "indexerName",
+          "releases"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IndexerSearchError",
+                "description": "Set when the indexer failed or was skipped."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FreeTextRelease"
+            }
+          }
+        }
+      },
       "IndexerTestCategory": {
         "type": "object",
         "required": [
@@ -18415,6 +19904,41 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "IndexerTestOutcome": {
+        "type": "object",
+        "description": "The outcome of one indexer in a bulk test. A failed row keeps its own\nproblem; the other rows still return their results.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Problem",
+                "description": "Present when the test failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IndexerTestResult",
+                "description": "Present when the indexer answered."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -18563,6 +20087,33 @@
           }
         }
       },
+      "LibraryMatch": {
+        "type": "object",
+        "description": "One library movie or show a result may be matched to.",
+        "required": [
+          "kind",
+          "id",
+          "title",
+          "year"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "LibraryRequestLimits": {
         "type": "object",
         "description": "The request limits of a library: the stored overrides and the limits in force.",
@@ -18630,6 +20181,49 @@
             ],
             "format": "int32",
             "description": "Absent keeps the override; null removes it."
+          }
+        }
+      },
+      "LimitUse": {
+        "type": "object",
+        "required": [
+          "queries",
+          "grabs",
+          "queryLimit",
+          "queryPeriod",
+          "grabLimit",
+          "grabPeriod"
+        ],
+        "properties": {
+          "grabLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The configured grab limit, zero when unlimited."
+          },
+          "grabPeriod": {
+            "type": "string",
+            "description": "The window the grab limit counts over: `hour` or `day`."
+          },
+          "grabs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Grab reservations counted against the limit in the window.",
+            "minimum": 0
+          },
+          "queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Query reservations counted against the limit in the window.",
+            "minimum": 0
+          },
+          "queryLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The configured query limit, zero when unlimited."
+          },
+          "queryPeriod": {
+            "type": "string",
+            "description": "The window the query limit counts over: `hour` or `day`."
           }
         }
       },
@@ -20477,6 +22071,15 @@
           "enabled": {
             "type": "boolean"
           },
+          "grabLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "grabLimitPeriod": {
+            "type": "string",
+            "description": "`hour` or `day`. Defaults to `day` (issue #724)."
+          },
           "kind": {
             "type": "string",
             "description": "`torznab` or `newznab`. Defaults to `torznab`."
@@ -20486,8 +22089,20 @@
             "format": "int32",
             "description": "Minimum seconds between requests to this indexer (and a floor under\nevery back-off wait). Defaults to 0 (no spacing or extra floor)."
           },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Releases from this indexer with fewer seeders are rejected. Absent or\nnull keeps the `search.minimum_seeders` setting; 0 turns the check\noff for this indexer."
+          },
           "name": {
             "type": "string"
+          },
+          "preferMagnet": {
+            "type": "boolean",
+            "description": "Add a magnet link when a release has both a magnet and a torrent file.\nDefaults to true."
           },
           "priority": {
             "type": "integer",
@@ -20500,6 +22115,44 @@
             ],
             "format": "int32",
             "description": "The proxy for this indexer's traffic. Absent or null connects directly."
+          },
+          "queryLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "queryLimitPeriod": {
+            "type": "string",
+            "description": "`hour` or `day`. Defaults to `day` (issue #724)."
+          },
+          "requestTimeoutSeconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724)."
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes for season packs, falling back to\n`seedTimeMinutes` when null."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Seed ratio goal sent to qBittorrent. Absent or null keeps the\nclient's global rule."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes sent to qBittorrent. Absent or null\nkeeps the client's global rule."
           },
           "tags": {
             "type": "array",
@@ -23363,6 +25016,53 @@
             "type": "integer",
             "format": "int64",
             "description": "Configured Usenet retention limit in days. Zero sets no limit."
+          }
+        }
+      },
+      "SearchCategory": {
+        "type": "object",
+        "description": "One standard Newznab category choice in the search form.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchDoneEvent": {
+        "type": "object",
+        "description": "Final event of the search stream.",
+        "required": [
+          "indexers"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SearchIndexer": {
+        "type": "object",
+        "description": "One indexer choice in the search form.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

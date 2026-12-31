@@ -2,12 +2,60 @@ import type { components } from './api/schema.js';
 
 export type Indexer = components['schemas']['Indexer'];
 export type IndexerTestResult = components['schemas']['IndexerTestResult'];
+export type IndexerStatistics = components['schemas']['IndexerStatistics'];
+export type IndexerStat = components['schemas']['IndexerStat'];
+export type IndexerLimitUse = components['schemas']['LimitUse'];
 export type IndexerKind = 'torznab' | 'newznab';
+export type LimitPeriod = 'hour' | 'day';
+
+export const INDEXER_PERIODS = [
+  { value: 'hour', label: 'Last hour' },
+  { value: 'day', label: 'Last 24 hours' },
+  { value: 'week', label: 'Last 7 days' },
+  { value: 'month', label: 'Last 30 days' },
+  { value: 'all', label: 'All time' }
+] as const;
+
+export type IndexerPeriod = (typeof INDEXER_PERIODS)[number]['value'];
+
+/** One line for an average answer time: milliseconds below a second. */
+export function formatAnswerMs(milliseconds: number): string {
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return '0 ms';
+  if (milliseconds < 1000) {
+    const rounded = Math.round(milliseconds * 10) / 10;
+    if (rounded < 1000) return `${rounded} ms`;
+  }
+  return `${Math.round(milliseconds / 100) / 10} s`;
+}
+
+/** Query and grab counts for one limit window, with each configured limit. */
+export function formatLimitUse(use: IndexerLimitUse): string {
+  const queries = `${use.queries} ${use.queries === 1 ? 'query' : 'queries'}${
+    use.queryLimit > 0 ? ` (${use.queryLimit}/${use.queryPeriod})` : ''
+  }`;
+  const grabs = `${use.grabs} ${use.grabs === 1 ? 'grab' : 'grabs'}${
+    use.grabLimit > 0 ? ` (${use.grabLimit}/${use.grabPeriod})` : ''
+  }`;
+  return `${queries}, ${grabs}`;
+}
 
 export const INDEXER_KINDS: readonly { value: IndexerKind; label: string }[] = [
   { value: 'torznab', label: 'Torznab' },
   { value: 'newznab', label: 'Newznab' }
 ];
+
+export const INDEXER_LIMIT_PERIODS: readonly { value: LimitPeriod; label: string }[] = [
+  { value: 'hour', label: 'Per hour' },
+  { value: 'day', label: 'Per day' }
+];
+
+export function isLimitPeriod(value: string): value is LimitPeriod {
+  return value === 'hour' || value === 'day';
+}
+
+export function limitPeriodLabel(period: string): string {
+  return period === 'hour' ? 'Per hour' : 'Per day';
+}
 
 export function isIndexerKind(value: string): value is IndexerKind {
   return value === 'torznab' || value === 'newznab';
@@ -40,6 +88,26 @@ export interface Draft {
   proxyId: number | null;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: number | null;
+  /** Maximum queries per period. 0 means no limit. */
+  queryLimit: number | null;
+  /** The window the query limit counts over. */
+  queryLimitPeriod: LimitPeriod;
+  /** Maximum grabs per period. 0 means no limit. */
+  grabLimit: number | null;
+  /** The window the grab limit counts over. */
+  grabLimitPeriod: LimitPeriod;
+  /** Request timeout in seconds, 1 to 300. */
+  requestTimeoutSeconds: number | null;
+  /** Releases below this many seeders are rejected. Null keeps the search setting. */
+  minimumSeeders: number | null;
+  /** Stop seeding at this ratio. Null keeps the download client's global rule. */
+  seedRatio: number | null;
+  /** Stop seeding after this many minutes. Null keeps the client's global rule. */
+  seedTimeMinutes: number | null;
+  /** Seed time for season packs in minutes. Null falls back to `seedTimeMinutes`. */
+  seasonPackSeedTimeMinutes: number | null;
+  /** Add a magnet link when a release has both a magnet and a torrent file. */
+  preferMagnet: boolean;
   enabled: boolean;
   /** Fetch releases from this indexer during RSS sync. */
   enableRss: boolean;
@@ -62,6 +130,18 @@ export function draftOf(indexer: Indexer | null): Draft {
     priority: indexer?.priority ?? 25,
     proxyId: indexer?.proxyId ?? null,
     minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
+    queryLimit: indexer?.queryLimit ?? 0,
+    queryLimitPeriod:
+      indexer && isLimitPeriod(indexer.queryLimitPeriod) ? indexer.queryLimitPeriod : 'day',
+    grabLimit: indexer?.grabLimit ?? 0,
+    grabLimitPeriod:
+      indexer && isLimitPeriod(indexer.grabLimitPeriod) ? indexer.grabLimitPeriod : 'day',
+    requestTimeoutSeconds: indexer?.requestTimeoutSeconds ?? 30,
+    minimumSeeders: indexer?.minimumSeeders ?? null,
+    seedRatio: indexer?.seedRatio ?? null,
+    seedTimeMinutes: indexer?.seedTimeMinutes ?? null,
+    seasonPackSeedTimeMinutes: indexer?.seasonPackSeedTimeMinutes ?? null,
+    preferMagnet: indexer?.preferMagnet ?? true,
     enabled: indexer?.enabled ?? true,
     enableRss: indexer?.enableRss ?? true,
     enableAutomaticSearch: indexer?.enableAutomaticSearch ?? true,
@@ -84,6 +164,40 @@ function validMinimumDelaySeconds(value: number | null): value is number {
   return value !== null && Number.isInteger(value) && value >= 0 && value <= 86400;
 }
 
+function validLimit(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 0 && value <= 1_000_000;
+}
+
+function validRequestTimeoutSeconds(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 1 && value <= 300;
+}
+const MAX_WHOLE_NUMBER = 2_147_483_647;
+
+function validOptionalWholeNumber(value: number | null): boolean {
+  return value === null || (Number.isInteger(value) && value >= 0 && value <= MAX_WHOLE_NUMBER);
+}
+
+function validOptionalRatio(value: number | null): boolean {
+  return value === null || (Number.isFinite(value) && value >= 0);
+}
+
+/** Why the seed goal fields cannot be saved, or an empty string. */
+function seedGoalProblem(draft: Draft): string {
+  if (!validOptionalWholeNumber(draft.minimumSeeders)) {
+    return 'Minimum seeders is a whole number from 0 to 2147483647, or empty.';
+  }
+  if (!validOptionalRatio(draft.seedRatio)) {
+    return 'Seed ratio is a number of 0 or more, or empty.';
+  }
+  if (!validOptionalWholeNumber(draft.seedTimeMinutes)) {
+    return 'Seed time is a whole number of minutes from 0 to 2147483647, or empty.';
+  }
+  if (!validOptionalWholeNumber(draft.seasonPackSeedTimeMinutes)) {
+    return 'Season pack seed time is a whole number of minutes from 0 to 2147483647, or empty.';
+  }
+  return '';
+}
+
 /** Why the form cannot be saved, or an empty string. */
 export function draftProblem(draft: Draft, editing: boolean): string {
   if (!isIndexerKind(draft.kind)) {
@@ -101,6 +215,17 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!validMinimumDelaySeconds(draft.minimumDelaySeconds)) {
     return 'Minimum delay is a whole number of seconds from 0 to 86400.';
   }
+  if (!validLimit(draft.queryLimit)) {
+    return 'Query limit is a whole number from 0 to 1000000.';
+  }
+  if (!validLimit(draft.grabLimit)) {
+    return 'Grab limit is a whole number from 0 to 1000000.';
+  }
+  if (!validRequestTimeoutSeconds(draft.requestTimeoutSeconds)) {
+    return 'Request timeout is a whole number of seconds from 1 to 300.';
+  }
+  const goalProblem = seedGoalProblem(draft);
+  if (goalProblem) return goalProblem;
   if (!editing && draft.apiKey.trim() === '') return 'Enter the API key.';
   return '';
 }
@@ -113,12 +238,26 @@ export function draftProblem(draft: Draft, editing: boolean): string {
 export function requestBody(draft: Draft) {
   const priority = draft.priority;
   const minimumDelaySeconds = draft.minimumDelaySeconds;
+  const queryLimit = draft.queryLimit;
+  const grabLimit = draft.grabLimit;
+  const requestTimeoutSeconds = draft.requestTimeoutSeconds;
   if (!validPriority(priority)) {
     throw new Error('Priority is a whole number from 1 to 50.');
   }
   if (!validMinimumDelaySeconds(minimumDelaySeconds)) {
     throw new Error('Minimum delay is a whole number of seconds from 0 to 86400.');
   }
+  if (!validLimit(queryLimit)) {
+    throw new Error('Query limit is a whole number from 0 to 1000000.');
+  }
+  if (!validLimit(grabLimit)) {
+    throw new Error('Grab limit is a whole number from 0 to 1000000.');
+  }
+  if (!validRequestTimeoutSeconds(requestTimeoutSeconds)) {
+    throw new Error('Request timeout is a whole number of seconds from 1 to 300.');
+  }
+  const goalProblem = seedGoalProblem(draft);
+  if (goalProblem) throw new Error(goalProblem);
   const apiKey = draft.apiKey.trim();
   return {
     name: draft.name.trim(),
@@ -130,6 +269,16 @@ export function requestBody(draft: Draft) {
     priority,
     proxyId: draft.proxyId,
     minimumDelaySeconds,
+    queryLimit,
+    queryLimitPeriod: draft.queryLimitPeriod,
+    grabLimit,
+    grabLimitPeriod: draft.grabLimitPeriod,
+    requestTimeoutSeconds,
+    minimumSeeders: draft.minimumSeeders,
+    seedRatio: draft.seedRatio,
+    seedTimeMinutes: draft.seedTimeMinutes,
+    seasonPackSeedTimeMinutes: draft.seasonPackSeedTimeMinutes,
+    preferMagnet: draft.preferMagnet,
     enabled: draft.enabled,
     enableRss: draft.enableRss,
     enableAutomaticSearch: draft.enableAutomaticSearch,
