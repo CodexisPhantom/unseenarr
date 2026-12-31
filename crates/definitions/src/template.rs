@@ -20,6 +20,9 @@
 //! template. [`url_encode`] encodes a whole rendered value for a query
 //! parameter, matching Prowlarr's `WebUtility.UrlEncode`.
 //!
+//! [`Escape::UrlPath`] turns every `+` in the rendered output into `%20`,
+//! including `+` characters in literal template text.
+//!
 //! # Examples
 //!
 //! ```
@@ -37,9 +40,10 @@
 //! # Ok::<(), definitions::TemplateError>(())
 //! ```
 
+use std::collections::HashMap;
 use std::fmt;
 
-use fancy_regex::RegexBuilder;
+use fancy_regex::{Captures, Regex, RegexBuilder};
 use indexmap::IndexMap;
 use url::Url;
 
@@ -60,6 +64,7 @@ const REGEX_MAX_PROG_SIZE: usize = 100_000;
 const REGEX_DELEGATE_SIZE_LIMIT: usize = 1024 * 1024;
 const REGEX_DELEGATE_DFA_SIZE_LIMIT: usize = 1024 * 1024;
 const REGEX_BACKTRACK_LIMIT: usize = 100_000;
+const MAX_TEMPLATE_REGEXES: usize = 64;
 
 /// A template that could not be parsed or rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,11 +210,17 @@ impl DownloadUri {
     /// Builds the variables from a parsed URL.
     #[must_use]
     pub fn from_url(url: &Url) -> Self {
-        let mut query_values = IndexMap::new();
+        let mut query_values: IndexMap<String, String> = IndexMap::new();
         for (key, value) in url.query_pairs() {
-            query_values
-                .entry(key.into_owned())
-                .or_insert_with(|| value.into_owned());
+            if let Some((_, existing)) = query_values
+                .iter_mut()
+                .find(|(parameter, _)| parameter.eq_ignore_ascii_case(&key))
+            {
+                existing.push(',');
+                existing.push_str(value.as_ref());
+            } else {
+                query_values.insert(key.into_owned(), value.into_owned());
+            }
         }
         let query = url
             .query()
@@ -254,9 +265,9 @@ impl DownloadUri {
                 if let Some(name) = key.strip_prefix("Query.") {
                     return self
                         .query_values
-                        .get(name)
-                        .cloned()
-                        .map_or(Value::Null, Value::String);
+                        .iter()
+                        .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name))
+                        .map_or(Value::Null, |(_, value)| Value::String(value.clone()));
                 }
                 return Value::Null;
             }
@@ -351,18 +362,10 @@ pub enum Escape {
     None,
     /// URL-encode each substituted value, as Prowlarr does for raw queries.
     Url,
-    /// URL-encode each substituted value and write `+` as `%20`, as Prowlarr
-    /// does for search paths.
+    /// URL-encode each substituted value and write `+` as `%20`. Prowlarr uses
+    /// this for search paths, and turns every `+` in the rendered output into
+    /// `%20`, literal template text included.
     UrlPath,
-}
-
-impl Escape {
-    fn apply(self, value: &str) -> String {
-        match self {
-            Self::None => value.to_owned(),
-            Self::Url | Self::UrlPath => url_encode(value),
-        }
-    }
 }
 
 /// Encodes one value as Prowlarr's query-string builder encodes it.
@@ -405,6 +408,9 @@ pub struct Template {
 
 impl Template {
     /// Parses a template source.
+    ///
+    /// `{{` and `}}` inside a quoted string start a nested template, matching
+    /// Prowlarr's treatment of definition 97d.
     ///
     /// # Errors
     ///
@@ -464,18 +470,10 @@ impl Template {
             range_iterations: 0,
             dot: None,
             locals: Vec::new(),
+            regexes: HashMap::new(),
         };
         evaluator.render_nodes(&self.nodes)?;
-        let mut output = evaluator.output;
-        if escape == Escape::UrlPath {
-            output = output.replace('+', "%20");
-            if output.len() > MAX_TEMPLATE_OUTPUT_BYTES {
-                return Err(TemplateError::limit(format!(
-                    "template output exceeds the {MAX_TEMPLATE_OUTPUT_BYTES} byte limit"
-                )));
-            }
-        }
-        Ok(output)
+        Ok(evaluator.output)
     }
 }
 
@@ -993,12 +991,13 @@ impl<'a> Parser<'a> {
                     }
                 }
                 '{' if self.rest().starts_with("{{") => {
+                    let brace_offset = self.pos;
                     self.eat("{{");
                     if !text.is_empty() {
                         parts.push(StringPart::Text(std::mem::take(&mut text)));
                     }
                     self.skip_whitespace();
-                    self.enter(offset)?;
+                    self.enter(brace_offset)?;
                     let expr = self.parse_command(Terminator::Action)?;
                     self.skip_whitespace();
                     self.expect("}}", "`}}`")?;
@@ -1053,6 +1052,7 @@ struct Evaluator<'a> {
     range_iterations: usize,
     dot: Option<Value>,
     locals: Vec<Vec<(String, Value)>>,
+    regexes: HashMap<String, Regex>,
 }
 
 impl Evaluator<'_> {
@@ -1078,19 +1078,75 @@ impl Evaluator<'_> {
         Ok(())
     }
 
+    fn push_output_char(&mut self, ch: char, offset: usize) -> Result<(), TemplateError> {
+        let mut buffer = [0u8; 4];
+        self.push_output(ch.encode_utf8(&mut buffer), offset)
+    }
+
+    fn push_text(&mut self, text: &str, offset: usize) -> Result<(), TemplateError> {
+        if self.escape != Escape::UrlPath || !text.contains('+') {
+            return self.push_output(text, offset);
+        }
+        let mut start = 0usize;
+        for (index, _) in text.match_indices('+') {
+            self.push_output(&text[start..index], offset)?;
+            self.push_output("%20", offset)?;
+            start = index + 1;
+        }
+        self.push_output(&text[start..], offset)
+    }
+
+    fn push_escaped(&mut self, value: &str, offset: usize) -> Result<(), TemplateError> {
+        match self.escape {
+            Escape::None => self.push_output(value, offset),
+            Escape::Url => self.push_encoded(value, offset, false),
+            Escape::UrlPath => self.push_encoded(value, offset, true),
+        }
+    }
+
+    fn push_encoded(
+        &mut self,
+        value: &str,
+        offset: usize,
+        replace_space_with_percent: bool,
+    ) -> Result<(), TemplateError> {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        for &byte in value.as_bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'!'
+                | b'*'
+                | b'('
+                | b')' => self.push_output_char(char::from(byte), offset)?,
+                b' ' if replace_space_with_percent => self.push_output("%20", offset)?,
+                b' ' => self.push_output_char('+', offset)?,
+                _ => {
+                    self.push_output_char('%', offset)?;
+                    self.push_output_char(char::from(HEX[usize::from(byte >> 4)]), offset)?;
+                    self.push_output_char(char::from(HEX[usize::from(byte & 0x0f)]), offset)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn render_nodes(&mut self, nodes: &[Node]) -> Result<(), TemplateError> {
         for node in nodes {
             match node {
                 Node::Text { text, offset } => {
                     self.step(*offset)?;
-                    self.push_output(text, *offset)?;
+                    self.push_text(text, *offset)?;
                 }
                 Node::Action { expr, offset } => {
                     self.step(*offset)?;
                     let value = self.eval_expr(expr)?;
                     let text = value_to_text(value, *offset)?;
-                    let escaped = self.escape.apply(&text);
-                    self.push_output(&escaped, *offset)?;
+                    self.push_escaped(&text, *offset)?;
                 }
                 Node::If {
                     condition,
@@ -1279,17 +1335,20 @@ impl Evaluator<'_> {
         }
     }
 
-    fn re_replace(
-        &mut self,
-        input: &str,
-        pattern: &str,
-        replacement: &str,
-        offset: usize,
-    ) -> Result<String, TemplateError> {
+    fn compiled_regex(&mut self, pattern: &str, offset: usize) -> Result<Regex, TemplateError> {
         if pattern.len() > MAX_TEMPLATE_REGEX_BYTES {
             return Err(TemplateError::at(
                 offset,
                 format!("regex pattern exceeds the {MAX_TEMPLATE_REGEX_BYTES} byte limit"),
+            ));
+        }
+        if let Some(regex) = self.regexes.get(pattern) {
+            return Ok(regex.clone());
+        }
+        if self.regexes.len() >= MAX_TEMPLATE_REGEXES {
+            return Err(TemplateError::at(
+                offset,
+                format!("template evaluation may compile at most {MAX_TEMPLATE_REGEXES} regexes"),
             ));
         }
         let mut builder = RegexBuilder::new(pattern);
@@ -1301,32 +1360,181 @@ impl Evaluator<'_> {
         let regex = builder.build().map_err(|error| {
             TemplateError::at(offset, format!("invalid `re_replace` pattern: {error}"))
         })?;
+        self.regexes.insert(pattern.to_owned(), regex.clone());
+        Ok(regex)
+    }
+
+    fn re_replace(
+        &mut self,
+        input: &str,
+        pattern: &str,
+        replacement: &str,
+        offset: usize,
+    ) -> Result<String, TemplateError> {
+        let regex = self.compiled_regex(pattern, offset)?;
         let mut output = String::new();
         let mut last = 0usize;
-        let mut matches = 0usize;
         for captures in regex.captures_iter(input) {
             let captures = captures.map_err(|error| {
                 TemplateError::at(offset, format!("`re_replace` failed: {error}"))
             })?;
-            matches += 1;
-            if matches > MAX_TEMPLATE_STEPS {
-                return Err(TemplateError::at(
-                    offset,
-                    format!("`re_replace` exceeds the {MAX_TEMPLATE_STEPS} match limit"),
-                ));
-            }
+            self.step(offset)?;
             let Some(matched) = captures.get(0) else {
                 continue;
             };
-            push_limited(&mut output, &input[last..matched.start()], offset)?;
-            let mut expanded = String::new();
-            captures.expand(replacement, &mut expanded);
-            push_limited(&mut output, &expanded, offset)?;
-            last = matched.end();
+            let start = matched.start();
+            let end = matched.end();
+            if start < last {
+                continue;
+            }
+            push_limited(&mut output, &input[last..start], offset)?;
+            append_replacement(
+                &mut output,
+                replacement,
+                &captures,
+                &regex,
+                input,
+                start..end,
+                offset,
+            )?;
+            last = end;
         }
         push_limited(&mut output, &input[last..], offset)?;
         Ok(output)
     }
+}
+
+fn append_replacement(
+    output: &mut String,
+    template: &str,
+    captures: &Captures<'_, str>,
+    regex: &Regex,
+    input: &str,
+    match_range: std::ops::Range<usize>,
+    offset: usize,
+) -> Result<(), TemplateError> {
+    let (match_start, match_end) = (match_range.start, match_range.end);
+    let mut index = 0usize;
+    while index < template.len() {
+        let Some(ch) = template[index..].chars().next() else {
+            break;
+        };
+        if ch != '$' {
+            let next = index + ch.len_utf8();
+            let end = template[next..]
+                .find('$')
+                .map_or(template.len(), |relative| next + relative);
+            push_limited(output, &template[index..end], offset)?;
+            index = end;
+            continue;
+        }
+        let after = index + 1;
+        let rest = &template[after..];
+        let Some(next) = rest.chars().next() else {
+            push_limited(output, "$", offset)?;
+            index = after;
+            continue;
+        };
+        match next {
+            '$' => {
+                push_limited(output, "$", offset)?;
+                index = after + 1;
+            }
+            '&' => {
+                push_group(output, captures, 0, offset)?;
+                index = after + 1;
+            }
+            '0'..='9' => {
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                if let Ok(group) = rest[..digits].parse::<usize>()
+                    && group < captures.len()
+                {
+                    push_group(output, captures, group, offset)?;
+                    index = after + digits;
+                } else {
+                    push_limited(output, "$", offset)?;
+                    index = after;
+                }
+            }
+            '{' => {
+                let inner = &rest[1..];
+                let digits = inner.bytes().take_while(u8::is_ascii_digit).count();
+                if digits > 0 {
+                    if inner.as_bytes().get(digits) == Some(&b'}')
+                        && let Ok(group) = inner[..digits].parse::<usize>()
+                        && group < captures.len()
+                    {
+                        push_group(output, captures, group, offset)?;
+                        index = after + 1 + digits + 1;
+                    } else {
+                        push_limited(output, "$", offset)?;
+                        index = after;
+                    }
+                    continue;
+                }
+                let name_end = inner
+                    .char_indices()
+                    .find(|(_, character)| !is_replacement_word_char(*character))
+                    .map_or(inner.len(), |(position, _)| position);
+                if name_end > 0
+                    && inner.as_bytes().get(name_end) == Some(&b'}')
+                    && regex
+                        .capture_names()
+                        .flatten()
+                        .any(|name| name == &inner[..name_end])
+                {
+                    let value = captures
+                        .name(&inner[..name_end])
+                        .map_or("", |matched| matched.as_str());
+                    push_limited(output, value, offset)?;
+                    index = after + 1 + name_end + 1;
+                } else {
+                    push_limited(output, "$", offset)?;
+                    index = after;
+                }
+            }
+            '`' => {
+                push_limited(output, &input[..match_start], offset)?;
+                index = after + 1;
+            }
+            '\'' => {
+                push_limited(output, &input[match_end..], offset)?;
+                index = after + 1;
+            }
+            '+' => {
+                if let Some(value) = (1..captures.len())
+                    .rev()
+                    .find_map(|group| captures.get(group).map(|matched| matched.as_str()))
+                {
+                    push_limited(output, value, offset)?;
+                }
+                index = after + 1;
+            }
+            '_' => {
+                push_limited(output, input, offset)?;
+                index = after + 1;
+            }
+            _ => {
+                push_limited(output, "$", offset)?;
+                index = after;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_replacement_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+fn push_group(
+    output: &mut String,
+    captures: &Captures<'_, str>,
+    group: usize,
+    offset: usize,
+) -> Result<(), TemplateError> {
+    let value = captures.get(group).map_or("", |matched| matched.as_str());
+    push_limited(output, value, offset)
 }
 
 fn value_to_text(value: Value, offset: usize) -> Result<String, TemplateError> {

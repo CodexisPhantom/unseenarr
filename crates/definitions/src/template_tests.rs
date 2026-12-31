@@ -311,6 +311,7 @@ fn eq_and_ne_compare_strings_and_absent_values() {
         render(r#"{{ ne .Config.sitelink "score" }}"#, &context),
         "True"
     );
+    assert_eq!(render(r#"{{ ne .Result._dovi "True" }}"#, &context), "");
     assert_eq!(render("{{ eq .Query.DoubanID .False }}", &context), "True");
     assert_eq!(render("{{ ne .Query.IMDBID .False }}", &context), "True");
     assert_eq!(render(r#"{{ eq .Query.DoubanID "" }}"#, &context), "");
@@ -753,4 +754,161 @@ fn null_values_are_empty_in_functions() {
         render("{{ or .Result.missing .Keywords }}", &context),
         "big buck bunny"
     );
+}
+
+#[test]
+fn nested_range_renders_each_inner_item() {
+    let mut context = base_context();
+    context.categories = vec!["a".to_owned(), "b".to_owned()];
+    context.set_result("tags", Value::List(vec!["x".to_owned(), "y".to_owned()]));
+    assert_eq!(
+        render(
+            "{{ range .Categories }}[{{ range .Result.tags }}{{.}}{{end}}]{{end}}",
+            &context
+        ),
+        "[xy][xy]"
+    );
+}
+
+#[test]
+fn and_or_accept_lists_and_three_or_more_arguments() {
+    let mut context = base_context();
+    assert_eq!(
+        render(
+            "{{ if and .Categories .Keywords .Config.freeleech }}yes{{ else }}no{{ end }}",
+            &context
+        ),
+        "yes"
+    );
+    assert_eq!(
+        render(
+            "{{ if or .Result.missing .Categories .Config.freeleech }}yes{{ else }}no{{ end }}",
+            &context
+        ),
+        "yes"
+    );
+    assert_eq!(
+        render("{{ or .Result.missing .Query.Artist .Keywords }}", &context),
+        "big buck bunny"
+    );
+    context.categories.clear();
+    assert_eq!(
+        render(
+            "{{ if and .Categories .Keywords .Config.freeleech }}yes{{ else }}no{{ end }}",
+            &context
+        ),
+        "no"
+    );
+}
+
+#[test]
+fn re_replace_matches_are_charged_to_the_step_limit() {
+    let mut context = base_context();
+    context.keywords = "a".repeat(MAX_TEMPLATE_STEPS + 1);
+    let template = Template::parse(r#"{{ re_replace .Keywords "a" "" }}"#).expect("parses");
+    let error = template.render(&context).expect_err("too many matches");
+    assert!(error.reason.contains("10000 step"), "{error}");
+}
+
+#[test]
+fn re_replace_caches_compiled_regexes_per_evaluation() {
+    let context = base_context();
+    let repeated = r#"{{ re_replace .Keywords "a" "b" }}"#.repeat(70);
+    let template = Template::parse(&repeated).expect("parses");
+    assert_eq!(
+        template.render(&context).expect("renders"),
+        "big buck bunny".repeat(70)
+    );
+
+    let distinct = (0..=64)
+        .map(|index| format!(r#"{{{{ re_replace .Keywords "p{index}" "x" }}}}"#))
+        .collect::<String>();
+    let template = Template::parse(&distinct).expect("parses");
+    let error = template.render(&context).expect_err("too many regexes");
+    assert!(error.reason.contains("64 regexes"), "{error}");
+}
+
+#[test]
+fn re_replace_follows_dotnet_replacement_syntax() {
+    let mut context = base_context();
+    context.keywords = "abc".to_owned();
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "b" "[$0]" }}"#, &context),
+        "a[b]c"
+    );
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "b" "[$&]" }}"#, &context),
+        "a[b]c"
+    );
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "b" "$$" }}"#, &context),
+        "a$c"
+    );
+    assert_eq!(
+        render(
+            r#"{{ re_replace .Keywords "(?P<mid>b)" "${mid}" }}"#,
+            &context
+        ),
+        "abc"
+    );
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "(b)" "$1x" }}"#, &context),
+        "abxc"
+    );
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "(b)" "$9" }}"#, &context),
+        "a$9c"
+    );
+    context.keywords = "a".to_owned();
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "(a)(b)?" "$2" }}"#, &context),
+        ""
+    );
+    assert_eq!(
+        render(r#"{{ re_replace .Keywords "a" "${missing}" }}"#, &context),
+        "${missing}"
+    );
+}
+
+#[test]
+fn url_path_escape_limit_is_enforced_while_appending() {
+    let mut context = base_context();
+    context.keywords = " ".repeat(30_000);
+    let template = Template::parse("{{ .Keywords }}").expect("parses");
+    let error = template
+        .render_with(&context, Escape::UrlPath)
+        .expect_err("escaped output too large");
+    assert!(error.reason.contains("65536"), "{error}");
+
+    context.keywords = "a".repeat(40_000);
+    let source = format!("{{{{ .Keywords }}}}{}", "+".repeat(9_000));
+    let template = Template::parse(&source).expect("parses");
+    let error = template
+        .render_with(&context, Escape::UrlPath)
+        .expect_err("rewritten literal plus output too large");
+    assert!(error.reason.contains("65536"), "{error}");
+}
+
+#[test]
+fn string_interpolation_nesting_depth_limit_is_enforced() {
+    let mut inner = ".Keywords".to_owned();
+    for _ in 0..=MAX_TEMPLATE_NESTING {
+        inner = format!(r#""{{{{ {inner} }}}}""#);
+    }
+    let source = format!("{{{{ {inner} }}}}");
+    let error = parse_error(&source);
+    assert!(error.reason.contains("32 level"), "{error}");
+    let offset = error.offset.expect("nesting error has an offset");
+    assert!(source[offset..].starts_with("{{"), "{error}");
+}
+
+#[test]
+fn download_uri_query_joins_repeated_keys_and_ignores_case() {
+    let uri =
+        DownloadUri::parse("https://example.test/dl?id=abc&ID=def&Name=album").expect("valid URL");
+    let mut context = base_context();
+    context.download_uri = Some(uri);
+    assert_eq!(render("{{ .DownloadUri.Query.Id }}", &context), "abc,def");
+    assert_eq!(render("{{ .DownloadUri.Query.ID }}", &context), "abc,def");
+    assert_eq!(render("{{ .DownloadUri.Query.name }}", &context), "album");
 }
