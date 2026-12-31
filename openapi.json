@@ -4892,6 +4892,16 @@
               }
             }
           },
+          "429": {
+            "description": "The indexer query limit is reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The indexer refused the key or did not answer",
             "content": {
@@ -9245,6 +9255,16 @@
           },
           "422": {
             "description": "The profile rejected the release",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The indexer grab limit is reached",
             "content": {
               "application/json": {
                 "schema": {
@@ -18583,6 +18603,11 @@
           "tvCategories",
           "priority",
           "minimumDelaySeconds",
+          "queryLimit",
+          "queryLimitPeriod",
+          "grabLimit",
+          "grabLimitPeriod",
+          "requestTimeoutSeconds",
           "consecutiveFailures",
           "enabled",
           "enableRss",
@@ -18634,6 +18659,15 @@
           "enabled": {
             "type": "boolean"
           },
+          "grabLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "grabLimitPeriod": {
+            "type": "string",
+            "description": "The window of `grabLimit`: `hour` or `day` (issue #724)."
+          },
           "hasApiKey": {
             "type": "boolean",
             "description": "The key itself is never returned."
@@ -18666,6 +18700,20 @@
             ],
             "format": "int32",
             "description": "The proxy for this indexer's traffic. Null connects directly."
+          },
+          "queryLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "queryLimitPeriod": {
+            "type": "string",
+            "description": "The window of `queryLimit`: `hour` or `day` (issue #724)."
+          },
+          "requestTimeoutSeconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Request timeout in seconds for every request to this indexer (issue #724)."
           },
           "tags": {
             "type": "array",
@@ -18820,6 +18868,19 @@
               "null"
             ]
           },
+          "grabLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "grabLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "minimumDelaySeconds": {
             "type": [
               "integer",
@@ -18847,6 +18908,26 @@
             ],
             "format": "int32",
             "description": "Absent keeps the stored choice; `null` clears the proxy."
+          },
+          "queryLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "queryLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requestTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "tags": {
             "type": [
@@ -18886,6 +18967,13 @@
           "message"
         ],
         "properties": {
+          "availableAgain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instant the query limit opens again, when this skip came from a\nreached query limit (issue #724)."
+          },
           "backoffUntil": {
             "type": [
               "string",
@@ -20989,6 +21077,15 @@
           "enabled": {
             "type": "boolean"
           },
+          "grabLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "grabLimitPeriod": {
+            "type": "string",
+            "description": "`hour` or `day`. Defaults to `day` (issue #724)."
+          },
           "kind": {
             "type": "string",
             "description": "`torznab` or `newznab`. Defaults to `torznab`."
@@ -21012,6 +21109,20 @@
             ],
             "format": "int32",
             "description": "The proxy for this indexer's traffic. Absent or null connects directly."
+          },
+          "queryLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit."
+          },
+          "queryLimitPeriod": {
+            "type": "string",
+            "description": "`hour` or `day`. Defaults to `day` (issue #724)."
+          },
+          "requestTimeoutSeconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724)."
           },
           "tags": {
             "type": "array",

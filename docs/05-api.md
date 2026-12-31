@@ -665,6 +665,22 @@ previous version answers 409 `no_previous_version`.
 `PUT /api/v1/settings/definitions` (`settings:manage`) read and change
 `remoteEnabled`, `commitsUrl`, `archiveUrl`, `customFolder` and
 `syncIntervalHours`. See [10-configuration.md](10-configuration.md).
+## Indexer limits (#724)
+
+Indexer responses carry `queryLimit`, `queryLimitPeriod` (`hour` or `day`),
+`grabLimit`, `grabLimitPeriod` and `requestTimeoutSeconds` (1 to 300,
+default 30). Limits are 0 to 1000000, where 0 means no limit.
+`POST /api/v1/indexers` and `PATCH /api/v1/indexers/{id}` accept the same
+fields and answer 422 on an out-of-range limit, an unknown period or a
+timeout outside 1 to 300. When a query limit is reached,
+`POST /api/v1/indexers/{id}/test` answers 429 `indexer_query_limit` with the
+reset instant in `detail`. A manual search reports the skipped indexer in
+`indexerErrors` with the reset instant in `availableAgain` and in
+`message`; no request is sent and the back-off state is untouched. A grab
+of a release whose indexer has reached its grab limit answers 429
+`indexer_grab_limit` with the reset instant in `detail` and sends nothing
+to a download client. See [08-integrations.md](08-integrations.md) for the
+limits and [04-database.md](04-database.md) for the stored counters.
 
 ## Requests (ADR 0013)
 

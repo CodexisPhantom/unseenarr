@@ -14,9 +14,11 @@
 		draftOf,
 		draftProblem,
 		INDEXER_KINDS,
+		INDEXER_LIMIT_PERIODS,
 		indexerKindLabel,
 		indexerUrlPlaceholder,
 		isIndexerKind,
+		limitPeriodLabel,
 		requestBody,
 		type Draft,
 		type Indexer
@@ -97,6 +99,11 @@
 					'priority',
 					'proxyId',
 					'minimumDelaySeconds',
+					'queryLimit',
+					'queryLimitPeriod',
+					'grabLimit',
+					'grabLimitPeriod',
+					'requestTimeoutSeconds',
 					'enableRss',
 					'enableAutomaticSearch',
 					'enableInteractiveSearch'
@@ -241,6 +248,93 @@
 					<p class="text-xs text-muted-foreground">
 						Seconds between requests to this indexer, 0 to 86400. Also floors the wait after a
 						failure; 0 adds no delay.
+					</p>
+				</div>
+			</div>
+			<div class="grid gap-4 sm:grid-cols-2">
+				<div class="grid gap-2">
+					<Label for="indexer-query-limit">Query limit</Label>
+					<Input
+						id="indexer-query-limit"
+						type="number"
+						min={0}
+						max={1000000}
+						required
+						bind:value={draft.queryLimit}
+					/>
+					<FieldError message={fieldErrors.queryLimit} />
+					<p class="text-xs text-muted-foreground">
+						Maximum queries per period. 0 means no limit.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-query-limit-period">Query limit period</Label>
+					<Select.Root
+						type="single"
+						bind:value={draft.queryLimitPeriod}
+					>
+						<Select.Trigger id="indexer-query-limit-period" class="w-full">
+							{limitPeriodLabel(draft.queryLimitPeriod)}
+						</Select.Trigger>
+						<Select.Content>
+							{#each INDEXER_LIMIT_PERIODS as option (option.value)}
+								<Select.Item value={option.value} label={option.label} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<FieldError message={fieldErrors.queryLimitPeriod} />
+					<p class="text-xs text-muted-foreground">
+						The window the query limit counts over.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-grab-limit">Grab limit</Label>
+					<Input
+						id="indexer-grab-limit"
+						type="number"
+						min={0}
+						max={1000000}
+						required
+						bind:value={draft.grabLimit}
+					/>
+					<FieldError message={fieldErrors.grabLimit} />
+					<p class="text-xs text-muted-foreground">
+						Maximum grabs per period. 0 means no limit.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-grab-limit-period">Grab limit period</Label>
+					<Select.Root
+						type="single"
+						bind:value={draft.grabLimitPeriod}
+					>
+						<Select.Trigger id="indexer-grab-limit-period" class="w-full">
+							{limitPeriodLabel(draft.grabLimitPeriod)}
+						</Select.Trigger>
+						<Select.Content>
+							{#each INDEXER_LIMIT_PERIODS as option (option.value)}
+								<Select.Item value={option.value} label={option.label} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<FieldError message={fieldErrors.grabLimitPeriod} />
+					<p class="text-xs text-muted-foreground">
+						The window the grab limit counts over.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-request-timeout">Request timeout (seconds)</Label>
+					<Input
+						id="indexer-request-timeout"
+						type="number"
+						min={1}
+						max={300}
+						required
+						bind:value={draft.requestTimeoutSeconds}
+					/>
+					<FieldError message={fieldErrors.requestTimeoutSeconds} />
+					<p class="text-xs text-muted-foreground">
+						Seconds before a request to this indexer is given up, 1 to 300.
 					</p>
 				</div>
 			</div>

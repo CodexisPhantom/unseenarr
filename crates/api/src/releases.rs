@@ -187,6 +187,9 @@ pub struct IndexerSearchError {
     pub backoff_until: Option<String>,
     /// Consecutive failures behind the back-off, under the same rule.
     pub consecutive_failures: Option<i32>,
+    /// The instant the query limit opens again, when this skip came from a
+    /// reached query limit (issue #724).
+    pub available_again: Option<String>,
 }
 
 impl IndexerSearchError {
@@ -197,6 +200,7 @@ impl IndexerSearchError {
             message,
             backoff_until: None,
             consecutive_failures: None,
+            available_again: None,
         }
     }
 
@@ -207,6 +211,17 @@ impl IndexerSearchError {
                 .then_some(model.consecutive_failures),
             backoff_until: model.backoff_until.clone(),
             ..Self::plain(model.id, model.name.clone(), message)
+        }
+    }
+
+    /// The skip of an indexer whose query limit is reached (issue #724).
+    pub(crate) fn limit_reached(
+        model: &db::entities::indexers::Model,
+        limit: crate::indexer_limits::LimitReached,
+    ) -> Self {
+        Self {
+            available_again: Some(limit.available_again),
+            ..Self::plain(model.id, model.name.clone(), limit.message)
         }
     }
 }
@@ -762,6 +777,10 @@ pub(crate) async fn search_movie_profile(
                 continue;
             }
         };
+        if let Some(limit) = crate::indexer_limits::reserve_query(&state, &model) {
+            ordered_errors.push((order, IndexerSearchError::limit_reached(&model, limit)));
+            continue;
+        }
 
         let indexer_id = model.id;
         let indexer_name = model.name;

@@ -163,6 +163,36 @@ Indexers make no login request. No key, cookie, passkey or download URL is
 stored. Writes pass through a bounded queue to one background writer and
 never slow or fail a search or grab.
 
+Query and grab limits (issue #724): each indexer may cap its queries and its
+grabs per fixed UTC hour or day. The windows start at the beginning of the
+hour or day; `query_limit_period` and `grab_limit_period` are `hour` or `day`
+and a limit of 0 means no limit. A query is one search request (a movie, TV
+or text search including its extra title queries and caps fetch), one RSS
+fetch (all pages) or one indexer test. A grab is one release sent to a
+download client, including fetching its release file. The current window
+counts are held in memory behind one lock, so requests that arrive together
+cannot pass a limit together and a held database write lock never slows a
+search. When a limit is set, each change is written to `indexer_usage`
+(migration `m0067_indexer_limits`), one row per indexer and kind, by one
+background writer, and startup loads those rows back, so a restart keeps
+the count. An indexer without a limit keeps no stored count.
+
+When a query limit is reached, search flows skip that indexer without a
+request, RSS sync lists the skip as a failure message, and the indexer test
+answers 429 `indexer_query_limit`; the message names the limit, the period
+and the UTC instant the window ends. A movie or TV search reports the skip
+in the indexer's `indexerErrors` entry with `availableAgain` set to that
+instant. A grab limit refuses the grab before anything is sent with 429
+`indexer_grab_limit` and the same kind of detail. A reached limit is not an
+indexer failure: it adds nothing to `consecutive_failures`, never sets or
+extends `backoff_until` and never clears them either. Changing a period or
+letting the window pass starts the count over at the first request.
+
+The indexer's `request_timeout_seconds` (1 to 300, default 30) bounds every
+request made through its client: caps, search, RSS, test and the release
+file download. A request that times out fails as unavailable and follows
+the back-off rules above.
+
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
 descriptions, HTTP error body snippets and transport errors have the

@@ -46,6 +46,16 @@ pub struct Indexer {
     /// Minimum seconds between requests to this indexer, and a floor under
     /// every back-off wait (issue #336).
     minimum_delay_seconds: i32,
+    /// Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+    query_limit: i32,
+    /// The window of `queryLimit`: `hour` or `day` (issue #724).
+    query_limit_period: String,
+    /// Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+    grab_limit: i32,
+    /// The window of `grabLimit`: `hour` or `day` (issue #724).
+    grab_limit_period: String,
+    /// Request timeout in seconds for every request to this indexer (issue #724).
+    request_timeout_seconds: i32,
     /// Consecutive retryable failures since the last success.
     consecutive_failures: i32,
     /// Until when the indexer is backed off and skipped, when set.
@@ -77,6 +87,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_period() -> String {
+    db::indexer_usage::Period::Day.as_str().to_owned()
+}
+
+fn default_request_timeout() -> i32 {
+    db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewIndexer {
@@ -99,6 +117,21 @@ pub struct NewIndexer {
     /// every back-off wait). Defaults to 0 (no spacing or extra floor).
     #[serde(default)]
     minimum_delay_seconds: i32,
+    /// Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+    #[serde(default)]
+    query_limit: i32,
+    /// `hour` or `day`. Defaults to `day` (issue #724).
+    #[serde(default = "default_period")]
+    query_limit_period: String,
+    /// Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+    #[serde(default)]
+    grab_limit: i32,
+    /// `hour` or `day`. Defaults to `day` (issue #724).
+    #[serde(default = "default_period")]
+    grab_limit_period: String,
+    /// Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724).
+    #[serde(default = "default_request_timeout")]
+    request_timeout_seconds: i32,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default = "default_true")]
@@ -126,6 +159,11 @@ pub struct IndexerPatch {
     #[schema(value_type = Option<i32>, nullable = true)]
     proxy_id: Option<Option<i32>>,
     minimum_delay_seconds: Option<i32>,
+    query_limit: Option<i32>,
+    query_limit_period: Option<String>,
+    grab_limit: Option<i32>,
+    grab_limit_period: Option<String>,
+    request_timeout_seconds: Option<i32>,
     enabled: Option<bool>,
     enable_rss: Option<bool>,
     enable_automatic_search: Option<bool>,
@@ -173,6 +211,11 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         priority: model.priority,
         proxy_id: model.proxy_id,
         minimum_delay_seconds: model.minimum_delay_seconds,
+        query_limit: model.query_limit,
+        query_limit_period: model.query_limit_period,
+        grab_limit: model.grab_limit,
+        grab_limit_period: model.grab_limit_period,
+        request_timeout_seconds: model.request_timeout_seconds,
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
         enabled: model.enabled,
@@ -234,6 +277,36 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
             ),
         ));
     }
+    if !(0..=db::indexers::MAX_LIMIT_PER_WINDOW).contains(&new.query_limit) {
+        return Err(Problem::validation(
+            "queryLimit",
+            &format!("must be from 0 to {}", db::indexers::MAX_LIMIT_PER_WINDOW),
+        ));
+    }
+    if !(0..=db::indexers::MAX_LIMIT_PER_WINDOW).contains(&new.grab_limit) {
+        return Err(Problem::validation(
+            "grabLimit",
+            &format!("must be from 0 to {}", db::indexers::MAX_LIMIT_PER_WINDOW),
+        ));
+    }
+    let period = |field: &str, value: &str| {
+        if db::indexer_usage::Period::parse(value).is_some() {
+            Ok(value.to_owned())
+        } else {
+            Err(Problem::validation(field, "must be hour or day"))
+        }
+    };
+    let query_limit_period = period("queryLimitPeriod", &new.query_limit_period)?;
+    let grab_limit_period = period("grabLimitPeriod", &new.grab_limit_period)?;
+    if !(1..=db::indexers::MAX_REQUEST_TIMEOUT_SECONDS).contains(&new.request_timeout_seconds) {
+        return Err(Problem::validation(
+            "requestTimeoutSeconds",
+            &format!(
+                "must be from 1 to {}",
+                db::indexers::MAX_REQUEST_TIMEOUT_SECONDS
+            ),
+        ));
+    }
     Ok(Values {
         name,
         kind: new.kind,
@@ -244,6 +317,11 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         priority: new.priority,
         proxy_id: new.proxy_id,
         minimum_delay_seconds: new.minimum_delay_seconds,
+        query_limit: new.query_limit,
+        query_limit_period,
+        grab_limit: new.grab_limit,
+        grab_limit_period,
+        request_timeout_seconds: new.request_timeout_seconds,
         enabled: new.enabled,
         enable_rss: new.enable_rss,
         enable_automatic_search: new.enable_automatic_search,
@@ -386,6 +464,17 @@ pub async fn update_indexer(
             minimum_delay_seconds: body
                 .minimum_delay_seconds
                 .unwrap_or(current.model.minimum_delay_seconds),
+            query_limit: body.query_limit.unwrap_or(current.model.query_limit),
+            query_limit_period: body
+                .query_limit_period
+                .unwrap_or_else(|| current.model.query_limit_period.clone()),
+            grab_limit: body.grab_limit.unwrap_or(current.model.grab_limit),
+            grab_limit_period: body
+                .grab_limit_period
+                .unwrap_or_else(|| current.model.grab_limit_period.clone()),
+            request_timeout_seconds: body
+                .request_timeout_seconds
+                .unwrap_or(current.model.request_timeout_seconds),
             enabled: body.enabled.unwrap_or(current.model.enabled),
             enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
             enable_automatic_search: body
@@ -433,6 +522,23 @@ pub async fn update_indexer(
             "minimumDelaySeconds",
             before.minimum_delay_seconds,
             after.minimum_delay_seconds,
+        )
+        .field("queryLimit", before.query_limit, after.query_limit)
+        .field(
+            "queryLimitPeriod",
+            &before.query_limit_period,
+            &after.query_limit_period,
+        )
+        .field("grabLimit", before.grab_limit, after.grab_limit)
+        .field(
+            "grabLimitPeriod",
+            &before.grab_limit_period,
+            &after.grab_limit_period,
+        )
+        .field(
+            "requestTimeoutSeconds",
+            before.request_timeout_seconds,
+            after.request_timeout_seconds,
         )
         .field("enabled", before.enabled, after.enabled)
         .field("enableRss", before.enable_rss, after.enable_rss)
@@ -555,6 +661,7 @@ fn test_error(error: CoreIndexerError) -> Problem {
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such indexer", body = Problem),
         (status = 409, description = "The stored API key cannot be read", body = Problem),
+        (status = 429, description = "The indexer query limit is reached", body = Problem),
         (status = 502, description = "The indexer refused the key or did not answer", body = Problem),
     )
 )]
@@ -564,7 +671,6 @@ pub async fn test_indexer(
     Path(id): Path<i32>,
 ) -> Result<Json<IndexerTestResult>, Problem> {
     let model = load(&state.db, id).await?.model;
-    state.indexer_caps.invalidate(id);
     let key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
         Problem::conflict(
             "indexer_api_key_unreadable",
@@ -580,6 +686,15 @@ pub async fn test_indexer(
             return Err(test_error(CoreIndexerError::Unsupported(error.message())));
         }
     };
+    if let Some(limit) = crate::indexer_limits::reserve_query(&state, &model) {
+        let mut problem = Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "indexer_query_limit",
+            "The indexer query limit is reached",
+        );
+        problem.detail = Some(limit.message);
+        return Err(problem);
+    }
     let client = crate::indexer_history::recorded_client(
         state.indexer_history.clone(),
         client,
@@ -587,6 +702,7 @@ pub async fn test_indexer(
         model.name.clone(),
         db::indexer_history::Source::Test,
     );
+    state.indexer_caps.invalidate(id);
     let tested = client.test().await;
     state.indexer_caps.invalidate(id);
     let caps = match tested {

@@ -143,7 +143,7 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
@@ -324,6 +324,25 @@ that use them.
 indexer runs; issue #713 fills it. `definition_errors` keeps the last parse
 errors of each refreshed source so the list endpoint can report a file that
 failed to parse.
+## Indexer limits
+
+`query_limit`, `query_limit_period`, `grab_limit`, `grab_limit_period` and
+`request_timeout_seconds` on `indexers` came with migration
+`m0067_indexer_limits` (issue #724). Limits of 0 mean no limit, periods are
+`hour` or `day`, and the request timeout is 1 to 300 seconds (30 by
+default). The migration also creates `indexer_usage`.
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_usage` | `indexer_id` int FK cascade, `kind` text (`query`, `grab`), `window_start` text, `used` int default 0 | PK(`indexer_id`, `kind`); check `kind in ('query', 'grab')`; check `used >= 0` |
+
+One row holds the count of one indexer kind in the fixed UTC hour or day
+window starting at `window_start`. The server loads those rows at startup so
+a restart keeps the count, guards the live count in memory so concurrent
+requests cannot pass the limit together, and for an indexer with a limit
+writes each change through one background writer so a database lock never
+slows a search. An indexer without a limit keeps no stored row. Deleting an
+indexer deletes its rows.
 
 ## Subtitle tables (M10)
 

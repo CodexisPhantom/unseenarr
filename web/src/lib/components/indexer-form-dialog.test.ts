@@ -26,6 +26,11 @@ const existing: Indexer = {
 	priority: 10,
 	proxyId: null,
 	minimumDelaySeconds: 0,
+	queryLimit: 0,
+	queryLimitPeriod: 'day',
+	grabLimit: 0,
+	grabLimitPeriod: 'day',
+	requestTimeoutSeconds: 30,
 	consecutiveFailures: 0,
 	backoffUntil: null,
 	enabled: true,
@@ -117,6 +122,48 @@ describe('indexer-form-dialog', () => {
 						name: 'Tracker',
 						priority: 15,
 						minimumDelaySeconds: 45
+					})
+				})
+			)
+		);
+	});
+
+	it('sets query and grab limits with their periods and a request timeout', async () => {
+		post.mockResolvedValue({ data: {}, error: undefined } as never);
+		render(IndexerFormDialog, { props: { open: true, indexer: null } }, { wrapper: QueryWrapper });
+		await screen.findByLabelText('Name');
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Tracker' } });
+		await fireEvent.input(screen.getByLabelText('Torznab URL'), {
+			target: { value: 'http://prowlarr:9696/1/api' }
+		});
+		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'secret' } });
+		const queryLimit = screen.getByLabelText('Query limit') as HTMLInputElement;
+		const grabLimit = screen.getByLabelText('Grab limit') as HTMLInputElement;
+		const timeout = screen.getByLabelText('Request timeout (seconds)') as HTMLInputElement;
+		expect(queryLimit.value).toBe('0');
+		expect(grabLimit.value).toBe('0');
+		expect(timeout.value).toBe('30');
+		await fireEvent.input(queryLimit, { target: { value: '100' } });
+		await chooseSelect('indexer-query-limit-period', 'Per hour');
+		await vi.waitFor(() =>
+			expect(screen.getByRole('combobox', { name: 'Query limit period' }).textContent).toContain(
+				'Per hour'
+			)
+		);
+		await fireEvent.input(grabLimit, { target: { value: '10' } });
+		await fireEvent.input(timeout, { target: { value: '45' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledWith(
+				'/api/v1/indexers',
+				expect.objectContaining({
+					body: expect.objectContaining({
+						queryLimit: 100,
+						queryLimitPeriod: 'hour',
+						grabLimit: 10,
+						grabLimitPeriod: 'day',
+						requestTimeoutSeconds: 45
 					})
 				})
 			)

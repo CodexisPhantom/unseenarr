@@ -48,6 +48,17 @@ pub struct Model {
     /// The stored Cardigann definition this indexer runs (issue #712). Null
     /// for Torznab, Newznab and coded tracker indexers.
     pub definition_id: Option<String>,
+    /// Maximum queries per `query_limit_period` (issue #724). Zero: no limit.
+    pub query_limit: i32,
+    /// The window of `query_limit`: `hour` or `day` (issue #724).
+    pub query_limit_period: String,
+    /// Maximum grabs per `grab_limit_period` (issue #724). Zero: no limit.
+    pub grab_limit: i32,
+    /// The window of `grab_limit`: `hour` or `day` (issue #724).
+    pub grab_limit_period: String,
+    /// Request timeout in seconds for every request to this indexer
+    /// (issue #724). Defaults to 30.
+    pub request_timeout_seconds: i32,
 }
 
 // Manual `Debug`: the derived one would print the stored API key (ADR 0011).
@@ -74,6 +85,11 @@ impl fmt::Debug for Model {
             .field("backoff_until", &self.backoff_until)
             .field("minimum_delay_seconds", &self.minimum_delay_seconds)
             .field("definition_id", &self.definition_id)
+            .field("query_limit", &self.query_limit)
+            .field("query_limit_period", &self.query_limit_period)
+            .field("grab_limit", &self.grab_limit)
+            .field("grab_limit_period", &self.grab_limit_period)
+            .field("request_timeout_seconds", &self.request_timeout_seconds)
             .finish()
     }
 }

@@ -31,6 +31,7 @@ pub mod import_map;
 pub mod import_sources;
 pub mod indexer_history;
 pub mod indexer_tags;
+pub mod indexer_usage;
 pub mod indexers;
 pub mod language_profiles;
 pub mod libraries;

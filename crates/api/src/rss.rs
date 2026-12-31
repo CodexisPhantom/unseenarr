@@ -243,6 +243,9 @@ async fn fetch_feed(
         model.name.clone(),
         db::indexer_history::Source::Rss,
     );
+    if let Some(limit) = crate::indexer_limits::reserve_query(state, model) {
+        return Err(IndexerFailure::not_retryable(limit.message));
+    }
     let caps = state
         .indexer_caps
         .caps(
@@ -327,6 +330,7 @@ fn client_failure(problem: &Problem) -> bool {
             | "client_download_id_missing"
             | "release_download_failed"
             | "release_file_invalid"
+            | "indexer_grab_limit"
     )
 }
 

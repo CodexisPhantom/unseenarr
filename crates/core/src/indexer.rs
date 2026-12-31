@@ -497,6 +497,12 @@ impl TorznabIndexer {
                 .with_min_delay(min_delay, pacer),
         }
     }
+
+    /// Sets the request timeout for every request of this indexer (issue #724).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_timeout(timeout);
+        self
+    }
 }
 
 #[async_trait]
@@ -588,6 +594,12 @@ impl NewznabIndexer {
             client: crate::newznab::NewznabClient::new(http, base_url, api_key)
                 .with_min_delay(min_delay, pacer),
         }
+    }
+
+    /// Sets the request timeout for every request of this indexer (issue #724).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_timeout(timeout);
+        self
     }
 }
 
@@ -693,6 +705,7 @@ pub(crate) struct IndexerHttp {
     api_key: String,
     min_delay: Duration,
     pacer: RequestPacer,
+    timeout: Option<Duration>,
 }
 
 impl IndexerHttp {
@@ -703,6 +716,7 @@ impl IndexerHttp {
             api_key: api_key.to_owned(),
             min_delay: Duration::ZERO,
             pacer: RequestPacer::default(),
+            timeout: None,
         }
     }
 
@@ -712,6 +726,13 @@ impl IndexerHttp {
     pub(crate) fn with_min_delay(mut self, delay: Duration, pacer: RequestPacer) -> Self {
         self.min_delay = delay;
         self.pacer = pacer;
+        self
+    }
+
+    /// Sets the request timeout for every request made through this client
+    /// (issue #724). Without it the HTTP client's default bound applies.
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -733,6 +754,10 @@ impl IndexerHttp {
     }
 
     async fn send(&self, request: RequestBuilder) -> Result<Response, HttpFailure> {
+        let request = match self.timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
         self.pacer.wait(self.min_delay).await;
         request
             .send()

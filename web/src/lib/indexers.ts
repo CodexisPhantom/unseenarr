@@ -3,11 +3,25 @@ import type { components } from './api/schema.js';
 export type Indexer = components['schemas']['Indexer'];
 export type IndexerTestResult = components['schemas']['IndexerTestResult'];
 export type IndexerKind = 'torznab' | 'newznab';
+export type LimitPeriod = 'hour' | 'day';
 
 export const INDEXER_KINDS: readonly { value: IndexerKind; label: string }[] = [
   { value: 'torznab', label: 'Torznab' },
   { value: 'newznab', label: 'Newznab' }
 ];
+
+export const INDEXER_LIMIT_PERIODS: readonly { value: LimitPeriod; label: string }[] = [
+  { value: 'hour', label: 'Per hour' },
+  { value: 'day', label: 'Per day' }
+];
+
+export function isLimitPeriod(value: string): value is LimitPeriod {
+  return value === 'hour' || value === 'day';
+}
+
+export function limitPeriodLabel(period: string): string {
+  return period === 'hour' ? 'Per hour' : 'Per day';
+}
 
 export function isIndexerKind(value: string): value is IndexerKind {
   return value === 'torznab' || value === 'newznab';
@@ -40,6 +54,16 @@ export interface Draft {
   proxyId: number | null;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: number | null;
+  /** Maximum queries per period. 0 means no limit. */
+  queryLimit: number | null;
+  /** The window the query limit counts over. */
+  queryLimitPeriod: LimitPeriod;
+  /** Maximum grabs per period. 0 means no limit. */
+  grabLimit: number | null;
+  /** The window the grab limit counts over. */
+  grabLimitPeriod: LimitPeriod;
+  /** Request timeout in seconds, 1 to 300. */
+  requestTimeoutSeconds: number | null;
   enabled: boolean;
   /** Fetch releases from this indexer during RSS sync. */
   enableRss: boolean;
@@ -62,6 +86,13 @@ export function draftOf(indexer: Indexer | null): Draft {
     priority: indexer?.priority ?? 25,
     proxyId: indexer?.proxyId ?? null,
     minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
+    queryLimit: indexer?.queryLimit ?? 0,
+    queryLimitPeriod:
+      indexer && isLimitPeriod(indexer.queryLimitPeriod) ? indexer.queryLimitPeriod : 'day',
+    grabLimit: indexer?.grabLimit ?? 0,
+    grabLimitPeriod:
+      indexer && isLimitPeriod(indexer.grabLimitPeriod) ? indexer.grabLimitPeriod : 'day',
+    requestTimeoutSeconds: indexer?.requestTimeoutSeconds ?? 30,
     enabled: indexer?.enabled ?? true,
     enableRss: indexer?.enableRss ?? true,
     enableAutomaticSearch: indexer?.enableAutomaticSearch ?? true,
@@ -84,6 +115,14 @@ function validMinimumDelaySeconds(value: number | null): value is number {
   return value !== null && Number.isInteger(value) && value >= 0 && value <= 86400;
 }
 
+function validLimit(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 0 && value <= 1_000_000;
+}
+
+function validRequestTimeoutSeconds(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 1 && value <= 300;
+}
+
 /** Why the form cannot be saved, or an empty string. */
 export function draftProblem(draft: Draft, editing: boolean): string {
   if (!isIndexerKind(draft.kind)) {
@@ -101,6 +140,15 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!validMinimumDelaySeconds(draft.minimumDelaySeconds)) {
     return 'Minimum delay is a whole number of seconds from 0 to 86400.';
   }
+  if (!validLimit(draft.queryLimit)) {
+    return 'Query limit is a whole number from 0 to 1000000.';
+  }
+  if (!validLimit(draft.grabLimit)) {
+    return 'Grab limit is a whole number from 0 to 1000000.';
+  }
+  if (!validRequestTimeoutSeconds(draft.requestTimeoutSeconds)) {
+    return 'Request timeout is a whole number of seconds from 1 to 300.';
+  }
   if (!editing && draft.apiKey.trim() === '') return 'Enter the API key.';
   return '';
 }
@@ -113,11 +161,23 @@ export function draftProblem(draft: Draft, editing: boolean): string {
 export function requestBody(draft: Draft) {
   const priority = draft.priority;
   const minimumDelaySeconds = draft.minimumDelaySeconds;
+  const queryLimit = draft.queryLimit;
+  const grabLimit = draft.grabLimit;
+  const requestTimeoutSeconds = draft.requestTimeoutSeconds;
   if (!validPriority(priority)) {
     throw new Error('Priority is a whole number from 1 to 50.');
   }
   if (!validMinimumDelaySeconds(minimumDelaySeconds)) {
     throw new Error('Minimum delay is a whole number of seconds from 0 to 86400.');
+  }
+  if (!validLimit(queryLimit)) {
+    throw new Error('Query limit is a whole number from 0 to 1000000.');
+  }
+  if (!validLimit(grabLimit)) {
+    throw new Error('Grab limit is a whole number from 0 to 1000000.');
+  }
+  if (!validRequestTimeoutSeconds(requestTimeoutSeconds)) {
+    throw new Error('Request timeout is a whole number of seconds from 1 to 300.');
   }
   const apiKey = draft.apiKey.trim();
   return {
@@ -130,6 +190,11 @@ export function requestBody(draft: Draft) {
     priority,
     proxyId: draft.proxyId,
     minimumDelaySeconds,
+    queryLimit,
+    queryLimitPeriod: draft.queryLimitPeriod,
+    grabLimit,
+    grabLimitPeriod: draft.grabLimitPeriod,
+    requestTimeoutSeconds,
     enabled: draft.enabled,
     enableRss: draft.enableRss,
     enableAutomaticSearch: draft.enableAutomaticSearch,

@@ -4867,6 +4867,13 @@ export interface components {
             /** @description Use this indexer for RSS sync (issue #722). */
             enableRss: boolean;
             enabled: boolean;
+            /**
+             * Format: int32
+             * @description Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+             */
+            grabLimit: number;
+            /** @description The window of `grabLimit`: `hour` or `day` (issue #724). */
+            grabLimitPeriod: string;
             /** @description The key itself is never returned. */
             hasApiKey: boolean;
             /** Format: int32 */
@@ -4890,6 +4897,18 @@ export interface components {
              * @description The proxy for this indexer's traffic. Null connects directly.
              */
             proxyId?: number | null;
+            /**
+             * Format: int32
+             * @description Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+             */
+            queryLimit: number;
+            /** @description The window of `queryLimit`: `hour` or `day` (issue #724). */
+            queryLimitPeriod: string;
+            /**
+             * Format: int32
+             * @description Request timeout in seconds for every request to this indexer (issue #724).
+             */
+            requestTimeoutSeconds: number;
             /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
@@ -4944,6 +4963,9 @@ export interface components {
             enableRss?: boolean | null;
             enabled?: boolean | null;
             /** Format: int32 */
+            grabLimit?: number | null;
+            grabLimitPeriod?: string | null;
+            /** Format: int32 */
             minimumDelaySeconds?: number | null;
             name?: string | null;
             /** Format: int32 */
@@ -4953,6 +4975,11 @@ export interface components {
              * @description Absent keeps the stored choice; `null` clears the proxy.
              */
             proxyId?: number | null;
+            /** Format: int32 */
+            queryLimit?: number | null;
+            queryLimitPeriod?: string | null;
+            /** Format: int32 */
+            requestTimeoutSeconds?: number | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
@@ -4960,6 +4987,11 @@ export interface components {
         };
         /** @description A failure from one indexer during a manual search. */
         IndexerSearchError: {
+            /**
+             * @description The instant the query limit opens again, when this skip came from a
+             *     reached query limit (issue #724).
+             */
+            availableAgain?: string | null;
             /**
              * @description The instant until which the indexer is backed off, when this
              *     failure backed it off or it was skipped for an active back-off
@@ -5731,6 +5763,13 @@ export interface components {
             enableInteractiveSearch?: boolean;
             enableRss?: boolean;
             enabled?: boolean;
+            /**
+             * Format: int32
+             * @description Maximum grabs per `grabLimitPeriod` (issue #724). Zero: no limit.
+             */
+            grabLimit?: number;
+            /** @description `hour` or `day`. Defaults to `day` (issue #724). */
+            grabLimitPeriod?: string;
             /** @description `torznab` or `newznab`. Defaults to `torznab`. */
             kind?: string;
             /**
@@ -5747,6 +5786,18 @@ export interface components {
              * @description The proxy for this indexer's traffic. Absent or null connects directly.
              */
             proxyId?: number | null;
+            /**
+             * Format: int32
+             * @description Maximum queries per `queryLimitPeriod` (issue #724). Zero: no limit.
+             */
+            queryLimit?: number;
+            /** @description `hour` or `day`. Defaults to `day` (issue #724). */
+            queryLimitPeriod?: string;
+            /**
+             * Format: int32
+             * @description Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724).
+             */
+            requestTimeoutSeconds?: number;
             tags?: number[];
             tvCategories?: number[];
             url: string;
@@ -11614,6 +11665,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The indexer query limit is reached */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The indexer refused the key or did not answer */
             502: {
                 headers: {
@@ -15001,6 +15061,15 @@ export interface operations {
             };
             /** @description The profile rejected the release */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The indexer grab limit is reached */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
