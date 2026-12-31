@@ -4548,6 +4548,136 @@
         "x-permission": "indexers:manage"
       }
     },
+    "/api/v1/indexers/bulk-delete": {
+      "post": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Deletes several indexers in one transaction. An unknown id refuses the\nwhole request and deletes nothing.",
+        "operationId": "bulk_delete_indexers",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerIds"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The deleted indexers, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IndexerDeleted"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such indexer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexers/bulk-edit": {
+      "post": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Changes the same fields of several indexers in one transaction. An\nunknown id, unknown tag or unknown proxy refuses the whole request and\nchanges nothing.",
+        "operationId": "bulk_update_indexers",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerBulkPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed indexers, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Indexer"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such indexer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
     "/api/v1/indexers/history": {
       "get": {
         "tags": [
@@ -4702,6 +4832,61 @@
           }
         },
         "x-permission": "indexers:read"
+      }
+    },
+    "/api/v1/indexers/test": {
+      "post": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Tests several indexers one after another, so every request waits for the\nindexer's own minimum delay. A failure in one row does not stop the\nothers.",
+        "operationId": "test_indexers",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerIds"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One outcome per indexer, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IndexerTestOutcome"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
       }
     },
     "/api/v1/indexers/{id}": {
@@ -18826,6 +19011,183 @@
           }
         }
       },
+      "IndexerBulkPatch": {
+        "type": "object",
+        "description": "Changes the same fields of several indexers at once. An absent field\nkeeps its stored value on every selected indexer.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "addTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids added to every selected indexer."
+          },
+          "enableAutomaticSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableInteractiveSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableRss": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "grabLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "grabLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the indexers to change. Duplicates are ignored."
+          },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "preferMagnet": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "proxyId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored proxy; `null` connects directly."
+          },
+          "queryLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "queryLimitPeriod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removeTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids removed from every selected indexer. An id in both lists is\nremoved."
+          },
+          "requestTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Replaces the whole tag set. Cannot be combined with `addTags` or\n`removeTags`."
+          }
+        }
+      },
+      "IndexerDeleted": {
+        "type": "object",
+        "description": "One indexer deleted by a bulk delete.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "IndexerHistoryItem": {
         "type": "object",
         "required": [
@@ -18911,6 +19273,23 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "IndexerIds": {
+        "type": "object",
+        "description": "The indexer ids a bulk test or bulk delete acts on.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the indexers. Duplicates are ignored."
           }
         }
       },
@@ -19230,6 +19609,41 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "IndexerTestOutcome": {
+        "type": "object",
+        "description": "The outcome of one indexer in a bulk test. A failed row keeps its own\nproblem; the other rows still return their results.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Problem",
+                "description": "Present when the test failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IndexerTestResult",
+                "description": "Present when the indexer answered."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

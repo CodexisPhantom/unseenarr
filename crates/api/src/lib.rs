@@ -1132,12 +1132,18 @@ pub fn routes() -> ApiRouter {
         )
         .require(
             Permission::IndexersManage,
-            routes!(
-                indexers::update_indexer,
-                indexers::delete_indexer,
-                indexers::test_indexer
-            ),
+            routes!(indexers::update_indexer, indexers::delete_indexer),
         )
+        .require(Permission::IndexersManage, routes!(indexers::test_indexer))
+        .require(
+            Permission::IndexersManage,
+            routes!(indexers::bulk_update_indexers),
+        )
+        .require(
+            Permission::IndexersManage,
+            routes!(indexers::bulk_delete_indexers),
+        )
+        .require(Permission::IndexersManage, routes!(indexers::test_indexers))
         .require(
             Permission::ClientsRead,
             routes!(download_clients::list_clients),

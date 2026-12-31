@@ -333,6 +333,11 @@ pub async fn update_in(
 }
 
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), IndexerError> {
+    delete_in(db, id).await
+}
+
+/// [`delete`] on an existing transaction. The caller commits or rolls back.
+pub async fn delete_in(db: &impl ConnectionTrait, id: i32) -> Result<(), IndexerError> {
     if indexers::Entity::delete_by_id(id)
         .exec(db)
         .await?

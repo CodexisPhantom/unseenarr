@@ -1202,6 +1202,21 @@ fn app_router_passes_route_coverage() {
                 Permission::IndexersManage
             ),
             profiles(
+                Method::POST,
+                "/api/v1/indexers/bulk-edit",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/indexers/bulk-delete",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/indexers/test",
+                Permission::IndexersManage
+            ),
+            profiles(
                 Method::GET,
                 "/api/v1/download-clients",
                 Permission::ClientsRead

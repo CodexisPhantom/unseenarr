@@ -454,6 +454,21 @@ async fn reading_needs_indexers_read_and_writing_needs_indexers_manage() {
         (Method::PATCH, path.clone(), Some(json!({ "name": "x" }))),
         (Method::DELETE, path.clone(), None),
         (Method::POST, format!("{path}/test"), None),
+        (
+            Method::POST,
+            format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id] })),
+        ),
+        (
+            Method::POST,
+            format!("{PATH}/bulk-delete"),
+            Some(json!({ "ids": [id] })),
+        ),
+        (
+            Method::POST,
+            format!("{PATH}/test"),
+            Some(json!({ "ids": [id] })),
+        ),
     ] {
         let (status, _, reply) = app.send(method, &path, Some(&reader), payload).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -469,8 +484,8 @@ fn xml(body: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_string(body)
 }
 
-async fn indexer_at(app: &App, server: &MockServer, key: &str) -> i64 {
-    let mut request = body("Local");
+async fn indexer_at(app: &App, name: &str, server: &MockServer, key: &str) -> i64 {
+    let mut request = body(name);
     request["url"] = json!(server.uri());
     request["apiKey"] = json!(key);
     let (status, reply) = app.owner(Method::POST, PATH, Some(request)).await;
@@ -493,7 +508,7 @@ async fn the_test_button_reports_what_the_indexer_can_do() {
         .respond_with(xml(FEED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "good-key").await;
+    let id = indexer_at(&app, "Local", &server, "good-key").await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
@@ -520,7 +535,7 @@ async fn the_test_button_names_a_wrong_api_key() {
         .respond_with(xml(REJECTED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "wrong-key").await;
+    let id = indexer_at(&app, "Local", &server, "wrong-key").await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
@@ -533,7 +548,7 @@ async fn the_test_button_names_a_wrong_api_key() {
 async fn the_test_button_reports_an_unreachable_indexer_and_unknown_ids() {
     let app = App::new().await;
     let server = MockServer::start().await;
-    let id = indexer_at(&app, &server, "k").await;
+    let id = indexer_at(&app, "Local", &server, "k").await;
     drop(server);
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
@@ -556,7 +571,7 @@ async fn the_test_button_names_a_rate_limited_indexer() {
         .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "k").await;
+    let id = indexer_at(&app, "Local", &server, "k").await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
@@ -588,7 +603,7 @@ async fn a_successful_test_clears_a_backoff() {
         .respond_with(xml(FEED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "good-key").await;
+    let id = indexer_at(&app, "Local", &server, "good-key").await;
 
     // Simulate an earlier rate-limited search: a test is explicit enough
     // to run anyway, and its success resets the back-off (issue #336).
@@ -616,7 +631,7 @@ async fn a_successful_test_clears_a_backoff() {
 async fn an_unreadable_stored_key_must_be_entered_again() {
     let app = App::new().await;
     let server = MockServer::start().await;
-    let id = indexer_at(&app, &server, "k").await;
+    let id = indexer_at(&app, "Local", &server, "k").await;
     let other = db::secret::SecretKey::derive("another root secret");
     let foreign = db::secret::encrypt(&other, &db::secret::Secret::new("k"));
     let mut model: db::entities::indexers::ActiveModel =
@@ -650,7 +665,7 @@ async fn a_query_limit_refuses_the_test_button_and_says_when_it_opens_again() {
         .respond_with(xml(FEED))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "good-key").await;
+    let id = indexer_at(&app, "Mock", &server, "good-key").await;
     let (status, reply) = app
         .owner(
             Method::PATCH,
@@ -694,7 +709,7 @@ async fn the_request_timeout_bounds_the_calls_of_an_indexer() {
         .respond_with(xml(CAPS).set_delay(Duration::from_secs(5)))
         .mount(&server)
         .await;
-    let id = indexer_at(&app, &server, "good-key").await;
+    let id = indexer_at(&app, "Mock", &server, "good-key").await;
     let (status, reply) = app
         .owner(
             Method::PATCH,
@@ -952,4 +967,365 @@ async fn assigning_a_proxy_checks_it_exists_and_can_be_cleared() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert!(reply["proxyId"].is_null());
+}
+
+#[tokio::test]
+async fn bulk_edit_changes_only_the_given_fields() {
+    let app = App::new().await;
+    let first = create(&app, "Alpha").await;
+    let second = create(&app, "Beta").await;
+    let tag = db::entities::tags::ActiveModel {
+        label: Set("4k".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let (status, proxy) = app
+        .owner(
+            Method::POST,
+            "/api/v1/proxies",
+            Some(json!({ "name": "Work", "url": "http://proxy.example:3128" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{proxy}");
+    let proxy_id = proxy["id"].as_i64().unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({
+                "ids": [second, first, second],
+                "priority": 5,
+                "enabled": false,
+                "proxyId": proxy_id,
+                "enableRss": false,
+                "addTags": [tag.id],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changed = reply.as_array().unwrap();
+    assert_eq!(changed.len(), 2, "duplicates are ignored: {reply}");
+    assert_eq!(changed[0]["id"].as_i64().unwrap(), second);
+    assert_eq!(changed[1]["id"].as_i64().unwrap(), first);
+    for indexer in changed {
+        assert_eq!(indexer["priority"], 5);
+        assert_eq!(indexer["enabled"], false);
+        assert_eq!(indexer["proxyId"], proxy_id);
+        assert_eq!(indexer["enableRss"], false);
+        assert_eq!(indexer["tags"], json!([tag.id]));
+        assert_eq!(
+            indexer["enableAutomaticSearch"], true,
+            "absent keeps stored"
+        );
+        assert_eq!(
+            indexer["enableInteractiveSearch"], true,
+            "absent keeps stored"
+        );
+        assert_eq!(indexer["minimumDelaySeconds"], 0, "absent keeps stored");
+        assert_eq!(
+            indexer["url"], "http://indexer.test/api",
+            "absent keeps stored"
+        );
+    }
+
+    // An explicit null clears the proxy; absent fields still keep their values.
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [first], "proxyId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply[0]["proxyId"].is_null());
+    assert_eq!(reply[0]["enabled"], false, "absent keeps stored");
+    assert_eq!(reply[0]["tags"], json!([tag.id]));
+
+    // addTags and removeTags apply to the stored set; an id in both is removed.
+    let other = db::entities::tags::ActiveModel {
+        label: Set("hd".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({
+                "ids": [first, second],
+                "addTags": [tag.id, other.id],
+                "removeTags": [tag.id],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for indexer in reply.as_array().unwrap() {
+        assert_eq!(indexer["tags"], json!([other.id]));
+    }
+
+    // Limits, timeout and seed goals apply together; an explicit null clears a seed goal.
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({
+                "ids": [first, second],
+                "queryLimit": 100,
+                "queryLimitPeriod": "hour",
+                "grabLimit": 5,
+                "grabLimitPeriod": "day",
+                "requestTimeoutSeconds": 45,
+                "minimumSeeders": 3,
+                "seedRatio": 1.5,
+                "seedTimeMinutes": 120,
+                "seasonPackSeedTimeMinutes": 240,
+                "preferMagnet": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for indexer in reply.as_array().unwrap() {
+        assert_eq!(indexer["queryLimit"], 100);
+        assert_eq!(indexer["queryLimitPeriod"], "hour");
+        assert_eq!(indexer["grabLimit"], 5);
+        assert_eq!(indexer["grabLimitPeriod"], "day");
+        assert_eq!(indexer["requestTimeoutSeconds"], 45);
+        assert_eq!(indexer["minimumSeeders"], 3);
+        assert_eq!(indexer["seedRatio"], 1.5);
+        assert_eq!(indexer["seedTimeMinutes"], 120);
+        assert_eq!(indexer["seasonPackSeedTimeMinutes"], 240);
+        assert_eq!(indexer["preferMagnet"], false);
+    }
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({
+                "ids": [first],
+                "minimumSeeders": null,
+                "seedRatio": null,
+                "seedTimeMinutes": null,
+                "seasonPackSeedTimeMinutes": null,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply[0]["minimumSeeders"].is_null());
+    assert!(reply[0]["seedRatio"].is_null());
+    assert!(reply[0]["seedTimeMinutes"].is_null());
+    assert!(reply[0]["seasonPackSeedTimeMinutes"].is_null());
+    assert_eq!(reply[0]["queryLimit"], 100, "absent keeps stored");
+}
+
+#[tokio::test]
+async fn bulk_edit_with_a_bad_id_or_field_changes_nothing() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let path = format!("{PATH}/{id}");
+
+    for payload in [
+        json!({ "ids": [id, 999], "priority": 10 }),
+        json!({ "ids": [], "priority": 10 }),
+        json!({ "ids": [id], "priority": 51 }),
+        json!({ "ids": [id], "tags": [999] }),
+        json!({ "ids": [id], "addTags": [999] }),
+        json!({ "ids": [id], "proxyId": 999 }),
+        json!({ "ids": [id], "queryLimit": -1 }),
+        json!({ "ids": [id], "queryLimitPeriod": "week" }),
+        json!({ "ids": [id], "requestTimeoutSeconds": 0 }),
+        json!({ "ids": [id], "minimumSeeders": -1 }),
+        json!({ "ids": [id], "seedRatio": -0.5 }),
+    ] {
+        let expected = if payload["ids"] == json!([id, 999]) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                &format!("{PATH}/bulk-edit"),
+                Some(payload.clone()),
+            )
+            .await;
+        assert_eq!(status, expected, "{payload}: {reply}");
+        let (_, stored) = app.owner(Method::GET, &path, None).await;
+        assert_eq!(stored["priority"], 25, "{payload} changed nothing");
+        assert_eq!(stored["tags"], json!([]));
+    }
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "priority": 51 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply["errors"][0]["field"], "priority");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "tags": [1], "addTags": [1] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply["errors"][0]["field"], "tags");
+}
+
+#[tokio::test]
+async fn bulk_delete_removes_every_named_indexer_or_none() {
+    let app = App::new().await;
+    let first = create(&app, "Alpha").await;
+    let second = create(&app, "Beta").await;
+    let third = create(&app, "Gamma").await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-delete"),
+            Some(json!({ "ids": [first, 999] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    let (_, listed) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(listed.as_array().unwrap().len(), 3, "nothing was deleted");
+
+    for ids in [json!([]), json!([0]), json!([first, -1])] {
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                &format!("{PATH}/bulk-delete"),
+                Some(json!({ "ids": ids })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-delete"),
+            Some(json!({ "ids": [second, first, second] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply,
+        json!([
+            { "id": second, "name": "Beta" },
+            { "id": first, "name": "Alpha" },
+        ])
+    );
+    let (status, _) = app
+        .owner(Method::GET, &format!("{PATH}/{first}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = app
+        .owner(Method::GET, &format!("{PATH}/{second}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, reply) = app
+        .owner(Method::GET, &format!("{PATH}/{third}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the unnamed indexer stays: {reply}");
+}
+
+#[tokio::test]
+async fn bulk_test_reports_each_indexer_and_keeps_going_after_a_failure() {
+    let app = App::new().await;
+    let good_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "good-key"))
+        .respond_with(xml(CAPS))
+        .mount(&good_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(FEED))
+        .mount(&good_server)
+        .await;
+    let good = indexer_at(&app, "GoodLocal", &good_server, "good-key").await;
+    let bad_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(xml(REJECTED))
+        .mount(&bad_server)
+        .await;
+    let bad = indexer_at(&app, "BadLocal", &bad_server, "bad-key").await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/test"),
+            Some(json!({ "ids": [good, bad, 999, good] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let outcomes = reply.as_array().unwrap();
+    assert_eq!(outcomes.len(), 3, "duplicates are ignored: {reply}");
+    assert_eq!(outcomes[0]["id"].as_i64().unwrap(), good);
+    assert_eq!(outcomes[0]["result"]["movieSearch"], true);
+    assert!(outcomes[0].get("problem").is_none(), "{reply}");
+    assert_eq!(outcomes[1]["id"].as_i64().unwrap(), bad);
+    assert_eq!(outcomes[1]["problem"]["code"], "indexer_api_key_rejected");
+    assert!(outcomes[1].get("result").is_none(), "{reply}");
+    assert_eq!(outcomes[2]["id"], 999);
+    assert_eq!(outcomes[2]["problem"]["code"], "not_found");
+
+    let (status, _) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/test"),
+            Some(json!({ "ids": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn bulk_test_spaces_requests_by_the_minimum_delay() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "good-key"))
+        .respond_with(xml(CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(FEED))
+        .mount(&server)
+        .await;
+    let mut request = body("Spaced");
+    request["url"] = json!(server.uri());
+    request["apiKey"] = json!("good-key");
+    request["minimumDelaySeconds"] = json!(1);
+    let (status, reply) = app.owner(Method::POST, PATH, Some(request)).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id = reply["id"].as_i64().unwrap();
+
+    let started = std::time::Instant::now();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/test"),
+            Some(json!({ "ids": [id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["result"]["movieSearch"], true, "{reply}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the test waits for the indexer delay: {:?}",
+        started.elapsed()
+    );
 }
