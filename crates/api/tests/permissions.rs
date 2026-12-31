@@ -1160,6 +1160,27 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/indexers/{id}",
                 Permission::IndexersRead
             ),
+            profiles(Method::GET, "/api/v1/definitions", Permission::IndexersRead),
+            profiles(
+                Method::POST,
+                "/api/v1/definitions/sync",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/definitions/{id}/rollback",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/definitions",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/definitions",
+                Permission::SettingsManage
+            ),
             profiles(
                 Method::DELETE,
                 "/api/v1/indexers/{id}",
