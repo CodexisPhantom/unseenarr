@@ -480,12 +480,28 @@ pub async fn statistics(
                 average_answer_ms: totals.average_answer_ms,
                 imports: imports.get(&id).copied().unwrap_or(0),
                 current_hour: LimitUse {
-                    queries: usage(id, db::indexer_usage::Kind::Query, db::indexer_usage::Period::Hour),
-                    grabs: usage(id, db::indexer_usage::Kind::Grab, db::indexer_usage::Period::Hour),
+                    queries: usage(
+                        id,
+                        db::indexer_usage::Kind::Query,
+                        db::indexer_usage::Period::Hour,
+                    ),
+                    grabs: usage(
+                        id,
+                        db::indexer_usage::Kind::Grab,
+                        db::indexer_usage::Period::Hour,
+                    ),
                 },
                 current_day: LimitUse {
-                    queries: usage(id, db::indexer_usage::Kind::Query, db::indexer_usage::Period::Day),
-                    grabs: usage(id, db::indexer_usage::Kind::Grab, db::indexer_usage::Period::Day),
+                    queries: usage(
+                        id,
+                        db::indexer_usage::Kind::Query,
+                        db::indexer_usage::Period::Day,
+                    ),
+                    grabs: usage(
+                        id,
+                        db::indexer_usage::Kind::Grab,
+                        db::indexer_usage::Period::Day,
+                    ),
                 },
             }
         })

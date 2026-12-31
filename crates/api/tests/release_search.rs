@@ -740,6 +740,60 @@ async fn standalone_grab_needs_queue_manage_uses_its_own_category_and_is_audited
 }
 
 #[tokio::test]
+async fn standalone_grab_respects_the_indexer_grab_limit() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, "unseenarr-search", 1).await;
+    app.add_client(&server).await;
+    let indexer_id = app
+        .add_indexer(json!({
+            "name": "Alpha",
+            "url": "http://alpha.test/api",
+            "apiKey": "alpha-key",
+            "grabLimit": 1,
+            "grabLimitPeriod": "hour",
+        }))
+        .await;
+    for id in ["free1", "free2"] {
+        let mut release = standalone_release("Some.Album.2024.FLAC");
+        release.indexer_id = i32::try_from(indexer_id).unwrap();
+        app.state.search_cache.insert(id.into(), release);
+    }
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "free1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+
+    let (status, refused) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "free2" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    assert_eq!(refused["code"], "indexer_grab_limit", "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("Grab limit reached")),
+        "{refused}"
+    );
+    assert!(app.state.search_cache.get("free2").is_some());
+    let (status, statistics) = app
+        .owner(Method::GET, "/api/v1/indexers/statistics", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{statistics}");
+    assert_eq!(statistics["indexers"][0]["currentHour"]["grabs"], 1);
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn a_free_text_result_matched_to_a_movie_grabs_through_the_normal_path() {
     let app = App::new().await;
     let (movie_id, movie_profile_id) = app.seed_movie().await;

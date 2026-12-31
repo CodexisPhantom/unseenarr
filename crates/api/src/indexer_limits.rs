@@ -46,9 +46,12 @@ struct Update {
 }
 
 /// The live query and grab counters of every indexer.
+type WindowKey = (i32, Kind, Period);
+type Windows = HashMap<WindowKey, Window>;
+
 #[derive(Clone)]
 pub(crate) struct Limiter {
-    windows: Arc<Mutex<HashMap<(i32, Kind, Period), Window>>>,
+    windows: Arc<Mutex<Windows>>,
     updates: mpsc::Sender<Update>,
 }
 

@@ -1090,7 +1090,7 @@ async fn run_test(state: &AppState, id: i32) -> Result<IndexerTestResult, Proble
             return Err(test_error(CoreIndexerError::Unsupported(error.message())));
         }
     };
-    if let Some(limit) = crate::indexer_limits::reserve_query(&state, &model) {
+    if let Some(limit) = crate::indexer_limits::reserve_query(state, &model) {
         let mut problem = Problem::new(
             StatusCode::TOO_MANY_REQUESTS,
             "indexer_query_limit",
