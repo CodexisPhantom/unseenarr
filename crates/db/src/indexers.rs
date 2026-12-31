@@ -647,6 +647,7 @@ mod tests {
             consecutive_failures: 0,
             backoff_until: None,
             minimum_delay_seconds: values.minimum_delay_seconds,
+            definition_id: None,
         }
     }
 

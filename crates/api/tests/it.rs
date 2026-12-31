@@ -21,6 +21,7 @@ mod compat_addresses;
 mod compose_example;
 mod custom_formats;
 mod dashboard_compat;
+mod definitions;
 mod download_clients;
 mod downloads;
 mod events;

@@ -182,6 +182,7 @@ dependencies = [
  "core",
  "croner",
  "db",
+ "definitions",
  "fs4",
  "futures-util",
  "hkdf 0.13.0",
@@ -1509,10 +1510,12 @@ dependencies = [
  "serde_path_to_error",
  "serde_yaml",
  "sha1 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
  "unicode-general-category",
  "unicode-normalization",
  "url",
+ "zip",
 ]
 
 [[package]]

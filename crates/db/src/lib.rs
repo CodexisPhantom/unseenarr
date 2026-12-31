@@ -26,6 +26,7 @@ pub mod backfill;
 pub mod collections;
 pub mod compat_addresses;
 pub mod custom_formats;
+pub mod definitions;
 pub mod download_clients;
 pub mod downloads;
 pub mod entities;

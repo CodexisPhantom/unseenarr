@@ -45,6 +45,9 @@ pub struct Model {
     /// Minimum seconds between requests to this indexer, and a floor under
     /// every back-off wait (issue #336). Zero adds no spacing or extra floor.
     pub minimum_delay_seconds: i32,
+    /// The stored Cardigann definition this indexer runs (issue #712). Null
+    /// for Torznab, Newznab and coded tracker indexers.
+    pub definition_id: Option<String>,
 }
 
 // Manual `Debug`: the derived one would print the stored API key (ADR 0011).
@@ -70,6 +73,7 @@ impl fmt::Debug for Model {
             .field("consecutive_failures", &self.consecutive_failures)
             .field("backoff_until", &self.backoff_until)
             .field("minimum_delay_seconds", &self.minimum_delay_seconds)
+            .field("definition_id", &self.definition_id)
             .finish()
     }
 }

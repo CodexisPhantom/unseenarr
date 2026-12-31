@@ -105,6 +105,7 @@ Settings. A missing row means the default below.
 | `subtitles.exclude_machine_translated` | `true` | `subtitles:manage` |
 | `subtitles.opensubtitles.api_key`, `.username`, `.password` | none (secrets) | `subtitles:manage` |
 | `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer. Internal state, not an operator setting | not editable |
+| `definitions.commit`, `definitions.etag`, `definitions.last_sync_at` | none; written by the definition updater. Internal state, not an operator setting | not editable |
 | `tasks.subtitle_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.disk_scan_interval_hours` | `24` | `settings:manage` |
 | `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (M11, ADR 0013) | `settings:manage` |
@@ -113,6 +114,11 @@ Settings. A missing row means the default below.
 | `tasks.notifications_delivery_interval_seconds` | `15` seconds; how often due notification deliveries are sent (1-86400, at most 50 per run) | `settings:manage` |
 | `notifications.max_attempts` | `3`; sends before a notification delivery is dropped (1-100) | `settings:manage` |
 | `notifications.retry_seconds` | `60` seconds; a failed notification delivery waits this long multiplied by the number of attempts made before it is tried again (1-86400) | `settings:manage` |
+| `definitions.remote_enabled` | `false`; off until the licence answer in ADR 0016. On: download definition updates from the source | `settings:manage` |
+| `definitions.commits_url` | `https://api.github.com/repos/Prowlarr/Indexers/commits/master`; the source's commits endpoint. An https URL, or empty for the default | `settings:manage` |
+| `definitions.archive_url` | `https://codeload.github.com/Prowlarr/Indexers/zip`; the archive base, fetched at `{archiveUrl}/{commit}`. An https URL, or empty for the default | `settings:manage` |
+| `definitions.custom_folder` | none; absolute path to a user-supplied folder of definition files. Its definitions take priority over downloaded ones | `settings:manage` |
+| `definitions.sync_interval_hours` | `24`; hours between scheduled definition updates (1 to 8760) | `settings:manage` |
 
 ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
 setting exists yet.
@@ -143,7 +149,7 @@ Radarr `GET /movie` and Sonarr `GET /series` answers are streamed one item at a
 time, so memory does not grow with the source library size.
 
 Stored in their own tables, not in `settings`: root folders, quality
-profiles, quality definitions, custom formats, indexers, proxies, download clients
+profiles, quality definitions, custom formats, definitions, indexers, proxies, download clients
 (including "remove completed downloads"), import sources, import lists
 (design, ADR 0014), users, roles, API keys. One indexer field belongs here
 in spirit: `minimumDelaySeconds` on the indexer (0 to 86400, default 0)
