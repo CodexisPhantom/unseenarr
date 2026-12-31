@@ -84,6 +84,21 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 | Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry or manual match to another movie or to a show and its episodes in the queue | No |
 | Manual remove from the queue | `Removed` from any non-final state; refused with 409 `import_in_progress` while an import runs | Only when the remove request asks for it |
 | Indexer error during search | Skip that indexer, back off, do not fail the item | No |
+| Grab source attempt fails (fetch, or client refuses the release) | Try the next accepted source of the group; automatic searches then try the next accepted release, up to five attempts | No |
+
+## Grab attempts
+
+A grab tries the requested source first, then the other accepted sources of
+the same grouped release in order. Automatic searches then try the next
+accepted release in ranked order. A manual grab never switches to another
+release.
+
+- A grab makes at most five source attempts.
+- A failed release file fetch or a client refusal of the release moves to the
+  next attempt.
+- An unclear client answer, or any failure after the client accepted the
+  release, stops the grab so two downloads cannot start.
+- Each source attempt writes one row in the indexer history.
 
 ## Blocklist
 
