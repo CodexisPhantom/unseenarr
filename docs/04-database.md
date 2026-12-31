@@ -278,7 +278,7 @@ download link, a client whose stored secret cannot be read, a rejected,
 blocklisted or cutoff release, or an existing download. An existing-download
 conflict found after the release file was fetched also writes no grab row.
 Every source or release tried by a grab writes its own row. `source` names
-the flow that asked: `interactive` for a release list opened by a user or a
+the flow that asked: `interactive` for a release list or free-text search opened by a user or a
 manual grab, `automatic` for a missing search, search on add, retry after a
 failed download, compat search command or wanted selection, `rss` for the
 RSS sync and its grabs, and `test` for the indexer test endpoint. The test

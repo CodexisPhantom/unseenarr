@@ -2206,6 +2206,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/releases/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Free-text search across indexers. Results arrive as server-sent events:
+         *     `indexer` once per indexer with its releases or error, then `done`.
+         */
+        get: operations["search_releases"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/releases/search/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Options for the free-text search form. */
+        get: operations["search_options"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/requests": {
         parameters: {
             query?: never;
@@ -4461,19 +4498,73 @@ export interface components {
             /** Format: int32 */
             score: number;
         };
+        /** @description One free-text search result. Download URLs stay on the server. */
+        FreeTextRelease: {
+            /** Format: double */
+            ageHours?: number | null;
+            categories: number[];
+            /** Format: int32 */
+            files?: number | null;
+            freeleech: boolean;
+            /** Format: int32 */
+            grabs?: number | null;
+            guid: string;
+            /** @description Short-lived cache id to pass to grab. */
+            id: string;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /** Format: int32 */
+            leechers?: number | null;
+            /** @description Library movies and shows this result can be grabbed for. */
+            libraryMatches: components["schemas"]["LibraryMatch"][];
+            passwordProtected: boolean;
+            /** @description `torrent` or `usenet`. */
+            protocol: string;
+            /** @description UTC ISO 8601 publish timestamp, if reported by the indexer. */
+            publishedAt?: string | null;
+            /** Format: int32 */
+            seeders?: number | null;
+            /** Format: int64 */
+            size?: number | null;
+            title: string;
+        };
+        /** @description Options for the free-text search form. */
+        FreeTextSearchOptions: {
+            categories: components["schemas"]["SearchCategory"][];
+            indexers: components["schemas"]["SearchIndexer"][];
+        };
         /** @description Body of `POST /api/v1/releases/grab`. */
         GrabRequest: {
-            /** @description Release id from a manual search. */
+            /** @description Release id from a manual search or a free-text search result. */
             id: string;
+            /**
+             * Format: int32
+             * @description Match a free-text result to this library movie. The grab then uses
+             *     the movie's client category and profile and is imported normally.
+             */
+            movieId?: number | null;
+            /**
+             * Format: int32
+             * @description Match a free-text result to this library show. The grab then uses
+             *     the show's client category and profile and is imported normally.
+             */
+            showId?: number | null;
         };
-        /** @description The download row a grab created. */
+        /**
+         * @description The download row a grab created, or the client id for a free-text grab
+         *     with no library match.
+         */
         Grabbed: {
             /** @description The torrent hash, or the nzo id SABnzbd assigned. */
             clientDownloadId: string;
             /** Format: int32 */
             downloadClientId: number;
-            /** Format: int32 */
-            downloadId: number;
+            /**
+             * Format: int32
+             * @description The download row created; absent for a grab with no library match.
+             */
+            downloadId?: number | null;
         };
         GuideItem: {
             /** @description The snapshot taken when the item was last applied, when present. */
@@ -4808,6 +4899,14 @@ export interface components {
             indexerName: string;
             message: string;
         };
+        /** @description One indexer's answer in the search stream. */
+        IndexerStreamEvent: {
+            error?: components["schemas"]["IndexerSearchError"] | null;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            releases: components["schemas"]["FreeTextRelease"][];
+        };
         IndexerTestCategory: {
             /** Format: int32 */
             id: number;
@@ -4863,6 +4962,16 @@ export interface components {
         };
         LibraryBody: {
             name: string;
+        };
+        /** @description One library movie or show a result may be matched to. */
+        LibraryMatch: {
+            /** Format: int32 */
+            id: number;
+            /** @description `movie` or `show`. */
+            kind: string;
+            title: string;
+            /** Format: int32 */
+            year: number;
         };
         /** @description The request limits of a library: the stored overrides and the limits in force. */
         LibraryRequestLimits: {
@@ -6727,6 +6836,22 @@ export interface components {
              * @description Configured Usenet retention limit in days. Zero sets no limit.
              */
             retentionDays: number;
+        };
+        /** @description One standard Newznab category choice in the search form. */
+        SearchCategory: {
+            /** Format: int32 */
+            id: number;
+            name: string;
+        };
+        /** @description Final event of the search stream. */
+        SearchDoneEvent: {
+            indexers: number;
+        };
+        /** @description One indexer choice in the search form. */
+        SearchIndexer: {
+            /** Format: int32 */
+            id: number;
+            name: string;
         };
         /** @description The search settings. */
         SearchSettings: {
@@ -14725,6 +14850,83 @@ export interface operations {
             };
             /** @description The indexer did not return a usable release file, or the download client did not accept the release */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_releases: {
+        parameters: {
+            query?: {
+                /** @description Text to search for, 1 to 256 characters after trimming. */
+                query?: string;
+                /** @description Comma-separated Newznab category ids. Empty searches every category. */
+                categories?: string;
+                /**
+                 * @description Comma-separated indexer ids. Empty searches every enabled indexer
+                 *     with interactive search on.
+                 */
+                indexerIds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A server-sent event stream of indexer answers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_options: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Interactive indexers and categories */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreeTextSearchOptions"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

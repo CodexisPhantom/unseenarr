@@ -61,6 +61,8 @@ src/routes/
     wanted/                 missing movies and episodes and below-cutoff
                             items, paged on the server, with single and
                             selection search
+    search/                 free-text search across indexers with streaming
+                            results, filters, library matches and grabs
     add/                    search TMDB and add; the add dialog remembers the
                             last root folder and profile in localStorage
     assistant/              AI chat threads with streaming replies, owned by

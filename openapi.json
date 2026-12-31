@@ -7834,8 +7834,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -9128,6 +9128,105 @@
           }
         },
         "x-permission": "release:grab"
+      }
+    },
+    "/api/v1/releases/search": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Free-text search across indexers. Results arrive as server-sent events:\n`indexer` once per indexer with its releases or error, then `done`.",
+        "operationId": "search_releases",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Text to search for, 1 to 256 characters after trimming.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "categories",
+            "in": "query",
+            "description": "Comma-separated Newznab category ids. Empty searches every category.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "indexerIds",
+            "in": "query",
+            "description": "Comma-separated indexer ids. Empty searches every enabled indexer\nwith interactive search on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A server-sent event stream of indexer answers",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
+      }
+    },
+    "/api/v1/releases/search/options": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Options for the free-text search form.",
+        "operationId": "search_options",
+        "responses": {
+          "200": {
+            "description": "Interactive indexers and categories",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreeTextSearchOptions"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
       }
     },
     "/api/v1/requests": {
@@ -17545,6 +17644,142 @@
           }
         }
       },
+      "FreeTextRelease": {
+        "type": "object",
+        "description": "One free-text search result. Download URLs stay on the server.",
+        "required": [
+          "id",
+          "guid",
+          "title",
+          "indexerId",
+          "indexerName",
+          "protocol",
+          "categories",
+          "freeleech",
+          "passwordProtected",
+          "libraryMatches"
+        ],
+        "properties": {
+          "ageHours": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "freeleech": {
+            "type": "boolean"
+          },
+          "grabs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "guid": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Short-lived cache id to pass to grab."
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "libraryMatches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryMatch"
+            },
+            "description": "Library movies and shows this result can be grabbed for."
+          },
+          "passwordProtected": {
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`torrent` or `usenet`."
+          },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UTC ISO 8601 publish timestamp, if reported by the indexer."
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "FreeTextSearchOptions": {
+        "type": "object",
+        "description": "Options for the free-text search form.",
+        "required": [
+          "indexers",
+          "categories"
+        ],
+        "properties": {
+          "categories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchCategory"
+            }
+          },
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchIndexer"
+            }
+          }
+        }
+      },
       "GrabRequest": {
         "type": "object",
         "description": "Body of `POST /api/v1/releases/grab`.",
@@ -17554,15 +17789,30 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Release id from a manual search."
+            "description": "Release id from a manual search or a free-text search result."
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Match a free-text result to this library movie. The grab then uses\nthe movie's client category and profile and is imported normally."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Match a free-text result to this library show. The grab then uses\nthe show's client category and profile and is imported normally."
           }
         }
       },
       "Grabbed": {
         "type": "object",
-        "description": "The download row a grab created.",
+        "description": "The download row a grab created, or the client id for a free-text grab\nwith no library match.",
         "required": [
-          "downloadId",
           "downloadClientId",
           "clientDownloadId"
         ],
@@ -17576,8 +17826,12 @@
             "format": "int32"
           },
           "downloadId": {
-            "type": "integer",
-            "format": "int32"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The download row created; absent for a grab with no library match."
           }
         }
       },
@@ -18401,6 +18655,41 @@
           }
         }
       },
+      "IndexerStreamEvent": {
+        "type": "object",
+        "description": "One indexer's answer in the search stream.",
+        "required": [
+          "indexerId",
+          "indexerName",
+          "releases"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IndexerSearchError",
+                "description": "Set when the indexer failed or was skipped."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FreeTextRelease"
+            }
+          }
+        }
+      },
       "IndexerTestCategory": {
         "type": "object",
         "required": [
@@ -18560,6 +18849,33 @@
         "properties": {
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "LibraryMatch": {
+        "type": "object",
+        "description": "One library movie or show a result may be matched to.",
+        "required": [
+          "kind",
+          "id",
+          "title",
+          "year"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -23363,6 +23679,53 @@
             "type": "integer",
             "format": "int64",
             "description": "Configured Usenet retention limit in days. Zero sets no limit."
+          }
+        }
+      },
+      "SearchCategory": {
+        "type": "object",
+        "description": "One standard Newznab category choice in the search form.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchDoneEvent": {
+        "type": "object",
+        "description": "Final event of the search stream.",
+        "required": [
+          "indexers"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SearchIndexer": {
+        "type": "object",
+        "description": "One indexer choice in the search form.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

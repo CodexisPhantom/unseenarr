@@ -99,7 +99,11 @@ Implementation notes (`torznab.rs`):
   do not filter by show identity.
   RSS fetches with the deduplicated union
   of `categories` and `tv_categories`, so a feed that serves movies and
-  shows requests both category sets. Configured ids are sent as given and
+  shows requests both category sets. Free-text search sends `t=search` with
+  `q` and the query's category ids, or no `cat` when every category is
+  searched. Free-text results are cached with their download links on the
+  server. A grab with no library match goes to the download client under its
+  own `unseenarr-search` category and is never read by the importer. Configured ids are sent as given and
   are not filtered against the caps category list.
 - Paging (issue #726): the caps `<limits max= default=/>` sets the page size.
   A positive default is clamped to the max; when only one is set, that value

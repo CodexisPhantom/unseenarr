@@ -20,19 +20,25 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
 };
+use unseenarr_core::custom_format::{
+    release_info_from_parsed, release_info_from_parsed_tv, release_language_ids, score_release,
+};
 use unseenarr_core::indexer::{DownloadedRelease, IndexerRelease};
 use unseenarr_core::nzb;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::{QbClient, QbError};
 use unseenarr_core::quality::{Quality, SizeCheck};
+use unseenarr_core::release as movie_release;
 use unseenarr_core::sabnzbd::SabError;
-use unseenarr_core::scoring::Protocol;
+use unseenarr_core::scoring::{Protocol, matched_episode_ids, quality_of};
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use unseenarr_core::torrent;
+use unseenarr_core::tv_release;
 use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::access::{ReleaseGrab, Require, ensure_root_folder_access};
+use crate::audit::{Actor, ClientIp, Event, record};
 use crate::download_clients::{ConnectedClient, connect, qb_error, sab_error};
 use crate::error::Problem;
 use crate::indexer_factory::IndexerFactory;
@@ -64,11 +70,13 @@ pub(crate) async fn active_download(
         CachedTarget::Tv { episode_ids, .. } => {
             db::downloads::has_active_for_episodes(&state.db, episode_ids).await
         }
+        CachedTarget::Standalone => Ok(false),
     }
     .map_err(failed)?;
     Ok(already_active.then_some(match &release.target {
         CachedTarget::Movie { .. } => "The movie profile already has an active download",
         CachedTarget::Tv { .. } => "An episode in this release already has an active download",
+        CachedTarget::Standalone => "The release already has an active download",
     }))
 }
 
@@ -78,6 +86,10 @@ const SABNZBD: &str = "sabnzbd";
 const QBITTORRENT: &str = "qbittorrent";
 /// The protocol of Usenet releases.
 const USENET: &str = "usenet";
+/// The download client category for free-text grabs with no library match.
+/// Importer and queue only look at the client's configured category, so a
+/// release here is never picked up by the importer.
+pub const STANDALONE_CATEGORY: &str = "unseenarr-search";
 /// Listings to try while qBittorrent fetches a torrent URL itself.
 const ADDED_TORRENT_ATTEMPTS: usize = 10;
 /// Pause between two listings of the category.
@@ -295,15 +307,26 @@ pub(crate) fn client_lock_key(client_id: i32) -> String {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GrabRequest {
-    /// Release id from a manual search.
+    /// Release id from a manual search or a free-text search result.
     pub id: String,
+    /// Match a free-text result to this library movie. The grab then uses
+    /// the movie's client category and profile and is imported normally.
+    #[serde(default)]
+    pub movie_id: Option<i32>,
+    /// Match a free-text result to this library show. The grab then uses
+    /// the show's client category and profile and is imported normally.
+    #[serde(default)]
+    pub show_id: Option<i32>,
 }
 
-/// The download row a grab created.
+/// The download row a grab created, or the client id for a free-text grab
+/// with no library match.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Grabbed {
-    pub download_id: i32,
+    /// The download row created; absent for a grab with no library match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_id: Option<i32>,
     pub download_client_id: i32,
     /// The torrent hash, or the nzo id SABnzbd assigned.
     pub client_download_id: String,
@@ -328,38 +351,441 @@ pub struct Grabbed {
 pub async fn grab_release(
     caller: Require<ReleaseGrab>,
     State(state): State<AppState>,
+    ip: ClientIp,
     Json(body): Json<GrabRequest>,
 ) -> Result<Json<Grabbed>, Problem> {
+    if body.movie_id.is_some() && body.show_id.is_some() {
+        return Err(Problem::validation(
+            "movieId",
+            "set only one of movieId and showId",
+        ));
+    }
     let release = state
         .search_cache
         .get(&body.id)
         .ok_or_else(Problem::not_found)?;
-    let root_folder_id = match &release.target {
-        CachedTarget::Movie { movie_id, .. } => {
-            let movie = db::movies::find(&state.db, *movie_id)
-                .await
-                .map_err(failed)?
-                .ok_or_else(Problem::not_found)?;
-            movie.model.root_folder_id
-        }
-        CachedTarget::Tv { show_id, .. } => {
-            let show = db::shows::find(&state.db, *show_id)
-                .await
-                .map_err(failed)?
-                .ok_or_else(Problem::not_found)?;
-            show.root_folder_id
-        }
-    };
-    ensure_root_folder_access(&state, &caller, Permission::ReleaseGrab, root_folder_id).await?;
     let actor = crate::events::actor_of(&caller);
-    grab_cached(
-        &state,
-        &body.id,
-        &actor,
-        db::indexer_history::Source::Interactive,
-    )
-    .await
-    .map(Json)
+    let source = db::indexer_history::Source::Interactive;
+    let standalone = matches!(release.target, CachedTarget::Standalone);
+    if !standalone && (body.movie_id.is_some() || body.show_id.is_some()) {
+        return Err(Problem::validation(
+            "movieId",
+            "the release already has a library target",
+        ));
+    }
+    let grabbed = if standalone {
+        if let Some(movie_id) = body.movie_id {
+            let movie = db::movies::find(&state.db, movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            ensure_root_folder_access(
+                &state,
+                &caller,
+                Permission::ReleaseGrab,
+                movie.model.root_folder_id,
+            )
+            .await?;
+            let matched = matched_movie_release(&state, &release, &movie).await?;
+            grab_matched_cached(&state, &body.id, matched, &actor, source).await?
+        } else if let Some(show_id) = body.show_id {
+            let show = db::shows::find(&state.db, show_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            ensure_root_folder_access(
+                &state,
+                &caller,
+                Permission::ReleaseGrab,
+                show.root_folder_id,
+            )
+            .await?;
+            let matched = matched_show_release(&state, &release, &show).await?;
+            grab_matched_cached(&state, &body.id, matched, &actor, source).await?
+        } else {
+            if !caller.has(Permission::QueueManage) {
+                return Err(Problem::forbidden(Permission::QueueManage));
+            }
+            grab_standalone_cached(&state, &body.id, &actor, source).await?
+        }
+    } else {
+        let root_folder_id = match &release.target {
+            CachedTarget::Movie { movie_id, .. } => {
+                let movie = db::movies::find(&state.db, *movie_id)
+                    .await
+                    .map_err(failed)?
+                    .ok_or_else(Problem::not_found)?;
+                movie.model.root_folder_id
+            }
+            CachedTarget::Tv { show_id, .. } => {
+                let show = db::shows::find(&state.db, *show_id)
+                    .await
+                    .map_err(failed)?
+                    .ok_or_else(Problem::not_found)?;
+                show.root_folder_id
+            }
+            CachedTarget::Standalone => return Err(Problem::not_found()),
+        };
+        ensure_root_folder_access(&state, &caller, Permission::ReleaseGrab, root_folder_id).await?;
+        grab_cached(&state, &body.id, &actor, source).await?
+    };
+
+    let mut data = serde_json::json!({
+        "releaseTitle": release.title,
+        "indexerId": release.indexer_id,
+        "downloadClientId": grabbed.download_client_id,
+        "clientDownloadId": grabbed.client_download_id,
+        "standalone": standalone && body.movie_id.is_none() && body.show_id.is_none(),
+    });
+    if let Some(download_id) = grabbed.download_id {
+        data["downloadId"] = serde_json::json!(download_id);
+    }
+    if let Some(movie_id) = body.movie_id {
+        data["movieId"] = serde_json::json!(movie_id);
+    }
+    if let Some(show_id) = body.show_id {
+        data["showId"] = serde_json::json!(show_id);
+    }
+    let event = match grabbed.download_id {
+        Some(download_id) => Event::new("release.grabbed").target("download", download_id),
+        None => Event::new("release.grabbed").target("indexer", release.indexer_id),
+    }
+    .data(data);
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+
+    Ok(Json(grabbed))
+}
+
+/// Turns a free-text release into one scored against the movie's primary
+/// profile so the normal grab path records and imports it under that movie.
+async fn matched_movie_release(
+    state: &AppState,
+    release: &CachedRelease,
+    movie: &db::movies::Movie,
+) -> Result<CachedRelease, Problem> {
+    let profile = movie
+        .profiles
+        .iter()
+        .find(|profile| profile.is_primary)
+        .or_else(|| movie.profiles.first())
+        .ok_or_else(|| Problem::validation("movieId", "the movie has no quality profile"))?;
+    let input = crate::releases::scoring_input(state, movie, Some(profile.id)).await?;
+    let parsed = movie_release::parse(&release.title);
+    let quality = quality_of(&parsed);
+    let language_ids =
+        release_language_ids(&parsed.languages, movie.model.original_language.as_deref());
+    let size_bytes = release
+        .size
+        .and_then(|size| i64::try_from(size).ok())
+        .unwrap_or(0);
+    let info = release_info_from_parsed(
+        &release.title,
+        &parsed,
+        &language_ids,
+        size_bytes,
+        &release.indexer_flags,
+        Some(movie.model.year),
+    );
+    let custom_format_score = score_release(&input.scored_formats, &info);
+    let mut matched = release.clone();
+    matched.target = CachedTarget::Movie {
+        movie_id: movie.model.id,
+        movie_profile_id: profile.id,
+    };
+    matched.quality_id = quality.id();
+    matched.custom_format_score = custom_format_score;
+    matched.accepted = true;
+    matched.group = Vec::new();
+    Ok(matched)
+}
+
+/// Turns a free-text release into one for the episodes it covers on the show,
+/// using the show's primary profile like a TV search.
+async fn matched_show_release(
+    state: &AppState,
+    release: &CachedRelease,
+    show: &db::entities::shows::Model,
+) -> Result<CachedRelease, Problem> {
+    let parsed = tv_release::parse(&release.title);
+    let episodes = db::shows::episodes_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
+    let episode_refs = crate::tv_releases::tv_episode_refs(&episodes);
+    let episode_ids = matched_episode_ids(&parsed, &episode_refs);
+    if episode_ids.is_empty() {
+        return Err(Problem::validation(
+            "showId",
+            "the release matches no episode of the show",
+        ));
+    }
+    let input = crate::tv_releases::tv_scoring_input(state, show.id, None).await?;
+    let language_ids = release_language_ids(&parsed.languages, show.original_language.as_deref());
+    let size_bytes = release
+        .size
+        .and_then(|size| i64::try_from(size).ok())
+        .unwrap_or(0);
+    let info = release_info_from_parsed_tv(
+        &release.title,
+        &parsed,
+        &language_ids,
+        size_bytes,
+        &release.indexer_flags,
+    );
+    let custom_format_score = score_release(&input.scored_formats, &info);
+    let mut matched = release.clone();
+    matched.target = CachedTarget::Tv {
+        show_id: show.id,
+        episode_ids,
+        quality_profile_id: input.quality_profile_id,
+        show_profile_id: input.show_profile_id,
+    };
+    matched.quality_id = parsed.quality.id();
+    matched.custom_format_score = custom_format_score;
+    matched.accepted = true;
+    matched.group = Vec::new();
+    Ok(matched)
+}
+
+/// Stores a matched copy of a free-text release under a fresh id and runs the
+/// normal grab path. The original free-text cache id is spent on success.
+async fn grab_matched_cached(
+    state: &AppState,
+    original_id: &str,
+    matched: CachedRelease,
+    actor: &str,
+    source: db::indexer_history::Source,
+) -> Result<Grabbed, Problem> {
+    let id = crate::auth::hex(&rand::random::<[u8; 16]>());
+    state.search_cache.insert(id.clone(), matched);
+    match grab_cached(state, &id, actor, source).await {
+        Ok(grabbed) => {
+            let _ = state.search_cache.remove(original_id);
+            Ok(grabbed)
+        }
+        Err(problem) => {
+            let _ = state.search_cache.remove(&id);
+            Err(problem)
+        }
+    }
+}
+
+/// Grabs a free-text release with no library match into the standalone client
+/// category. The cache id is consumed on success and no download row is
+/// written, so the importer never sees it.
+async fn grab_standalone_cached(
+    state: &AppState,
+    id: &str,
+    actor: &str,
+    source: db::indexer_history::Source,
+) -> Result<Grabbed, Problem> {
+    let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
+    let mut attempts = GrabAttempts::new();
+    let result = send_standalone_to_client(state, &release, actor, source, &mut attempts)
+        .await
+        .map_err(GrabFailure::into_problem);
+    if result.is_ok() {
+        let _ = state.search_cache.remove(id);
+    }
+    result
+}
+
+/// Sends a free-text release with no library target to the chosen client's
+/// standalone category and records the indexer grab history row.
+async fn send_standalone_to_client(
+    state: &AppState,
+    release: &CachedRelease,
+    actor: &str,
+    source: db::indexer_history::Source,
+    attempts: &mut GrabAttempts,
+) -> Result<Grabbed, GrabFailure> {
+    let indexer = db::indexers::find(&state.db, release.indexer_id)
+        .await
+        .map_err(|error| GrabFailure::stop(failed(error)))?;
+    let usenet = release.protocol == USENET;
+    let clients = db::download_clients::list(&state.db)
+        .await
+        .map_err(|error| GrabFailure::stop(failed(error)))?;
+    let client = choose_client(&clients, usenet, &[]).ok_or_else(|| {
+        GrabFailure::stop(Problem::conflict(
+            "no_download_client",
+            "No enabled download client serves this release",
+        ))
+    })?;
+    if download_link(release).is_none() {
+        return Err(GrabFailure::retry(Problem::validation(
+            "id",
+            "the release has no download link",
+        )));
+    }
+    let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
+    if !attempts.take() {
+        return Err(GrabFailure::stop(Problem::internal()));
+    }
+    let started = Instant::now();
+    let result: Result<Grabbed, GrabFailure> = async {
+        let delivery = fetch_delivery(state, release, indexer.as_ref())
+            .await
+            .map_err(GrabFailure::retry)?;
+        let category = STANDALONE_CATEGORY.to_owned();
+        let expected_hash = match &delivery {
+            Delivery::TorrentFile { info_hash, .. } => {
+                Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
+            }
+            Delivery::Magnet { link, redirected } => {
+                let from_magnet = || {
+                    unseenarr_core::qbittorrent::magnet_hash(link)
+                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
+                };
+                let from_release = || {
+                    release
+                        .info_hash
+                        .as_deref()
+                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
+                };
+                if *redirected {
+                    from_magnet().or_else(from_release)
+                } else {
+                    from_release().or_else(from_magnet)
+                }
+            }
+            Delivery::NzbFile { .. } => None,
+        };
+        let client_guard = state.grabs.acquire(&client_lock_key(client.model.id)).await;
+        let listed = match &connected {
+            ConnectedClient::Qbittorrent(qbittorrent) => {
+                match qbittorrent.torrents(&category).await {
+                    Ok(torrents) => Some(Ok(torrents)),
+                    Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
+                        return Err(GrabFailure::stop(qb_error(error)));
+                    }
+                    Err(error) => Some(Err(error)),
+                }
+            }
+            ConnectedClient::Sabnzbd(_) => None,
+        };
+        let existing_hash = match &listed {
+            Some(Ok(torrents)) => expected_hash.as_deref().and_then(|hash| {
+                torrents
+                    .iter()
+                    .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
+                    .map(|torrent| torrent.hash.clone())
+            }),
+            _ => None,
+        };
+        let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
+        let client_download_id = match &connected {
+            ConnectedClient::Qbittorrent(qbittorrent) => {
+                let hash = match &delivery {
+                    Delivery::TorrentFile { bytes, info_hash } => {
+                        let filename = upload_filename(&release.title, "torrent");
+                        match qbittorrent.add_file(&category, &filename, bytes).await {
+                            Ok(()) => info_hash.clone(),
+                            Err(QbError::Rejected) => match existing_hash.clone() {
+                                Some(hash) => hash,
+                                None => {
+                                    return Err(qb_add_failure(
+                                        QbError::Rejected,
+                                        listing_without_expected,
+                                    ));
+                                }
+                            },
+                            Err(error) => {
+                                return Err(qb_add_failure(error, listing_without_expected));
+                            }
+                        }
+                    }
+                    Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
+                        Ok(Some(hash)) => hash,
+                        Ok(None) => match existing_hash.clone() {
+                            Some(hash) => hash,
+                            None => find_added_torrent(
+                                qbittorrent,
+                                &category,
+                                &release.title,
+                                expected_hash.as_deref(),
+                                ADDED_TORRENT_ATTEMPTS,
+                                ADDED_TORRENT_DELAY,
+                            )
+                            .await
+                            .map_err(GrabFailure::stop)?,
+                        },
+                        Err(error) => {
+                            match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
+                                (Some(_), Some(hash), QbError::Rejected) => hash.to_owned(),
+                                _ => return Err(qb_add_failure(error, listing_without_expected)),
+                            }
+                        }
+                    },
+                    Delivery::NzbFile { .. } => {
+                        return Err(GrabFailure::stop(Problem::new(
+                            StatusCode::BAD_GATEWAY,
+                            "release_rejected",
+                            "The download client refused the release",
+                        )));
+                    }
+                };
+                db::downloads::client_item_key(QBITTORRENT, &hash)
+            }
+            ConnectedClient::Sabnzbd(sabnzbd) => {
+                let Delivery::NzbFile { bytes } = &delivery else {
+                    return Err(GrabFailure::stop(Problem::new(
+                        StatusCode::BAD_GATEWAY,
+                        "release_rejected",
+                        "The download client refused the release",
+                    )));
+                };
+                sabnzbd
+                    .add_file(
+                        &category,
+                        &upload_filename(&release.title, "nzb"),
+                        bytes,
+                        Some(&release.title),
+                    )
+                    .await
+                    .map_err(sab_add_failure)?
+                    .ok_or_else(|| {
+                        GrabFailure::stop(Problem::new(
+                            StatusCode::BAD_GATEWAY,
+                            "client_download_id_missing",
+                            "SABnzbd accepted the NZB but returned no id",
+                        ))
+                    })?
+            }
+        };
+        drop(client_guard);
+        crate::events::emit(
+            state,
+            "release.grabbed",
+            serde_json::json!({
+                "standalone": true,
+                "releaseTitle": release.title,
+                "indexerId": release.indexer_id,
+                "downloadClientId": client.model.id,
+                "clientDownloadId": client_download_id,
+            }),
+            actor,
+            Some(&format!(
+                "standalone:{}:{}",
+                client.model.id, client_download_id
+            )),
+        )
+        .await;
+        Ok(Grabbed {
+            download_id: None,
+            download_client_id: client.model.id,
+            client_download_id,
+        })
+    }
+    .await;
+    crate::indexer_history::record_grab(
+        &state.indexer_history,
+        indexer.as_ref().map(|indexer| indexer.model.id),
+        &release.indexer_name,
+        source,
+        started,
+        result.is_ok(),
+    );
+    result
 }
 
 /// Grabs a cached release without an HTTP caller: the scheduler and the
@@ -505,6 +931,7 @@ async fn send_to_client_inner(
     let title_key = match &release.target {
         CachedTarget::Movie { movie_id, .. } => movie_title_lock_key(*movie_id),
         CachedTarget::Tv { show_id, .. } => show_title_lock_key(*show_id),
+        CachedTarget::Standalone => return Err(GrabFailure::stop(Problem::internal())),
     };
     let _title_guard = state.grabs.acquire(&title_key).await;
     let resolved = match &release.target {
@@ -520,6 +947,7 @@ async fn send_to_client_inner(
                 .map_err(|error| GrabFailure::stop(failed(error)))?
                 .ok_or_else(|| GrabFailure::stop(Problem::not_found()))?,
         ),
+        CachedTarget::Standalone => return Err(GrabFailure::stop(Problem::internal())),
     };
     if !release.accepted {
         return Err(GrabFailure::stop(Problem::validation(
@@ -541,6 +969,7 @@ async fn send_to_client_inner(
             Some(link) => format!("show-profile:{link}"),
             None => format!("show:{show_id}"),
         },
+        CachedTarget::Standalone => return Err(GrabFailure::stop(Problem::internal())),
     };
     let _guard = state.grabs.acquire(&lock_key).await;
     if let Some(message) = active_download(state, release)
@@ -956,6 +1385,9 @@ async fn send_to_client_inner(
                 )
                 .await
             }
+            CachedTarget::Standalone => {
+                return Err(GrabFailure::stop(Problem::internal()));
+            }
         };
         let download = match inserted {
             Ok(download) => {
@@ -993,7 +1425,7 @@ async fn send_to_client_inner(
             Resolved::Tv(show) => {
                 let episode_id = match &release.target {
                     CachedTarget::Tv { episode_ids, .. } => episode_ids.first().copied(),
-                    CachedTarget::Movie { .. } => None,
+                    CachedTarget::Movie { .. } | CachedTarget::Standalone => None,
                 };
                 db::history::record_grabbed_show(
                     &state.db,
@@ -1024,7 +1456,7 @@ async fn send_to_client_inner(
                 "showTitle": show.title,
                 "episodeIds": match &release.target {
                     CachedTarget::Tv { episode_ids, .. } => episode_ids.clone(),
-                    CachedTarget::Movie { .. } => Vec::new(),
+                    CachedTarget::Movie { .. } | CachedTarget::Standalone => Vec::new(),
                 },
                 "downloadId": download.id,
                 "releaseTitle": release.title,
@@ -1042,7 +1474,7 @@ async fn send_to_client_inner(
         )
         .await;
         Ok(Grabbed {
-            download_id: download.id,
+            download_id: Some(download.id),
             download_client_id: client.model.id,
             client_download_id,
         })
