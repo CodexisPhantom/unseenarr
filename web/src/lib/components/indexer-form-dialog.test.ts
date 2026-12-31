@@ -26,6 +26,10 @@ const existing: Indexer = {
 	priority: 10,
 	proxyId: null,
 	minimumDelaySeconds: 0,
+	minimumSeeders: 5,
+	seedRatio: 1.5,
+	seedTimeMinutes: 120,
+	seasonPackSeedTimeMinutes: 240,
 	consecutiveFailures: 0,
 	backoffUntil: null,
 	enabled: true,
@@ -174,5 +178,110 @@ describe('indexer-form-dialog', () => {
 				})
 			)
 		);
+	});
+
+	it('saves seed goals and the magnet preference for a new indexer', async () => {
+		post.mockResolvedValue({ data: {}, error: undefined } as never);
+		render(IndexerFormDialog, { props: { open: true, indexer: null } }, { wrapper: QueryWrapper });
+		await screen.findByLabelText('Name');
+
+		const minSeeders = screen.getByLabelText('Minimum seeders') as HTMLInputElement;
+		const ratio = screen.getByLabelText('Seed ratio') as HTMLInputElement;
+		const seedTime = screen.getByLabelText('Seed time (minutes)') as HTMLInputElement;
+		const packTime = screen.getByLabelText(
+			'Season pack seed time (minutes)'
+		) as HTMLInputElement;
+		const magnet = screen.getByRole('switch', { name: 'Prefer magnet link' }) as HTMLElement;
+		expect(minSeeders.value).toBe('');
+		expect(ratio.value).toBe('');
+		expect(seedTime.value).toBe('');
+		expect(packTime.value).toBe('');
+		expect(magnet.getAttribute('aria-checked')).toBe('true');
+
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Tracker' } });
+		await fireEvent.input(screen.getByLabelText('Torznab URL'), {
+			target: { value: 'http://prowlarr:9696/1/api' }
+		});
+		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'secret' } });
+		await fireEvent.input(minSeeders, { target: { value: '4' } });
+		await fireEvent.input(ratio, { target: { value: '1.5' } });
+		await fireEvent.input(seedTime, { target: { value: '90' } });
+		await fireEvent.input(packTime, { target: { value: '360' } });
+		await fireEvent.click(magnet);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledWith(
+				'/api/v1/indexers',
+				expect.objectContaining({
+					body: expect.objectContaining({
+						minimumSeeders: 4,
+						seedRatio: 1.5,
+						seedTimeMinutes: 90,
+						seasonPackSeedTimeMinutes: 360,
+						preferMagnet: false
+					})
+				})
+			)
+		);
+	});
+
+	it('loads seed goals and sends null when they are emptied', async () => {
+		patch.mockResolvedValue({ data: existing } as never);
+		render(
+			IndexerFormDialog,
+			{ props: { open: true, indexer: existing } },
+			{ wrapper: QueryWrapper }
+		);
+		await screen.findByLabelText('Name');
+
+		const minSeeders = screen.getByLabelText('Minimum seeders') as HTMLInputElement;
+		const ratio = screen.getByLabelText('Seed ratio') as HTMLInputElement;
+		const seedTime = screen.getByLabelText('Seed time (minutes)') as HTMLInputElement;
+		const packTime = screen.getByLabelText(
+			'Season pack seed time (minutes)'
+		) as HTMLInputElement;
+		expect(minSeeders.value).toBe('5');
+		expect(ratio.value).toBe('1.5');
+		expect(seedTime.value).toBe('120');
+		expect(packTime.value).toBe('240');
+
+		await fireEvent.input(minSeeders, { target: { value: '' } });
+		await fireEvent.input(ratio, { target: { value: '' } });
+		await fireEvent.input(seedTime, { target: { value: '' } });
+		await fireEvent.input(packTime, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await vi.waitFor(() =>
+			expect(patch).toHaveBeenCalledWith(
+				'/api/v1/indexers/{id}',
+				expect.objectContaining({
+					params: { path: { id: existing.id } },
+					body: expect.objectContaining({
+						minimumSeeders: null,
+						seedRatio: null,
+						seedTimeMinutes: null,
+						seasonPackSeedTimeMinutes: null,
+						preferMagnet: true
+					})
+				})
+			)
+		);
+	});
+
+	it('blocks a save with a negative seed goal and shows the error', async () => {
+		post.mockResolvedValue({ data: {}, error: undefined } as never);
+		render(IndexerFormDialog, { props: { open: true, indexer: null } }, { wrapper: QueryWrapper });
+		await screen.findByLabelText('Name');
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Tracker' } });
+		await fireEvent.input(screen.getByLabelText('Torznab URL'), {
+			target: { value: 'http://prowlarr:9696/1/api' }
+		});
+		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'secret' } });
+		await fireEvent.input(screen.getByLabelText('Minimum seeders'), { target: { value: '-1' } });
+
+		const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+		expect(save.disabled).toBe(true);
+		expect((await screen.findByRole('alert')).textContent).toContain('Minimum seeders');
 	});
 });

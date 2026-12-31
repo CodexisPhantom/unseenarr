@@ -97,6 +97,11 @@
 					'priority',
 					'proxyId',
 					'minimumDelaySeconds',
+					'minimumSeeders',
+					'seedRatio',
+					'seedTimeMinutes',
+					'seasonPackSeedTimeMinutes',
+					'preferMagnet',
 					'enableRss',
 					'enableAutomaticSearch',
 					'enableInteractiveSearch'
@@ -244,6 +249,70 @@
 					</p>
 				</div>
 			</div>
+			<fieldset class="grid gap-4 sm:grid-cols-2">
+				<legend class="mb-1 text-sm font-medium">Seed goals</legend>
+				<div class="grid gap-2">
+					<Label for="indexer-minimum-seeders">Minimum seeders</Label>
+					<Input
+						id="indexer-minimum-seeders"
+						type="number"
+						min={0}
+						step={1}
+						placeholder="Search setting"
+						bind:value={draft.minimumSeeders}
+					/>
+					<FieldError message={fieldErrors.minimumSeeders} />
+					<p class="text-xs text-muted-foreground">
+						Reject torrents with fewer seeders. Empty uses the search setting; 0 turns the check
+						off for this indexer.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-seed-ratio">Seed ratio</Label>
+					<Input
+						id="indexer-seed-ratio"
+						type="number"
+						min={0}
+						step="any"
+						placeholder="Client default"
+						bind:value={draft.seedRatio}
+					/>
+					<FieldError message={fieldErrors.seedRatio} />
+					<p class="text-xs text-muted-foreground">
+						Stop seeding at this ratio. Empty keeps the download client's global rule.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-seed-time">Seed time (minutes)</Label>
+					<Input
+						id="indexer-seed-time"
+						type="number"
+						min={0}
+						step={1}
+						placeholder="Client default"
+						bind:value={draft.seedTimeMinutes}
+					/>
+					<FieldError message={fieldErrors.seedTimeMinutes} />
+					<p class="text-xs text-muted-foreground">
+						Stop seeding after this many minutes. Empty keeps the download client's global rule.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-season-pack-seed-time">Season pack seed time (minutes)</Label>
+					<Input
+						id="indexer-season-pack-seed-time"
+						type="number"
+						min={0}
+						step={1}
+						placeholder="Seed time"
+						bind:value={draft.seasonPackSeedTimeMinutes}
+					/>
+					<FieldError message={fieldErrors.seasonPackSeedTimeMinutes} />
+					<p class="text-xs text-muted-foreground">
+						Use this seed time for season packs. Empty uses the seed time above.
+					</p>
+				</div>
+			</fieldset>
 			{#if tags.length > 0}
 				<fieldset class="grid gap-2">
 					<legend class="mb-1 text-sm font-medium">Tags</legend>
@@ -322,6 +391,20 @@
 					/>
 				</div>
 				<FieldError message={fieldErrors.enableInteractiveSearch} />
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-prefer-magnet">Prefer magnet link</Label>
+						<p id="indexer-prefer-magnet-description" class="text-xs text-muted-foreground">
+							Add a magnet link when a release has both a magnet and a torrent file.
+						</p>
+					</div>
+					<Switch
+						id="indexer-prefer-magnet"
+						aria-describedby="indexer-prefer-magnet-description"
+						bind:checked={draft.preferMagnet}
+					/>
+				</div>
+				<FieldError message={fieldErrors.preferMagnet} />
 				<div class="grid gap-2">
 					<Label for="indexer-proxy">Proxy</Label>
 					<Select.Root

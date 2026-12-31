@@ -40,6 +40,16 @@ export interface Draft {
   proxyId: number | null;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: number | null;
+  /** Releases below this many seeders are rejected. Null keeps the search setting. */
+  minimumSeeders: number | null;
+  /** Stop seeding at this ratio. Null keeps the download client's global rule. */
+  seedRatio: number | null;
+  /** Stop seeding after this many minutes. Null keeps the client's global rule. */
+  seedTimeMinutes: number | null;
+  /** Seed time for season packs in minutes. Null falls back to `seedTimeMinutes`. */
+  seasonPackSeedTimeMinutes: number | null;
+  /** Add a magnet link when a release has both a magnet and a torrent file. */
+  preferMagnet: boolean;
   enabled: boolean;
   /** Fetch releases from this indexer during RSS sync. */
   enableRss: boolean;
@@ -62,6 +72,11 @@ export function draftOf(indexer: Indexer | null): Draft {
     priority: indexer?.priority ?? 25,
     proxyId: indexer?.proxyId ?? null,
     minimumDelaySeconds: indexer?.minimumDelaySeconds ?? 0,
+    minimumSeeders: indexer?.minimumSeeders ?? null,
+    seedRatio: indexer?.seedRatio ?? null,
+    seedTimeMinutes: indexer?.seedTimeMinutes ?? null,
+    seasonPackSeedTimeMinutes: indexer?.seasonPackSeedTimeMinutes ?? null,
+    preferMagnet: indexer?.preferMagnet ?? true,
     enabled: indexer?.enabled ?? true,
     enableRss: indexer?.enableRss ?? true,
     enableAutomaticSearch: indexer?.enableAutomaticSearch ?? true,
@@ -84,6 +99,31 @@ function validMinimumDelaySeconds(value: number | null): value is number {
   return value !== null && Number.isInteger(value) && value >= 0 && value <= 86400;
 }
 
+function validOptionalWholeNumber(value: number | null): boolean {
+  return value === null || (Number.isInteger(value) && value >= 0);
+}
+
+function validOptionalRatio(value: number | null): boolean {
+  return value === null || (Number.isFinite(value) && value >= 0);
+}
+
+/** Why the seed goal fields cannot be saved, or an empty string. */
+function seedGoalProblem(draft: Draft): string {
+  if (!validOptionalWholeNumber(draft.minimumSeeders)) {
+    return 'Minimum seeders is a whole number of 0 or more, or empty.';
+  }
+  if (!validOptionalRatio(draft.seedRatio)) {
+    return 'Seed ratio is a number of 0 or more, or empty.';
+  }
+  if (!validOptionalWholeNumber(draft.seedTimeMinutes)) {
+    return 'Seed time is a whole number of minutes, 0 or more, or empty.';
+  }
+  if (!validOptionalWholeNumber(draft.seasonPackSeedTimeMinutes)) {
+    return 'Season pack seed time is a whole number of minutes, 0 or more, or empty.';
+  }
+  return '';
+}
+
 /** Why the form cannot be saved, or an empty string. */
 export function draftProblem(draft: Draft, editing: boolean): string {
   if (!isIndexerKind(draft.kind)) {
@@ -101,6 +141,8 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!validMinimumDelaySeconds(draft.minimumDelaySeconds)) {
     return 'Minimum delay is a whole number of seconds from 0 to 86400.';
   }
+  const goalProblem = seedGoalProblem(draft);
+  if (goalProblem) return goalProblem;
   if (!editing && draft.apiKey.trim() === '') return 'Enter the API key.';
   return '';
 }
@@ -119,6 +161,8 @@ export function requestBody(draft: Draft) {
   if (!validMinimumDelaySeconds(minimumDelaySeconds)) {
     throw new Error('Minimum delay is a whole number of seconds from 0 to 86400.');
   }
+  const goalProblem = seedGoalProblem(draft);
+  if (goalProblem) throw new Error(goalProblem);
   const apiKey = draft.apiKey.trim();
   return {
     name: draft.name.trim(),
@@ -130,6 +174,11 @@ export function requestBody(draft: Draft) {
     priority,
     proxyId: draft.proxyId,
     minimumDelaySeconds,
+    minimumSeeders: draft.minimumSeeders,
+    seedRatio: draft.seedRatio,
+    seedTimeMinutes: draft.seedTimeMinutes,
+    seasonPackSeedTimeMinutes: draft.seasonPackSeedTimeMinutes,
+    preferMagnet: draft.preferMagnet,
     enabled: draft.enabled,
     enableRss: draft.enableRss,
     enableAutomaticSearch: draft.enableAutomaticSearch,
