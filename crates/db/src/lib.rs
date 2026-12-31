@@ -34,6 +34,7 @@ pub mod history;
 pub mod import_exclusions;
 pub mod import_sources;
 pub mod indexer_history;
+pub mod indexer_usage;
 pub mod indexers;
 pub mod libraries;
 mod migration;
@@ -3184,24 +3185,8 @@ mod tests {
                 .expose(),
             "http://user:secret@proxy.example:8080"
         );
-        assert_eq!(
-            crate::indexers::find(&db, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            Some(proxy.model.id)
-        );
-        assert_eq!(
-            crate::indexers::find(&db, 2)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            None
-        );
+        assert_eq!(indexer_proxy_id(&db, 1).await, Some(proxy.model.id));
+        assert_eq!(indexer_proxy_id(&db, 2).await, None);
         let columns = table_columns(&db, "indexers").await;
         assert!(columns.contains(&"proxy_id".to_owned()));
         assert!(!columns.contains(&"use_proxy".to_owned()));
@@ -3290,15 +3275,7 @@ mod tests {
         .unwrap();
         migration::Migrator::up(&db, Some(1)).await.unwrap();
         assert!(crate::proxies::list(&db).await.unwrap().is_empty());
-        assert_eq!(
-            crate::indexers::find(&db, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            None
-        );
+        assert_eq!(indexer_proxy_id(&db, 1).await, None);
     }
 
     /// Opens a database at the schema just before `m0064_proxies`.
@@ -3311,6 +3288,19 @@ mod tests {
             .expect("the proxies migration") as u32;
         migration::Migrator::up(&db, Some(before)).await.unwrap();
         (db, dir)
+    }
+
+    async fn indexer_proxy_id(db: &DatabaseConnection, id: i32) -> Option<i32> {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "SELECT proxy_id FROM indexers WHERE id = ?",
+                [id.into()],
+            ))
+            .await
+            .unwrap()
+            .expect("the indexer row");
+        row.try_get::<Option<i32>>("", "proxy_id").unwrap()
     }
 
     async fn insert_legacy_indexer(db: &DatabaseConnection, id: i32, use_proxy: bool) {
@@ -3337,24 +3327,8 @@ mod tests {
         assert_eq!(placeholder.len(), 1);
         assert!(placeholder[0].model.url.is_empty());
         let placeholder_id = placeholder[0].model.id;
-        assert_eq!(
-            crate::indexers::find(&db, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            Some(placeholder_id)
-        );
-        assert_eq!(
-            crate::indexers::find(&db, 2)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            None
-        );
+        assert_eq!(indexer_proxy_id(&db, 1).await, Some(placeholder_id));
+        assert_eq!(indexer_proxy_id(&db, 2).await, None);
 
         let key = crate::secret::SecretKey::derive("test secret");
         let overrides = crate::settings::Overrides::from_vars([
@@ -3385,24 +3359,8 @@ mod tests {
             "http://user:env-secret@env.example:8080"
         );
         assert_eq!(proxy.indexer_count, 1);
-        assert_eq!(
-            crate::indexers::find(&db, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            Some(placeholder_id)
-        );
-        assert_eq!(
-            crate::indexers::find(&db, 2)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            None
-        );
+        assert_eq!(indexer_proxy_id(&db, 1).await, Some(placeholder_id));
+        assert_eq!(indexer_proxy_id(&db, 2).await, None);
     }
 
     #[tokio::test]
@@ -3453,15 +3411,7 @@ mod tests {
             !overridden[0].model.bypass_local,
             "the stored bypass stays when the environment sets no bypass"
         );
-        assert_eq!(
-            crate::indexers::find(&db, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .model
-                .proxy_id,
-            Some(proxy_id)
-        );
+        assert_eq!(indexer_proxy_id(&db, 1).await, Some(proxy_id));
 
         let both = crate::settings::Overrides::from_vars([
             (
@@ -3518,15 +3468,7 @@ mod tests {
             .unwrap();
         assert!(crate::proxies::list(&db).await.unwrap().is_empty());
         for id in [1, 2] {
-            assert_eq!(
-                crate::indexers::find(&db, id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .model
-                    .proxy_id,
-                None
-            );
+            assert_eq!(indexer_proxy_id(&db, id).await, None);
         }
     }
 

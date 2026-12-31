@@ -77,6 +77,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0063RetentionIndexes),
             Box::new(M0064Proxies),
             Box::new(M0065IndexerHistory),
+            Box::new(M0066IndexerLimits),
         ]
     }
 }
@@ -4506,5 +4507,87 @@ CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
              DROP TABLE IF EXISTS indexer_history",
         )
         .await
+    }
+}
+
+struct M0066IndexerLimits;
+
+impl MigrationName for M0066IndexerLimits {
+    fn name(&self) -> &str {
+        "m0066_indexer_limits"
+    }
+}
+
+/// Per-indexer query and grab limits, the window period of each limit and a
+/// request timeout (issue #724, docs/04-database.md, docs/08-integrations.md).
+/// Limits of 0 mean no limit, periods are `hour` or `day`, and a timeout of
+/// 30 seconds matches the default HTTP client bound. Existing indexers get
+/// no limits and the default timeout. `indexer_usage` holds the persisted
+/// counters of the current window so a restart keeps the count; deleting an
+/// indexer deletes its counters.
+#[async_trait::async_trait]
+impl MigrationTrait for M0066IndexerLimits {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "query_limit",
+            "ALTER TABLE indexers ADD COLUMN query_limit integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "query_limit_period",
+            "ALTER TABLE indexers ADD COLUMN query_limit_period text NOT NULL DEFAULT 'day'",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "grab_limit",
+            "ALTER TABLE indexers ADD COLUMN grab_limit integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "grab_limit_period",
+            "ALTER TABLE indexers ADD COLUMN grab_limit_period text NOT NULL DEFAULT 'day'",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "request_timeout_seconds",
+            "ALTER TABLE indexers ADD COLUMN request_timeout_seconds integer NOT NULL DEFAULT 30",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS indexer_usage (
+    indexer_id integer NOT NULL REFERENCES indexers (id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('query', 'grab')),
+    window_start text NOT NULL,
+    used integer NOT NULL DEFAULT 0 CHECK (used >= 0),
+    PRIMARY KEY (indexer_id, kind)
+);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS indexer_usage").await?;
+        drop_column_if_exists(manager, "indexers", "request_timeout_seconds").await?;
+        drop_column_if_exists(manager, "indexers", "grab_limit_period").await?;
+        drop_column_if_exists(manager, "indexers", "grab_limit").await?;
+        drop_column_if_exists(manager, "indexers", "query_limit_period").await?;
+        drop_column_if_exists(manager, "indexers", "query_limit").await
     }
 }
