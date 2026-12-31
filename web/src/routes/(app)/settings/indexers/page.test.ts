@@ -27,8 +27,22 @@ const statistics: IndexerStatistics = {
 			failures: 1,
 			averageAnswerMs: 42.5,
 			imports: 1,
-			currentHour: { queries: 1, grabs: 0 },
-			currentDay: { queries: 4, grabs: 2 }
+			currentHour: {
+				queries: 1,
+				grabs: 0,
+				queryLimit: 0,
+				queryPeriod: 'day',
+				grabLimit: 0,
+				grabPeriod: 'day'
+			},
+			currentDay: {
+				queries: 4,
+				grabs: 2,
+				queryLimit: 0,
+				queryPeriod: 'day',
+				grabLimit: 0,
+				grabPeriod: 'day'
+			}
 		}
 	]
 };
@@ -180,6 +194,54 @@ describe('IndexersPage', () => {
 			(call) => call[0] === '/api/v1/indexers/statistics'
 		);
 		expect(statsCall?.[1]).toEqual({ params: { query: { period: 'day' } } });
+	});
+
+	it('switches the statistics period and shows an idle row', async () => {
+		const idle = {
+			...statistics.indexers[0],
+			indexerId: 2,
+			indexerName: 'Idle',
+			queries: 0,
+			grabs: 0,
+			failures: 0,
+			averageAnswerMs: 0,
+			imports: 0,
+			currentHour: { ...statistics.indexers[0].currentHour, queries: 0, grabs: 0 },
+			currentDay: { ...statistics.indexers[0].currentDay, queries: 0, grabs: 0 }
+		};
+		get.mockImplementation((async (
+			path: string,
+			options?: { params?: { query?: { period?: string } } }
+		) => {
+			if (path === '/api/v1/indexers') return { data: [indexer], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/indexers/statistics') {
+				const selected = options?.params?.query?.period ?? 'day';
+				return {
+					data: {
+						...statistics,
+						period: selected,
+						indexers: [...statistics.indexers, idle]
+					},
+					error: undefined
+				};
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText('Idle')).toBeTruthy();
+		expect(screen.getByText('0 ms')).toBeTruthy();
+		const trigger = screen.getByRole('combobox', { name: 'Period' });
+		await fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+		const option = await screen.findByRole('option', { name: 'Last 7 days' });
+		await fireEvent.pointerDown(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await fireEvent.pointerUp(option, { pointerType: 'mouse', clientX: 0, clientY: 0 });
+		await waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/indexers/statistics', {
+				params: { query: { period: 'week' } }
+			})
+		);
 	});
 });
 

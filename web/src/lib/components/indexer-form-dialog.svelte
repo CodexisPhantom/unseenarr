@@ -83,6 +83,7 @@
 			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
 			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
 			open = false;
 		},
@@ -269,7 +270,7 @@
 					/>
 					<FieldError message={fieldErrors.queryLimit} />
 					<p class="text-xs text-muted-foreground">
-						Maximum queries per period. 0 means no limit.
+						Maximum queries per period. 0 means no limit. One query counts an Unseenarr operation (a search with its extra requests, an RSS sync or a test), not each tracker request.
 					</p>
 				</div>
 				<div class="grid gap-2">
@@ -304,7 +305,7 @@
 					/>
 					<FieldError message={fieldErrors.grabLimit} />
 					<p class="text-xs text-muted-foreground">
-						Maximum grabs per period. 0 means no limit.
+						Maximum grabs per period. 0 means no limit. One grab counts one release sent to a download client.
 					</p>
 				</div>
 				<div class="grid gap-2">

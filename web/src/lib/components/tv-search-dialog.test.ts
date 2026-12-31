@@ -233,9 +233,17 @@ describe('TvSearchDialog', () => {
 
 	it('omits profileId when the show has no profiles and lists indexer errors', async () => {
 		signIn([]);
+		const availableAgain = '2026-12-31T12:00:00.000Z';
 		get.mockResolvedValue({
 			data: tvReleases({
-				indexerErrors: [{ indexerId: 3, indexerName: 'Slow Indexer', message: 'timed out' }]
+				indexerErrors: [
+					{
+						indexerId: 3,
+						indexerName: 'Slow Indexer',
+						message: 'timed out',
+						availableAgain
+					}
+				]
 			}),
 			error: undefined,
 			response: { status: 200 }
@@ -255,6 +263,9 @@ describe('TvSearchDialog', () => {
 		);
 
 		expect(await screen.findByText(/timed out/)).toBeTruthy();
+		expect(
+			screen.getByText(`Available again ${new Date(availableAgain).toLocaleString()}`)
+		).toBeTruthy();
 		expect(get).toHaveBeenCalledExactlyOnceWith('/api/v1/episodes/{episode_id}/releases', {
 			params: { path: { episode_id: 101 }, query: {} }
 		});

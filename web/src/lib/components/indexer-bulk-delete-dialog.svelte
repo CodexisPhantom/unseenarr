@@ -31,8 +31,9 @@
 			if (error || !data) throw problemError(error, 'The indexers could not be deleted.');
 			return data;
 		},
-		onSuccess: async (data) => {
-			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
+		onSuccess: (data) => {
+			void queryClient.invalidateQueries({ queryKey: ['indexers'] });
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
 			ondeleted?.(data);
 			open = false;
 		},

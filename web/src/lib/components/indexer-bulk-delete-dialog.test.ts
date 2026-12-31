@@ -37,6 +37,7 @@ describe('indexer-bulk-delete-dialog', () => {
 		const ondeleted = vi.fn();
 		const client = new QueryClient();
 		client.setQueryData(['indexers'], []);
+		client.setQueryData(['indexer-statistics'], {});
 		render(
 			IndexerBulkDeleteDialog,
 			{ props: { open: true, indexers, ondeleted } },
@@ -60,6 +61,7 @@ describe('indexer-bulk-delete-dialog', () => {
 			])
 		);
 		expect(client.getQueryState(['indexers'])?.isInvalidated).toBe(true);
+		expect(client.getQueryState(['indexer-statistics'])?.isInvalidated).toBe(true);
 	});
 
 	it('shows why a delete failed and stays open', async () => {

@@ -232,4 +232,38 @@ describe('MovieSearchDialog', () => {
 		const grab = screen.getByRole('button', { name: /^Grab / });
 		expect(grab.hasAttribute('disabled')).toBe(true);
 	});
+
+	it('shows the limit reset time in local time', async () => {
+		signIn([]);
+		const availableAgain = '2026-12-31T12:00:00.000Z';
+		get.mockResolvedValue({
+			data: {
+				...movieReleases([]),
+				indexerErrors: [
+					{
+						indexerId: 1,
+						indexerName: 'Alpha',
+						message: 'Query limit reached',
+						availableAgain
+					}
+				]
+			},
+			error: undefined,
+			response: { status: 200 }
+		} as never);
+		render(
+			MovieSearchDialog,
+			{
+				props: {
+					open: true,
+					movie,
+					profileNames: [{ id: 5, name: 'HD-1080p' }]
+				}
+			},
+			{ wrapper: QueryWrapper }
+		);
+		expect(
+			await screen.findByText(`Available again ${new Date(availableAgain).toLocaleString()}`)
+		).toBeTruthy();
+	});
 });

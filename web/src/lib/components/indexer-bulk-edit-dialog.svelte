@@ -185,6 +185,7 @@
 			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
 			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
 			onsaved?.();
 			open = false;
@@ -360,6 +361,9 @@
 
 				<Field.FieldSet>
 					<Field.FieldLegend variant="label">Limits and timeout</Field.FieldLegend>
+					<Field.FieldDescription>
+						Limits count Unseenarr operations, not each tracker request.
+					</Field.FieldDescription>
 					<Field.Field>
 						<Field.FieldLabel for="bulk-indexer-query-limit">Query limit</Field.FieldLabel>
 						<Input

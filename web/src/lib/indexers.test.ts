@@ -105,10 +105,21 @@ describe('statistics helpers', () => {
   it('formats average answer time and limit use', () => {
     expect(formatAnswerMs(0)).toBe('0 ms');
     expect(formatAnswerMs(42.5)).toBe('42.5 ms');
+    expect(formatAnswerMs(999.96)).toBe('1 s');
     expect(formatAnswerMs(1000)).toBe('1 s');
     expect(formatAnswerMs(1250)).toBe('1.3 s');
-    expect(formatLimitUse({ queries: 1, grabs: 0 })).toBe('1 query, 0 grabs');
-    expect(formatLimitUse({ queries: 4, grabs: 2 })).toBe('4 queries, 2 grabs');
+    const unlimited = { queries: 1, grabs: 0, queryLimit: 0, queryPeriod: 'day', grabLimit: 0, grabPeriod: 'day' };
+    expect(formatLimitUse(unlimited)).toBe('1 query, 0 grabs');
+    expect(
+      formatLimitUse({
+        queries: 4,
+        grabs: 2,
+        queryLimit: 10,
+        queryPeriod: 'day',
+        grabLimit: 5,
+        grabPeriod: 'hour'
+      })
+    ).toBe('4 queries (10/day), 2 grabs (5/hour)');
   });
 });
 

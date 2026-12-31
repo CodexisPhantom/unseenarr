@@ -23,15 +23,19 @@ export function formatAnswerMs(milliseconds: number): string {
   if (!Number.isFinite(milliseconds) || milliseconds <= 0) return '0 ms';
   if (milliseconds < 1000) {
     const rounded = Math.round(milliseconds * 10) / 10;
-    return `${rounded} ms`;
+    if (rounded < 1000) return `${rounded} ms`;
   }
   return `${Math.round(milliseconds / 100) / 10} s`;
 }
 
-/** Query and grab counts for one limit window. */
+/** Query and grab counts for one limit window, with each configured limit. */
 export function formatLimitUse(use: IndexerLimitUse): string {
-  const queries = `${use.queries} ${use.queries === 1 ? 'query' : 'queries'}`;
-  const grabs = `${use.grabs} ${use.grabs === 1 ? 'grab' : 'grabs'}`;
+  const queries = `${use.queries} ${use.queries === 1 ? 'query' : 'queries'}${
+    use.queryLimit > 0 ? ` (${use.queryLimit}/${use.queryPeriod})` : ''
+  }`;
+  const grabs = `${use.grabs} ${use.grabs === 1 ? 'grab' : 'grabs'}${
+    use.grabLimit > 0 ? ` (${use.grabLimit}/${use.grabPeriod})` : ''
+  }`;
   return `${queries}, ${grabs}`;
 }
 

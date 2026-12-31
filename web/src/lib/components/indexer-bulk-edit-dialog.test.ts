@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
@@ -131,6 +132,23 @@ describe('indexer-bulk-edit-dialog', () => {
 				body: { ids: [5], proxyId: null }
 			})
 		);
+	});
+
+	it('invalidates the indexer list and statistics after saving', async () => {
+		const client = new QueryClient();
+		client.setQueryData(['indexers'], []);
+		client.setQueryData(['indexer-statistics'], {});
+		render(
+			IndexerBulkEditDialog,
+			{ props: { open: true, ids: [5], tags: [], proxies: [] } },
+			{ wrapper: QueryWrapper, wrapperProps: { client } }
+		);
+		await fireEvent.input(screen.getByLabelText('Priority'), { target: { value: '7' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to 1 indexer' }));
+		await vi.waitFor(() =>
+			expect(client.getQueryState(['indexer-statistics'])?.isInvalidated).toBe(true)
+		);
+		expect(client.getQueryState(['indexers'])?.isInvalidated).toBe(true);
 	});
 
 	it('refuses a priority outside 1 to 50', async () => {

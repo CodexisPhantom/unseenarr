@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
@@ -314,6 +315,29 @@ describe('indexer-form-dialog', () => {
 				})
 			)
 		);
+	});
+
+	it('invalidates the indexer list and statistics after saving', async () => {
+		const client = new QueryClient();
+		client.setQueryData(['indexers'], []);
+		client.setQueryData(['indexer-statistics'], {});
+		post.mockResolvedValue({ data: {}, error: undefined } as never);
+		render(
+			IndexerFormDialog,
+			{ props: { open: true, indexer: null } },
+			{ wrapper: QueryWrapper, wrapperProps: { client } }
+		);
+		await screen.findByLabelText('Name');
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Tracker' } });
+		await fireEvent.input(screen.getByLabelText('Torznab URL'), {
+			target: { value: 'http://prowlarr:9696/1/api' }
+		});
+		await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'secret' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() =>
+			expect(client.getQueryState(['indexer-statistics'])?.isInvalidated).toBe(true)
+		);
+		expect(client.getQueryState(['indexers'])?.isInvalidated).toBe(true);
 	});
 
 	it('blocks a save with a negative seed goal and shows the error', async () => {

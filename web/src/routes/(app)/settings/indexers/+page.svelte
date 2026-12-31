@@ -10,7 +10,7 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Field from '#lib/components/ui/field/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import {
@@ -106,7 +106,11 @@
 		onError: (error, indexer) => {
 			results[indexer.id] = { ok: false, text: error.message || 'The test failed.' };
 		},
-		onSettled: () => (testing = null)
+		onSettled: async () => {
+			testing = null;
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
+			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
+		}
 	}));
 	const remove = createMutation(() => ({
 		mutationFn: async (indexer: Indexer) => {
@@ -117,7 +121,10 @@
 		},
 		onSuccess: () => (failure = ''),
 		onError: (error) => (failure = error.message),
-		onSettled: () => queryClient.invalidateQueries({ queryKey: ['indexers'] })
+		onSettled: async () => {
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
+			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
+		}
 	}));
 	const bulkTest = createMutation(() => ({
 		mutationFn: async (ids: number[]) => {
@@ -132,7 +139,11 @@
 			for (const outcome of outcomes) next[outcome.id] = indexerTestOutcome(outcome);
 			results = next;
 		},
-		onError: (error) => (failure = error.message || 'The test failed.')
+		onError: (error) => (failure = error.message || 'The test failed.'),
+		onSettled: async () => {
+			void queryClient.invalidateQueries({ queryKey: ['indexer-statistics'] });
+			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
+		}
 	}));
 
 	const selectedIndexers = $derived(
@@ -353,11 +364,13 @@
 			<h2 class="text-lg font-semibold">Statistics</h2>
 			<p class="mt-1 text-sm text-muted-foreground">
 				Requests, grabs and failures from the indexer history. Current limit use counts queries and
-				grabs in the current UTC hour and day.
+				grabs in the current UTC hour and day. Limits count Unseenarr operations, not the HTTP
+				requests one operation makes to the tracker. The average answer time includes failed rows,
+				and imports come from downloads that ended in imported.
 			</p>
 		</div>
-		<div class="grid gap-1.5">
-			<Label for="indexer-statistics-period">Period</Label>
+		<Field.Field class="w-44">
+			<Field.FieldLabel for="indexer-statistics-period">Period</Field.FieldLabel>
 			<Select.Root
 				type="single"
 				value={period}
@@ -365,16 +378,18 @@
 					if (value) period = value as IndexerPeriod;
 				}}
 			>
-				<Select.Trigger id="indexer-statistics-period" class="w-44">
+				<Select.Trigger id="indexer-statistics-period" class="w-full">
 					{periodLabel}
 				</Select.Trigger>
 				<Select.Content>
-					{#each INDEXER_PERIODS as option (option.value)}
-						<Select.Item value={option.value} label={option.label} />
-					{/each}
+					<Select.Group>
+						{#each INDEXER_PERIODS as option (option.value)}
+							<Select.Item value={option.value} label={option.label} />
+						{/each}
+					</Select.Group>
 				</Select.Content>
 			</Select.Root>
-		</div>
+		</Field.Field>
 	</div>
 
 	{#if statistics.isPending}

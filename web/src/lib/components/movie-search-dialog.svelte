@@ -11,6 +11,7 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import type { Movie } from '#lib/library.js';
 	import {
+		availableAgainText,
 		filterByQuality,
 		formatAge,
 		formatScore,
@@ -194,7 +195,14 @@
 		{#if search.data && search.data.indexerErrors.length > 0}
 			<ul role="alert" class="grid gap-1 rounded-md border border-destructive/40 p-3 text-sm text-destructive">
 				{#each search.data.indexerErrors as problem (problem.indexerId)}
-					<li><strong>{problem.indexerName}</strong>: {problem.message}</li>
+					<li>
+						<strong>{problem.indexerName}</strong>: {problem.message}
+						{#if problem.availableAgain}
+							<span class="block text-xs">
+								Available again {availableAgainText(problem.availableAgain)}
+							</span>
+						{/if}
+					</li>
 				{/each}
 			</ul>
 		{/if}
