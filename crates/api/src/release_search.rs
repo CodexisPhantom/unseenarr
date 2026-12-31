@@ -34,6 +34,9 @@ use crate::releases::IndexerSearchError;
 
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_MATCHES: usize = 5;
+/// Most releases one free-text indexer answer caches, so a single large
+/// answer cannot evict the rest of the search cache.
+const MAX_RELEASES_PER_INDEXER: usize = 100;
 
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "release search");
@@ -563,6 +566,9 @@ pub async fn search_releases(
                     let mut releases = Vec::with_capacity(found.len());
                     let mut cache_entries = Vec::with_capacity(found.len());
                     for release in found {
+                        if cache_entries.len() >= MAX_RELEASES_PER_INDEXER {
+                            break;
+                        }
                         let too_few_seeders = indexer_minimum_seeders > 0
                             && release.protocol == Protocol::Torrent
                             && release

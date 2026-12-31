@@ -3262,6 +3262,11 @@ async fn pre_flight_skips_do_not_spend_the_attempt_budget() {
 async fn grab_sends_the_indexer_seed_goals_to_qbittorrent() {
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/setShareLimits"))
         .and(body_string_contains(format!("hashes={HASH}")))
@@ -3270,6 +3275,47 @@ async fn grab_sends_the_indexer_seed_goals_to_qbittorrent() {
         .and(body_string_contains("inactiveSeedingTimeLimit=-2"))
         .respond_with(ResponseTemplate::new(200))
         .expect(1)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "seedRatio": 1.5, "seedTimeMinutes": 90 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_id = indexer_id;
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn an_existing_torrent_keeps_its_share_limits() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
         .mount(&server)
         .await;
     let app = App::new(SearchCache::new()).await;

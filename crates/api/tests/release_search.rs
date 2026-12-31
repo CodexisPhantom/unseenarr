@@ -8,7 +8,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{
-    audit_log, downloads, quality_profiles, role_permissions, roles, root_folders, user_roles,
+    audit_log, downloads, episodes, indexers, quality_profiles, role_permissions, roles,
+    root_folders, seasons, shows, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -139,6 +140,17 @@ impl App {
 
     /// A user with a new role holding `permissions`. Returns the cookie.
     async fn member(&self, email: &str, permissions: &[&str]) -> String {
+        self.member_in_libraries(email, permissions, &[]).await
+    }
+
+    /// A user whose role grants `permissions` only in `library_ids`. An
+    /// empty list grants them for all libraries.
+    async fn member_in_libraries(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_ids: &[i32],
+    ) -> String {
         self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let (status, cookie, reply) = self
@@ -166,14 +178,126 @@ impl App {
             .unwrap();
         }
         user_roles::ActiveModel {
-            user_id: Set(user_id),
+            user_id: Set(user_id.clone()),
             role_id: Set(role.id),
-            all_libraries: Set(true),
+            all_libraries: Set(library_ids.is_empty()),
         }
         .insert(&self.state.db)
         .await
         .unwrap();
+        for library_id in library_ids {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id.clone()),
+                role_id: Set(role.id),
+                library_id: Set(*library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
         cookie.unwrap()
+    }
+
+    async fn add_sab_client(&self, server: &MockServer) -> i32 {
+        db::download_clients::create(
+            &self.state.db,
+            db::download_clients::Values {
+                name: "Sab".into(),
+                kind: "sabnzbd".into(),
+                url: server.uri(),
+                username: None,
+                password: None,
+                api_key: Some(db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new("sabkey"),
+                )),
+                category: CLIENT_CATEGORY.into(),
+                remote_path: None,
+                local_path: None,
+                enabled: true,
+                remove_completed: false,
+                priority: 25,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+
+    async fn seed_show(&self) -> (i32, Vec<i32>) {
+        let folder = root_folders::ActiveModel {
+            path: Set("/shows-search-test".into()),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let show = shows::ActiveModel {
+            tvdb_id: Set(Some(78804)),
+            tmdb_id: Set(Some(1399)),
+            imdb_id: Set(Some("tt0944947".into())),
+            metadata_provider: Set("tvdb".into()),
+            title: Set("Example Show".into()),
+            original_title: Set(None),
+            sort_title: Set("example show".into()),
+            year: Set(2026),
+            overview: Set(None),
+            runtime: Set(Some(60)),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            network: Set(None),
+            poster_path: Set(None),
+            season_folder: Set(true),
+            root_folder_id: Set(folder.id),
+            folder_name: Set("Example Show".into()),
+            monitored: Set(true),
+            monitor_new_items: Set("all".into()),
+            refreshed_at: Set(None),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let episode = episodes::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            episode_number: Set(1),
+            title: Set("Episode 1".into()),
+            air_date: Set(Some("2026-01-01".into())),
+            runtime: Set(Some(60)),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        (show.id, vec![episode.id])
+    }
+
+    async fn set_indexer_backoff(&self, indexer_id: i64) {
+        let stored = db::indexers::find(&self.state.db, i32::try_from(indexer_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: indexers::ActiveModel = stored.model.into();
+        active.backoff_until = Set(Some("2999-01-01T00:00:00.000Z".into()));
+        active.consecutive_failures = Set(2);
+        active.update(&self.state.db).await.unwrap();
     }
 
     async fn seed_movie(&self) -> (i32, i32) {
@@ -835,4 +959,331 @@ async fn a_free_text_result_matched_to_a_movie_grabs_through_the_normal_path() {
     assert_eq!(data["standalone"], false);
     assert_eq!(data["movieId"], movie_id);
     server.verify().await;
+}
+
+#[tokio::test]
+async fn standalone_grab_sends_the_indexer_seed_goals() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, "unseenarr-search", 1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .and(body_string_contains(format!("hashes={HASH}")))
+        .and(body_string_contains("ratioLimit=1.5"))
+        .and(body_string_contains("seedingTimeLimit=90"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    app.add_client(&server).await;
+    let indexer_id = app
+        .add_indexer(json!({
+            "name": "Alpha",
+            "url": "http://alpha.test/api",
+            "apiKey": "alpha-key",
+            "seedRatio": 1.5,
+            "seedTimeMinutes": 90,
+        }))
+        .await;
+    let mut release = standalone_release("Some.Album.2024.FLAC");
+    release.indexer_id = i32::try_from(indexer_id).unwrap();
+    app.state.search_cache.insert("free-seed".into(), release);
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "free-seed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn concurrent_grabs_of_one_cache_id_send_once() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, "unseenarr-search", 1).await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "free-once".into(),
+        standalone_release("Some.Album.2024.FLAC"),
+    );
+    let path = "/api/v1/releases/grab";
+    let (first, second) = tokio::join!(
+        app.owner(Method::POST, path, Some(json!({ "id": "free-once" }))),
+        app.owner(Method::POST, path, Some(json!({ "id": "free-once" }))),
+    );
+    let statuses = [first.0, second.0];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "{first:?} {second:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::NOT_FOUND)
+            .count(),
+        1,
+        "{first:?} {second:?}"
+    );
+    assert!(app.state.search_cache.get("free-once").is_none());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn standalone_grab_needs_queue_manage_on_all_libraries() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, "unseenarr-search", 0).await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "free-scoped".into(),
+        standalone_release("Some.Album.2024.FLAC"),
+    );
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let cookie = app
+        .member_in_libraries(
+            "scoped@example.com",
+            &["release:grab", "queue:manage"],
+            &[library_id],
+        )
+        .await;
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(&cookie),
+            Some(json!({ "id": "free-scoped" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["requiredPermission"], "queue:manage", "{reply}");
+    assert!(app.state.search_cache.get("free-scoped").is_some());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_matched_grab_into_a_disallowed_library_is_not_found() {
+    let app = App::new().await;
+    let (movie_id, _) = app.seed_movie().await;
+    let other = db::libraries::create(&app.state.db, "Other".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let cookie = app
+        .member_in_libraries("scoped@example.com", &["release:grab"], &[other])
+        .await;
+    app.state.search_cache.insert(
+        "free-disallowed".into(),
+        standalone_release("The.Matrix.1999.1080p.BluRay.x264-ALPHA"),
+    );
+    let (status, _, reply) = app
+        .send(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(&cookie),
+            Some(json!({ "id": "free-disallowed", "movieId": movie_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert!(app.state.search_cache.get("free-disallowed").is_some());
+}
+
+#[tokio::test]
+async fn free_text_search_skips_a_backed_off_indexer() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let indexer_id = app
+        .add_indexer(json!({
+            "name": "Alpha",
+            "url": server.uri(),
+            "apiKey": "alpha-key",
+            "categories": [2000],
+        }))
+        .await;
+    app.set_indexer_backoff(indexer_id).await;
+    let (status, _, _, bytes) = app
+        .raw(
+            Method::GET,
+            "/api/v1/releases/search?query=matrix",
+            Some(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = sse_events(&bytes);
+    let error = &events[0].1["error"];
+    assert_eq!(error["indexerId"], indexer_id, "{events:?}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Temporarily backed off")),
+        "{events:?}"
+    );
+    assert!(error["backoffUntil"].is_string(), "{events:?}");
+    assert_eq!(events[0].1["releases"], json!([]), "{events:?}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_free_text_result_matched_to_a_show_grabs_through_the_normal_path() {
+    let app = App::new().await;
+    let (show_id, episode_ids) = app.seed_show().await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, CLIENT_CATEGORY, 1).await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "free-show".into(),
+        standalone_release("Example.Show.S01E01.1080p.WEBDL.x264-GRP"),
+    );
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "free-show", "showId": show_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("matched grab creates a download row");
+    assert_eq!(download.show_id, Some(show_id));
+    let linked = db::shows::episodes_of_download(&app.state.db, download_id)
+        .await
+        .unwrap();
+    assert_eq!(linked.iter().map(|e| e.id).collect::<Vec<_>>(), episode_ids);
+    assert!(app.state.search_cache.get("free-show").is_none());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn matching_a_free_text_result_to_a_show_that_matches_no_episode_is_refused() {
+    let app = App::new().await;
+    let (show_id, _) = app.seed_show().await;
+    app.state.search_cache.insert(
+        "free-no-episode".into(),
+        standalone_release("Some.Album.2024.FLAC"),
+    );
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "free-no-episode", "showId": show_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "showId", "{reply}");
+    assert!(app.state.search_cache.get("free-no-episode").is_some());
+}
+
+#[tokio::test]
+async fn grab_validation_refuses_both_ids_and_ids_on_a_targeted_release() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "anything", "movieId": 1, "showId": 2 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "movieId", "{reply}");
+
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let mut release = standalone_release("The.Matrix.1999.1080p.BluRay.x264-ALPHA");
+    release.target = CachedTarget::Movie {
+        movie_id,
+        movie_profile_id,
+    };
+    app.state.search_cache.insert("targeted".into(), release);
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "targeted", "movieId": movie_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "movieId", "{reply}");
+    assert!(app.state.search_cache.get("targeted").is_some());
+}
+
+#[tokio::test]
+async fn a_usenet_standalone_grab_uploads_the_nzb_to_sabnzbd() {
+    let app = App::new().await;
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            b"<?xml version=\"1.0\"?><nzb><file/></nzb>".to_vec(),
+            "application/x-nzb",
+        ))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let sab = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .and(query_param("mode", "addfile"))
+        .and(query_param("apikey", "sabkey"))
+        .and(query_param("cat", "unseenarr-search"))
+        .and(body_string_contains("<nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_free"],
+        })))
+        .expect(1)
+        .mount(&sab)
+        .await;
+    app.add_sab_client(&sab).await;
+    let indexer_id = app
+        .add_indexer(json!({
+            "name": "Alpha",
+            "kind": "newznab",
+            "url": tracker.uri(),
+            "apiKey": "alpha-key",
+        }))
+        .await;
+    let mut release = standalone_release("Some.Album.2024.FLAC");
+    release.indexer_id = i32::try_from(indexer_id).unwrap();
+    release.protocol = "usenet".into();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!("{}/dl/1.nzb", tracker.uri()));
+    app.state.search_cache.insert("free-sab".into(), release);
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "free-sab" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    assert_eq!(grabbed["clientDownloadId"], "SABnzbd_nzo_free");
+    assert!(app.state.search_cache.get("free-sab").is_none());
+    assert!(
+        downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tracker.verify().await;
+    sab.verify().await;
 }

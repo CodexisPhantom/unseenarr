@@ -286,6 +286,19 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
+async fn check_tags_for(state: &AppState, ids: &[i32], field: &str) -> Result<(), Problem> {
+    for id in ids {
+        if db::tags::find(&state.db, *id)
+            .await
+            .map_err(failed)?
+            .is_none()
+        {
+            return Err(Problem::validation(field, "must be ids of existing tags"));
+        }
+    }
+    Ok(())
+}
+
 fn indexer_changes(before: &Indexer, after: &Indexer) -> Changes {
     Changes::new()
         .field("name", &before.name, &after.name)
@@ -496,6 +509,9 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     {
         return Err(Problem::validation("seedRatio", "must be zero or more"));
     }
+    let seed_ratio = new
+        .seed_ratio
+        .map(|ratio| if ratio == 0.0 { 0.0 } else { ratio });
     if new.seed_time_minutes.is_some_and(|minutes| minutes < 0) {
         return Err(Problem::validation(
             "seedTimeMinutes",
@@ -527,7 +543,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         grab_limit_period,
         request_timeout_seconds: new.request_timeout_seconds,
         minimum_seeders: new.minimum_seeders,
-        seed_ratio: new.seed_ratio,
+        seed_ratio,
         seed_time_minutes: new.seed_time_minutes,
         season_pack_seed_time_minutes: new.season_pack_seed_time_minutes,
         prefer_magnet: new.prefer_magnet,
@@ -824,10 +840,15 @@ pub async fn bulk_update_indexers(
     {
         return Err(Problem::validation("priority", "must be from 1 to 50"));
     }
-    let mut tag_ids: Vec<i32> = body.tags.clone().unwrap_or_default();
-    tag_ids.extend(add_tags.iter().copied());
-    tag_ids.extend(remove_tags.iter().copied());
-    crate::movies::check_tags(&state, &tag_ids).await?;
+    if let Some(tags) = &body.tags {
+        check_tags_for(&state, tags, "tags").await?;
+    }
+    if !add_tags.is_empty() {
+        check_tags_for(&state, &add_tags, "addTags").await?;
+    }
+    if !remove_tags.is_empty() {
+        check_tags_for(&state, &remove_tags, "removeTags").await?;
+    }
     if let Some(Some(proxy_id)) = body.proxy_id
         && db::proxies::find(&state.db, proxy_id)
             .await
@@ -947,9 +968,14 @@ pub async fn bulk_update_indexers(
         }
         let before = response(&state, current)?;
         let after = response(&state, updated)?;
+        let data = indexer_changes(&before, &after).into_data();
+        if data.as_object().is_some_and(|object| object.is_empty()) {
+            changed.push(after);
+            continue;
+        }
         let event = Event::new("indexer.updated")
             .target("indexer", after.id)
-            .data(indexer_changes(&before, &after).into_data());
+            .data(data);
         record(&state, &actor, &ip, event).await;
         changed.push(after);
     }

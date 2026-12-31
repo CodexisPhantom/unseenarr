@@ -2779,7 +2779,10 @@ async fn manual_search_uses_the_indexer_minimum_seeders() {
         .unwrap()["rejections"][0]["reason"]
         .as_str()
         .unwrap();
-    assert!(!reason_text.is_empty());
+    assert!(
+        reason_text.contains("indexer minimum of 3"),
+        "{reason_text}"
+    );
 }
 
 fn nzb_feed(usenet_date: &str) -> String {

@@ -889,13 +889,19 @@ fn torrents_below_the_minimum_seeders_are_rejected_at_the_boundary() {
             "one below the minimum is rejected",
             3,
             Some(2),
-            vec![R::TooFewSeeders],
+            vec![R::TooFewSeeders {
+                minimum: 3,
+                from_indexer: false,
+            }],
         ),
         (
             "zero seeders is rejected",
             3,
             Some(0),
-            vec![R::TooFewSeeders],
+            vec![R::TooFewSeeders {
+                minimum: 3,
+                from_indexer: false,
+            }],
         ),
         ("at the minimum is accepted", 3, Some(3), vec![]),
         ("above the minimum is accepted", 3, Some(4), vec![]),
@@ -932,7 +938,10 @@ fn the_indexer_minimum_seeders_overrides_the_configured_minimum() {
     // Above the configured minimum, below the indexer's own minimum.
     assert_eq!(
         evaluate(&fixture.ctx(), candidate(Some(3))).rejections,
-        vec![R::TooFewSeeders]
+        vec![R::TooFewSeeders {
+            minimum: 3,
+            from_indexer: true,
+        }]
     );
     assert_eq!(
         evaluate(&fixture.ctx(), candidate(Some(2))).rejections,
@@ -947,7 +956,10 @@ fn the_indexer_minimum_seeders_overrides_the_configured_minimum() {
     fixture.minimum_seeders = 3;
     assert_eq!(
         evaluate(&fixture.ctx(), candidate(None)).rejections,
-        vec![R::TooFewSeeders]
+        vec![R::TooFewSeeders {
+            minimum: 3,
+            from_indexer: false,
+        }]
     );
 }
 
@@ -967,7 +979,10 @@ fn rejection_codes_and_reasons_are_stable_and_distinct() {
         R::IndexerTags,
         R::ProtocolNotAllowed,
         R::RetentionExceeded,
-        R::TooFewSeeders,
+        R::TooFewSeeders {
+            minimum: 3,
+            from_indexer: false,
+        },
         R::PasswordProtected,
     ];
     let mut codes = std::collections::BTreeSet::new();
@@ -2356,10 +2371,22 @@ fn a_tv_torrent_below_the_minimum_seeders_is_rejected_even_by_hand() {
     fixture.minimum_seeders = 3;
     fixture.seeders = Some(2);
     let below = fixture.decide(title, 3000);
-    assert_eq!(below.rejections, vec![R::TooFewSeeders]);
+    assert_eq!(
+        below.rejections,
+        vec![R::TooFewSeeders {
+            minimum: 3,
+            from_indexer: false,
+        }]
+    );
     fixture.manual_override = true;
     let by_hand = fixture.decide(title, 3000);
-    assert_eq!(by_hand.rejections, vec![R::TooFewSeeders]);
+    assert_eq!(
+        by_hand.rejections,
+        vec![R::TooFewSeeders {
+            minimum: 3,
+            from_indexer: false,
+        }]
+    );
     fixture.manual_override = false;
     fixture.seeders = Some(3);
     assert!(fixture.decide(title, 3000).accepted());

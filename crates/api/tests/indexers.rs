@@ -410,6 +410,27 @@ async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
 }
 
 #[tokio::test]
+async fn a_negative_zero_seed_ratio_is_stored_as_zero() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Zero ratio",
+                "url": "http://indexer.test/api",
+                "apiKey": KEY,
+                "seedRatio": -0.0
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let ratio = reply["seedRatio"].as_f64().unwrap();
+    assert_eq!(ratio, 0.0);
+    assert!(ratio.is_sign_positive(), "{reply}");
+}
+
+#[tokio::test]
 async fn tags_are_set_and_replaced() {
     let app = App::new().await;
     let tag = db::entities::tags::ActiveModel {
@@ -1123,6 +1144,170 @@ async fn bulk_edit_changes_only_the_given_fields() {
 }
 
 #[tokio::test]
+async fn bulk_priority_edit_keeps_limits_timeout_and_seed_goals() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let path = format!("{PATH}/{id}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "queryLimit": 10,
+                "queryLimitPeriod": "hour",
+                "grabLimit": 4,
+                "grabLimitPeriod": "day",
+                "requestTimeoutSeconds": 45,
+                "minimumSeeders": 3,
+                "seedRatio": 1.5,
+                "seedTimeMinutes": 120,
+                "seasonPackSeedTimeMinutes": 240,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "priority": 5 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["priority"], 5, "{reply}");
+    assert_eq!(reply[0]["queryLimit"], 10, "{reply}");
+    assert_eq!(reply[0]["queryLimitPeriod"], "hour", "{reply}");
+    assert_eq!(reply[0]["grabLimit"], 4, "{reply}");
+    assert_eq!(reply[0]["grabLimitPeriod"], "day", "{reply}");
+    assert_eq!(reply[0]["requestTimeoutSeconds"], 45, "{reply}");
+    assert_eq!(reply[0]["minimumSeeders"], 3, "{reply}");
+    assert_eq!(reply[0]["seedRatio"], 1.5, "{reply}");
+    assert_eq!(reply[0]["seedTimeMinutes"], 120, "{reply}");
+    assert_eq!(reply[0]["seasonPackSeedTimeMinutes"], 240, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "queryLimit": 11,
+                "minimumSeeders": 4,
+                "seedRatio": 2.0,
+                "seedTimeMinutes": 130,
+                "seasonPackSeedTimeMinutes": 250,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let filter = db::audit::Filter {
+        action: Some("indexer.updated".into()),
+        ..Default::default()
+    };
+    let (rows, _) = db::audit::list(&app.state.db, &filter, 1, 50)
+        .await
+        .unwrap();
+    let data = rows[0].data.clone().unwrap();
+    for field in [
+        "queryLimit",
+        "minimumSeeders",
+        "seedRatio",
+        "seedTimeMinutes",
+        "seasonPackSeedTimeMinutes",
+    ] {
+        assert!(
+            data.get(field).is_some(),
+            "single edit audits {field}: {data}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bulk_edit_replaces_and_clears_tags_and_audits_only_changes() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let tag = db::entities::tags::ActiveModel {
+        label: Set("4k".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "tags": [tag.id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["tags"], json!([tag.id]));
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "tags": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply[0]["tags"], json!([]));
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "removeTags": [999] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "removeTags", "{reply}");
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "priority": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "priority", "{reply}");
+
+    let filter = db::audit::Filter {
+        action: Some("indexer.updated".into()),
+        ..Default::default()
+    };
+    let (_, before) = db::audit::list(&app.state.db, &filter, 1, 50)
+        .await
+        .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (_, after) = db::audit::list(&app.state.db, &filter, 1, 50)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "an empty bulk patch writes no audit event");
+
+    let (status, _) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "priority": 7 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (rows, total) = db::audit::list(&app.state.db, &filter, 1, 50)
+        .await
+        .unwrap();
+    assert_eq!(total, before + 1);
+    let data = rows[0].data.clone().unwrap();
+    assert_eq!(data["priority"]["new"], 7, "{data}");
+}
+
+#[tokio::test]
 async fn bulk_edit_with_a_bad_id_or_field_changes_nothing() {
     let app = App::new().await;
     let id = create(&app, "Alpha").await;
@@ -1134,6 +1319,8 @@ async fn bulk_edit_with_a_bad_id_or_field_changes_nothing() {
         json!({ "ids": [id], "priority": 51 }),
         json!({ "ids": [id], "tags": [999] }),
         json!({ "ids": [id], "addTags": [999] }),
+        json!({ "ids": [id], "removeTags": [999] }),
+        json!({ "ids": [id], "priority": 0 }),
         json!({ "ids": [id], "proxyId": 999 }),
         json!({ "ids": [id], "queryLimit": -1 }),
         json!({ "ids": [id], "queryLimitPeriod": "week" }),
@@ -1236,6 +1423,49 @@ async fn bulk_delete_removes_every_named_indexer_or_none() {
         .owner(Method::GET, &format!("{PATH}/{third}"), None)
         .await;
     assert_eq!(status, StatusCode::OK, "the unnamed indexer stays: {reply}");
+}
+
+#[tokio::test]
+async fn bulk_delete_invalidates_the_caps_cache() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(CAPS))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "search"))
+        .respond_with(xml(FEED))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let id = indexer_at(&app, "Keys", &server, "good-key").await;
+    let search = "/api/v1/releases/search?query=matrix";
+    let (status, _, _) = app.send(Method::GET, search, Some(&app.owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored = db::entities::indexers::Entity::find_by_id(id as i32)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-delete"),
+            Some(json!({ "ids": [id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut active: db::entities::indexers::ActiveModel = stored.into();
+    active.id = Set(id as i32);
+    active.insert(&app.state.db).await.unwrap();
+
+    let (status, _, _) = app.send(Method::GET, search, Some(&app.owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    server.verify().await;
 }
 
 #[tokio::test]

@@ -9,8 +9,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{
-    custom_formats, downloads, episode_files, episodes, history, quality_profile_custom_formats,
-    quality_profiles, root_folders, seasons, show_aliases, show_tags, shows,
+    custom_formats, downloads, episode_files, episodes, history, indexers,
+    quality_profile_custom_formats, quality_profiles, root_folders, seasons, show_aliases,
+    show_tags, shows,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -314,6 +315,18 @@ async fn seed_custom_show(
         episode_ids.push(episode.id);
     }
     (show.id, episode_ids)
+}
+
+async fn update_indexer(state: &AppState, change: impl FnOnce(&mut indexers::ActiveModel)) {
+    let stored = db::indexers::list(&state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("an indexer");
+    let mut model: indexers::ActiveModel = stored.model.into();
+    change(&mut model);
+    model.update(&state.db).await.unwrap();
 }
 
 async fn set_series_type(state: &AppState, show_id: i32, series_type: &str) {
@@ -2184,6 +2197,105 @@ async fn a_season_search_grabs_a_pack_covering_every_episode() {
 }
 
 #[tokio::test]
+async fn a_season_pack_grab_sends_the_season_pack_seed_time() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01.1080p.WEBDL.x264-GRP",
+            "guid-pack-seed",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .and(body_string_contains(format!("hashes={HASH}")))
+        .and(body_string_contains("seedingTimeLimit=240"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&qbittorrent)
+        .await;
+
+    let app = App::new().await;
+    let (show_id, _) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    update_indexer(&app.state, |model| {
+        model.seed_time_minutes = Set(Some(90));
+        model.season_pack_seed_time_minutes = Set(Some(240));
+    })
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn tv_search_uses_the_indexer_minimum_seeders() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-seeders",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (_, episode_ids) = seed_show(&app.state, "/shows-minimum-seeders").await;
+    add_indexer(&app.state, &torznab).await;
+    update_indexer(&app.state, |model| {
+        model.minimum_seeders = Set(Some(100));
+    })
+    .await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[1]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(
+        release["rejections"][0]["code"], "too_few_seeders",
+        "{reply}"
+    );
+    let reason = release["rejections"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("indexer minimum of 100"), "{reason}");
+}
+
+#[tokio::test]
 async fn a_grab_for_an_episode_at_its_cutoff_is_refused() {
     let torznab = MockServer::start().await;
     mount_torznab_tvsearch(
@@ -3883,6 +3995,39 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
         linked.iter().map(|e| e.id).collect::<Vec<_>>(),
         [episode_ids[0]]
     );
+}
+
+#[tokio::test]
+async fn rss_sync_uses_the_indexer_minimum_seeders() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-seeders",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let (state, _dir) = direct_state().await;
+    seed_show(&state, "/shows-rss-seeders").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+    update_indexer(&state, |model| {
+        model.minimum_seeders = Set(Some(100));
+    })
+    .await;
+
+    api::rss::run(&state).await.unwrap();
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert!(
+        rows.is_empty(),
+        "the feed item is below the indexer minimum"
+    );
+    qbittorrent.verify().await;
 }
 
 #[tokio::test]

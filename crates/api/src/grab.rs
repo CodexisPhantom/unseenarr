@@ -303,6 +303,13 @@ pub(crate) fn client_lock_key(client_id: i32) -> String {
     format!("client:{client_id}")
 }
 
+/// The lock key for one cached release id. It is taken before the title lock
+/// and held across the cache lookup, the client add and the cache removal,
+/// so two grabs of the same id cannot both send.
+pub(crate) fn release_lock_key(id: &str) -> String {
+    format!("release:{id}")
+}
+
 /// Body of `POST /api/v1/releases/grab`.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -332,8 +339,13 @@ pub struct Grabbed {
     pub client_download_id: String,
 }
 
-/// Sends a release of the search cache to the download client that serves the
-/// movie, and records the download as `queued`.
+/// Sends a cached release to a download client.
+///
+/// A manual search result uses the movie or show of its library target and
+/// records a download row for the importer. A free-text result with no
+/// library target needs `queue:manage` on all libraries, goes to the
+/// standalone category and writes no download row. A free-text result with
+/// `movieId` or `showId` is scored against that title and imported normally.
 #[utoipa::path(
     post,
     path = "/api/v1/releases/grab",
@@ -342,9 +354,9 @@ pub struct Grabbed {
     responses(
         (status = 200, description = "The release was sent to the download client", body = Grabbed),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 404, description = "The release id is unknown or the movie is gone", body = Problem),
-        (status = 409, description = "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie", body = Problem),
-        (status = 422, description = "The profile rejected the release", body = Problem),
+        (status = 404, description = "The release id is unknown or the movie or show is gone", body = Problem),
+        (status = 409, description = "The title profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the release", body = Problem),
+        (status = 422, description = "The profile rejected the release or the request is invalid", body = Problem),
         (status = 429, description = "The indexer grab limit is reached", body = Problem),
         (status = 502, description = "The indexer did not return a usable release file, or the download client did not accept the release", body = Problem),
     )
@@ -404,7 +416,7 @@ pub async fn grab_release(
             let matched = matched_show_release(&state, &release, &show).await?;
             grab_matched_cached(&state, &body.id, matched, &actor, source).await?
         } else {
-            if !caller.has(Permission::QueueManage) {
+            if !caller.has_all_libraries(Permission::QueueManage) {
                 return Err(Problem::forbidden(Permission::QueueManage));
             }
             grab_standalone_cached(&state, &body.id, &actor, source).await?
@@ -556,6 +568,10 @@ async fn grab_matched_cached(
     actor: &str,
     source: db::indexer_history::Source,
 ) -> Result<Grabbed, Problem> {
+    let _guard = state.grabs.acquire(&release_lock_key(original_id)).await;
+    if state.search_cache.get(original_id).is_none() {
+        return Err(Problem::not_found());
+    }
     let id = crate::auth::hex(&rand::random::<[u8; 16]>());
     state.search_cache.insert(id.clone(), matched);
     match grab_cached(state, &id, actor, source).await {
@@ -579,6 +595,7 @@ async fn grab_standalone_cached(
     actor: &str,
     source: db::indexer_history::Source,
 ) -> Result<Grabbed, Problem> {
+    let _guard = state.grabs.acquire(&release_lock_key(id)).await;
     let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
     let mut attempts = GrabAttempts::new();
     let result = send_standalone_to_client(state, &release, actor, source, &mut attempts)
@@ -643,131 +660,18 @@ async fn send_standalone_to_client(
             .await
             .map_err(GrabFailure::retry)?;
         let category = STANDALONE_CATEGORY.to_owned();
-        let expected_hash = match &delivery {
-            Delivery::TorrentFile { info_hash, .. } => {
-                Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
-            }
-            Delivery::Magnet { link, redirected } => {
-                let from_magnet = || {
-                    unseenarr_core::qbittorrent::magnet_hash(link)
-                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
-                };
-                let from_release = || {
-                    release
-                        .info_hash
-                        .as_deref()
-                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
-                };
-                if *redirected {
-                    from_magnet().or_else(from_release)
-                } else {
-                    from_release().or_else(from_magnet)
-                }
-            }
-            Delivery::NzbFile { .. } => None,
-        };
         let client_guard = state.grabs.acquire(&client_lock_key(client.model.id)).await;
-        let listed = match &connected {
-            ConnectedClient::Qbittorrent(qbittorrent) => {
-                match qbittorrent.torrents(&category).await {
-                    Ok(torrents) => Some(Ok(torrents)),
-                    Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
-                        return Err(GrabFailure::stop(qb_error(error)));
-                    }
-                    Err(error) => Some(Err(error)),
-                }
-            }
-            ConnectedClient::Sabnzbd(_) => None,
-        };
-        let existing_hash = match &listed {
-            Some(Ok(torrents)) => expected_hash.as_deref().and_then(|hash| {
-                torrents
-                    .iter()
-                    .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
-                    .map(|torrent| torrent.hash.clone())
-            }),
-            _ => None,
-        };
-        let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
-        let client_download_id = match &connected {
-            ConnectedClient::Qbittorrent(qbittorrent) => {
-                let hash = match &delivery {
-                    Delivery::TorrentFile { bytes, info_hash } => {
-                        let filename = upload_filename(&release.title, "torrent");
-                        match qbittorrent.add_file(&category, &filename, bytes).await {
-                            Ok(()) => info_hash.clone(),
-                            Err(QbError::Rejected) => match existing_hash.clone() {
-                                Some(hash) => hash,
-                                None => {
-                                    return Err(qb_add_failure(
-                                        QbError::Rejected,
-                                        listing_without_expected,
-                                    ));
-                                }
-                            },
-                            Err(error) => {
-                                return Err(qb_add_failure(error, listing_without_expected));
-                            }
-                        }
-                    }
-                    Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
-                        Ok(Some(hash)) => hash,
-                        Ok(None) => match existing_hash.clone() {
-                            Some(hash) => hash,
-                            None => find_added_torrent(
-                                qbittorrent,
-                                &category,
-                                &release.title,
-                                expected_hash.as_deref(),
-                                ADDED_TORRENT_ATTEMPTS,
-                                ADDED_TORRENT_DELAY,
-                            )
-                            .await
-                            .map_err(GrabFailure::stop)?,
-                        },
-                        Err(error) => {
-                            match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
-                                (Some(_), Some(hash), QbError::Rejected) => hash.to_owned(),
-                                _ => return Err(qb_add_failure(error, listing_without_expected)),
-                            }
-                        }
-                    },
-                    Delivery::NzbFile { .. } => {
-                        return Err(GrabFailure::stop(Problem::new(
-                            StatusCode::BAD_GATEWAY,
-                            "release_rejected",
-                            "The download client refused the release",
-                        )));
-                    }
-                };
-                db::downloads::client_item_key(QBITTORRENT, &hash)
-            }
-            ConnectedClient::Sabnzbd(sabnzbd) => {
-                let Delivery::NzbFile { bytes } = &delivery else {
-                    return Err(GrabFailure::stop(Problem::new(
-                        StatusCode::BAD_GATEWAY,
-                        "release_rejected",
-                        "The download client refused the release",
-                    )));
-                };
-                sabnzbd
-                    .add_file(
-                        &category,
-                        &upload_filename(&release.title, "nzb"),
-                        bytes,
-                        Some(&release.title),
-                    )
-                    .await
-                    .map_err(sab_add_failure)?
-                    .ok_or_else(|| {
-                        GrabFailure::stop(Problem::new(
-                            StatusCode::BAD_GATEWAY,
-                            "client_download_id_missing",
-                            "SABnzbd accepted the NZB but returned no id",
-                        ))
-                    })?
-            }
-        };
+        let (client_download_id, _added_by_grab) = add_to_client(
+            state,
+            &connected,
+            client.model.id,
+            release,
+            &delivery,
+            &category,
+            indexer.as_ref(),
+            false,
+        )
+        .await?;
         drop(client_guard);
         crate::events::emit(
             state,
@@ -818,6 +722,7 @@ pub(crate) async fn grab_cached(
     actor: &str,
     source: db::indexer_history::Source,
 ) -> Result<Grabbed, Problem> {
+    let _guard = state.grabs.acquire(&release_lock_key(id)).await;
     let mut attempts = GrabAttempts::new();
     grab_group(state, id, actor, source, &mut attempts)
         .await
@@ -836,6 +741,7 @@ pub(crate) async fn grab_first_accepted(
     let mut attempts = GrabAttempts::new();
     let mut last = None;
     for (index, id) in release_ids.iter().enumerate() {
+        let _guard = state.grabs.acquire(&release_lock_key(id)).await;
         match grab_group(state, id, actor, source, &mut attempts).await {
             Ok(grabbed) => return Ok(Some((index, grabbed))),
             Err(GrabFailure {
@@ -1198,177 +1104,21 @@ async fn send_to_client_inner(
             .await
             .map_err(GrabFailure::retry)?;
         let category = client.model.category.clone();
-        let expected_hash = match &delivery {
-            Delivery::TorrentFile { info_hash, .. } => {
-                Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
-            }
-            Delivery::Magnet { link, redirected } => {
-                let from_magnet = || {
-                    unseenarr_core::qbittorrent::magnet_hash(link)
-                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
-                };
-                let from_release = || {
-                    release
-                        .info_hash
-                        .as_deref()
-                        .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
-                };
-                if *redirected {
-                    from_magnet().or_else(from_release)
-                } else {
-                    from_release().or_else(from_magnet)
-                }
-            }
-            Delivery::NzbFile { .. } => None,
-        };
         // The per-client lock serializes the listing, add, insert and rollback.
         // Grabs for different profiles hold different profile locks, so without
         // this lock one could delete a torrent another grab is recording.
         let client_guard = state.grabs.acquire(&client_lock_key(client.model.id)).await;
-        if let ConnectedClient::Qbittorrent(_) = &connected
-            && let Some(hash) = expected_hash.as_deref()
-        {
-            let rows = db::downloads::list_for_client_item(&state.db, client.model.id, hash)
-                .await
-                .map_err(|error| GrabFailure::stop(failed(error)))?;
-            if let Some(conflict) = existing_item_conflict(&rows) {
-                return Err(GrabFailure::stop(conflict));
-            }
-        }
-        // A refused login or key while listing the category is about the client,
-        // not a release the client was asked to add.
-        let listed = match &connected {
-            ConnectedClient::Qbittorrent(qbittorrent) => {
-                match qbittorrent.torrents(&category).await {
-                    Ok(torrents) => Some(Ok(torrents)),
-                    Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
-                        return Err(GrabFailure::stop(qb_error(error)));
-                    }
-                    Err(error) => Some(Err(error)),
-                }
-            }
-            ConnectedClient::Sabnzbd(_) => None,
-        };
-        // Only a known info hash can identify a torrent before the add. A
-        // name-only match could be another torrent with the same name.
-        let existing_hash = match &listed {
-            Some(Ok(torrents)) => expected_hash.as_deref().and_then(|hash| {
-                torrents
-                    .iter()
-                    .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
-                    .map(|torrent| torrent.hash.clone())
-            }),
-            _ => None,
-        };
-        let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
-        let (client_download_id, added_by_grab) = match &connected {
-            ConnectedClient::Qbittorrent(qbittorrent) => {
-                let (hash, newly_added) = match &delivery {
-                    Delivery::TorrentFile { bytes, info_hash } => {
-                        let filename = upload_filename(&release.title, "torrent");
-                        match qbittorrent.add_file(&category, &filename, bytes).await {
-                            Ok(()) => (info_hash.clone(), true),
-                            // A duplicate upload is refused with `Fails.`. A listed
-                            // torrent with the same hash is reused.
-                            Err(QbError::Rejected) => match existing_hash.clone() {
-                                Some(hash) => (hash, false),
-                                None => {
-                                    return Err(qb_add_failure(
-                                        QbError::Rejected,
-                                        listing_without_expected,
-                                    ));
-                                }
-                            },
-                            Err(error) => {
-                                return Err(qb_add_failure(error, listing_without_expected));
-                            }
-                        }
-                    }
-                    Delivery::Magnet { link, .. } => match qbittorrent.add(&category, link).await {
-                        Ok(Some(hash)) => (hash, true),
-                        // A magnet without a usable btih hash gives no hash, so
-                        // the torrent is found again in the list of the category.
-                        Ok(None) => match existing_hash.clone() {
-                            Some(hash) => (hash, false),
-                            None => (
-                                find_added_torrent(
-                                    qbittorrent,
-                                    &category,
-                                    &release.title,
-                                    expected_hash.as_deref(),
-                                    ADDED_TORRENT_ATTEMPTS,
-                                    ADDED_TORRENT_DELAY,
-                                )
-                                .await
-                                .map_err(GrabFailure::stop)?,
-                                true,
-                            ),
-                        },
-                        // qBittorrent refuses a duplicate magnet with `Fails.`.
-                        // Only a known info hash can name the existing torrent.
-                        Err(error) => {
-                            match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
-                                (Some(_), Some(hash), QbError::Rejected) => {
-                                    (hash.to_owned(), false)
-                                }
-                                _ => return Err(qb_add_failure(error, listing_without_expected)),
-                            }
-                        }
-                    },
-                    Delivery::NzbFile { .. } => {
-                        return Err(GrabFailure::stop(Problem::new(
-                            StatusCode::BAD_GATEWAY,
-                            "release_rejected",
-                            "The download client refused the release",
-                        )));
-                    }
-                };
-                if newly_added && let Some(indexer) = indexer.as_ref() {
-                    apply_seed_goals(qbittorrent, &hash, &indexer.model, release).await;
-                }
-                let hash = db::downloads::client_item_key(QBITTORRENT, &hash);
-                // Decided on the resolved hash: the lookup above can find a torrent
-                // by name that the listing did not match by hash.
-                let added_by_grab = match &listed {
-                    Some(Ok(torrents))
-                        if torrents
-                            .iter()
-                            .any(|torrent| torrent.hash.eq_ignore_ascii_case(&hash)) =>
-                    {
-                        AddedByGrab::No
-                    }
-                    Some(Ok(_)) => AddedByGrab::Yes,
-                    _ => AddedByGrab::Unknown,
-                };
-                (hash, added_by_grab)
-            }
-            ConnectedClient::Sabnzbd(sabnzbd) => {
-                let Delivery::NzbFile { bytes } = &delivery else {
-                    return Err(GrabFailure::stop(Problem::new(
-                        StatusCode::BAD_GATEWAY,
-                        "release_rejected",
-                        "The download client refused the release",
-                    )));
-                };
-                let id = sabnzbd
-                    .add_file(
-                        &category,
-                        &upload_filename(&release.title, "nzb"),
-                        bytes,
-                        Some(&release.title),
-                    )
-                    .await
-                    .map_err(sab_add_failure)?
-                    .ok_or_else(|| {
-                        GrabFailure::stop(Problem::new(
-                            StatusCode::BAD_GATEWAY,
-                            "client_download_id_missing",
-                            "SABnzbd accepted the NZB but returned no id",
-                        ))
-                    })?;
-                (id, AddedByGrab::Yes)
-            }
-        };
+        let (client_download_id, added_by_grab) = add_to_client(
+            state,
+            &connected,
+            client.model.id,
+            release,
+            &delivery,
+            &category,
+            indexer.as_ref(),
+            true,
+        )
+        .await?;
         // A hash learned only from the client (a torrent URL without an indexer
         // info hash) still has to respect a row that already references it.
         let existing =
@@ -1555,6 +1305,190 @@ enum Delivery {
     Magnet { link: String, redirected: bool },
     TorrentFile { bytes: Vec<u8>, info_hash: String },
     NzbFile { bytes: Vec<u8> },
+}
+
+/// The client item key of a delivery before the add, when the delivery names
+/// one.
+fn expected_client_hash(delivery: &Delivery, release: &CachedRelease) -> Option<String> {
+    match delivery {
+        Delivery::TorrentFile { info_hash, .. } => {
+            Some(db::downloads::client_item_key(QBITTORRENT, info_hash))
+        }
+        Delivery::Magnet { link, redirected } => {
+            let from_magnet = || {
+                unseenarr_core::qbittorrent::magnet_hash(link)
+                    .map(|hash| db::downloads::client_item_key(QBITTORRENT, &hash))
+            };
+            let from_release = || {
+                release
+                    .info_hash
+                    .as_deref()
+                    .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
+            };
+            if *redirected {
+                from_magnet().or_else(from_release)
+            } else {
+                from_release().or_else(from_magnet)
+            }
+        }
+        Delivery::NzbFile { .. } => None,
+    }
+}
+
+/// Lists the category, adds the delivery and reports whether this grab added
+/// the client item. The caller holds the client lock.
+#[allow(clippy::too_many_arguments)]
+async fn add_to_client(
+    state: &AppState,
+    connected: &ConnectedClient,
+    client_id: i32,
+    release: &CachedRelease,
+    delivery: &Delivery,
+    category: &str,
+    indexer: Option<&db::indexers::Indexer>,
+    check_stored_rows: bool,
+) -> Result<(String, AddedByGrab), GrabFailure> {
+    let expected_hash = expected_client_hash(delivery, release);
+    if check_stored_rows
+        && let ConnectedClient::Qbittorrent(_) = connected
+        && let Some(hash) = expected_hash.as_deref()
+    {
+        let rows = db::downloads::list_for_client_item(&state.db, client_id, hash)
+            .await
+            .map_err(|error| GrabFailure::stop(failed(error)))?;
+        if let Some(conflict) = existing_item_conflict(&rows) {
+            return Err(GrabFailure::stop(conflict));
+        }
+    }
+    // A refused login or key while listing the category is about the client,
+    // not a release the client was asked to add.
+    let listed = match connected {
+        ConnectedClient::Qbittorrent(qbittorrent) => match qbittorrent.torrents(category).await {
+            Ok(torrents) => Some(Ok(torrents)),
+            Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
+                return Err(GrabFailure::stop(qb_error(error)));
+            }
+            Err(error) => Some(Err(error)),
+        },
+        ConnectedClient::Sabnzbd(_) => None,
+    };
+    // Only a known info hash can identify a torrent before the add. A
+    // name-only match could be another torrent with the same name.
+    let existing_hash = match &listed {
+        Some(Ok(torrents)) => expected_hash.as_deref().and_then(|hash| {
+            torrents
+                .iter()
+                .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
+                .map(|torrent| torrent.hash.clone())
+        }),
+        _ => None,
+    };
+    let listing_without_expected = matches!(&listed, Some(Ok(_))) && existing_hash.is_none();
+    match connected {
+        ConnectedClient::Qbittorrent(qbittorrent) => {
+            let hash = match delivery {
+                Delivery::TorrentFile { bytes, info_hash } => {
+                    let filename = upload_filename(&release.title, "torrent");
+                    match qbittorrent.add_file(category, &filename, bytes).await {
+                        Ok(()) => info_hash.clone(),
+                        // A duplicate upload is refused with `Fails.`. A listed
+                        // torrent with the same hash is reused.
+                        Err(QbError::Rejected) => match existing_hash.clone() {
+                            Some(hash) => hash,
+                            None => {
+                                return Err(qb_add_failure(
+                                    QbError::Rejected,
+                                    listing_without_expected,
+                                ));
+                            }
+                        },
+                        Err(error) => {
+                            return Err(qb_add_failure(error, listing_without_expected));
+                        }
+                    }
+                }
+                Delivery::Magnet { link, .. } => match qbittorrent.add(category, link).await {
+                    Ok(Some(hash)) => hash,
+                    // A magnet without a usable btih hash gives no hash, so
+                    // the torrent is found again in the list of the category.
+                    Ok(None) => match existing_hash.clone() {
+                        Some(hash) => hash,
+                        None => find_added_torrent(
+                            qbittorrent,
+                            category,
+                            &release.title,
+                            expected_hash.as_deref(),
+                            ADDED_TORRENT_ATTEMPTS,
+                            ADDED_TORRENT_DELAY,
+                        )
+                        .await
+                        .map_err(GrabFailure::stop)?,
+                    },
+                    // qBittorrent refuses a duplicate magnet with `Fails.`.
+                    // Only a known info hash can name the existing torrent.
+                    Err(error) => {
+                        match (expected_hash.as_deref(), existing_hash.as_deref(), &error) {
+                            (Some(_), Some(hash), QbError::Rejected) => hash.to_owned(),
+                            _ => return Err(qb_add_failure(error, listing_without_expected)),
+                        }
+                    }
+                },
+                Delivery::NzbFile { .. } => {
+                    return Err(GrabFailure::stop(Problem::new(
+                        StatusCode::BAD_GATEWAY,
+                        "release_rejected",
+                        "The download client refused the release",
+                    )));
+                }
+            };
+            let key = db::downloads::client_item_key(QBITTORRENT, &hash);
+            // Decided on the resolved hash: the lookup above can find a torrent
+            // by name that the listing did not match by hash.
+            let added_by_grab = match &listed {
+                Some(Ok(torrents))
+                    if torrents
+                        .iter()
+                        .any(|torrent| torrent.hash.eq_ignore_ascii_case(&key)) =>
+                {
+                    AddedByGrab::No
+                }
+                Some(Ok(_)) => AddedByGrab::Yes,
+                _ => AddedByGrab::Unknown,
+            };
+            if added_by_grab == AddedByGrab::Yes
+                && let Some(indexer) = indexer
+            {
+                apply_seed_goals(qbittorrent, &hash, &indexer.model, release).await;
+            }
+            Ok((key, added_by_grab))
+        }
+        ConnectedClient::Sabnzbd(sabnzbd) => {
+            let Delivery::NzbFile { bytes } = delivery else {
+                return Err(GrabFailure::stop(Problem::new(
+                    StatusCode::BAD_GATEWAY,
+                    "release_rejected",
+                    "The download client refused the release",
+                )));
+            };
+            let id = sabnzbd
+                .add_file(
+                    category,
+                    &upload_filename(&release.title, "nzb"),
+                    bytes,
+                    Some(&release.title),
+                )
+                .await
+                .map_err(sab_add_failure)?
+                .ok_or_else(|| {
+                    GrabFailure::stop(Problem::new(
+                        StatusCode::BAD_GATEWAY,
+                        "client_download_id_missing",
+                        "SABnzbd accepted the NZB but returned no id",
+                    ))
+                })?;
+            Ok((id, AddedByGrab::Yes))
+        }
+    }
 }
 
 /// The share limits for a release from one indexer (issue #725). A season

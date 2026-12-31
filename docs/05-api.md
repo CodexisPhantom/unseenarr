@@ -596,7 +596,7 @@ manual release search. A `done` event with the number of indexers ends the
 stream. A failing indexer does not fail the search, and the same back-off
 rules, query limit skips (the error carries `availableAgain`), minimum
 seeders filter and indexer history rows apply as for other interactive
-searches. Each release carries a short-lived cache `id`, size, seeders, leechers, age,
+searches. Each indexer answer caches at most 100 releases. Each release carries a short-lived cache `id`, size, seeders, leechers, age,
 protocol, categories and the library movies or shows it can be matched to
 (`libraryMatches`). Download URLs, magnet links and indexer keys are never
 sent. The result id is spent by a successful grab, as for a manual search.
@@ -606,7 +606,7 @@ The page sorts and filters the results by size, age, seeders and indexer.
 `showId` (not both). A grab with a library match scores the release against
 the target's primary profile, uses that movie or show's client category and
 download row, and is imported normally. It needs `release:grab` in the
-target's library. A grab without a match also needs `queue:manage`: the
+target's library. A grab without a match also needs `queue:manage` on all libraries: the
 release is added to the chosen download client under the standalone category
 `unseenarr-search`, no download row is written, the importer never picks it
 up and the response has no `downloadId`. A grab respects the indexer grab
