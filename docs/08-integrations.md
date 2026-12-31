@@ -413,20 +413,30 @@ Rules of the client in `core` (`qbittorrent.rs`):
   forwarded URL check in [11-security.md](11-security.md); release grabs do
   not use that path.
 - `add_existing` adds a `.torrent` file on top of files that already exist.
-  It uploads the file as multipart field `torrents` with `savepath`,
-  `category`, `tags`, `contentLayout` (`Original`, `Subfolder` or
-  `NoSubfolder`) and the stopped parameter of the client's version:
-  `paused=true` on qBittorrent 4 and `stopped=true` on qBittorrent 5. The
-  major version comes from `app/version` and is cached on the client. An empty
-  save path is refused before any call, so qBittorrent never picks its own
-  folder or uses automatic torrent management. The client then finds the
-  torrent in the category listing, calls `torrents/recheck` with that hash,
-  and lists the category every second until the torrent leaves `checkingUP`,
-  `checkingDL` and `checkingResumeData`, for up to 10 minutes. A torrent
-  under 100% after the recheck stays stopped. A torrent at 100% is started
-  only when the caller asks for it, with `torrents/resume` on qBittorrent 4
-  and `torrents/start` on qBittorrent 5; otherwise it stays stopped. No call
-  in this flow starts a torrent that is not complete, so it never downloads
+  An empty save path or an info hash that is not 40 hex characters is refused
+  before any call. The client lists the category and refuses the add with a
+  release error when the hash is already there, because qBittorrent answers
+  `Ok.` to a duplicate add. It uploads the file as multipart field `torrents`
+  with `savepath`, `category`, `tags`, `contentLayout` (`Original`,
+  `Subfolder` or `NoSubfolder`), `autoTMM=false` and the stopped parameter of
+  the client's version: `paused=true` on qBittorrent 4 and `stopped=true` on
+  qBittorrent 5. The major version comes from `app/version` on every call, so
+  an upgrade between calls uses the new parameter names. The client then
+  finds the torrent in the category listing and calls `torrents/recheck` with
+  that hash. It lists the category every second until a checking state
+  appears, then until the torrent leaves `checkingUP`, `checkingDL` and
+  `checkingResumeData`, for a deadline of 10 minutes. After a grace period of
+  5 seconds a non-checking state is accepted, for a tiny torrent that
+  finished before the first listing saw checking. Up to three consecutive
+  transient listing errors are retried. A torrent is complete only when
+  progress is a finite value of at least 1.0 and the state is `pausedUP` or
+  `stoppedUP`. Every other state, including `error`, `missingFiles`,
+  `moving` and `allocating`, is never started; a settled state returns
+  incomplete with its progress and `moving` or `allocating` is polled until
+  it settles or the deadline passes. A complete torrent is started only when
+  the caller asks for it, with `torrents/resume` on qBittorrent 4 and
+  `torrents/start` on qBittorrent 5; otherwise it stays stopped. No call in
+  this flow starts a torrent that is not complete, so it never downloads
   data. The recheck and start calls use the hash from the category listing,
   never the caller's text.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is

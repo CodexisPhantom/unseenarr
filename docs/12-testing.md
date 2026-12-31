@@ -22,11 +22,13 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
 ## Fixtures
 
 - `fixtures/tmdb`, `fixtures/torznab`: recorded responses, secrets removed.
-- `fixtures/qbittorrent`: recorded responses, secrets removed. The version
-  files and the recheck listings (`torrents_info_recheck_v4.json`,
-  `torrents_info_recheck_v5.json`, `torrents_info_checking.json`) are shaped
-  from the qBittorrent 4.6 and 5.0 serializers until a recording from a real
-  qBittorrent replaces them.
+- `fixtures/qbittorrent`: answers shaped from the qBittorrent 4.6 and 5.0
+  serializers, secrets removed. The version files (`version_v4.txt`,
+  `version_v5.txt`) and the recheck, precheck and checking listings
+  (`torrents_info_recheck_v4.json`, `torrents_info_recheck_v5.json`,
+  `torrents_info_precheck_v4.json`, `torrents_info_precheck_v5.json`,
+  `torrents_info_checking.json`) are hand-shaped until a recording from a
+  real qBittorrent replaces them.
 - `fixtures/radarr`: recorded responses per implemented endpoint. The pinned
   OpenAPI document carries the Radarr version in its file name; response
   fixtures are named after the resource (`movie.json`, `queue.json`, ...).
