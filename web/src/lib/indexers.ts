@@ -2,7 +2,37 @@ import type { components } from './api/schema.js';
 
 export type Indexer = components['schemas']['Indexer'];
 export type IndexerTestResult = components['schemas']['IndexerTestResult'];
+export type IndexerStatistics = components['schemas']['IndexerStatistics'];
+export type IndexerStat = components['schemas']['IndexerStat'];
+export type IndexerLimitUse = components['schemas']['LimitUse'];
 export type IndexerKind = 'torznab' | 'newznab';
+
+export const INDEXER_PERIODS = [
+  { value: 'hour', label: 'Last hour' },
+  { value: 'day', label: 'Last 24 hours' },
+  { value: 'week', label: 'Last 7 days' },
+  { value: 'month', label: 'Last 30 days' },
+  { value: 'all', label: 'All time' }
+] as const;
+
+export type IndexerPeriod = (typeof INDEXER_PERIODS)[number]['value'];
+
+/** One line for an average answer time: milliseconds below a second. */
+export function formatAnswerMs(milliseconds: number): string {
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return '0 ms';
+  if (milliseconds < 1000) {
+    const rounded = Math.round(milliseconds * 10) / 10;
+    return `${rounded} ms`;
+  }
+  return `${Math.round(milliseconds / 100) / 10} s`;
+}
+
+/** Query and grab counts for one limit window. */
+export function formatLimitUse(use: IndexerLimitUse): string {
+  const queries = `${use.queries} ${use.queries === 1 ? 'query' : 'queries'}`;
+  const grabs = `${use.grabs} ${use.grabs === 1 ? 'grab' : 'grabs'}`;
+  return `${queries}, ${grabs}`;
+}
 
 export const INDEXER_KINDS: readonly { value: IndexerKind; label: string }[] = [
   { value: 'torznab', label: 'Torznab' },

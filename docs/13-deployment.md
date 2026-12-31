@@ -500,6 +500,8 @@ parameter a scraper can send ([15-permissions.md](15-permissions.md)).
 | `unseenarr_task_run_duration_seconds` | histogram | — | Task run duration, same buckets |
 | `unseenarr_queue_depth` | gauge | — | Downloads still in progress; `imported`, `failed` and `removed` are excluded |
 | `unseenarr_downloads_by_state` | gauge | `state` | Download rows per state, terminal states included |
+| `unseenarr_indexer_requests_total` | counter | `kind`, `outcome` | Indexer history rows. `kind` is one of `search`, `rss`, `grab`, `login` or `caps`, and `outcome` is `ok` or `failed` |
+| `unseenarr_indexer_grabs_imported_total` | counter | — | Grabs that ended in an import, across indexers |
 
 An actual SSE response (`text/event-stream`) is left out of the request
 counter and histogram: its connection lifetime is not request latency.
@@ -510,11 +512,12 @@ histograms are global, not per route.
 
 The registry is in the process and resets on restart. A counter is therefore
 only comparable with itself since the last start; alert on `rate()` or
-`increase()`, never on an absolute counter value. Each scrape pings the
-database and reads queue counts. If the ping or count query fails after
-authentication, the scrape still returns the in-memory metrics and
-`unseenarr_database_up`; queue metric samples are omitted until counts can be
-read again. Authentication itself reads the database, so during a full
+`increase()`, never on an absolute counter value. The two indexer metrics
+read retained database rows on each scrape, so pruning indexer history or
+downloads can lower them. Each scrape pings the database and reads queue and
+indexer counts. If the ping or count query fails after authentication, the
+scrape still returns the in-memory metrics and `unseenarr_database_up`; queue
+and indexer metric samples are omitted until counts can be read again. Authentication itself reads the database, so during a full
 outage the scrape fails and Prometheus records `up == 0` rather than receiving
 `unseenarr_database_up 0`; alert on both.
 

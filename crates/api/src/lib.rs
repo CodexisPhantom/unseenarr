@@ -1091,6 +1091,10 @@ pub fn routes() -> ApiRouter {
             routes!(indexer_history::list_history),
         )
         .require(
+            Permission::IndexersRead,
+            routes!(indexer_history::statistics),
+        )
+        .require(
             Permission::IndexersManage,
             routes!(indexers::create_indexer),
         )

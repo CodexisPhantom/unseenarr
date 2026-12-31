@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{Query, State};
+use chrono::{TimeDelta, Utc};
 use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -357,5 +358,138 @@ pub async fn list_history(
         page,
         page_size,
         total,
+    }))
+}
+
+/// Query of `GET /api/v1/indexers/statistics`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerStatisticsParams {
+    /// Window to aggregate: `hour`, `day`, `week`, `month` or `all`. Default `day`.
+    period: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitUse {
+    /// Non-grab history rows in the window.
+    pub queries: u64,
+    /// Grab history rows in the window.
+    pub grabs: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerStat {
+    pub indexer_id: i32,
+    pub indexer_name: String,
+    /// History rows other than grabs.
+    pub queries: u64,
+    /// History rows of kind `grab`.
+    pub grabs: u64,
+    /// Failed history rows of any kind.
+    pub failures: u64,
+    /// Mean duration of query rows in milliseconds; zero with no queries.
+    pub average_answer_ms: f64,
+    /// Grabs in the window whose download ended in `imported`.
+    pub imports: u64,
+    /// Query and grab counts in the current UTC hour.
+    pub current_hour: LimitUse,
+    /// Query and grab counts in the current UTC day.
+    pub current_day: LimitUse,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerStatistics {
+    /// The requested period.
+    pub period: String,
+    /// Window start in UTC ISO 8601, or null for `all`.
+    pub since: Option<String>,
+    /// One entry per configured indexer, in name order.
+    pub indexers: Vec<IndexerStat>,
+}
+
+fn period_delta(period: &str) -> Option<Option<TimeDelta>> {
+    match period {
+        "hour" => Some(Some(TimeDelta::hours(1))),
+        "day" => Some(Some(TimeDelta::days(1))),
+        "week" => Some(Some(TimeDelta::days(7))),
+        "month" => Some(Some(TimeDelta::days(30))),
+        "all" => Some(None),
+        _ => None,
+    }
+}
+
+/// Per-indexer request counts, failures, average answer time, imported grabs
+/// and current UTC hour/day limit use (issue #727).
+#[utoipa::path(
+    get,
+    path = "/api/v1/indexers/statistics",
+    operation_id = "get_indexer_statistics",
+    tag = "indexers",
+    params(IndexerStatisticsParams),
+    responses(
+        (status = 200, description = "Per-indexer statistics for the period", body = IndexerStatistics),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn statistics(
+    _: Require<IndexersRead>,
+    State(state): State<AppState>,
+    Query(params): Query<IndexerStatisticsParams>,
+) -> Result<Json<IndexerStatistics>, Problem> {
+    let period = params.period.unwrap_or_else(|| "day".to_owned());
+    let delta = period_delta(&period)
+        .ok_or_else(|| Problem::validation("period", "must be hour, day, week, month or all"))?;
+    let now = Utc::now();
+    let format = "%Y-%m-%dT%H:%M:%S%.3fZ";
+    let since = match delta {
+        Some(delta) => {
+            let start = now
+                .checked_sub_signed(delta)
+                .ok_or_else(|| Problem::validation("period", "is out of range"))?;
+            Some(start.format(format).to_string())
+        }
+        None => None,
+    };
+    let hour_start = now.format("%Y-%m-%dT%H:00:00.000Z").to_string();
+    let day_start = now.format("%Y-%m-%dT00:00:00.000Z").to_string();
+    let indexers = db::indexers::list(&state.db).await.map_err(failed)?;
+    let totals = db::indexer_history::totals(&state.db, since.as_deref(), &hour_start, &day_start)
+        .await
+        .map_err(failed)?;
+    let imports = db::indexer_history::imports(&state.db, since.as_deref())
+        .await
+        .map_err(failed)?;
+    let rows = indexers
+        .into_iter()
+        .map(|indexer| {
+            let totals = totals.get(&indexer.model.id).copied().unwrap_or_default();
+            IndexerStat {
+                indexer_id: indexer.model.id,
+                indexer_name: indexer.model.name,
+                queries: totals.queries,
+                grabs: totals.grabs,
+                failures: totals.failures,
+                average_answer_ms: totals.average_answer_ms,
+                imports: imports.get(&indexer.model.id).copied().unwrap_or(0),
+                current_hour: LimitUse {
+                    queries: totals.hour_queries,
+                    grabs: totals.hour_grabs,
+                },
+                current_day: LimitUse {
+                    queries: totals.day_queries,
+                    grabs: totals.day_grabs,
+                },
+            }
+        })
+        .collect();
+    Ok(Json(IndexerStatistics {
+        period,
+        since,
+        indexers: rows,
     }))
 }

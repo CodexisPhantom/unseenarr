@@ -1154,6 +1154,11 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/indexers/history",
                 Permission::IndexersRead
             ),
+            profiles(
+                Method::GET,
+                "/api/v1/indexers/statistics",
+                Permission::IndexersRead
+            ),
             profiles(Method::POST, "/api/v1/indexers", Permission::IndexersManage),
             profiles(
                 Method::GET,

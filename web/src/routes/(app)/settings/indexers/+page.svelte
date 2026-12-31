@@ -6,8 +6,18 @@
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import { indexerKindLabel, testSummary, type Indexer } from '#lib/indexers.js';
+	import {
+		INDEXER_PERIODS,
+		formatAnswerMs,
+		formatLimitUse,
+		indexerKindLabel,
+		testSummary,
+		type Indexer,
+		type IndexerPeriod
+	} from '#lib/indexers.js';
 	import { session } from '#lib/session.svelte.js';
 	import { cn } from '#lib/utils.js';
 
@@ -40,6 +50,22 @@
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/proxies');
 			if (!data) throw new Error(error?.detail ?? 'The proxies could not be loaded.');
+			return data;
+		}
+	}));
+
+	let period = $state<IndexerPeriod>('day');
+	const periodLabel = $derived(
+		INDEXER_PERIODS.find((option) => option.value === period)?.label ?? 'Last 24 hours'
+	);
+	const statistics = createQuery(() => ({
+		queryKey: ['indexer-statistics', period],
+		enabled: read,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/indexers/statistics', {
+				params: { query: { period } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The indexer statistics could not be loaded.');
 			return data;
 		}
 	}));
@@ -200,6 +226,70 @@
 								</Button>
 							</Table.Cell>
 						{/if}
+					</Table.Row>
+				{/each}
+			</Table.Body>
+		</Table.Root>
+	{/if}
+
+	<div class="mt-8 flex flex-wrap items-end justify-between gap-4">
+		<div>
+			<h2 class="text-lg font-semibold">Statistics</h2>
+			<p class="mt-1 text-sm text-muted-foreground">
+				Requests, grabs and failures from the indexer history. Current limit use counts queries and
+				grabs in the current UTC hour and day.
+			</p>
+		</div>
+		<div class="grid gap-1.5">
+			<Label for="indexer-statistics-period">Period</Label>
+			<Select.Root
+				type="single"
+				value={period}
+				onValueChange={(value) => {
+					if (value) period = value as IndexerPeriod;
+				}}
+			>
+				<Select.Trigger id="indexer-statistics-period" class="w-44">
+					{periodLabel}
+				</Select.Trigger>
+				<Select.Content>
+					{#each INDEXER_PERIODS as option (option.value)}
+						<Select.Item value={option.value} label={option.label} />
+					{/each}
+				</Select.Content>
+			</Select.Root>
+		</div>
+	</div>
+
+	{#if statistics.isPending}
+		<p class="mt-4 text-muted-foreground">Loading statistics…</p>
+	{:else if statistics.isError}
+		<p class="mt-4 text-sm text-destructive">{statistics.error.message}</p>
+	{:else if statistics.data.indexers.length > 0}
+		<Table.Root class="mt-4">
+			<Table.Header>
+				<Table.Row>
+					<Table.Head>Indexer</Table.Head>
+					<Table.Head>Queries</Table.Head>
+					<Table.Head>Grabs</Table.Head>
+					<Table.Head>Failures</Table.Head>
+					<Table.Head>Average answer</Table.Head>
+					<Table.Head>Imports</Table.Head>
+					<Table.Head>This hour</Table.Head>
+					<Table.Head>Today</Table.Head>
+				</Table.Row>
+			</Table.Header>
+			<Table.Body>
+				{#each statistics.data.indexers as stat (stat.indexerId)}
+					<Table.Row>
+						<Table.Cell>{stat.indexerName}</Table.Cell>
+						<Table.Cell>{stat.queries}</Table.Cell>
+						<Table.Cell>{stat.grabs}</Table.Cell>
+						<Table.Cell>{stat.failures}</Table.Cell>
+						<Table.Cell>{formatAnswerMs(stat.averageAnswerMs)}</Table.Cell>
+						<Table.Cell>{stat.imports}</Table.Cell>
+						<Table.Cell class="text-xs">{formatLimitUse(stat.currentHour)}</Table.Cell>
+						<Table.Cell class="text-xs">{formatLimitUse(stat.currentDay)}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>

@@ -4514,6 +4514,59 @@
         "x-permission": "indexers:read"
       }
     },
+    "/api/v1/indexers/statistics": {
+      "get": {
+        "tags": [
+          "indexers"
+        ],
+        "summary": "Per-indexer request counts, failures, average answer time, imported grabs\nand current UTC hour/day limit use (issue #727).",
+        "operationId": "get_indexer_statistics",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Window to aggregate: `hour`, `day`, `week`, `month` or `all`. Default `day`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-indexer statistics for the period",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerStatistics"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:read"
+      }
+    },
     "/api/v1/indexers/{id}": {
       "get": {
         "tags": [
@@ -18401,6 +18454,93 @@
           }
         }
       },
+      "IndexerStat": {
+        "type": "object",
+        "required": [
+          "indexerId",
+          "indexerName",
+          "queries",
+          "grabs",
+          "failures",
+          "averageAnswerMs",
+          "imports",
+          "currentHour",
+          "currentDay"
+        ],
+        "properties": {
+          "averageAnswerMs": {
+            "type": "number",
+            "format": "double",
+            "description": "Mean duration of query rows in milliseconds; zero with no queries."
+          },
+          "currentDay": {
+            "$ref": "#/components/schemas/LimitUse",
+            "description": "Query and grab counts in the current UTC day."
+          },
+          "currentHour": {
+            "$ref": "#/components/schemas/LimitUse",
+            "description": "Query and grab counts in the current UTC hour."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Failed history rows of any kind.",
+            "minimum": 0
+          },
+          "grabs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "History rows of kind `grab`.",
+            "minimum": 0
+          },
+          "imports": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Grabs in the window whose download ended in `imported`.",
+            "minimum": 0
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "History rows other than grabs.",
+            "minimum": 0
+          }
+        }
+      },
+      "IndexerStatistics": {
+        "type": "object",
+        "required": [
+          "period",
+          "indexers"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerStat"
+            },
+            "description": "One entry per configured indexer, in name order."
+          },
+          "period": {
+            "type": "string",
+            "description": "The requested period."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Window start in UTC ISO 8601, or null for `all`."
+          }
+        }
+      },
       "IndexerTestCategory": {
         "type": "object",
         "required": [
@@ -18630,6 +18770,27 @@
             ],
             "format": "int32",
             "description": "Absent keeps the override; null removes it."
+          }
+        }
+      },
+      "LimitUse": {
+        "type": "object",
+        "required": [
+          "queries",
+          "grabs"
+        ],
+        "properties": {
+          "grabs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Grab history rows in the window.",
+            "minimum": 0
+          },
+          "queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-grab history rows in the window.",
+            "minimum": 0
           }
         }
       },

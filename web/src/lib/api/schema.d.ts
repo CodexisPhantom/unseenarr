@@ -1054,6 +1054,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/statistics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Per-indexer request counts, failures, average answer time, imported grabs
+         *     and current UTC hour/day limit use (issue #727).
+         */
+        get: operations["get_indexer_statistics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/{id}": {
         parameters: {
             query?: never;
@@ -4808,6 +4828,48 @@ export interface components {
             indexerName: string;
             message: string;
         };
+        IndexerStat: {
+            /**
+             * Format: double
+             * @description Mean duration of query rows in milliseconds; zero with no queries.
+             */
+            averageAnswerMs: number;
+            /** @description Query and grab counts in the current UTC day. */
+            currentDay: components["schemas"]["LimitUse"];
+            /** @description Query and grab counts in the current UTC hour. */
+            currentHour: components["schemas"]["LimitUse"];
+            /**
+             * Format: int64
+             * @description Failed history rows of any kind.
+             */
+            failures: number;
+            /**
+             * Format: int64
+             * @description History rows of kind `grab`.
+             */
+            grabs: number;
+            /**
+             * Format: int64
+             * @description Grabs in the window whose download ended in `imported`.
+             */
+            imports: number;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /**
+             * Format: int64
+             * @description History rows other than grabs.
+             */
+            queries: number;
+        };
+        IndexerStatistics: {
+            /** @description One entry per configured indexer, in name order. */
+            indexers: components["schemas"]["IndexerStat"][];
+            /** @description The requested period. */
+            period: string;
+            /** @description Window start in UTC ISO 8601, or null for `all`. */
+            since?: string | null;
+        };
         IndexerTestCategory: {
             /** Format: int32 */
             id: number;
@@ -4912,6 +4974,18 @@ export interface components {
              * @description Absent keeps the override; null removes it.
              */
             maxOpenPerUser?: number | null;
+        };
+        LimitUse: {
+            /**
+             * Format: int64
+             * @description Grab history rows in the window.
+             */
+            grabs: number;
+            /**
+             * Format: int64
+             * @description Non-grab history rows in the window.
+             */
+            queries: number;
         };
         /** @description One structured log entry written to a daily file and returned by the API. */
         LogEntry: {
@@ -11116,6 +11190,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IndexerHistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_indexer_statistics: {
+        parameters: {
+            query?: {
+                /** @description Window to aggregate: `hour`, `day`, `week`, `month` or `all`. Default `day`. */
+                period?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-indexer statistics for the period */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerStatistics"];
                 };
             };
             /** @description Permission denied */

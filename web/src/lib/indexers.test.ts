@@ -3,7 +3,10 @@ import {
   createRequestBody,
   draftOf,
   draftProblem,
+  formatAnswerMs,
+  formatLimitUse,
   INDEXER_KINDS,
+  INDEXER_PERIODS,
   indexerKindLabel,
   indexerUrlPlaceholder,
   isIndexerKind,
@@ -60,6 +63,27 @@ describe('kind helpers', () => {
     expect(indexerKindLabel('custom')).toBe('custom');
     expect(indexerUrlPlaceholder('torznab')).toContain('prowlarr');
     expect(indexerUrlPlaceholder('newznab')).toContain('nzbgeek');
+  });
+});
+
+describe('statistics helpers', () => {
+  it('lists the reporting periods', () => {
+    expect(INDEXER_PERIODS.map((period) => period.value)).toEqual([
+      'hour',
+      'day',
+      'week',
+      'month',
+      'all'
+    ]);
+  });
+
+  it('formats average answer time and limit use', () => {
+    expect(formatAnswerMs(0)).toBe('0 ms');
+    expect(formatAnswerMs(42.5)).toBe('42.5 ms');
+    expect(formatAnswerMs(1000)).toBe('1 s');
+    expect(formatAnswerMs(1250)).toBe('1.3 s');
+    expect(formatLimitUse({ queries: 1, grabs: 0 })).toBe('1 query, 0 grabs');
+    expect(formatLimitUse({ queries: 4, grabs: 2 })).toBe('4 queries, 2 grabs');
   });
 });
 

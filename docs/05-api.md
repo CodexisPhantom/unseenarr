@@ -612,6 +612,23 @@ last returns an empty `items` list and the full `total`. The daily
 `indexer_history.prune` task prunes rows older than
 `indexer_history.retention_days`.
 
+## Indexer statistics
+
+`GET /api/v1/indexers/statistics` (`indexers:read`) returns
+`{ period, since, indexers }` for one period. `?period=` accepts `hour`,
+`day`, `week`, `month` or `all` and defaults to `day`; another value answers
+422. `since` is the window start in UTC ISO 8601, or null for `all`. Every
+configured indexer has one entry in name order, including an indexer with no
+traffic, whose figures are all zero. Each entry carries `indexerId`,
+`indexerName`, `queries` (history rows other than grabs), `grabs` (rows of
+kind `grab`), `failures` (rows with outcome `failed`), `averageAnswerMs` (mean
+`durationMs` of query rows, zero with no queries), `imports` (grabs in the
+window whose download state is `imported`), `currentHour` and `currentDay`.
+The last two are `{ queries, grabs }` counts in the current UTC clock hour
+and day, for the per-hour and per-day limit windows. The figures read the
+same `indexer_history` rows as the history route; rows of deleted indexers
+are left out.
+
 ## Requests (ADR 0013)
 
 Native requests and their approval flow. The tables, limits and permissions
