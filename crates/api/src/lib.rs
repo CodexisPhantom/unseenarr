@@ -1100,7 +1100,10 @@ pub fn routes() -> ApiRouter {
             routes!(
                 indexers::update_indexer,
                 indexers::delete_indexer,
-                indexers::test_indexer
+                indexers::test_indexer,
+                indexers::bulk_update_indexers,
+                indexers::bulk_delete_indexers,
+                indexers::test_indexers
             ),
         )
         .require(
