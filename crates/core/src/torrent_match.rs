@@ -3,9 +3,10 @@
 //!
 //! A torrent is compared with a completed download or library folder by size
 //! and relative path. An exact match needs no links. A renamed match finds
-//! every file by size under another path and hardlinks the files into a
-//! separate folder in the torrent's layout. Partial and empty matches are
-//! refused. Hardlinks never cross filesystems and no file is copied.
+//! every file by size under another path when the pairing is unambiguous and
+//! hardlinks the files into a separate folder in the torrent's layout.
+//! Partial, ambiguous and empty matches are refused. Hardlinks never cross
+//! filesystems and no file is copied.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -13,6 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::root_folder::folder_key;
 use crate::torrent::{TorrentFile, TorrentMeta, safe_component};
 
 /// How a torrent's file list lines up with the files of a download.
@@ -44,7 +46,7 @@ impl fmt::Display for MatchKind {
             Self::Exact => "exact",
             Self::Renamed => "renamed",
             Self::Partial => "partial",
-            Self::NoMatch => "none",
+            Self::NoMatch => "no match",
         })
     }
 }
@@ -102,6 +104,10 @@ pub enum MatchError {
     SourceNotFound(PathBuf),
     /// The source path is neither a regular file nor a directory.
     SourceUnsupported(PathBuf),
+    /// The source path is a symbolic link.
+    SourceSymlink(PathBuf),
+    /// One torrent path is both a file and a folder.
+    PathCollision(String),
     /// Reading the source failed.
     Io { path: PathBuf, error: io::Error },
 }
@@ -118,6 +124,12 @@ impl fmt::Display for MatchError {
                 "the source {} is neither a file nor a directory",
                 path.display()
             ),
+            Self::SourceSymlink(path) => {
+                write!(f, "the source {} is a symbolic link", path.display())
+            }
+            Self::PathCollision(path) => {
+                write!(f, "the torrent path {path:?} is both a file and a folder")
+            }
             Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
         }
     }
@@ -145,6 +157,8 @@ pub enum LinkError {
     InvalidTarget(PathBuf),
     /// A destination file already exists in the target folder.
     DestinationExists(PathBuf),
+    /// The target lies inside the source folder.
+    TargetInsideSource(PathBuf),
     /// The source and target are on different filesystems. Nothing was
     /// copied.
     CrossDevice { source: PathBuf, target: PathBuf },
@@ -173,6 +187,11 @@ impl fmt::Display for LinkError {
             Self::DestinationExists(path) => {
                 write!(f, "the target file {} already exists", path.display())
             }
+            Self::TargetInsideSource(path) => write!(
+                f,
+                "the target {} is inside the source folder",
+                path.display()
+            ),
             Self::CrossDevice { source, target } => write!(
                 f,
                 "{} and {} are on different filesystems; hardlinks cannot cross filesystems and nothing was copied",
@@ -216,14 +235,24 @@ fn validate_torrent(torrent: &TorrentMeta) -> Result<(), MatchError> {
     if torrent.files.is_empty() {
         return Err(MatchError::EmptyTorrent);
     }
-    let mut seen = HashSet::new();
+    let mut files = HashSet::new();
+    let mut folders = HashSet::new();
     for file in &torrent.files {
         if !safe_relative(&file.path) {
             return Err(MatchError::UnsafePath(file.path.clone()));
         }
-        if !seen.insert(file.path.as_str()) {
+        let key = folder_key(&file.path);
+        if !files.insert(key.clone()) {
             return Err(MatchError::DuplicatePath(file.path.clone()));
         }
+        let mut rest = key.as_str();
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            folders.insert(parent.to_owned());
+            rest = parent;
+        }
+    }
+    if let Some(key) = files.iter().find(|key| folders.contains(*key)) {
+        return Err(MatchError::PathCollision(key.clone()));
     }
     Ok(())
 }
@@ -244,12 +273,12 @@ pub fn match_torrent(torrent: &TorrentMeta, source: &Path) -> Result<TorrentMatc
     let entries = scan_source(source)?;
     let mut by_path = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        by_path.insert(entry.relative.as_str(), index);
+        by_path.entry(folder_key(&entry.relative)).or_insert(index);
     }
     let mut matched: Vec<Option<MatchedFile>> = torrent.files.iter().map(|_| None).collect();
     let mut used = vec![false; entries.len()];
     for (index, file) in torrent.files.iter().enumerate() {
-        if let Some(&source_index) = by_path.get(file.path.as_str()) {
+        if let Some(&source_index) = by_path.get(&folder_key(&file.path)) {
             let entry = &entries[source_index];
             if entry.size == file.size {
                 used[source_index] = true;
@@ -275,36 +304,13 @@ pub fn match_torrent(torrent: &TorrentMeta, source: &Path) -> Result<TorrentMatc
             source_groups.entry(entry.size).or_default().push(index);
         }
     }
-    for (size, mut torrent_indices) in torrent_groups {
-        let Some(mut source_indices) = source_groups.remove(&size) else {
+    for (size, torrent_indices) in torrent_groups {
+        let Some(source_indices) = source_groups.remove(&size) else {
             continue;
         };
-        let mut position = 0;
-        while position < torrent_indices.len() {
-            let torrent_index = torrent_indices[position];
-            let basename = base_name(&torrent.files[torrent_index].path);
-            let candidates: Vec<usize> = source_indices
-                .iter()
-                .copied()
-                .filter(|&source_index| base_name(&entries[source_index].relative) == basename)
-                .collect();
-            if candidates.len() == 1 {
-                let source_index = candidates[0];
-                matched[torrent_index] = Some(renamed_match(
-                    &torrent.files[torrent_index],
-                    &entries[source_index],
-                ));
-                source_indices.retain(|&index| index != source_index);
-                torrent_indices.remove(position);
-            } else {
-                position += 1;
-            }
-        }
-        torrent_indices
-            .sort_by(|&left, &right| torrent.files[left].path.cmp(&torrent.files[right].path));
-        source_indices
-            .sort_by(|&left, &right| entries[left].relative.cmp(&entries[right].relative));
-        for (torrent_index, source_index) in torrent_indices.into_iter().zip(source_indices) {
+        for (torrent_index, source_index) in
+            pair_renamed(&torrent.files, &entries, torrent_indices, source_indices)
+        {
             matched[torrent_index] = Some(renamed_match(
                 &torrent.files[torrent_index],
                 &entries[source_index],
@@ -340,6 +346,55 @@ pub fn match_torrent(torrent: &TorrentMeta, source: &Path) -> Result<TorrentMatc
     })
 }
 
+/// Pairs files of one size when the pairing is unambiguous. A unique basename
+/// on both sides wins; a lone remaining pair is accepted. Everything else is
+/// left unmatched, so an ambiguous set never continues as renamed. Runs in
+/// linear time in the number of files of that size.
+fn pair_renamed(
+    torrent_files: &[TorrentFile],
+    entries: &[SourceEntry],
+    mut torrent_indices: Vec<usize>,
+    mut source_indices: Vec<usize>,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut torrent_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for &index in &torrent_indices {
+        torrent_by_name
+            .entry(folder_key(base_name(&torrent_files[index].path)))
+            .or_default()
+            .push(index);
+    }
+    let mut source_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for &index in &source_indices {
+        source_by_name
+            .entry(folder_key(base_name(&entries[index].relative)))
+            .or_default()
+            .push(index);
+    }
+    let mut paired_torrents = HashSet::new();
+    let mut paired_sources = HashSet::new();
+    for (name, torrents) in &torrent_by_name {
+        if torrents.len() != 1 {
+            continue;
+        }
+        if let Some(sources) = source_by_name.get(name)
+            && sources.len() == 1
+        {
+            let torrent_index = torrents[0];
+            let source_index = sources[0];
+            pairs.push((torrent_index, source_index));
+            paired_torrents.insert(torrent_index);
+            paired_sources.insert(source_index);
+        }
+    }
+    torrent_indices.retain(|index| !paired_torrents.contains(index));
+    source_indices.retain(|index| !paired_sources.contains(index));
+    if torrent_indices.len() == 1 && source_indices.len() == 1 {
+        pairs.push((torrent_indices[0], source_indices[0]));
+    }
+    pairs
+}
+
 fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -360,19 +415,27 @@ struct SourceEntry {
     path: PathBuf,
 }
 
+fn normalized_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 fn scan_source(source: &Path) -> Result<Vec<SourceEntry>, MatchError> {
-    let metadata = match fs::metadata(source) {
+    let source = normalized_path(source);
+    let metadata = match fs::symlink_metadata(&source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(MatchError::SourceNotFound(source.to_path_buf()));
+            return Err(MatchError::SourceNotFound(source));
         }
         Err(error) => {
             return Err(MatchError::Io {
-                path: source.to_path_buf(),
+                path: source,
                 error,
             });
         }
     };
+    if metadata.file_type().is_symlink() {
+        return Err(MatchError::SourceSymlink(source));
+    }
     if metadata.is_file() {
         let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
             return Ok(Vec::new());
@@ -383,14 +446,14 @@ fn scan_source(source: &Path) -> Result<Vec<SourceEntry>, MatchError> {
         return Ok(vec![SourceEntry {
             relative: name.to_owned(),
             size: metadata.len(),
-            path: source.to_path_buf(),
+            path: source,
         }]);
     }
     if !metadata.is_dir() {
-        return Err(MatchError::SourceUnsupported(source.to_path_buf()));
+        return Err(MatchError::SourceUnsupported(source));
     }
     let mut entries = Vec::new();
-    walk_source(source, &mut Vec::new(), &mut entries)?;
+    walk_source(&source, &mut Vec::new(), &mut entries)?;
     entries.sort_by(|left, right| left.relative.cmp(&right.relative));
     Ok(entries)
 }
@@ -454,15 +517,18 @@ fn is_temp_file_name(name: &str) -> bool {
 /// Creates hardlinks in `target` for a renamed match.
 ///
 /// The links follow the torrent's relative paths, including sub-folders.
-/// `target` must not exist or must be an empty folder. Existing files in the
-/// source folder are never changed. A source file on another filesystem than
-/// `target` fails before any link is made, and no file is copied.
+/// `target` must not exist or must be an empty folder and must not lie inside
+/// the source folder. Existing files in the source folder and symbolic links
+/// are refused. On Unix, a source file on another filesystem than `target`
+/// fails before any link is made. On Windows, the check compares volume
+/// prefixes, so a volume mounted inside a folder is caught by the hardlink
+/// call itself. No file is copied.
 ///
 /// # Errors
 /// Returns an error when the match is not renamed, a path is unsafe, the
-/// target is not empty or absent, a source and target are on different
-/// filesystems, or a filesystem call fails. A failed call removes the links
-/// it made.
+/// target is not empty or absent or lies inside the source folder, a source
+/// is a symbolic link or on another filesystem, or a filesystem call fails.
+/// A failed call removes the links and folders it created.
 pub fn hardlink_renamed(matched: &TorrentMatch, target: &Path) -> Result<(), LinkError> {
     hardlink_renamed_with(matched, target, |source, destination| {
         fs::hard_link(source, destination)
@@ -477,14 +543,26 @@ fn hardlink_renamed_with(
     if matched.kind != MatchKind::Renamed || matched.matched.is_empty() {
         return Err(LinkError::NotRenamed(matched.kind));
     }
+    let target = normalized_path(target);
+    let target = target.as_path();
     let mut paths = HashSet::new();
+    let mut folders = HashSet::new();
     for file in &matched.matched {
         if !safe_relative(&file.torrent_path) {
             return Err(LinkError::UnsafePath(file.torrent_path.clone()));
         }
-        if !paths.insert(file.torrent_path.as_str()) {
+        let key = folder_key(&file.torrent_path);
+        if !paths.insert(key.clone()) {
             return Err(LinkError::DuplicatePath(file.torrent_path.clone()));
         }
+        let mut rest = key.as_str();
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            folders.insert(parent.to_owned());
+            rest = parent;
+        }
+    }
+    if let Some(key) = paths.iter().find(|key| folders.contains(*key)) {
+        return Err(LinkError::UnsafePath(key.clone()));
     }
     let target_existed = match fs::symlink_metadata(target) {
         Ok(metadata) => {
@@ -510,13 +588,35 @@ fn hardlink_renamed_with(
             });
         }
     };
+    let canonical_sources: Vec<PathBuf> = matched
+        .matched
+        .iter()
+        .filter_map(|file| {
+            file.source
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+        })
+        .collect();
+    if canonical_sources.len() == matched.matched.len()
+        && let Some(source_root) = common_ancestor(&canonical_sources)
+        && is_inside(&path_through_existing_ancestor(target), &source_root)
+    {
+        return Err(LinkError::TargetInsideSource(target.to_path_buf()));
+    }
     let target_device = device_of_nearest(target);
     for file in &matched.matched {
-        let metadata = fs::metadata(&file.source).map_err(|error| LinkError::Io {
+        let metadata = fs::symlink_metadata(&file.source).map_err(|error| LinkError::Io {
             source: Some(file.source.clone()),
             target: target.to_path_buf(),
             error,
         })?;
+        if metadata.file_type().is_symlink() {
+            return Err(LinkError::Io {
+                source: Some(file.source.clone()),
+                target: target.to_path_buf(),
+                error: io::Error::new(io::ErrorKind::InvalidInput, "the source is a symbolic link"),
+            });
+        }
         if !metadata.is_file() {
             return Err(LinkError::Io {
                 source: Some(file.source.clone()),
@@ -537,31 +637,34 @@ fn hardlink_renamed_with(
             });
         }
     }
+    let mut created_dirs = Vec::new();
     if !target_existed {
-        fs::create_dir_all(target).map_err(|error| LinkError::Io {
+        create_dir_all_tracked(target, &mut created_dirs).map_err(|error| LinkError::Io {
             source: None,
             target: target.to_path_buf(),
             error,
         })?;
     }
-    let mut created = Vec::new();
+    let mut created_files = Vec::new();
     let result = (|| -> Result<(), LinkError> {
         for file in &matched.matched {
             let destination = target.join(relative_path(&file.torrent_path)?);
             if let Some(parent) = destination.parent()
                 && parent != target
             {
-                fs::create_dir_all(parent).map_err(|error| LinkError::Io {
-                    source: None,
-                    target: parent.to_path_buf(),
-                    error,
+                create_dir_all_tracked(parent, &mut created_dirs).map_err(|error| {
+                    LinkError::Io {
+                        source: None,
+                        target: parent.to_path_buf(),
+                        error,
+                    }
                 })?;
             }
             if fs::symlink_metadata(&destination).is_ok() {
                 return Err(LinkError::DestinationExists(destination));
             }
             match link(&file.source, &destination) {
-                Ok(()) => created.push(destination),
+                Ok(()) => created_files.push(destination),
                 Err(error) if is_cross_device(&error) => {
                     return Err(LinkError::CrossDevice {
                         source: file.source.clone(),
@@ -580,7 +683,7 @@ fn hardlink_renamed_with(
         Ok(())
     })();
     if let Err(error) = result {
-        cleanup_target(&created, target, target_existed);
+        cleanup_target(&created_files, &created_dirs);
         return Err(error);
     }
     Ok(())
@@ -597,32 +700,74 @@ fn relative_path(path: &str) -> Result<PathBuf, LinkError> {
     Ok(out)
 }
 
-fn cleanup_target(created: &[PathBuf], target: &Path, target_existed: bool) {
-    for path in created {
-        let _ = fs::remove_file(path);
-    }
-    if target_existed {
-        if let Ok(entries) = fs::read_dir(target) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                    remove_empty_tree(&entry.path());
-                }
-            }
+fn path_through_existing_ancestor(path: &Path) -> PathBuf {
+    let mut probe = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(&probe) {
+            return canonical;
         }
-    } else {
-        remove_empty_tree(target);
+        if !probe.pop() {
+            return path.to_path_buf();
+        }
     }
 }
 
-fn remove_empty_tree(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                remove_empty_tree(&entry.path());
+fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?;
+    let mut common: Vec<std::path::Component<'_>> = first.components().collect();
+    for path in &paths[1..] {
+        let components: Vec<_> = path.components().collect();
+        let shared = common
+            .iter()
+            .zip(&components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        common.truncate(shared);
+    }
+    Some(common.iter().collect())
+}
+
+fn is_inside(path: &Path, ancestor: &Path) -> bool {
+    path.starts_with(ancestor)
+}
+
+fn create_dir_all_tracked(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut probe = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(metadata) => {
+                if metadata.is_dir() {
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a folder", probe.display()),
+                ));
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(probe.clone());
+                if !probe.pop() {
+                    break;
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
-    let _ = fs::remove_dir(dir);
+    for dir in missing.iter().rev() {
+        fs::create_dir(dir)?;
+        created.push(dir.clone());
+    }
+    Ok(())
+}
+
+fn cleanup_target(created_files: &[PathBuf], created_dirs: &[PathBuf]) {
+    for path in created_files.iter().rev() {
+        let _ = fs::remove_file(path);
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 #[cfg(unix)]
@@ -1144,5 +1289,187 @@ mod tests {
         assert!(matches!(error, LinkError::CrossDevice { .. }));
         assert!(existing_target.exists());
         assert_eq!(fs::read_dir(&existing_target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ambiguous_same_size_files_are_not_paired_or_reported_renamed() {
+        let torrent = meta(vec![file("a/one.mkv", 100), file("b/two.mkv", 100)]);
+        let dir = TempDir::new();
+        write_file(dir.path(), "x/other.mkv", &[1u8; 100]);
+        write_file(dir.path(), "y/another.mkv", &[2u8; 100]);
+        let found = match_torrent(&torrent, dir.path()).unwrap();
+        assert_eq!(found.kind, MatchKind::NoMatch);
+        assert!(!found.can_continue());
+        assert!(found.matched.is_empty());
+        assert_eq!(found.unmatched.len(), 2);
+
+        let dir = TempDir::new();
+        write_file(dir.path(), "other.mkv", &[1u8; 100]);
+        write_file(dir.path(), "another.mkv", &[2u8; 100]);
+        let single = meta(vec![file("Movie.mkv", 100)]);
+        let found = match_torrent(&single, dir.path()).unwrap();
+        assert_eq!(found.kind, MatchKind::NoMatch);
+        assert!(found.matched.is_empty());
+    }
+
+    #[test]
+    fn duplicate_prefix_and_exact_checks_ignore_case() {
+        let duplicate = meta(vec![file("Movie.mkv", 10), file("movie.mkv", 20)]);
+        let dir = TempDir::new();
+        assert!(matches!(
+            match_torrent(&duplicate, dir.path()),
+            Err(MatchError::DuplicatePath(path)) if path == "movie.mkv"
+        ));
+        let collision = meta(vec![file("Pack", 10), file("pack/ep.mkv", 20)]);
+        assert!(matches!(
+            match_torrent(&collision, dir.path()),
+            Err(MatchError::PathCollision(_))
+        ));
+
+        write_file(dir.path(), "movie.mkv", &[1u8; 100]);
+        let found = match_torrent(&meta(vec![file("Movie.mkv", 100)]), dir.path()).unwrap();
+        assert_eq!(found.kind, MatchKind::Exact);
+        assert!(found.matched[0].exact);
+        assert_eq!(found.matched[0].source_path, "movie.mkv");
+    }
+
+    #[test]
+    fn no_match_displays_as_no_match() {
+        assert_eq!(MatchKind::Exact.to_string(), "exact");
+        assert_eq!(MatchKind::Renamed.to_string(), "renamed");
+        assert_eq!(MatchKind::Partial.to_string(), "partial");
+        assert_eq!(MatchKind::NoMatch.to_string(), "no match");
+    }
+
+    #[test]
+    fn a_target_inside_the_source_folder_is_refused() {
+        let root = TempDir::new();
+        let source = root.path().join("source");
+        write_file(&source, "old.mkv", &[1u8; 100]);
+        let found = match_torrent(&meta(vec![file("Movie.mkv", 100)]), &source).unwrap();
+        let target = source.join("links");
+        assert!(matches!(
+            hardlink_renamed(&found, &target),
+            Err(LinkError::TargetInsideSource(_))
+        ));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn rollback_removes_only_folders_it_created() {
+        let root = TempDir::new();
+        let source = root.path().join("source");
+        write_file(&source, "old-a.mkv", &[1u8; 100]);
+        write_file(&source, "old-b.mkv", &[2u8; 200]);
+        let found =
+            match_torrent(&meta(vec![file("a.mkv", 100), file("b.mkv", 200)]), &source).unwrap();
+        let target = root.path().join("new-parent").join("links");
+        let mut calls = 0;
+        let result = hardlink_renamed_with(&found, &target, |source, destination| {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::Error::from_raw_os_error(CROSS_DEVICE_ERROR));
+            }
+            fs::hard_link(source, destination)
+        });
+        assert!(matches!(result, Err(LinkError::CrossDevice { .. })));
+        assert!(!root.path().join("new-parent").exists());
+
+        let parent = root.path().join("existing-parent");
+        fs::create_dir_all(&parent).unwrap();
+        let keep = parent.join("keep-empty");
+        fs::create_dir_all(&keep).unwrap();
+        let target = parent.join("links");
+        let result = hardlink_renamed_with(&found, &target, |_, _| {
+            Err(io::Error::from_raw_os_error(CROSS_DEVICE_ERROR))
+        });
+        assert!(matches!(result, Err(LinkError::CrossDevice { .. })));
+        assert!(!target.exists());
+        assert!(keep.exists());
+        assert!(parent.exists());
+    }
+
+    #[test]
+    fn a_failed_link_removes_created_subfolders() {
+        let root = TempDir::new();
+        let source = root.path().join("source");
+        write_file(&source, "old.mkv", &[1u8; 100]);
+        write_file(&source, "sub/old.sample.mkv", &[2u8; 200]);
+        let found = match_torrent(
+            &meta(vec![file("Movie.mkv", 100), file("Sample/sample.mkv", 200)]),
+            &source,
+        )
+        .unwrap();
+        let target = root.path().join("links");
+        let mut calls = 0;
+        let result = hardlink_renamed_with(&found, &target, |source, destination| {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::Error::from_raw_os_error(CROSS_DEVICE_ERROR));
+            }
+            fs::hard_link(source, destination)
+        });
+        assert!(matches!(result, Err(LinkError::CrossDevice { .. })));
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sources_and_a_trailing_slash_target_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new();
+        let outside = root.path().join("outside.mkv");
+        fs::write(&outside, [1u8; 100]).unwrap();
+        let torrent = meta(vec![file("Movie.mkv", 100)]);
+
+        let source_link = root.path().join("source-link.mkv");
+        symlink(&outside, &source_link).unwrap();
+        assert!(matches!(
+            match_torrent(&torrent, &source_link),
+            Err(MatchError::SourceSymlink(_))
+        ));
+
+        let source_dir = root.path().join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        symlink(&outside, source_dir.join("Movie.mkv")).unwrap();
+        let found = match_torrent(&torrent, &source_dir).unwrap();
+        assert_eq!(found.kind, MatchKind::NoMatch);
+
+        let link_source_dir = root.path().join("link-source");
+        fs::create_dir_all(&link_source_dir).unwrap();
+        let linked_file = link_source_dir.join("old.mkv");
+        symlink(&outside, &linked_file).unwrap();
+        let manual = TorrentMatch {
+            kind: MatchKind::Renamed,
+            matched: vec![MatchedFile {
+                torrent_path: "Movie.mkv".to_owned(),
+                source: linked_file,
+                source_path: "old.mkv".to_owned(),
+                size: 100,
+                exact: false,
+            }],
+            unmatched: Vec::new(),
+        };
+        let target = root.path().join("links");
+        assert!(matches!(
+            hardlink_renamed(&manual, &target),
+            Err(LinkError::Io { .. })
+        ));
+        assert!(!target.exists());
+
+        let real_source = root.path().join("real-source");
+        write_file(&real_source, "old.mkv", &[1u8; 100]);
+        let found = match_torrent(&torrent, &real_source).unwrap();
+        let real_target = root.path().join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        let symlinked_target = root.path().join("target-link");
+        symlink(&real_target, &symlinked_target).unwrap();
+        let trailing = PathBuf::from(format!("{}/", symlinked_target.display()));
+        assert!(matches!(
+            hardlink_renamed(&found, &trailing),
+            Err(LinkError::InvalidTarget(_))
+        ));
+        assert_eq!(fs::read_dir(&real_target).unwrap().count(), 0);
     }
 }

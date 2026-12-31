@@ -8,7 +8,10 @@
 //! hex and always 40 characters long.
 //!
 //! Paths are relative to the torrent's root content folder and use `/`
-//! between components. A path that could leave that folder is refused.
+//! between components. A path that could leave that folder, or a component
+//! that is invalid on Windows, is refused on every platform. BEP 47 padding
+//! files are skipped, a v2 torrent uses its file tree, and file count and
+//! path size are capped.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -17,7 +20,12 @@ use std::path::Component;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+use crate::root_folder::folder_key;
+
 const MAX_DEPTH: usize = 64;
+const MAX_FILES: usize = 10_000;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_TOTAL_PATH_BYTES: usize = 1_048_576;
 
 /// Why a body is not a usable `.torrent` file.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,7 +98,7 @@ pub fn parse(bytes: &[u8]) -> Result<TorrentMeta, TorrentError> {
     let info = &bytes[start..end];
     let version = inspect_info(info)?;
     let info_hash = hash_info(info, version);
-    parse_info(info, info_hash)
+    parse_info(info, info_hash, version)
 }
 
 /// The info hash qBittorrent reports for the torrent in `bytes`.
@@ -151,12 +159,26 @@ enum InfoVersion {
 }
 
 /// True for one path component that stays inside its folder on every
-/// platform: not empty, not `.` or `..`, no separator and no NUL.
+/// platform. Refuses empty components, `.` and `..`, separators, NUL, control
+/// characters, drive prefixes, characters Windows forbids, trailing dots or
+/// spaces and Windows device names.
 pub(crate) fn safe_component(text: &str) -> bool {
     if text.is_empty() || text == "." || text == ".." {
         return false;
     }
     if text.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    if text.ends_with(' ') || text.ends_with('.') {
+        return false;
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    if reserved_device_name(text) {
         return false;
     }
     let mut parts = std::path::Path::new(text).components();
@@ -166,7 +188,22 @@ pub(crate) fn safe_component(text: &str) -> bool {
     )
 }
 
-fn parse_info(info: &[u8], info_hash: String) -> Result<TorrentMeta, TorrentError> {
+fn reserved_device_name(text: &str) -> bool {
+    let stem = text.split_once('.').map_or(text, |(stem, _)| stem);
+    let lower = stem.trim_end().to_ascii_lowercase();
+    let numbered = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|digit| matches!(digit.as_bytes(), [b'1'..=b'9']))
+    };
+    matches!(lower.as_str(), "aux" | "con" | "nul" | "prn") || numbered("com") || numbered("lpt")
+}
+
+fn parse_info(
+    info: &[u8],
+    info_hash: String,
+    version: InfoVersion,
+) -> Result<TorrentMeta, TorrentError> {
     let mut cursor = Cursor {
         bytes: info,
         pos: 0,
@@ -235,9 +272,17 @@ fn parse_info(info: &[u8], info_hash: String) -> Result<TorrentMeta, TorrentErro
     }
     let name = name.ok_or(TorrentError::InvalidInfo("missing name"))?;
     let piece_size = piece_size.ok_or(TorrentError::InvalidInfo("missing piece length"))?;
-    let (files, single_file) = if let Some(files) = v1_files {
+    let (files, single_file) = if version == InfoVersion::V2 {
+        let files = v2_files.ok_or(TorrentError::InvalidInfo(
+            "version 2 torrent has no file tree",
+        ))?;
+        let single = files.len() == 1 && files[0].path == name;
+        (files, single)
+    } else if let Some(files) = v1_files {
         (files, false)
     } else if let Some(length) = single_length {
+        let mut budget = FileBudget::new();
+        budget.add_path_len(name.len())?;
         (
             vec![TorrentFile {
                 path: name.clone(),
@@ -256,12 +301,7 @@ fn parse_info(info: &[u8], info_hash: String) -> Result<TorrentMeta, TorrentErro
     if files.is_empty() {
         return Err(TorrentError::InvalidInfo("torrent has no files"));
     }
-    let mut paths = HashSet::new();
-    for file in &files {
-        if !paths.insert(file.path.as_str()) {
-            return Err(TorrentError::InvalidInfo("duplicate file path"));
-        }
-    }
+    check_unique_paths(&files)?;
     let total_size = files
         .iter()
         .try_fold(0u64, |sum, file| sum.checked_add(file.size))
@@ -276,24 +316,90 @@ fn parse_info(info: &[u8], info_hash: String) -> Result<TorrentMeta, TorrentErro
     })
 }
 
+fn check_unique_paths(files: &[TorrentFile]) -> Result<(), TorrentError> {
+    let mut file_keys = HashSet::new();
+    let mut folder_keys = HashSet::new();
+    for file in files {
+        let key = folder_key(&file.path);
+        if !file_keys.insert(key.clone()) {
+            return Err(TorrentError::InvalidInfo("duplicate file path"));
+        }
+        let mut rest = key.as_str();
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            folder_keys.insert(parent.to_owned());
+            rest = parent;
+        }
+    }
+    if file_keys.iter().any(|key| folder_keys.contains(key)) {
+        return Err(TorrentError::InvalidInfo(
+            "file path is used as a file and a folder",
+        ));
+    }
+    Ok(())
+}
+
+struct FileBudget {
+    count: usize,
+    total_path_bytes: usize,
+}
+
+impl FileBudget {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            total_path_bytes: 0,
+        }
+    }
+
+    fn add_path_len(&mut self, path_bytes: usize) -> Result<(), TorrentError> {
+        if path_bytes > MAX_PATH_BYTES {
+            return Err(TorrentError::InvalidFile(
+                "file path is too long".to_owned(),
+            ));
+        }
+        self.total_path_bytes = self
+            .total_path_bytes
+            .checked_add(path_bytes)
+            .ok_or_else(|| TorrentError::InvalidFile("file paths are too large".to_owned()))?;
+        if self.total_path_bytes > MAX_TOTAL_PATH_BYTES {
+            return Err(TorrentError::InvalidFile(
+                "the torrent has too many path bytes".to_owned(),
+            ));
+        }
+        self.count += 1;
+        if self.count > MAX_FILES {
+            return Err(TorrentError::InvalidFile(
+                "the torrent has too many files".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn parse_file_list(cursor: &mut Cursor<'_>) -> Result<Vec<TorrentFile>, TorrentError> {
     if cursor.bump() != Some(b'l') {
         return Err(TorrentError::InvalidInfo("files is not a list"));
     }
     let mut files = Vec::new();
+    let mut budget = FileBudget::new();
     loop {
         match cursor.peek().ok_or(TorrentError::Truncated)? {
             b'e' => {
                 cursor.pos += 1;
                 break;
             }
-            _ => files.push(parse_file_entry(cursor)?),
+            _ => {
+                if let Some(file) = parse_file_entry(cursor)? {
+                    budget.add_path_len(file.path.len())?;
+                    files.push(file);
+                }
+            }
         }
     }
     Ok(files)
 }
 
-fn parse_file_entry(cursor: &mut Cursor<'_>) -> Result<TorrentFile, TorrentError> {
+fn parse_file_entry(cursor: &mut Cursor<'_>) -> Result<Option<TorrentFile>, TorrentError> {
     if cursor.bump() != Some(b'd') {
         return Err(TorrentError::InvalidFile(
             "file entry is not a dictionary".to_owned(),
@@ -302,6 +408,7 @@ fn parse_file_entry(cursor: &mut Cursor<'_>) -> Result<TorrentFile, TorrentError
     let mut seen = HashSet::new();
     let mut length = None;
     let mut path = None;
+    let mut padding = false;
     loop {
         match cursor.peek().ok_or(TorrentError::Truncated)? {
             b'e' => {
@@ -326,6 +433,11 @@ fn parse_file_entry(cursor: &mut Cursor<'_>) -> Result<TorrentFile, TorrentError
                         length = Some(value as u64);
                     }
                     b"path" => path = Some(parse_path_list(cursor)?),
+                    b"attr" => {
+                        if cursor.byte_string()?.contains(&b'p') {
+                            padding = true;
+                        }
+                    }
                     _ => {
                         cursor.skip_value(1)?;
                     }
@@ -337,10 +449,13 @@ fn parse_file_entry(cursor: &mut Cursor<'_>) -> Result<TorrentFile, TorrentError
         length.ok_or_else(|| TorrentError::InvalidFile("file entry has no length".to_owned()))?;
     let parts =
         path.ok_or_else(|| TorrentError::InvalidFile("file entry has no path".to_owned()))?;
-    Ok(TorrentFile {
+    if padding {
+        return Ok(None);
+    }
+    Ok(Some(TorrentFile {
         path: parts.join("/"),
         size: length,
-    })
+    }))
 }
 
 fn parse_path_list(cursor: &mut Cursor<'_>) -> Result<Vec<String>, TorrentError> {
@@ -380,7 +495,8 @@ fn path_component(raw: &[u8]) -> Result<String, TorrentError> {
 fn parse_file_tree(cursor: &mut Cursor<'_>) -> Result<Vec<TorrentFile>, TorrentError> {
     let mut files = Vec::new();
     let mut prefix = Vec::new();
-    parse_tree_node(cursor, &mut prefix, &mut files, 1)?;
+    let mut budget = FileBudget::new();
+    parse_tree_node(cursor, &mut prefix, &mut files, &mut budget, 1)?;
     if files.is_empty() {
         return Err(TorrentError::InvalidFile(
             "file tree has no files".to_owned(),
@@ -393,6 +509,7 @@ fn parse_tree_node(
     cursor: &mut Cursor<'_>,
     prefix: &mut Vec<String>,
     files: &mut Vec<TorrentFile>,
+    budget: &mut FileBudget,
     depth: usize,
 ) -> Result<(), TorrentError> {
     if depth > MAX_DEPTH {
@@ -427,11 +544,18 @@ fn parse_tree_node(
                         ));
                     }
                     leaf = true;
-                    let size = parse_tree_leaf(cursor)?;
-                    files.push(TorrentFile {
-                        path: prefix.join("/"),
-                        size,
-                    });
+                    if let Some(size) = parse_tree_leaf(cursor)? {
+                        let path_bytes = prefix
+                            .iter()
+                            .map(String::len)
+                            .sum::<usize>()
+                            .saturating_add(prefix.len().saturating_sub(1));
+                        budget.add_path_len(path_bytes)?;
+                        files.push(TorrentFile {
+                            path: prefix.join("/"),
+                            size,
+                        });
+                    }
                 } else {
                     if leaf {
                         return Err(TorrentError::InvalidInfo(
@@ -441,7 +565,7 @@ fn parse_tree_node(
                     has_children = true;
                     let component = path_component(raw_key)?;
                     prefix.push(component);
-                    parse_tree_node(cursor, prefix, files, depth + 1)?;
+                    parse_tree_node(cursor, prefix, files, budget, depth + 1)?;
                     prefix.pop();
                 }
             }
@@ -450,7 +574,7 @@ fn parse_tree_node(
     Ok(())
 }
 
-fn parse_tree_leaf(cursor: &mut Cursor<'_>) -> Result<u64, TorrentError> {
+fn parse_tree_leaf(cursor: &mut Cursor<'_>) -> Result<Option<u64>, TorrentError> {
     if cursor.bump() != Some(b'd') {
         return Err(TorrentError::InvalidFile(
             "file tree leaf is not a dictionary".to_owned(),
@@ -458,6 +582,7 @@ fn parse_tree_leaf(cursor: &mut Cursor<'_>) -> Result<u64, TorrentError> {
     }
     let mut seen = HashSet::new();
     let mut length = None;
+    let mut padding = false;
     loop {
         match cursor.peek().ok_or(TorrentError::Truncated)? {
             b'e' => {
@@ -481,6 +606,11 @@ fn parse_tree_leaf(cursor: &mut Cursor<'_>) -> Result<u64, TorrentError> {
                         }
                         length = Some(value as u64);
                     }
+                    b"attr" => {
+                        if cursor.byte_string()?.contains(&b'p') {
+                            padding = true;
+                        }
+                    }
                     _ => {
                         cursor.skip_value(1)?;
                     }
@@ -488,7 +618,9 @@ fn parse_tree_leaf(cursor: &mut Cursor<'_>) -> Result<u64, TorrentError> {
             }
         }
     }
-    length.ok_or_else(|| TorrentError::InvalidFile("file tree leaf has no length".to_owned()))
+    let length = length
+        .ok_or_else(|| TorrentError::InvalidFile("file tree leaf has no length".to_owned()))?;
+    Ok((!padding).then_some(length))
 }
 
 fn inspect_info(bytes: &[u8]) -> Result<InfoVersion, TorrentError> {
@@ -939,6 +1071,32 @@ mod tests {
         torrent_with_info(info.as_bytes())
     }
 
+    fn v1_multi_torrent_with_attrs(name: &str, files: &[(&[&str], i64, Option<&str>)]) -> Vec<u8> {
+        let entries = files
+            .iter()
+            .map(|(path, length, attr)| {
+                let path = bencode_list(
+                    &path
+                        .iter()
+                        .map(|part| bencode_bytes(part))
+                        .collect::<Vec<_>>(),
+                );
+                let mut fields = vec![("length", bencode_int(*length)), ("path", path)];
+                if let Some(attr) = attr {
+                    fields.push(("attr", bencode_bytes(attr)));
+                }
+                bencode_dict(&fields)
+            })
+            .collect::<Vec<_>>();
+        let info = bencode_dict(&[
+            ("files", bencode_list(&entries)),
+            ("name", bencode_bytes(name)),
+            ("piece length", bencode_int(16384)),
+            ("pieces", bencode_bytes(PIECES)),
+        ]);
+        torrent_with_info(info.as_bytes())
+    }
+
     fn v2_tree_file(length: i64) -> String {
         bencode_dict(&[("", bencode_dict(&[("length", bencode_int(length))]))])
     }
@@ -1182,6 +1340,172 @@ mod tests {
         assert_eq!(
             parse(&duplicate).unwrap_err(),
             TorrentError::InvalidInfo("duplicate file path")
+        );
+    }
+
+    #[test]
+    fn unsafe_components_are_refused_on_every_platform() {
+        for bad in [
+            "C:evil.mkv",
+            "CON",
+            "con.txt",
+            "Nul",
+            "PRN.mkv",
+            "COM1.mkv",
+            "com9",
+            "LPT1",
+            "lpt9.txt",
+            "a<b.mkv",
+            "a>b.mkv",
+            "a\"b.mkv",
+            "a|b.mkv",
+            "a?b.mkv",
+            "a*b.mkv",
+            "trailing.",
+            "trailing ",
+            "control\u{1}.mkv",
+            "delete\u{7f}",
+        ] {
+            assert_eq!(
+                parse(&v1_single_torrent(bad, 10)).unwrap_err(),
+                TorrentError::UnsafePath(bad.to_owned()),
+                "{bad:?}"
+            );
+        }
+        for good in ["Con_Game.mkv", "COM0.mkv", "LPT0.mkv", "normal.mkv"] {
+            assert!(parse(&v1_single_torrent(good, 10)).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn bep47_padding_files_are_skipped_in_both_file_lists() {
+        let v1 = v1_multi_torrent_with_attrs(
+            "Pack",
+            &[
+                (&["Movie.mkv"], 100, None),
+                (&[".pad", "pad"], 4096, Some("p")),
+            ],
+        );
+        let parsed = parse(&v1).unwrap();
+        assert_eq!(
+            parsed.files,
+            [TorrentFile {
+                path: "Movie.mkv".to_owned(),
+                size: 100
+            }]
+        );
+        assert_eq!(parsed.total_size, 100);
+
+        let tree = bencode_dict(&[
+            (
+                ".pad",
+                bencode_dict(&[(
+                    "pad",
+                    bencode_dict(&[(
+                        "",
+                        bencode_dict(&[
+                            ("attr", bencode_bytes("p")),
+                            ("length", bencode_int(4096)),
+                        ]),
+                    )]),
+                )]),
+            ),
+            ("Movie.mkv", v2_tree_file(100)),
+        ]);
+        let info = bencode_dict(&[
+            ("file tree", tree),
+            ("meta version", bencode_int(2)),
+            ("name", bencode_bytes("Pack")),
+            ("piece length", bencode_int(16384)),
+        ]);
+        let parsed = parse(&torrent_with_info(info.as_bytes())).unwrap();
+        assert_eq!(
+            parsed.files,
+            [TorrentFile {
+                path: "Movie.mkv".to_owned(),
+                size: 100
+            }]
+        );
+        assert_eq!(parsed.total_size, 100);
+    }
+
+    #[test]
+    fn a_hybrid_torrent_prefers_the_v2_file_tree() {
+        let v1_entry = bencode_dict(&[
+            ("length", bencode_int(10)),
+            ("path", bencode_list(&[bencode_bytes("old.mkv")])),
+        ]);
+        let tree = bencode_dict(&[("new.mkv", v2_tree_file(20))]);
+        let info = bencode_dict(&[
+            ("file tree", tree),
+            ("files", bencode_list(&[v1_entry])),
+            ("meta version", bencode_int(2)),
+            ("name", bencode_bytes("Pack")),
+            ("piece length", bencode_int(16384)),
+            ("pieces", bencode_bytes(PIECES)),
+        ]);
+        let parsed = parse(&torrent_with_info(info.as_bytes())).unwrap();
+        assert_eq!(
+            parsed.files,
+            [TorrentFile {
+                path: "new.mkv".to_owned(),
+                size: 20
+            }]
+        );
+        assert_eq!(parsed.total_size, 20);
+    }
+
+    #[test]
+    fn v2_file_trees_are_capped_in_length_count_and_total_bytes() {
+        let long_name = "a".repeat(MAX_PATH_BYTES + 1);
+        let too_long = v2_multi_torrent("Pack", &[(&[long_name.as_str()], 10)]);
+        assert_eq!(
+            parse(&too_long).unwrap_err(),
+            TorrentError::InvalidFile("file path is too long".to_owned())
+        );
+
+        let long_names: Vec<String> = (0..300)
+            .map(|index| format!("{index:03}-{}", "b".repeat(MAX_PATH_BYTES - 10)))
+            .collect();
+        let long_slices: Vec<Vec<&str>> =
+            long_names.iter().map(|name| vec![name.as_str()]).collect();
+        let long_refs: Vec<(&[&str], i64)> = long_slices
+            .iter()
+            .map(|path| (path.as_slice(), 10))
+            .collect();
+        let too_many_bytes = v2_multi_torrent("Pack", &long_refs);
+        assert_eq!(
+            parse(&too_many_bytes).unwrap_err(),
+            TorrentError::InvalidFile("the torrent has too many path bytes".to_owned())
+        );
+
+        let many_names: Vec<String> = (0..=MAX_FILES)
+            .map(|index| format!("f{index}.mkv"))
+            .collect();
+        let many_slices: Vec<Vec<&str>> =
+            many_names.iter().map(|name| vec![name.as_str()]).collect();
+        let many_refs: Vec<(&[&str], i64)> = many_slices
+            .iter()
+            .map(|path| (path.as_slice(), 10))
+            .collect();
+        let too_many = v2_multi_torrent("Pack", &many_refs);
+        assert_eq!(
+            parse(&too_many).unwrap_err(),
+            TorrentError::InvalidFile("the torrent has too many files".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_and_file_folder_collisions_ignore_case() {
+        let duplicate = v1_multi_torrent("Pack", &[(&["Movie.mkv"], 10), (&["movie.mkv"], 20)]);
+        assert_eq!(
+            parse(&duplicate).unwrap_err(),
+            TorrentError::InvalidInfo("duplicate file path")
+        );
+        let collision = v1_multi_torrent("Pack", &[(&["Pack"], 10), (&["pack", "ep.mkv"], 20)]);
+        assert_eq!(
+            parse(&collision).unwrap_err(),
+            TorrentError::InvalidInfo("file path is used as a file and a folder")
         );
     }
 }
