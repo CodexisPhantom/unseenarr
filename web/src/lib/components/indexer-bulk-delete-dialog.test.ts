@@ -64,6 +64,17 @@ describe('indexer-bulk-delete-dialog', () => {
 		expect(client.getQueryState(['indexer-statistics'])?.isInvalidated).toBe(true);
 	});
 
+	it('uses singular copy for one indexer', async () => {
+		render(
+			IndexerBulkDeleteDialog,
+			{ props: { open: true, indexers: [{ id: 1, name: 'Alpha' }] } },
+			{ wrapper: QueryWrapper }
+		);
+		const dialog = await screen.findByRole('alertdialog');
+		expect(within(dialog).getByText('Delete 1 indexer?')).toBeTruthy();
+		expect(within(dialog).getByText(/stops searching it/)).toBeTruthy();
+	});
+
 	it('shows why a delete failed and stays open', async () => {
 		post.mockResolvedValue({
 			data: undefined,

@@ -5,6 +5,7 @@
 	import ArrowUpIcon from '@lucide/svelte/icons/arrow-up';
 	import { api } from '#lib/api/client.js';
 	import NoAccess from '#lib/components/no-access.svelte';
+	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
@@ -40,8 +41,8 @@
 	let categoryId = $state('all');
 	let searchIndexerId = $state('all');
 
-	let releases = $state<FreeTextRelease[]>([]);
-	let errors = $state<{ indexerId: number; indexerName: string; message: string }[]>([]);
+	let releases = $state.raw<FreeTextRelease[]>([]);
+	let errors = $state.raw<{ indexerId: number; indexerName: string; message: string }[]>([]);
 	let pending = $state(false);
 	let finished = $state(false);
 	let answered = $state(0);
@@ -56,10 +57,11 @@
 	let sortKey = $state<FreeTextSortKey | null>(null);
 	let direction = $state<SortDirection>('asc');
 
-	let selected = $state<string[]>([]);
-	let grabbing = $state<string[]>([]);
-	let grabFailures = $state<Record<string, string>>({});
-	let grabbedIds = $state<string[]>([]);
+	let selected = $state.raw<string[]>([]);
+	let grabbing = $state.raw<string[]>([]);
+	let grabFailures = $state.raw<Record<string, string>>({});
+	let grabbedIds = $state.raw<string[]>([]);
+	let grabbedKeys = $state.raw<string[]>([]);
 	let statusMessage = $state('');
 
 	const queryClient = useQueryClient();
@@ -93,10 +95,17 @@
 	const filtered = $derived(filterReleases(releases, filters));
 	const rows = $derived(sortReleases(filtered, sortKey, direction));
 	const indexerChoices = $derived(resultIndexers(releases));
+	const selectedRows = $derived(
+		rows.filter((release) => selected.includes(release.id) && !grabbedIds.includes(release.id))
+	);
 	const allSelected = $derived(
 		rows.length > 0 &&
 			rows.every((release) => selected.includes(release.id) || grabbedIds.includes(release.id))
 	);
+
+	function grabKey(releaseId: string, match?: LibraryMatch): string {
+		return match ? `${releaseId}:${match.kind}:${match.id}` : `${releaseId}:standalone`;
+	}
 
 	function closeStream() {
 		source?.close();
@@ -123,6 +132,7 @@
 		statusMessage = '';
 		selected = [];
 		grabbedIds = [];
+		grabbedKeys = [];
 		grabFailures = {};
 		filterIndexerId = 'all';
 		minSeeders = '';
@@ -168,6 +178,13 @@
 		};
 	}
 
+	function stopSearch() {
+		closeStream();
+		pending = false;
+		finished = true;
+		statusMessage = 'Search stopped.';
+	}
+
 	function sortBy(key: FreeTextSortKey) {
 		if (sortKey !== key) {
 			sortKey = key;
@@ -200,6 +217,7 @@
 	}
 
 	async function grabOne(release: FreeTextRelease, match?: LibraryMatch): Promise<boolean> {
+		const key = grabKey(release.id, match);
 		grabbing = [...grabbing, release.id];
 		grabFailures = { ...grabFailures, [release.id]: '' };
 		try {
@@ -210,10 +228,14 @@
 				: { id: release.id };
 			const { data, error, response } = await api.POST('/api/v1/releases/grab', { body });
 			if (!data) {
-				grabFailures[release.id] = grabProblemMessage(error, response.status);
+				grabFailures = {
+					...grabFailures,
+					[release.id]: grabProblemMessage(error, response.status)
+				};
 				return false;
 			}
 			grabbedIds = [...grabbedIds, release.id];
+			grabbedKeys = [...grabbedKeys, key];
 			selected = selected.filter((id) => id !== release.id);
 			statusMessage = match
 				? `Grabbed ${release.title} for ${match.title}. Track it in Activity.`
@@ -226,11 +248,8 @@
 	}
 
 	async function grabSelected() {
-		const targets = releases.filter(
-			(release) => selected.includes(release.id) && !grabbedIds.includes(release.id)
-		);
 		let successes = 0;
-		for (const release of targets) {
+		for (const release of selectedRows) {
 			if (await grabOne(release)) successes += 1;
 		}
 		if (successes > 0) {
@@ -278,10 +297,12 @@
 										?.name ?? 'All categories')}
 								</Select.Trigger>
 								<Select.Content>
-									<Select.Item value="all" label="All categories" />
-									{#each options.data?.categories ?? [] as category (category.id)}
-										<Select.Item value={String(category.id)} label={category.name} />
-									{/each}
+									<Select.Group>
+										<Select.Item value="all" label="All categories" />
+										{#each options.data?.categories ?? [] as category (category.id)}
+											<Select.Item value={String(category.id)} label={category.name} />
+										{/each}
+									</Select.Group>
 								</Select.Content>
 							</Select.Root>
 						</Field.Field>
@@ -297,36 +318,48 @@
 										?.name ?? 'All indexers')}
 								</Select.Trigger>
 								<Select.Content>
-									<Select.Item value="all" label="All indexers" />
-									{#each options.data?.indexers ?? [] as indexer (indexer.id)}
-										<Select.Item value={String(indexer.id)} label={indexer.name} />
-									{/each}
+									<Select.Group>
+										<Select.Item value="all" label="All indexers" />
+										{#each options.data?.indexers ?? [] as indexer (indexer.id)}
+											<Select.Item value={String(indexer.id)} label={indexer.name} />
+										{/each}
+									</Select.Group>
 								</Select.Content>
 							</Select.Root>
 						</Field.Field>
-						<Button type="submit" disabled={pending}>
-							{pending ? 'Searching…' : 'Search'}
-						</Button>
+						<div class="flex gap-2">
+							<Button type="submit" disabled={pending}>
+								{pending ? 'Searching…' : 'Search'}
+							</Button>
+							{#if pending}
+								<Button variant="outline" onclick={stopSearch}>Stop</Button>
+							{/if}
+						</div>
 					</Field.FieldGroup>
 				</form>
 				{#if options.isError}
-					<p role="alert" class="mt-3 text-sm text-destructive">{options.error.message}</p>
+					<Alert.Root variant="destructive" class="mt-3">
+						<Alert.Description>{options.error.message}</Alert.Description>
+					</Alert.Root>
 				{/if}
 			</Card.Content>
 		</Card.Root>
 
 		{#if streamError}
-			<p role="alert" class="mt-4 text-sm text-destructive">{streamError}</p>
+			<Alert.Root variant="destructive" class="mt-4">
+				<Alert.Description>{streamError}</Alert.Description>
+			</Alert.Root>
 		{/if}
 		{#if errors.length > 0}
-			<ul
-				role="alert"
-				class="mt-4 grid gap-1 rounded-lg border border-destructive/40 p-3 text-sm text-destructive"
-			>
-				{#each errors as problem (problem.indexerId)}
-					<li><strong>{problem.indexerName}</strong>: {problem.message}</li>
-				{/each}
-			</ul>
+			<Alert.Root variant="destructive" class="mt-4">
+				<Alert.Description>
+					<ul class="grid gap-1">
+						{#each errors as problem (problem.indexerId)}
+							<li><strong>{problem.indexerName}</strong>: {problem.message}</li>
+						{/each}
+					</ul>
+				</Alert.Description>
+			</Alert.Root>
 		{/if}
 		{#if statusMessage}
 			<p role="status" class="mt-4 text-sm text-muted-foreground">{statusMessage}</p>
@@ -356,10 +389,12 @@
 								'All indexers'}
 						</Select.Trigger>
 						<Select.Content>
-							<Select.Item value="all" label="All indexers" />
-							{#each indexerChoices as choice (choice.id)}
-								<Select.Item value={String(choice.id)} label={choice.name} />
-							{/each}
+							<Select.Group>
+								<Select.Item value="all" label="All indexers" />
+								{#each indexerChoices as choice (choice.id)}
+									<Select.Item value={String(choice.id)} label={choice.name} />
+								{/each}
+							</Select.Group>
 						</Select.Content>
 					</Select.Root>
 				</Field.Field>
@@ -375,9 +410,9 @@
 					<Field.FieldLabel for="filter-size">Max size GB</Field.FieldLabel>
 					<Input id="filter-size" type="number" min="0" bind:value={maxSizeGb} />
 				</Field.Field>
-				{#if canStandalone && selected.length > 0}
+				{#if canStandalone && selectedRows.length > 0}
 					<Button disabled={grabbing.length > 0} onclick={grabSelected}>
-						Grab selected ({selected.length})
+						Grab selected ({selectedRows.length})
 					</Button>
 				{/if}
 			</div>
@@ -411,7 +446,11 @@
 									>
 										{column.label}
 										{#if sortKey === column.key}
-											{#if direction === 'asc'}<ArrowUpIcon />{:else}<ArrowDownIcon />{/if}
+											{#if direction === 'asc'}
+												<ArrowUpIcon data-icon="inline-end" />
+											{:else}
+												<ArrowDownIcon data-icon="inline-end" />
+											{/if}
 										{/if}
 									</Button>
 								</Table.Head>
@@ -473,7 +512,7 @@
 													title={matchLabel(match)}
 													onclick={() => grabOne(release, match)}
 												>
-													{#if grabbed}
+													{#if grabbedKeys.includes(grabKey(release.id, match))}
 														Grabbed
 													{:else}
 														Grab for {match.title} ({match.year})
@@ -488,7 +527,7 @@
 													title="Send to the download client in its own category. The importer will not pick it up."
 													onclick={() => grabOne(release)}
 												>
-													{#if grabbed}
+													{#if grabbedKeys.includes(grabKey(release.id))}
 														Grabbed
 													{:else if busy}
 														Grabbing…

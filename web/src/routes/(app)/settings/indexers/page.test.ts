@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { cleanup, fireEvent, render, screen, setup, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
@@ -365,6 +366,109 @@ describe('IndexersPage bulk actions', () => {
 		);
 		expect(await screen.findByText('Deleted 2 indexers: Tracker, Other.')).toBeTruthy();
 		expect(screen.queryByRole('button', { name: 'Delete selected' })).toBeNull();
+	});
+
+	it('selects all indexers, labels the checkbox column and clears on Done', async () => {
+		mockIndexers([indexer, second]);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('Tracker');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
+		expect(screen.getByText('Select')).toBeTruthy();
+		await fireEvent.click(screen.getByLabelText('Select all indexers'));
+		expect(screen.getByText('2 selected')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+		expect(screen.queryByText('2 selected')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
+		expect(screen.getByText('0 selected')).toBeTruthy();
+	});
+
+	it('shows a bulk test API failure and clears it on the next success', async () => {
+		mockIndexers([indexer, second]);
+		post.mockResolvedValueOnce({
+			data: undefined,
+			error: { title: 'Test failed', detail: 'The test failed badly', code: 'failed' }
+		} as never);
+		post.mockResolvedValueOnce({
+			data: [
+				{
+					id: 1,
+					result: {
+						movieSearch: true,
+						tvSearch: false,
+						textSearch: false,
+						imdbId: false,
+						tmdbId: false,
+						tvdbId: false,
+						categories: []
+					}
+				}
+			],
+			error: undefined
+		} as never);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('Tracker');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
+		await fireEvent.click(screen.getByLabelText('Select Tracker'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Test all' }));
+		expect(await screen.findByText('The test failed badly')).toBeTruthy();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Test all' }));
+		expect(await screen.findByText('Connected. movie search; 0 categories.')).toBeTruthy();
+		await waitFor(() => expect(screen.queryByText('The test failed badly')).toBeNull());
+	});
+
+	it('disables Test and Test all while either test runs', async () => {
+		mockIndexers([indexer, second]);
+		let finish: (value: never) => void = () => {};
+		post.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					finish = resolve as (value: never) => void;
+				})
+		);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+		await screen.findByText('Tracker');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
+		await fireEvent.click(screen.getByLabelText('Select Tracker'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Test all' }));
+		await waitFor(() =>
+			expect(
+				(screen.getByRole('button', { name: 'Testing…' }) as HTMLButtonElement).disabled
+			).toBe(true)
+		);
+		for (const button of screen.getAllByRole('button', { name: 'Test' })) {
+			expect((button as HTMLButtonElement).disabled).toBe(true);
+		}
+		finish({ data: [], error: undefined } as never);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Test all' })).toBeTruthy());
+	});
+
+	it('drops a deleted indexer from the active selection', async () => {
+		const client = new QueryClient();
+		mockIndexers([indexer, second]);
+		post.mockResolvedValue({ data: [], error: undefined } as never);
+		render(
+			IndexersPage,
+			{},
+			{ wrapper: QueryWrapper, wrapperProps: { client } }
+		);
+		await screen.findByText('Tracker');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Bulk edit' }));
+		await fireEvent.click(screen.getByLabelText('Select Tracker'));
+		await fireEvent.click(screen.getByLabelText('Select Other'));
+		expect(screen.getByText('2 selected')).toBeTruthy();
+		client.setQueryData(['indexers'], [second]);
+		await waitFor(() => expect(screen.getByText('1 selected')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Test all' }));
+		await waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/indexers/test', {
+				body: { ids: [2] }
+			})
+		);
 	});
 
 	it('hides bulk actions without indexers:manage', async () => {

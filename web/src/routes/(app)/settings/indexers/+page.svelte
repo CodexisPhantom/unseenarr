@@ -135,6 +135,7 @@
 			return data;
 		},
 		onSuccess: (outcomes) => {
+			failure = '';
 			const next = { ...results };
 			for (const outcome of outcomes) next[outcome.id] = indexerTestOutcome(outcome);
 			results = next;
@@ -149,11 +150,12 @@
 	const selectedIndexers = $derived(
 		(indexers.data ?? []).filter((indexer) => selected.includes(indexer.id))
 	);
+	const selectedIds = $derived(selectedIndexers.map((indexer) => indexer.id));
 	const allSelected = $derived(
 		(indexers.data?.length ?? 0) > 0 &&
 			(indexers.data ?? []).every((indexer) => selected.includes(indexer.id))
 	);
-	const someSelected = $derived(selected.length > 0 && !allSelected);
+	const someSelected = $derived(selectedIds.length > 0 && !allSelected);
 
 	function setSelecting(next: boolean) {
 		selecting = next;
@@ -224,22 +226,22 @@
 				aria-label="Select all indexers"
 				onCheckedChange={(on) => setAllSelected(on === true)}
 			/>
-			<span class="text-sm text-muted-foreground">{selected.length} selected</span>
-			<Button size="sm" disabled={selected.length === 0} onclick={() => (bulkOpen = true)}>
+			<span class="text-sm text-muted-foreground">{selectedIds.length} selected</span>
+			<Button size="sm" disabled={selectedIds.length === 0} onclick={() => (bulkOpen = true)}>
 				Edit selected
 			</Button>
 			<Button
 				size="sm"
 				variant="outline"
-				disabled={selected.length === 0 || bulkTest.isPending}
-				onclick={() => bulkTest.mutate(selected)}
+				disabled={selectedIds.length === 0 || bulkTest.isPending || test.isPending}
+				onclick={() => bulkTest.mutate(selectedIds)}
 			>
 				{bulkTest.isPending ? 'Testing…' : 'Test all'}
 			</Button>
 			<Button
 				size="sm"
 				variant="destructive"
-				disabled={selected.length === 0}
+				disabled={selectedIds.length === 0}
 				onclick={() => {
 					deleteStatus = '';
 					deleteOpen = true;
@@ -261,7 +263,9 @@
 		<Table.Root class="mt-4">
 			<Table.Header>
 				<Table.Row>
-					{#if selecting && manage}<Table.Head class="w-10" />{/if}
+					{#if selecting && manage}
+						<Table.Head class="w-10"><span class="sr-only">Select</span></Table.Head>
+					{/if}
 					<Table.Head>Name</Table.Head>
 					<Table.Head>Kind</Table.Head>
 					<Table.Head>URL</Table.Head>
@@ -342,7 +346,7 @@
 								<Button
 									variant="outline"
 									size="sm"
-									disabled={test.isPending}
+									disabled={test.isPending || bulkTest.isPending}
 									onclick={() => test.mutate(indexer)}
 								>
 									{testing === indexer.id ? 'Testing…' : 'Test'}
@@ -436,7 +440,7 @@
 		/>
 		<IndexerBulkEditDialog
 			bind:open={bulkOpen}
-			ids={selected}
+			ids={selectedIds}
 			tags={tags.data ?? []}
 			proxies={proxies.data ?? []}
 			onsaved={() => setSelecting(false)}

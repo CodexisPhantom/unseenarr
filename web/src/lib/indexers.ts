@@ -171,8 +171,10 @@ function validLimit(value: number | null): value is number {
 function validRequestTimeoutSeconds(value: number | null): value is number {
   return value !== null && Number.isInteger(value) && value >= 1 && value <= 300;
 }
+const MAX_WHOLE_NUMBER = 2_147_483_647;
+
 function validOptionalWholeNumber(value: number | null): boolean {
-  return value === null || (Number.isInteger(value) && value >= 0);
+  return value === null || (Number.isInteger(value) && value >= 0 && value <= MAX_WHOLE_NUMBER);
 }
 
 function validOptionalRatio(value: number | null): boolean {
@@ -182,16 +184,16 @@ function validOptionalRatio(value: number | null): boolean {
 /** Why the seed goal fields cannot be saved, or an empty string. */
 function seedGoalProblem(draft: Draft): string {
   if (!validOptionalWholeNumber(draft.minimumSeeders)) {
-    return 'Minimum seeders is a whole number of 0 or more, or empty.';
+    return 'Minimum seeders is a whole number from 0 to 2147483647, or empty.';
   }
   if (!validOptionalRatio(draft.seedRatio)) {
     return 'Seed ratio is a number of 0 or more, or empty.';
   }
   if (!validOptionalWholeNumber(draft.seedTimeMinutes)) {
-    return 'Seed time is a whole number of minutes, 0 or more, or empty.';
+    return 'Seed time is a whole number of minutes from 0 to 2147483647, or empty.';
   }
   if (!validOptionalWholeNumber(draft.seasonPackSeedTimeMinutes)) {
-    return 'Season pack seed time is a whole number of minutes, 0 or more, or empty.';
+    return 'Season pack seed time is a whole number of minutes from 0 to 2147483647, or empty.';
   }
   return '';
 }

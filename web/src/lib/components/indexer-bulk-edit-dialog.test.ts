@@ -164,4 +164,53 @@ describe('indexer-bulk-edit-dialog', () => {
 			(screen.getByRole('button', { name: 'Apply to 1 indexer' }) as HTMLButtonElement).disabled
 		).toBe(true);
 	});
+
+	it('uses singular copy for one indexer', async () => {
+		render(
+			IndexerBulkEditDialog,
+			{ props: { open: true, ids: [5], tags: [], proxies: [] } },
+			{ wrapper: QueryWrapper }
+		);
+		expect(await screen.findByText('Edit 1 indexer')).toBeTruthy();
+	});
+
+	it('shows tag and select errors on their fields and resets on reopen', async () => {
+		post.mockResolvedValue({
+			data: undefined,
+			error: {
+				title: 'Validation failed',
+				status: 422,
+				code: 'validation',
+				errors: [
+					{ field: 'addTags', message: 'must be ids of existing tags' },
+					{ field: 'removeTags', message: 'must be ids of existing tags' },
+					{ field: 'enabled', message: 'must be true or false' }
+				]
+			}
+		} as never);
+		const { rerender } = render(
+			IndexerBulkEditDialog,
+			{ props: { open: true, ids: [3], tags, proxies: [proxy] } },
+			{ wrapper: QueryWrapper }
+		);
+		await chooseSelect(screen.getByRole('combobox', { name: 'Enabled' }), 'Disabled');
+		await fireEvent.click(screen.getAllByRole('checkbox', { name: '4k' })[0]);
+		await fireEvent.click(screen.getAllByRole('checkbox', { name: 'hd' })[1]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to 1 indexer' }));
+
+		await vi.waitFor(() =>
+			expect(screen.getAllByText('must be ids of existing tags')).toHaveLength(2)
+		);
+		expect(screen.getByText('must be true or false')).toBeTruthy();
+		expect(screen.getByRole('combobox', { name: 'Enabled' }).getAttribute('aria-invalid')).toBe(
+			'true'
+		);
+
+		await rerender({ open: false, ids: [3], tags, proxies: [proxy] });
+		await rerender({ open: true, ids: [3], tags, proxies: [proxy] });
+		await vi.waitFor(() =>
+			expect(screen.queryByText('must be true or false')).toBeNull()
+		);
+		expect((screen.getByLabelText('Priority') as HTMLInputElement).value).toBe('');
+	});
 });

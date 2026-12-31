@@ -212,6 +212,57 @@ describe('SearchPage', () => {
 		).toBeTruthy();
 	});
 
+	it('grabs only the visible selected rows and stops a pending stream', async () => {
+		render(SearchPage, {}, { wrapper: QueryWrapper });
+		await waitFor(() =>
+			expect(get).toHaveBeenCalledWith('/api/v1/releases/search/options')
+		);
+		await fireEvent.input(screen.getByLabelText('Search text'), {
+			target: { value: 'matrix' }
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		const stream = MockEventSource.instances[0]!;
+		expect(await screen.findByRole('button', { name: 'Stop' })).toBeTruthy();
+		const second = {
+			...release,
+			id: 'r2',
+			guid: 'r2',
+			title: 'The.Matrix.1999.720p.WEB-DL',
+			seeders: 5,
+			libraryMatches: []
+		};
+		stream.emit('indexer', {
+			indexerId: 1,
+			indexerName: 'Alpha',
+			releases: [release, second],
+			error: null
+		});
+		stream.emit('done', { indexers: 1 });
+		expect(await screen.findByText(release.title)).toBeTruthy();
+
+		await fireEvent.click(screen.getByLabelText(`Select ${release.title}`));
+		await fireEvent.click(screen.getByLabelText(`Select ${second.title}`));
+		await fireEvent.input(screen.getByLabelText('Min seeders'), { target: { value: '10' } });
+		expect(await screen.findByRole('button', { name: 'Grab selected (1)' })).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Grab selected (1)' }));
+		await waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/releases/grab', {
+				body: { id: release.id }
+			})
+		);
+		expect(post).toHaveBeenCalledTimes(1);
+		expect(screen.getAllByRole('button', { name: 'Grabbed' })).toHaveLength(1);
+		expect(
+			screen.getByRole('button', { name: 'Grab for The Matrix (1999)' })
+		).toBeTruthy();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		expect(await screen.findByRole('button', { name: 'Stop' })).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+		expect(await screen.findByText('Search stopped.')).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
+	});
+
 	it('shows no access without search:run', () => {
 		session.me = { ...session.me!, permissions: [] };
 		render(SearchPage, {}, { wrapper: QueryWrapper });

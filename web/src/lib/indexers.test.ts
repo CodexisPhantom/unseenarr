@@ -281,12 +281,19 @@ describe('draftProblem', () => {
     const draft = draftOf(indexer);
     expect(draftProblem({ ...draft, minimumSeeders: -1 }, true)).toContain('Minimum seeders');
     expect(draftProblem({ ...draft, minimumSeeders: 2.5 }, true)).toContain('Minimum seeders');
+    expect(draftProblem({ ...draft, minimumSeeders: 2_147_483_648 }, true)).toContain(
+      'Minimum seeders'
+    );
     expect(draftProblem({ ...draft, seedRatio: -0.5 }, true)).toContain('Seed ratio');
     expect(draftProblem({ ...draft, seedRatio: Number.NaN }, true)).toContain('Seed ratio');
     expect(draftProblem({ ...draft, seedTimeMinutes: -1 }, true)).toContain('Seed time');
+    expect(draftProblem({ ...draft, seedTimeMinutes: 2_147_483_648 }, true)).toContain('Seed time');
     expect(draftProblem({ ...draft, seasonPackSeedTimeMinutes: -1 }, true)).toContain(
       'Season pack seed time'
     );
+    expect(
+      draftProblem({ ...draft, seasonPackSeedTimeMinutes: 2_147_483_648 }, true)
+    ).toContain('Season pack seed time');
     expect(
       draftProblem(
         {
