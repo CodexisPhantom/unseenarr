@@ -363,18 +363,20 @@ symlink, a duplicate entry or an entry that leaves the archive directory. A
 downloaded archive is capped at 16 MiB and the stored definitions at 32 MiB.
 A failed or partial download changes nothing.
 
-The custom folder, when set, is read on every update. Files under `v12` are
-parsed with schema 12 and files under `v11` with schema 11; a flat file is
-tried as v11 and then as v12. A custom definition with the same id as a
-downloaded one wins and the definition list reports `source: "custom"`. When
-the custom file is removed, the latest downloaded copy takes over.
+The custom folder, when set, is read on every update, at most 8 levels deep
+and up to 2,000 definition files. Files under `v12` are parsed with schema 12
+and files under `v11` with schema 11; a flat file is tried as v11 and then as
+v12. A custom definition with the same id as a downloaded one wins and the
+definition list reports `source: "custom"`. When the custom file is removed,
+the latest downloaded copy takes over. A rollback of a custom definition
+holds until the custom file content changes.
 
-A file that fails to parse is reported in `definition_errors` with its file
-and reason, and the stored definition stays in use. A definition that
-disappears from a refreshed source keeps its stored copy and is marked
-`removed`. A definition named in another definition's `replaces` is marked
-`replaced`. Both report the indexers that still use them. The last working
-version of each definition is kept for rollback.
+A file that cannot be read or fails to parse is reported in
+`definition_errors` with its file and reason, and the stored definition stays
+in use. A definition that disappears from a refreshed source keeps its stored
+copy and is marked `removed`. A definition named in another definition's
+`replaces` is marked `replaced`. Both report the indexers that still use
+them. The last working version of each definition is kept for rollback.
 
 ## Newznab (M9)
 

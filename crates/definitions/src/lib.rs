@@ -44,7 +44,8 @@ pub use filters::{
 };
 pub use source::{
     Candidate, FileError, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES,
-    MAX_ARCHIVE_UNPACKED_BYTES, MAX_STORED_BYTES, Parsed, parse_archive, parse_folder,
+    MAX_ARCHIVE_UNPACKED_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_FILES, MAX_STORED_BYTES, Parsed,
+    parse_archive, parse_folder,
 };
 pub use template::{
     DownloadUri, Escape, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_NESTING, MAX_TEMPLATE_OUTPUT_BYTES,

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::parse::{MAX_DEFINITION_BYTES, parse_definition_bytes};
+use crate::parse::{MAX_DEFINITION_BYTES, definition_id_hint, parse_definition_bytes};
 use crate::schema::SchemaVersion;
 
 /// Largest compressed update archive accepted.
@@ -21,6 +21,10 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 2_000;
 pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 1024 * 1024;
 /// Largest total size of the stored definitions one source supplies.
 pub const MAX_STORED_BYTES: usize = 32 * 1024 * 1024;
+/// Most definition files one custom folder scan collects.
+pub const MAX_FOLDER_FILES: usize = 2_000;
+/// Deepest folder nesting one custom folder scan walks.
+pub const MAX_FOLDER_DEPTH: usize = 8;
 
 /// One valid definition a source supplied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,10 +119,11 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Parsed, String> {
         if mode.is_some_and(|mode| mode & 0o170_000 == 0o120_000) {
             return Err(format!("{name}: archive entry is a symlink"));
         }
+        let checked = name.strip_suffix('/').unwrap_or(&name);
+        check_archive_path(checked)?;
         if entry.is_dir() {
             continue;
         }
-        check_archive_path(&name)?;
         if entry.size() > MAX_ARCHIVE_ENTRY_BYTES {
             return Err(format!("{name}: archive entry is too large"));
         }
@@ -163,8 +168,8 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Parsed, String> {
                 if parsed.candidates.iter().any(|c| c.id == definition.id) {
                     parsed.errors.push(FileError {
                         file,
-                        definition_id: Some(stem),
                         message: format!("duplicate definition id `{}`", definition.id),
+                        definition_id: Some(definition.id),
                     });
                     continue;
                 }
@@ -181,7 +186,7 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Parsed, String> {
             }
             Err(error) => parsed.errors.push(FileError {
                 file,
-                definition_id: Some(stem),
+                definition_id: definition_id_hint(&bytes).or(Some(stem)),
                 message: error.to_string(),
             }),
         }
@@ -192,6 +197,13 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Parsed, String> {
 
 fn check_archive_path(name: &str) -> Result<(), String> {
     if name.starts_with('/') {
+        return Err(format!(
+            "{name}: archive entry leaves the archive directory"
+        ));
+    }
+    if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.as_bytes().get(1) == Some(&b':')
+    {
         return Err(format!(
             "{name}: archive entry leaves the archive directory"
         ));
@@ -240,7 +252,7 @@ pub fn parse_folder(root: &Path) -> Result<Parsed, String> {
         return Err("the definitions folder path is not a folder".to_owned());
     }
     let mut files = Vec::new();
-    collect_files(root, root, &mut files)?;
+    collect_files(root, root, 0, &mut files)?;
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
     let mut chosen: BTreeMap<String, (SchemaVersion, String, PathBuf)> = BTreeMap::new();
     let mut flat: Vec<(String, PathBuf)> = Vec::new();
@@ -270,8 +282,18 @@ pub fn parse_folder(root: &Path) -> Result<Parsed, String> {
     let mut parsed = Parsed::default();
     let mut stored: usize = 0;
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-    for (_, (schema, relative, path)) in chosen {
-        let bytes = read_limited(&path, &relative)?;
+    for (stem, (schema, relative, path)) in chosen {
+        let bytes = match read_limited(&path, &relative) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                parsed.errors.push(FileError {
+                    file: relative,
+                    definition_id: Some(stem),
+                    message,
+                });
+                continue;
+            }
+        };
         match parse_definition_bytes(&relative, schema, &bytes) {
             Ok(definition) => {
                 push_candidate(
@@ -286,13 +308,23 @@ pub fn parse_folder(root: &Path) -> Result<Parsed, String> {
             }
             Err(error) => parsed.errors.push(FileError {
                 file: relative,
-                definition_id: stem_of(&error.file).map(str::to_owned),
+                definition_id: definition_id_hint(&bytes).or(Some(stem)),
                 message: error.to_string(),
             }),
         }
     }
     for (relative, path) in flat {
-        let bytes = read_limited(&path, &relative)?;
+        let bytes = match read_limited(&path, &relative) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                parsed.errors.push(FileError {
+                    definition_id: stem_of(&relative).map(str::to_owned),
+                    message,
+                    file: relative,
+                });
+                continue;
+            }
+        };
         // A flat folder holds v11 definitions mostly; a file with a v12-only
         // filter falls through to the newer schema.
         match parse_definition_bytes(&relative, SchemaVersion::V11, &bytes) {
@@ -319,11 +351,15 @@ pub fn parse_folder(root: &Path) -> Result<Parsed, String> {
                         bytes,
                     )?;
                 }
-                Err(_) => parsed.errors.push(FileError {
-                    definition_id: stem_of(&relative).map(str::to_owned),
-                    message: v11_error.to_string(),
-                    file: relative,
-                }),
+                Err(_) => {
+                    let definition_id = definition_id_hint(&bytes)
+                        .or_else(|| stem_of(&relative).map(str::to_owned));
+                    parsed.errors.push(FileError {
+                        definition_id,
+                        message: v11_error.to_string(),
+                        file: relative,
+                    });
+                }
             },
         }
     }
@@ -384,7 +420,12 @@ struct FolderFile {
     schema: Option<SchemaVersion>,
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FolderFile>) -> Result<(), String> {
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<FolderFile>,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|error| format!("cannot read the definitions folder: {error}"))?;
     for entry in entries {
@@ -398,7 +439,12 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FolderFile>) -> Result<(
         }
         let path = entry.path();
         if file_type.is_dir() {
-            collect_files(root, &path, out)?;
+            if depth >= MAX_FOLDER_DEPTH {
+                return Err(format!(
+                    "the definitions folder is nested deeper than {MAX_FOLDER_DEPTH} levels"
+                ));
+            }
+            collect_files(root, &path, depth + 1, out)?;
             continue;
         }
         if !file_type.is_file() {
@@ -408,6 +454,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FolderFile>) -> Result<(
         let name = name.to_string_lossy();
         if !(name.ends_with(".yml") || name.ends_with(".yaml")) {
             continue;
+        }
+        if out.len() >= MAX_FOLDER_FILES {
+            return Err(format!(
+                "the definitions folder holds more than {MAX_FOLDER_FILES} definition files"
+            ));
         }
         let Ok(relative) = path.strip_prefix(root) else {
             continue;
@@ -591,5 +642,119 @@ search:
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope");
         assert!(parse_folder(&missing).is_err());
+    }
+
+    #[test]
+    fn parse_archive_refuses_duplicate_and_unsafe_entries() {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("definitions/v11/a.yml", options)
+            .unwrap();
+        writer.write_all(&yaml("a").into_bytes()).unwrap();
+        writer
+            .start_file("definitions/v11\\a.yml", options)
+            .unwrap();
+        writer.write_all(&yaml("b").into_bytes()).unwrap();
+        let duplicate = writer.finish().unwrap().into_inner();
+        assert!(
+            parse_archive(&duplicate)
+                .unwrap_err()
+                .contains("duplicate archive entry")
+        );
+
+        let dir_traversal = archive(&[("Indexers-master/../dir/", b"")]);
+        assert!(
+            parse_archive(&dir_traversal)
+                .unwrap_err()
+                .contains("leaves the archive directory")
+        );
+        let drive = archive(&[("C:/evil.yml", b"x")]);
+        assert!(
+            parse_archive(&drive)
+                .unwrap_err()
+                .contains("leaves the archive directory")
+        );
+        let nested = archive(&[("Indexers-master/definitions/v11/ok.yml", yaml("ok").as_bytes())]);
+        assert_eq!(parse_archive(&nested).unwrap().candidates.len(), 1);
+    }
+
+    #[test]
+    fn parse_archive_refuses_oversize_files_and_too_many_entries() {
+        let too_big = vec![0u8; MAX_ARCHIVE_BYTES as usize + 1];
+        assert!(parse_archive(&too_big).unwrap_err().contains("byte limit"));
+
+        let entry = vec![b'x'; MAX_ARCHIVE_ENTRY_BYTES as usize + 1];
+        let big_entry = archive(&[("Indexers-master/definitions/v11/big.yml", &entry)]);
+        assert!(parse_archive(&big_entry).unwrap_err().contains("too large"));
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for index in 0..=MAX_ARCHIVE_ENTRIES {
+            writer
+                .start_file(format!("Indexers-master/definitions/v11/f{index}.yml"), options)
+                .unwrap();
+        }
+        let too_many = writer.finish().unwrap().into_inner();
+        assert!(parse_archive(&too_many).unwrap_err().contains("more than"));
+    }
+
+    #[test]
+    fn parse_errors_use_the_yaml_id_when_the_stem_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let broken = "id: actual\nname: Broken\n";
+        std::fs::write(root.join("stem.yml"), broken).unwrap();
+        let parsed = parse_folder(root).unwrap();
+        assert_eq!(parsed.candidates.len(), 0);
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].definition_id.as_deref(), Some("actual"));
+
+        let archive = archive(&[(
+            "Indexers-master/definitions/v11/stem.yml",
+            broken.as_bytes(),
+        )]);
+        let parsed = parse_archive(&archive).unwrap();
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].definition_id.as_deref(), Some("actual"));
+    }
+
+    #[test]
+    fn parse_archive_duplicate_id_error_reports_the_yaml_id() {
+        let bytes = archive(&[
+            (
+                "Indexers-master/definitions/v11/one.yml",
+                yaml("same").as_bytes(),
+            ),
+            (
+                "Indexers-master/definitions/v11/two.yml",
+                yaml("same").as_bytes(),
+            ),
+        ]);
+        let parsed = parse_archive(&bytes).unwrap();
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].definition_id.as_deref(), Some("same"));
+    }
+
+    #[test]
+    fn parse_folder_refuses_deep_or_large_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut deep = root.to_path_buf();
+        for _ in 0..=MAX_FOLDER_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("a.yml"), yaml("a")).unwrap();
+        assert!(parse_folder(root).unwrap_err().contains("deeper"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for index in 0..=MAX_FOLDER_FILES {
+            std::fs::write(root.join(format!("f{index}.yml")), b"id: x").unwrap();
+        }
+        assert!(parse_folder(root).unwrap_err().contains("more than"));
     }
 }
