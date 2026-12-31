@@ -1,5 +1,6 @@
-//! Parse Cardigann definitions, render their templates and evaluate their filters
-//! (issues #705, #706, #707).
+//! Parse Cardigann definitions, render their templates, evaluate their filters
+//! and build their category mapping and capabilities
+//! (issues #705, #706, #707, #709).
 //!
 //! The crate models the Prowlarr definition schema versions 11 and 12 as
 //! typed data. Parsing keeps `search.fields` in file order, rejects unknown
@@ -9,6 +10,7 @@
 //! Filter evaluation runs value filters and row filters with the limits from
 //! ADR 0016.
 
+pub mod categories;
 mod filters;
 pub mod model;
 mod parse;
@@ -16,10 +18,16 @@ mod schema;
 pub mod template;
 
 #[cfg(test)]
+mod categories_tests;
+#[cfg(test)]
 mod template_tests;
 #[cfg(test)]
 mod tests;
 
+pub use categories::{
+    CATEGORY_8000_HELP_LINK, Category8000Notice, CategoryMap, STANDARD_CATEGORIES,
+    StandardCategory, build_caps, custom_category_id, standard_category, standard_category_by_id,
+};
 pub use model::*;
 pub use parse::{
     DefinitionError, MAX_DEFINITION_BYTES, parse_definition, parse_definition_bytes,
