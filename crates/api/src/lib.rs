@@ -36,6 +36,7 @@ mod indexer_backoff;
 mod indexer_caps;
 mod indexer_factory;
 mod indexer_history;
+mod indexer_limits;
 mod indexers;
 mod libraries;
 mod library;
@@ -185,6 +186,8 @@ pub struct AppState {
     /// Queues indexer request history rows for one background writer
     /// (issue #723).
     pub(crate) indexer_history: crate::indexer_history::HistoryWriter,
+    /// Per-indexer query and grab counters for the limits (issue #724).
+    pub(crate) indexer_limits: crate::indexer_limits::Limiter,
     /// Wakes open AI chat stream followers when a part is stored.
     pub(crate) ai_chat: ai_chat::ChatBus,
     /// Threads with an AI reply turn in flight.
@@ -436,6 +439,9 @@ impl AppState {
             policy.disable(id);
         }
         let indexer_history = crate::indexer_history::HistoryWriter::start(db.clone());
+        let indexer_limits = crate::indexer_limits::Limiter::load(&db)
+            .await
+            .map_err(|error| AuthError::internal(format!("load indexer limits: {error}")))?;
         let state = Self {
             events: events::EventBus::new(),
             db,
@@ -474,6 +480,7 @@ impl AppState {
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             indexer_history,
+            indexer_limits,
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),

@@ -322,6 +322,7 @@ pub struct Grabbed {
         (status = 404, description = "The release id is unknown or the movie is gone", body = Problem),
         (status = 409, description = "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie", body = Problem),
         (status = 422, description = "The profile rejected the release", body = Problem),
+        (status = 429, description = "The indexer grab limit is reached", body = Problem),
         (status = 502, description = "The indexer did not return a usable release file, or the download client did not accept the release", body = Problem),
     )
 )]
@@ -717,6 +718,17 @@ async fn send_to_client_inner(
     // A failure to build the client is a refusal before any fetch or add
     // starts, so it neither spends an attempt nor writes a grab history row.
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
+    if let Some(stored) = indexer.as_ref()
+        && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
+    {
+        let mut problem = Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "indexer_grab_limit",
+            "The indexer grab limit is reached",
+        );
+        problem.detail = Some(limit.message);
+        return Err(GrabFailure::retry(problem));
+    }
     if !attempts.take() {
         return Err(GrabFailure::stop(Problem::internal()));
     }

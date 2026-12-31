@@ -291,6 +291,11 @@ mod tests {
             consecutive_failures: 3,
             backoff_until: Some("2023-11-14T22:13:40.000Z".into()),
             minimum_delay_seconds: 0,
+            query_limit: 0,
+            query_limit_period: "day".into(),
+            grab_limit: 0,
+            grab_limit_period: "day".into(),
+            request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
         };
         let message = skipped_message(&model, now()).expect("backed off");
         assert!(message.contains("3 consecutive failures"), "{message}");

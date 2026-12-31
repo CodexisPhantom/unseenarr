@@ -728,6 +728,10 @@ pub(crate) async fn search_tv(
                 continue;
             }
         };
+        if let Some(limit) = crate::indexer_limits::reserve_query(&state, &model) {
+            ordered_errors.push((order, IndexerSearchError::limit_reached(&model, limit)));
+            continue;
+        }
         let indexer_id = model.id;
         let indexer_name = model.name.clone();
         let client = crate::indexer_history::recorded_client(

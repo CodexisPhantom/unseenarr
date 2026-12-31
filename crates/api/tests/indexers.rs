@@ -159,6 +159,11 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["priority"], 25);
     assert!(reply["proxyId"].is_null(), "{reply}");
     assert_eq!(reply["minimumDelaySeconds"], 0);
+    assert_eq!(reply["queryLimit"], 0);
+    assert_eq!(reply["queryLimitPeriod"], "day");
+    assert_eq!(reply["grabLimit"], 0);
+    assert_eq!(reply["grabLimitPeriod"], "day");
+    assert_eq!(reply["requestTimeoutSeconds"], 30);
     assert_eq!(reply["consecutiveFailures"], 0);
     assert!(reply["backoffUntil"].is_null(), "{reply}");
     assert_eq!(reply["enabled"], true);
@@ -320,6 +325,20 @@ async fn rejects_bad_input_and_duplicate_names() {
         (
             "minimumDelaySeconds",
             json!({ "minimumDelaySeconds": 86401 }),
+        ),
+        ("queryLimit", json!({ "queryLimit": -1 })),
+        ("queryLimit", json!({ "queryLimit": 1_000_001 })),
+        ("queryLimitPeriod", json!({ "queryLimitPeriod": "week" })),
+        ("grabLimit", json!({ "grabLimit": -1 })),
+        ("grabLimit", json!({ "grabLimit": 1_000_001 })),
+        ("grabLimitPeriod", json!({ "grabLimitPeriod": "week" })),
+        (
+            "requestTimeoutSeconds",
+            json!({ "requestTimeoutSeconds": 0 }),
+        ),
+        (
+            "requestTimeoutSeconds",
+            json!({ "requestTimeoutSeconds": 301 }),
         ),
         ("kind", json!({ "kind": "rss" })),
         ("tags", json!({ "tags": [999] })),
@@ -559,6 +578,89 @@ async fn an_unreadable_stored_key_must_be_entered_again() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(reply["code"], "indexer_api_key_unreadable");
+}
+
+#[tokio::test]
+async fn a_query_limit_refuses_the_test_button_and_says_when_it_opens_again() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "good-key"))
+        .respond_with(xml(CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(FEED))
+        .mount(&server)
+        .await;
+    let id = indexer_at(&app, &server, "good-key").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{PATH}/{id}"),
+            Some(json!({ "queryLimit": 1, "queryLimitPeriod": "hour" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["queryLimit"], 1);
+    assert_eq!(reply["queryLimitPeriod"], "hour");
+
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let requests = server.received_requests().await.unwrap().len();
+
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{reply}");
+    assert_eq!(reply["code"], "indexer_query_limit");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Query limit reached (1 per hour)"),
+        "{detail}"
+    );
+    assert!(detail.contains("available again at"), "{detail}");
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+    let (status, indexer) = app.owner(Method::GET, &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{indexer}");
+    assert_eq!(indexer["consecutiveFailures"], 0);
+    assert!(indexer["backoffUntil"].is_null(), "{indexer}");
+}
+
+#[tokio::test]
+async fn the_request_timeout_bounds_the_calls_of_an_indexer() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(xml(CAPS).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    let id = indexer_at(&app, &server, "good-key").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{PATH}/{id}"),
+            Some(json!({ "requestTimeoutSeconds": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["requestTimeoutSeconds"], 1);
+
+    let started = std::time::Instant::now();
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "indexer_unavailable");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the request took {elapsed:?}"
+    );
 }
 
 const NEWZNAB_CAPS: &str = include_str!("../../../fixtures/newznab/nzbgeek_caps.xml");

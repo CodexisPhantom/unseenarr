@@ -4,6 +4,7 @@
 //! factory in one place. Routes and RSS sync never match on the stored kind.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use unseenarr_core::http::OutboundClient;
 use unseenarr_core::indexer::{self, Indexer};
@@ -42,6 +43,15 @@ impl BuildError {
             }
         }
     }
+}
+
+/// The request timeout of one indexer (issue #724), in seconds clamped to
+/// the stored bounds.
+pub(crate) fn request_timeout(model: &db::entities::indexers::Model) -> Duration {
+    let seconds = model
+        .request_timeout_seconds
+        .clamp(1, db::indexers::MAX_REQUEST_TIMEOUT_SECONDS);
+    Duration::from_secs(u64::try_from(seconds).unwrap_or(30))
 }
 
 /// The proxy clients shared by the indexers of one search or sync run.
@@ -103,13 +113,16 @@ impl IndexerFactory {
             },
         };
         let (min_delay, pacer) = pace(state, model.id, model.minimum_delay_seconds);
+        let timeout = request_timeout(model);
         match model.kind.as_str() {
-            indexer::TORZNAB => Ok(Box::new(indexer::TorznabIndexer::new(
-                http, &model.url, api_key, min_delay, pacer,
-            ))),
-            indexer::NEWZNAB => Ok(Box::new(indexer::NewznabIndexer::new(
-                http, &model.url, api_key, min_delay, pacer,
-            ))),
+            indexer::TORZNAB => Ok(Box::new(
+                indexer::TorznabIndexer::new(http, &model.url, api_key, min_delay, pacer)
+                    .with_timeout(timeout),
+            )),
+            indexer::NEWZNAB => Ok(Box::new(
+                indexer::NewznabIndexer::new(http, &model.url, api_key, min_delay, pacer)
+                    .with_timeout(timeout),
+            )),
             _ => Err(BuildError::Unsupported(format!(
                 "unsupported indexer kind `{}`",
                 model.kind

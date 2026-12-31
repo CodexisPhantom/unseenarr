@@ -249,6 +249,11 @@ impl App {
                 priority: 25,
                 proxy_id,
                 minimum_delay_seconds: 0,
+                query_limit: 0,
+                query_limit_period: "day".into(),
+                grab_limit: 0,
+                grab_limit_period: "day".into(),
+                request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
                 enabled: true,
                 enable_rss: true,
                 enable_automatic_search: true,
@@ -499,6 +504,107 @@ async fn grab_sends_the_release_with_the_client_category_and_records_it() {
     assert_eq!(entries[0].movie_id, Some(movie_id));
     // The id is consumed: a grab is not repeated by accident.
     assert!(app.state.search_cache.get("rel1").is_none());
+}
+
+#[tokio::test]
+async fn a_grab_limit_refuses_the_next_grab_and_says_when_it_opens_again() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let folder = root_folders::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = quality_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_movie = db::movies::create(
+        &app.state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id: 604,
+                imdb_id: None,
+                title: "The Matrix Reloaded".into(),
+                original_title: None,
+                original_language: None,
+                sort_title: "matrix reloaded".into(),
+                year: 2003,
+                overview: None,
+                runtime: Some(138),
+                status: "released".into(),
+                in_cinemas: None,
+                digital_release: None,
+                physical_release: None,
+                poster_path: None,
+                genres: Vec::new(),
+            },
+            collection_id: None,
+            root_folder_id: folder.id,
+            folder_name: "The Matrix Reloaded (2003)".into(),
+            monitored: true,
+            minimum_availability: "released".into(),
+        },
+        &[profile.id],
+        &[],
+    )
+    .await
+    .unwrap();
+    let tracker = MockServer::start().await;
+    app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&tracker, "tracker-key").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "grabLimit": 1, "grabLimitPeriod": "day" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let mut first = cached_release(movie_id, movie_profile_id, true);
+    first.indexer_id = indexer_id;
+    first.indexer_name = "Tracker".into();
+    app.state.search_cache.insert("rel1".into(), first);
+    let mut second = cached_release(second_movie.model.id, second_movie.profiles[0].id, true);
+    second.indexer_id = indexer_id;
+    second.indexer_name = "Tracker".into();
+    second.guid = "guid:matrix-reloaded".into();
+    second.title = "The.Matrix.Reloaded.2003.1080p.BluRay".into();
+    second.info_hash = Some(HASH2.to_owned());
+    second.magnet_url = Some(format!(
+        "magnet:?xt=urn:btih:{HASH2}&dn=The.Matrix.Reloaded.2003.1080p.BluRay"
+    ));
+    app.state.search_cache.insert("rel2".into(), second);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel2" })))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{reply}");
+    assert_eq!(reply["code"], "indexer_grab_limit");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Grab limit reached (1 per day)"),
+        "{detail}"
+    );
+    assert!(detail.contains("available again at"), "{detail}");
+    assert!(
+        app.state.search_cache.get("rel2").is_some(),
+        "a refused grab leaves the cached release"
+    );
+    let (_, indexer) = app
+        .owner(Method::GET, &format!("/api/v1/indexers/{indexer_id}"), None)
+        .await;
+    assert_eq!(indexer["consecutiveFailures"], 0);
+    assert!(indexer["backoffUntil"].is_null(), "{indexer}");
+    server.verify().await;
 }
 
 #[tokio::test]
