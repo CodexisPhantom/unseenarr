@@ -279,6 +279,19 @@ impl fmt::Debug for QbClient {
     }
 }
 
+/// True for an HTTP status that explicitly refuses one release. Transient
+/// answers (408, 429) and answers that do not clearly name the release stay
+/// with the client so a retry cannot start a second download.
+fn refuses_release(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    )
+}
+
 /// The step of the test, so an error says where it happened. The body is the
 /// first words of a text answer, which tells a qBittorrent message from a
 /// proxy page.
@@ -452,7 +465,7 @@ impl QbClient {
     }
 
     /// `call`, with `release_refusals` set for calls that add one release:
-    /// a 4xx answer to those is about the release, not the client.
+    /// a refusal status is about the release, not the client.
     async fn call_with(
         &self,
         step: &str,
@@ -486,6 +499,9 @@ impl QbClient {
                 (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, QbAuth::ApiKey(_)) => {
                     return Err(QbError::ApiKey);
                 }
+                (StatusCode::UNAUTHORIZED, QbAuth::Password { .. }) => {
+                    return Err(QbError::Credentials);
+                }
                 (StatusCode::FORBIDDEN, QbAuth::Password { .. }) if stale.is_none() => {
                     stale = used;
                 }
@@ -493,7 +509,7 @@ impl QbClient {
                     return Err(QbError::Credentials);
                 }
                 _ => {
-                    let release = release_refusals && response.status().is_client_error();
+                    let release = release_refusals && refuses_release(response.status());
                     return Err(unexpected_answer(step, response, release).await);
                 }
             }
@@ -1837,8 +1853,17 @@ Found",
     }
 
     #[tokio::test]
-    async fn an_add_4xx_is_a_release_error_and_a_5xx_is_unavailable() {
-        for (status, release) in [(415, true), (500, false)] {
+    async fn an_add_refusal_is_a_release_error_and_other_answers_are_unavailable() {
+        for (status, release) in [
+            (400, true),
+            (413, true),
+            (415, true),
+            (422, true),
+            (404, false),
+            (408, false),
+            (429, false),
+            (500, false),
+        ] {
             let server = MockServer::start().await;
             let client = logged_in(&server).await;
             categories_answer(&server, CATEGORIES).await;
@@ -2013,6 +2038,21 @@ Found",
         let client = client(&server, Default::default());
         assert_eq!(client.torrents("unseenarr").await.unwrap().len(), 2);
         assert_eq!(client.torrents("unseenarr").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_401_on_a_password_call_is_wrong_credentials() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.torrents("unseenarr").await,
+            Err(QbError::Credentials)
+        );
     }
 
     #[tokio::test]
