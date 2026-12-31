@@ -582,6 +582,18 @@ transport, URL or size failure answers 502 `release_download_failed`. These
 add nothing to a client and leave the cached release usable until it expires.
 A torrent download that redirects to a magnet link sends that magnet.
 
+A grab tries the requested source first, then the other accepted sources of
+the same grouped release in order. When an attempt fails before the download
+client accepts the release (a failed release file fetch or an explicit client
+refusal), the grab moves to the next source. Automatic searches (missing
+search, search on add, wanted search, retry after a failed download, compat
+searches and RSS sync) then try the next accepted release in ranked order. A
+manual grab never switches to another release. A grab makes at most five
+source attempts. An unclear client answer, or any failure after the client
+accepted the release, stops the grab and tries no second source or release.
+Each attempt writes one indexer history grab row. A grab that falls back
+spends the requested cache id and the id of the source it used.
+
 `searchOnAdd` on `POST /movies` and `POST /shows` (and `searchForMovie`,
 Sonarr `searchForMissingEpisodes` and `searchForCutoffUnmetEpisodes` in the
 compat APIs) runs a search only when the caller also holds `search:run` in
@@ -602,13 +614,16 @@ carries `id`, `indexerId` (null after the indexer is deleted), `indexerName`,
 `kind`, `source`, `resultCount` (releases a search or RSS request returned;
 null for the other kinds), `durationMs`, `outcome` (`ok` or `failed`) and
 `createdAt`. No key, cookie, passkey or download URL is stored or returned.
-One row is written per caps fetch, search request, RSS fetch, client add
+One row is written per caps fetch, search request, RSS fetch, grab source
 attempt and indexer test (`caps` with source `test`, after the test's caps
-request and one-item feed request). Indexers make no login request. A refused
-grab that never reaches the download client add, including a release file
-fetch that fails before the add, writes no row. A failed history write, or a
-full history queue, never fails or slows the search or grab. A page past the
-last returns an empty `items` list and the full `total`. The daily
+request and one-item feed request). Indexers make no login request. A grab
+attempt starts when the release file fetch or the client add starts, so a
+failed release file fetch writes a failed grab row; refusals before that (no
+client, no download link, a rejected, blocklisted or cutoff release, or an
+existing download) write no row. Each source or release tried by a grab
+writes its own row. A failed history write, or a full history queue, never
+fails or slows the search or grab. A page past the last returns an empty
+`items` list and the full `total`. The daily
 `indexer_history.prune` task prunes rows older than
 `indexer_history.retention_days`.
 

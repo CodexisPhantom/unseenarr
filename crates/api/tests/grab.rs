@@ -6,13 +6,14 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{
-    custom_formats, history, movie_files, movie_profiles, movie_tags,
+    custom_formats, downloads, history, movie_files, movie_profiles, movie_tags,
     quality_profile_custom_formats, quality_profiles, root_folders, tags,
 };
+use db::indexer_history::Filter;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -195,6 +196,35 @@ impl App {
 
     async fn add_indexer_kind(&self, server: &MockServer, api_key: &str, kind: &str) -> i32 {
         self.add_indexer_values(server, api_key, kind, None).await
+    }
+
+    async fn add_named_indexer(&self, server: &MockServer, api_key: &str, name: &str) -> i32 {
+        db::indexers::create(
+            &self.state.db,
+            db::indexers::Values {
+                name: name.into(),
+                kind: "torznab".into(),
+                url: server.uri(),
+                api_key: db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new(api_key),
+                ),
+                categories: json!([]),
+                tv_categories: json!([]),
+                priority: 25,
+                proxy_id: None,
+                minimum_delay_seconds: 0,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
     }
 
     async fn add_indexer_values(
@@ -398,7 +428,44 @@ fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> Cache
         custom_format_score: 0,
         protocol: "torrent".to_owned(),
         accepted,
+        group: Vec::new(),
     }
+}
+
+async fn wait_for_indexer_rows(
+    app: &App,
+    expected: u64,
+) -> Vec<db::entities::indexer_history::Model> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (rows, total) =
+            db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 100)
+                .await
+                .unwrap();
+        if total >= expected {
+            return rows;
+        }
+        if Instant::now() >= deadline {
+            panic!("expected {expected} indexer history rows, got {total}: {rows:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn tracker_release(
+    base: &CachedRelease,
+    indexer_id: i32,
+    indexer_name: &str,
+    route: &str,
+    tracker: &MockServer,
+) -> CachedRelease {
+    let mut release = base.clone();
+    release.indexer_id = indexer_id;
+    release.indexer_name = indexer_name.to_owned();
+    release.magnet_url = None;
+    release.info_hash = None;
+    release.download_url = Some(format!("{}{route}", tracker.uri()));
+    release
 }
 
 #[tokio::test]
@@ -2633,4 +2700,209 @@ async fn a_movie_grab_uses_the_profiles_sizes_over_the_shared_ones() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     server.verify().await;
+}
+
+#[tokio::test]
+async fn a_grouped_grab_falls_back_to_the_next_source_after_a_404() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/missing.torrent"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/ok.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let alpha_id = app.add_named_indexer(&tracker, "alpha-key", "Alpha").await;
+    let beta_id = app.add_named_indexer(&tracker, "beta-key", "Beta").await;
+    app.add_client(&client).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let mut first = tracker_release(&base, alpha_id, "Alpha", "/dl/missing.torrent", &tracker);
+    first.group = vec!["first".into(), "second".into()];
+    let mut second = tracker_release(&base, beta_id, "Beta", "/dl/ok.torrent", &tracker);
+    second.guid = "guid:second".into();
+    second.group = first.group.clone();
+    app.state.search_cache.insert("first".into(), first);
+    app.state.search_cache.insert("second".into(), second);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "first" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    let download = db::downloads::find(&app.state.db, reply["downloadId"].as_i64().unwrap() as i32)
+        .await
+        .unwrap()
+        .expect("the download row exists");
+    assert_eq!(download.indexer_id, Some(beta_id));
+    assert_eq!(download.client_download_id, V1_HASH);
+    assert!(app.state.search_cache.get("first").is_none());
+    assert!(app.state.search_cache.get("second").is_none());
+    let rows = wait_for_indexer_rows(&app, 2).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let failed = rows
+        .iter()
+        .find(|row| row.outcome == "failed")
+        .expect("the failed first source row");
+    assert_eq!(failed.kind, "grab");
+    assert_eq!(failed.indexer_id, Some(alpha_id));
+    assert_eq!(failed.indexer_name, "Alpha");
+    assert_eq!(failed.source, "interactive");
+    let ok = rows
+        .iter()
+        .find(|row| row.outcome == "ok")
+        .expect("the successful second source row");
+    assert_eq!(ok.kind, "grab");
+    assert_eq!(ok.indexer_id, Some(beta_id));
+    assert_eq!(ok.indexer_name, "Beta");
+    assert_eq!(ok.source, "interactive");
+    tracker.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn an_unclear_client_answer_stops_a_grouped_grab_after_one_attempt() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/second.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(0)
+        .mount(&tracker)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 500, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let alpha_id = app.add_named_indexer(&tracker, "alpha-key", "Alpha").await;
+    let beta_id = app.add_named_indexer(&tracker, "beta-key", "Beta").await;
+    app.add_client(&client).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let mut first = base.clone();
+    first.indexer_id = alpha_id;
+    first.indexer_name = "Alpha".into();
+    first.group = vec!["first".into(), "second".into()];
+    let mut second = tracker_release(&base, beta_id, "Beta", "/dl/second.torrent", &tracker);
+    second.group = first.group.clone();
+    app.state.search_cache.insert("first".into(), first);
+    app.state.search_cache.insert("second".into(), second);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "first" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    let history = wait_for_indexer_rows(&app, 1).await;
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0].kind, "grab");
+    assert_eq!(history[0].outcome, "failed");
+    assert_eq!(history[0].indexer_id, Some(alpha_id));
+    assert!(app.state.search_cache.get("first").is_some());
+    assert!(app.state.search_cache.get("second").is_some());
+    tracker.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn a_manual_grab_does_not_switch_to_another_release() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/missing.torrent"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/other.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(0)
+        .mount(&tracker)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let alpha_id = app.add_named_indexer(&tracker, "alpha-key", "Alpha").await;
+    let beta_id = app.add_named_indexer(&tracker, "beta-key", "Beta").await;
+    app.add_client(&client).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let mut first = tracker_release(&base, alpha_id, "Alpha", "/dl/missing.torrent", &tracker);
+    first.group = vec!["first".into()];
+    let mut other = tracker_release(&base, beta_id, "Beta", "/dl/other.torrent", &tracker);
+    other.title = "The.Matrix.1999.720p.BluRay.x264-OTHER".into();
+    other.guid = "guid:other".into();
+    other.group = vec!["other".into()];
+    app.state.search_cache.insert("first".into(), first);
+    app.state.search_cache.insert("other".into(), other);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "first" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(app.state.search_cache.get("first").is_some());
+    assert!(app.state.search_cache.get("other").is_some());
+    let history = wait_for_indexer_rows(&app, 1).await;
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0].outcome, "failed");
+    assert_eq!(history[0].indexer_id, Some(alpha_id));
+    tracker.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn a_grab_stops_after_the_attempt_limit() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/missing.torrent"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(5)
+        .mount(&tracker)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let alpha_id = app.add_named_indexer(&tracker, "alpha-key", "Alpha").await;
+    app.add_client(&client).await;
+    let base = cached_release(movie_id, movie_profile_id, true);
+    let group: Vec<String> = (0..6).map(|index| format!("source-{index}")).collect();
+    for id in &group {
+        let mut release =
+            tracker_release(&base, alpha_id, "Alpha", "/dl/missing.torrent", &tracker);
+        release.guid = format!("guid:{id}");
+        release.group = group.clone();
+        app.state.search_cache.insert(id.clone(), release);
+    }
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "source-0" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_download_failed", "{reply}");
+    let rows = wait_for_indexer_rows(&app, 5).await;
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row.kind == "grab" && row.outcome == "failed"),
+        "{rows:?}"
+    );
+    assert!(app.state.search_cache.get("source-0").is_some());
+    tracker.verify().await;
+    client.verify().await;
 }

@@ -12,6 +12,7 @@ use api::AppState;
 const CATEGORY: &str = "unseenarr";
 const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
 const HASH2: &str = "1111222233334444555566667777888899990000";
+const V1_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/v1.torrent");
 
 struct Fixture {
     state: AppState,
@@ -988,6 +989,76 @@ async fn a_release_download_failure_keeps_the_rss_marker() {
     assert_eq!(fixture.download_count().await, 0);
     assert_eq!(marker(&fixture).await, None);
     torznab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_falls_back_to_the_next_accepted_release_after_a_404() {
+    let torznab = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><title>Test</title>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-BEST</title>
+  <guid>guid-best</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <enclosure url="{}/dl/best.torrent" length="8589934592" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="50"/>
+  <torznab:attr name="peers" value="60"/>
+  <torznab:attr name="infohash" value="{HASH}"/>
+</item>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-SECOND</title>
+  <guid>guid-second</guid>
+  <pubDate>Mon, 30 Nov 2026 09:00:00 +0000</pubDate>
+  <enclosure url="{}/dl/second.torrent" length="8589934592" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH2}"/>
+</item>
+</channel></rss>"#,
+        torznab.uri(),
+        torznab.uri()
+    );
+    mount_torznab(&torznab, feed_body).await;
+    Mock::given(method("GET"))
+        .and(path("/dl/best.torrent"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/second.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 1);
+    let rows = downloads::Entity::find()
+        .all(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].release_title.ends_with("-SECOND"),
+        "{}",
+        rows[0].release_title
+    );
+    torznab.verify().await;
+    qbittorrent.verify().await;
 }
 
 #[tokio::test]

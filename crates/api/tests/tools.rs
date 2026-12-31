@@ -1166,6 +1166,7 @@ async fn grab_release_runs_through_its_backing_route() {
             custom_format_score: 0,
             protocol: "torrent".into(),
             accepted: true,
+            group: Vec::new(),
         },
     );
     let executor = ApiToolExecutor::new(state);

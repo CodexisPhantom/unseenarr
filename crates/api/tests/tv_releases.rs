@@ -7071,6 +7071,7 @@ fn cached_tv_release(
         custom_format_score: 0,
         protocol: "torrent".to_owned(),
         accepted: true,
+        group: Vec::new(),
     }
 }
 

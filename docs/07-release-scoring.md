@@ -264,7 +264,9 @@ the higher seeder count, then a freeleech source with `G_Freeleech`, flag 1.
 A tie keeps the scored order. Results are ranked again by the chosen source's
 score, so a result's order follows the source that was chosen.
 
-Every source is cached under its own release id. The result's `id` is the
+Every source is cached under its own release id, and a grab tries the chosen
+source first and then the other accepted sources of the group in order
+(docs/06-state-machines.md). The result's `id` is the
 chosen source's id. Its `sources` list holds every source of the group,
 chosen source first, with the source id, guid, indexer, size, seeders,
 leechers, freeleech flag, accepted flag and rejection reasons. RSS sync does

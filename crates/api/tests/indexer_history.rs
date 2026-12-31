@@ -10,7 +10,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set,
 };
-use db::entities::{quality_profiles, role_permissions, roles, root_folders, user_roles};
+use db::entities::{
+    downloads, quality_profiles, role_permissions, roles, root_folders, user_roles,
+};
 use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
 use db::settings::Overrides;
 use serde_json::{Value, json};
@@ -380,6 +382,7 @@ fn cached_release(
         custom_format_score: 0,
         protocol: "torrent".into(),
         accepted: true,
+        group: Vec::new(),
     }
 }
 
@@ -845,7 +848,7 @@ async fn rss_sync_records_its_caps_rss_and_grab_rows() {
 }
 
 #[tokio::test]
-async fn a_failed_release_file_fetch_writes_no_grab_row() {
+async fn a_failed_release_file_fetch_writes_a_failed_grab_row() {
     let tracker = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/dl/1.torrent"))
@@ -879,13 +882,198 @@ async fn a_failed_release_file_fetch_writes_no_grab_row() {
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert_eq!(reply["code"], "release_download_failed", "{reply}");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let (_, total) = db::indexer_history::list_page(&app.state.db, &Filter::default(), 1, 10)
-        .await
-        .unwrap();
-    assert_eq!(total, 0, "a failed release fetch writes no grab row");
+    let rows = wait_for_rows(&app, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "grab");
+    assert_eq!(rows[0].indexer_id, Some(indexer_id));
+    assert_eq!(rows[0].indexer_name, "Mock");
+    assert_eq!(rows[0].source, "interactive");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].result_count, None);
     assert!(app.state.search_cache.get("rel").is_some());
     tracker.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn automatic_search_falls_back_to_the_next_accepted_release_after_a_404() {
+    let tracker = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-BEST</title>
+      <guid>guid-best</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>8589934592</size>
+      <enclosure url="{}/dl/best.torrent" length="8589934592" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="120" />
+      <torznab:attr name="peers" value="140" />
+    </item>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-SECOND</title>
+      <guid>guid-second</guid>
+      <pubDate>Sun, 22 Nov 2026 18:00:00 +0000</pubDate>
+      <size>8589934592</size>
+      <enclosure url="{}/dl/second.torrent" length="8589934592" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="10" />
+      <torznab:attr name="peers" value="20" />
+    </item>
+  </channel>
+</rss>"#,
+        tracker.uri(),
+        tracker.uri()
+    );
+    mount_indexer(&tracker, API_KEY, feed_body).await;
+    Mock::given(method("GET"))
+        .and(path("/dl/best.torrent"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/second.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_bytes!("../../../fixtures/torrent/v1.torrent").to_vec(),
+            "application/x-bittorrent",
+        ))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    let (movie_id, _) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, API_KEY).await;
+    app.add_client(&client).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1, "{reply}");
+    assert_eq!(reply["grabbed"], 1, "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].release_title.ends_with("-SECOND"),
+        "{}",
+        rows[0].release_title
+    );
+    let history_rows = wait_for_rows(&app, 4).await;
+    assert_eq!(history_rows.len(), 4, "{history_rows:?}");
+    let grabs: Vec<_> = history_rows
+        .iter()
+        .filter(|row| row.kind == "grab")
+        .collect();
+    assert_eq!(grabs.len(), 2, "{history_rows:?}");
+    let failed = grabs
+        .iter()
+        .find(|row| row.outcome == "failed")
+        .expect("the failed first source attempt");
+    assert_eq!(failed.indexer_id, Some(indexer_id));
+    assert_eq!(failed.source, "automatic");
+    let ok = grabs
+        .iter()
+        .find(|row| row.outcome == "ok")
+        .expect("the successful second release attempt");
+    assert_eq!(ok.indexer_id, Some(indexer_id));
+    assert_eq!(ok.source, "automatic");
+    tracker.verify().await;
+    client.verify().await;
+}
+
+#[tokio::test]
+async fn an_unclear_client_answer_stops_an_automatic_grab_after_one_attempt() {
+    let indexer = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-BEST</title>
+      <guid>guid-best</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <size>8589934592</size>
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="120" />
+      <torznab:attr name="peers" value="140" />
+      <torznab:attr name="infohash" value="{HASH}" />
+      <torznab:attr name="magneturl" value="{MAGNET}" />
+    </item>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-SECOND</title>
+      <guid>guid-second</guid>
+      <pubDate>Sun, 22 Nov 2026 18:00:00 +0000</pubDate>
+      <size>8589934592</size>
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="10" />
+      <torznab:attr name="peers" value="20" />
+      <torznab:attr name="infohash" value="{HASH}" />
+      <torznab:attr name="magneturl" value="{MAGNET}" />
+    </item>
+  </channel>
+</rss>"#
+    );
+    mount_indexer(&indexer, API_KEY, feed_body).await;
+    let client = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&client)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&client)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("Fails."))
+        .expect(1)
+        .mount(&client)
+        .await;
+    let app = App::new().await;
+    let (movie_id, _) = app.seed_movie().await;
+    app.add_indexer(&indexer, API_KEY).await;
+    app.add_client(&client).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{movie_id}/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1, "{reply}");
+    assert_eq!(reply["grabbed"], 0, "{reply}");
+    assert!(
+        downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rows = wait_for_rows(&app, 3).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let grabs: Vec<_> = rows.iter().filter(|row| row.kind == "grab").collect();
+    assert_eq!(grabs.len(), 1, "{rows:?}");
+    assert_eq!(grabs[0].source, "automatic");
+    assert_eq!(grabs[0].outcome, "failed");
     client.verify().await;
 }
 
