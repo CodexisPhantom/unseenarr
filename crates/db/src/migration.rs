@@ -80,6 +80,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0066IndexerDefinitions),
             Box::new(M0067IndexerLimits),
             Box::new(M0068IndexerSeedGoals),
+            Box::new(M0069DefinitionRollbackHash),
         ]
     }
 }
@@ -4740,5 +4741,37 @@ impl MigrationTrait for M0068IndexerSeedGoals {
         drop_column_if_exists(manager, "indexers", "seed_time_minutes").await?;
         drop_column_if_exists(manager, "indexers", "seed_ratio").await?;
         drop_column_if_exists(manager, "indexers", "minimum_seeders").await
+    }
+}
+
+struct M0069DefinitionRollbackHash;
+
+impl MigrationName for M0069DefinitionRollbackHash {
+    fn name(&self) -> &str {
+        "m0069_definition_rollback_hash"
+    }
+}
+
+/// The content hash a custom definition rollback left behind. A sync ignores
+/// a custom file with that content hash until the file changes
+/// (docs/04-database.md, issue #712).
+#[async_trait::async_trait]
+impl MigrationTrait for M0069DefinitionRollbackHash {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "definitions",
+            "rolled_back_hash",
+            "ALTER TABLE definitions ADD COLUMN rolled_back_hash text",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "definitions", "rolled_back_hash").await
     }
 }

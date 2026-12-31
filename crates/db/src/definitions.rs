@@ -99,6 +99,20 @@ pub async fn find(db: &DatabaseConnection, id: &str) -> Result<Option<definition
     definitions::Entity::find_by_id(id.to_owned()).one(db).await
 }
 
+/// True when at least one downloaded definition is stored.
+pub async fn has_downloaded(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT EXISTS(SELECT 1 FROM definitions WHERE source = ?) AS present",
+            [DOWNLOADED.into()],
+        ))
+        .await?;
+    Ok(row
+        .and_then(|row| row.try_get::<i32>("", "present").ok())
+        .is_some_and(|present| present != 0))
+}
+
 /// Every recorded source error, in insertion order.
 pub async fn list_errors(db: &DatabaseConnection) -> Result<Vec<definition_errors::Model>, DbErr> {
     definition_errors::Entity::find()
@@ -189,7 +203,7 @@ fn replaces_from_json(value: &serde_json::Value) -> Vec<String> {
 }
 
 /// The content columns of a definition version.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct Snapshot {
     name: String,
     description: String,
@@ -200,6 +214,19 @@ struct Snapshot {
     source_commit: Option<String>,
     replaces: serde_json::Value,
     updated_at: String,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.description == other.description
+            && self.schema_version == other.schema_version
+            && self.source == other.source
+            && self.content == other.content
+            && self.content_hash == other.content_hash
+            && self.source_commit == other.source_commit
+            && self.replaces == other.replaces
+    }
 }
 
 fn snapshot_of(model: &definitions::Model) -> Snapshot {
@@ -307,6 +334,7 @@ fn new_model(definition_id: &str, values: &Values, now: &str) -> definitions::Mo
         previous_source_commit: None,
         previous_replaces: None,
         previous_updated_at: None,
+        rolled_back_hash: None,
     }
 }
 
@@ -333,6 +361,7 @@ fn active_from(model: &definitions::Model) -> definitions::ActiveModel {
         previous_source_commit: Set(model.previous_source_commit.clone()),
         previous_replaces: Set(model.previous_replaces.clone()),
         previous_updated_at: Set(model.previous_updated_at.clone()),
+        rolled_back_hash: Set(model.rolled_back_hash.clone()),
     }
 }
 
@@ -401,7 +430,9 @@ pub async fn sync(
             if downloaded_refreshed && let Some(model) = rows.get_mut(id) {
                 if let Some(downloaded_value) = downloaded_value {
                     let shadow = snapshot_of_values(downloaded_value, &now);
-                    if previous_of(model).as_ref() != Some(&shadow) {
+                    if model.previous_source.as_deref() != Some(CUSTOM)
+                        && previous_of(model).as_ref() != Some(&shadow)
+                    {
                         set_previous(model, &shadow);
                     }
                 } else if !downloaded_failed_here
@@ -425,6 +456,15 @@ pub async fn sync(
         if let Some(values) = preferred {
             let current = snapshot_of_values(values, &now);
             if let Some(model) = rows.get_mut(id) {
+                if model.rolled_back_hash.is_some() {
+                    if values.source == CUSTOM
+                        && model.source == CUSTOM
+                        && model.rolled_back_hash.as_deref() == Some(values.content_hash.as_str())
+                    {
+                        continue;
+                    }
+                    model.rolled_back_hash = None;
+                }
                 let previous = snapshot_of(model);
                 if previous == current {
                     if model.status != ACTIVE || model.replaced_by.is_some() {
@@ -438,7 +478,9 @@ pub async fn sync(
                         if downloaded_refreshed {
                             if let Some(downloaded_value) = downloaded_value {
                                 let shadow = snapshot_of_values(downloaded_value, &now);
-                                if previous_of(model).as_ref() != Some(&shadow) {
+                                if model.previous_source.as_deref() != Some(CUSTOM)
+                                    && previous_of(model).as_ref() != Some(&shadow)
+                                {
                                     set_previous(model, &shadow);
                                 }
                             } else if !downloaded_failed_here
@@ -469,6 +511,9 @@ pub async fn sync(
                 rows.insert(id.clone(), new_model(id, values, &now));
             }
         } else if let Some(model) = rows.get_mut(id) {
+            if custom_refreshed && model.source == CUSTOM {
+                model.rolled_back_hash = None;
+            }
             // The custom file is gone and the remote source was not read:
             // fall back to the stored downloaded copy when there is one.
             if custom_refreshed
@@ -549,15 +594,19 @@ pub async fn sync(
             && before.replaces == model.replaces;
         let status_changed =
             before.status != model.status || before.replaced_by != model.replaced_by;
+        let became_removed = model.status == REMOVED && before.status != REMOVED;
+        let became_replaced = model.status == REPLACED && before.status != REPLACED;
         if current_same && !status_changed {
             counts.unchanged += 1;
+        } else if current_same && (became_removed || became_replaced) {
+            // Counted under removed or replaced below.
         } else {
             counts.updated += 1;
         }
-        if model.status == REMOVED && before.status != REMOVED {
+        if became_removed {
             counts.removed += 1;
         }
-        if model.status == REPLACED && before.status != REPLACED {
+        if became_replaced {
             counts.replaced += 1;
         }
     }
@@ -619,6 +668,7 @@ pub async fn rollback(
     model.updated_at = crate::now();
     model.status = ACTIVE.to_owned();
     model.replaced_by = None;
+    model.rolled_back_hash = (model.source == CUSTOM).then(|| current.content_hash.clone());
     active_from(&model).update(&txn).await?;
     txn.commit().await?;
     Ok(model)
@@ -823,6 +873,116 @@ mod tests {
         assert_eq!(row.source, CUSTOM);
         assert_eq!(row.content, "custom");
         assert_eq!(row.previous_source.as_deref(), Some(DOWNLOADED));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_sync_keeps_the_older_previous_version() {
+        let (db, _dir) = temp_db().await;
+        sync(&db, None, Some(input(vec![values("a", DOWNLOADED, "v1")])))
+            .await
+            .unwrap();
+        sync(&db, None, Some(input(vec![values("a", DOWNLOADED, "v2")])))
+            .await
+            .unwrap();
+        let before = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(before.previous_content.as_deref(), Some("v1"));
+        let previous_updated = before.previous_updated_at.clone();
+
+        let again = sync(&db, None, Some(input(vec![values("a", DOWNLOADED, "v2")])))
+            .await
+            .unwrap();
+        assert_eq!(again.unchanged, 1);
+        assert_eq!(again.updated, 0);
+
+        let after = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(after.previous_content.as_deref(), Some("v1"));
+        assert_eq!(after.previous_updated_at, previous_updated);
+    }
+
+    #[tokio::test]
+    async fn a_remote_sync_keeps_a_custom_previous_version() {
+        let (db, _dir) = temp_db().await;
+        sync(&db, Some(input(vec![values("a", CUSTOM, "custom v1")])), None)
+            .await
+            .unwrap();
+        sync(&db, Some(input(vec![values("a", CUSTOM, "custom v2")])), None)
+            .await
+            .unwrap();
+        let row = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(row.previous_source.as_deref(), Some(CUSTOM));
+        assert_eq!(row.previous_content.as_deref(), Some("custom v1"));
+
+        sync(
+            &db,
+            None,
+            Some(input(vec![values("a", DOWNLOADED, "downloaded")])),
+        )
+        .await
+        .unwrap();
+        let row = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(row.source, CUSTOM);
+        assert_eq!(row.content, "custom v2");
+        assert_eq!(row.previous_source.as_deref(), Some(CUSTOM));
+        assert_eq!(row.previous_content.as_deref(), Some("custom v1"));
+    }
+
+    #[tokio::test]
+    async fn a_custom_rollback_is_not_reapplied_until_the_file_changes() {
+        let (db, _dir) = temp_db().await;
+        sync(&db, Some(input(vec![values("a", CUSTOM, "v1")])), None)
+            .await
+            .unwrap();
+        sync(&db, Some(input(vec![values("a", CUSTOM, "v2")])), None)
+            .await
+            .unwrap();
+        rollback(&db, "a").await.unwrap();
+        let row = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(row.content, "v1");
+        assert_eq!(row.rolled_back_hash.as_deref(), Some("hash:v2"));
+
+        let counts = sync(&db, Some(input(vec![values("a", CUSTOM, "v2")])), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.unchanged, 1);
+        let row = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(row.content, "v1");
+
+        sync(&db, Some(input(vec![values("a", CUSTOM, "v3")])), None)
+            .await
+            .unwrap();
+        let row = find(&db, "a").await.unwrap().unwrap();
+        assert_eq!(row.content, "v3");
+        assert_eq!(row.previous_content.as_deref(), Some("v1"));
+        assert_eq!(row.rolled_back_hash, None);
+    }
+
+    #[tokio::test]
+    async fn removed_and_replaced_definitions_are_not_counted_as_updated() {
+        let (db, _dir) = temp_db().await;
+        sync(
+            &db,
+            None,
+            Some(input(vec![
+                values("gone", DOWNLOADED, "gone"),
+                values("old", DOWNLOADED, "old"),
+                values("kept", DOWNLOADED, "kept"),
+            ])),
+        )
+        .await
+        .unwrap();
+        let mut new = values("new", DOWNLOADED, "new");
+        new.replaces = vec!["old".to_owned()];
+        let counts = sync(
+            &db,
+            None,
+            Some(input(vec![values("kept", DOWNLOADED, "kept"), new])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.added, 1);
+        assert_eq!(counts.removed, 1);
+        assert_eq!(counts.replaced, 1);
+        assert_eq!(counts.updated, 0);
     }
 
     #[tokio::test]

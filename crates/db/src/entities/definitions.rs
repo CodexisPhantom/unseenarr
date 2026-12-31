@@ -29,6 +29,8 @@ pub struct Model {
     /// Definition ids the previous version replaces, as a JSON array.
     pub previous_replaces: Option<Json>,
     pub previous_updated_at: Option<String>,
+    /// Content hash of the version a rollback left behind, ignored by a custom sync until the file changes.
+    pub rolled_back_hash: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
