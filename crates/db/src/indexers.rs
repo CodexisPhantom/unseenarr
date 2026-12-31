@@ -58,6 +58,20 @@ pub struct Values {
     /// Request timeout in seconds for every request to this indexer
     /// (issue #724).
     pub request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected (issue
+    /// #725). Null keeps the global minimum seeders setting.
+    pub minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to the client when it adds a torrent from this
+    /// indexer (issue #725). Null keeps the client's global rule.
+    pub seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes (issue #725). Null keeps the client's
+    /// global rule.
+    pub seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs (issue #725).
+    pub season_pack_seed_time_minutes: Option<i32>,
+    /// Add a magnet link when the release has both a magnet and a torrent
+    /// file (issue #725).
+    pub prefer_magnet: bool,
     pub tags: Vec<i32>,
 }
 
@@ -83,6 +97,14 @@ impl fmt::Debug for Values {
             .field("grab_limit", &self.grab_limit)
             .field("grab_limit_period", &self.grab_limit_period)
             .field("request_timeout_seconds", &self.request_timeout_seconds)
+            .field("minimum_seeders", &self.minimum_seeders)
+            .field("seed_ratio", &self.seed_ratio)
+            .field("seed_time_minutes", &self.seed_time_minutes)
+            .field(
+                "season_pack_seed_time_minutes",
+                &self.season_pack_seed_time_minutes,
+            )
+            .field("prefer_magnet", &self.prefer_magnet)
             .field("tags", &self.tags)
             .finish()
     }
@@ -233,6 +255,11 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         grab_limit: Set(checked_limit(values.grab_limit)),
         grab_limit_period: Set(checked_period(&values.grab_limit_period)),
         request_timeout_seconds: Set(checked_request_timeout(values.request_timeout_seconds)),
+        minimum_seeders: Set(values.minimum_seeders),
+        seed_ratio: Set(values.seed_ratio),
+        seed_time_minutes: Set(values.seed_time_minutes),
+        season_pack_seed_time_minutes: Set(values.season_pack_seed_time_minutes),
+        prefer_magnet: Set(values.prefer_magnet),
         created_at: Set(crate::now()),
         ..Default::default()
     }
@@ -291,6 +318,11 @@ pub async fn update_in(
     indexer.grab_limit = Set(checked_limit(values.grab_limit));
     indexer.grab_limit_period = Set(checked_period(&values.grab_limit_period));
     indexer.request_timeout_seconds = Set(checked_request_timeout(values.request_timeout_seconds));
+    indexer.minimum_seeders = Set(values.minimum_seeders);
+    indexer.seed_ratio = Set(values.seed_ratio);
+    indexer.seed_time_minutes = Set(values.seed_time_minutes);
+    indexer.season_pack_seed_time_minutes = Set(values.season_pack_seed_time_minutes);
+    indexer.prefer_magnet = Set(values.prefer_magnet);
     if identity_changed {
         indexer.consecutive_failures = Set(0);
         indexer.backoff_until = Set(None);
@@ -534,6 +566,11 @@ mod tests {
             grab_limit: 0,
             grab_limit_period: "day".into(),
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: true,
             tags: vec![],
         }
     }
@@ -705,6 +742,11 @@ mod tests {
             grab_limit: values.grab_limit,
             grab_limit_period: values.grab_limit_period,
             request_timeout_seconds: values.request_timeout_seconds,
+            minimum_seeders: values.minimum_seeders,
+            seed_ratio: values.seed_ratio,
+            seed_time_minutes: values.seed_time_minutes,
+            season_pack_seed_time_minutes: values.season_pack_seed_time_minutes,
+            prefer_magnet: values.prefer_magnet,
         }
     }
 

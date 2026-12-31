@@ -297,6 +297,11 @@ mod tests {
             grab_limit: 0,
             grab_limit_period: "day".into(),
             request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            minimum_seeders: None,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            season_pack_seed_time_minutes: None,
+            prefer_magnet: false,
         };
         let message = skipped_message(&model, now()).expect("backed off");
         assert!(message.contains("3 consecutive failures"), "{message}");

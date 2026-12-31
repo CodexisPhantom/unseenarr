@@ -508,6 +508,15 @@ Rules of the client in `core` (`qbittorrent.rs`):
   this flow starts a torrent that is not complete, so it never downloads
   data. The recheck and start calls use the hash from the category listing,
   never the caller's text.
+- A release with both a magnet link and a torrent address uses the magnet
+  link by default. An indexer with `prefer_magnet` on also uses its magnet
+  link when a torrent address is present, and an indexer with it off fetches
+  the torrent file instead.
+- After adding a torrent, a grab sends the indexer's `seed_ratio` and
+  `seed_time_minutes` (or `season_pack_seed_time_minutes` for a season pack
+  when set) to qBittorrent with `torrents/setShareLimits`. An unset goal is
+  sent as -2, which keeps the client's global limit, and an indexer with no
+  goal sends no share limit call.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.

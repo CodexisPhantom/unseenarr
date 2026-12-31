@@ -4,7 +4,7 @@ use sea_orm::entity::prelude::*;
 
 use crate::secret::REDACTED;
 
-#[derive(Clone, PartialEq, Eq, DeriveEntityModel)]
+#[derive(Clone, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "indexers")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -59,6 +59,21 @@ pub struct Model {
     /// Request timeout in seconds for every request to this indexer
     /// (issue #724). Defaults to 30.
     pub request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected (issue
+    /// #725). Null keeps the `search.minimum_seeders` setting.
+    pub minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to qBittorrent when it adds a torrent from this
+    /// indexer (issue #725). Null keeps the client's global rule.
+    pub seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes sent to qBittorrent (issue #725). Null
+    /// keeps the client's global rule.
+    pub seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs, falling back to
+    /// `seed_time_minutes` when null (issue #725).
+    pub season_pack_seed_time_minutes: Option<i32>,
+    /// Add a release's magnet link instead of fetching its torrent file when
+    /// the release has both (issue #725).
+    pub prefer_magnet: bool,
 }
 
 // Manual `Debug`: the derived one would print the stored API key (ADR 0011).
@@ -90,6 +105,14 @@ impl fmt::Debug for Model {
             .field("grab_limit", &self.grab_limit)
             .field("grab_limit_period", &self.grab_limit_period)
             .field("request_timeout_seconds", &self.request_timeout_seconds)
+            .field("minimum_seeders", &self.minimum_seeders)
+            .field("seed_ratio", &self.seed_ratio)
+            .field("seed_time_minutes", &self.seed_time_minutes)
+            .field(
+                "season_pack_seed_time_minutes",
+                &self.season_pack_seed_time_minutes,
+            )
+            .field("prefer_magnet", &self.prefer_magnet)
             .finish()
     }
 }

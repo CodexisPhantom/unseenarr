@@ -219,6 +219,11 @@ impl App {
                 grab_limit: 0,
                 grab_limit_period: "day".into(),
                 request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                prefer_magnet: true,
                 enabled: true,
                 enable_rss: true,
                 enable_automatic_search: true,
@@ -259,6 +264,11 @@ impl App {
                 grab_limit: 0,
                 grab_limit_period: "day".into(),
                 request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                prefer_magnet: true,
                 enabled: true,
                 enable_rss: true,
                 enable_automatic_search: true,
@@ -3245,5 +3255,139 @@ async fn pre_flight_skips_do_not_spend_the_attempt_budget() {
     assert_eq!(rows.len(), 1);
     assert!(app.state.search_cache.get("source-0").is_none());
     assert!(app.state.search_cache.get("source-5").is_none());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn grab_sends_the_indexer_seed_goals_to_qbittorrent() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .and(body_string_contains(format!("hashes={HASH}")))
+        .and(body_string_contains("ratioLimit=1.5"))
+        .and(body_string_contains("seedingTimeLimit=90"))
+        .and(body_string_contains("inactiveSeedingTimeLimit=-2"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "seedRatio": 1.5, "seedTimeMinutes": 90 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_id = indexer_id;
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn grab_without_seed_goals_leaves_the_client_global_rule() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_id = indexer_id;
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn grab_prefers_the_magnet_when_the_indexer_says_so() {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/1.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(V1_TORRENT.to_vec(), "application/x-bittorrent"),
+        )
+        .expect(0)
+        .mount(&tracker)
+        .await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
+    app.add_client(&server).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "preferMagnet": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut release = cached_release(movie_id, profile_id, true);
+    release.indexer_id = indexer_id;
+    release.download_url = Some(format!("{}/dl/1.torrent", tracker.uri()));
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], HASH);
+    tracker.verify().await;
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn grab_fetches_the_torrent_file_when_the_indexer_prefers_no_magnet() {
+    let tracker = MockServer::start().await;
+    mount_tracker_file(&tracker, "/dl/1.torrent", V1_TORRENT).await;
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let indexer_id = app.add_indexer(&tracker, "key").await;
+    app.add_client(&server).await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({ "preferMagnet": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut release = torrent_url_release(
+        movie_id,
+        profile_id,
+        indexer_id,
+        &format!("{}/dl/1.torrent", tracker.uri()),
+    );
+    release.magnet_url = Some(format!("magnet:?xt=urn:btih:{HASH}"));
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], V1_HASH);
+    tracker.verify().await;
     server.verify().await;
 }

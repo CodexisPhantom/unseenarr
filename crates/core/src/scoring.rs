@@ -280,7 +280,9 @@ pub struct Context<'a> {
     /// unlimited). Torrents ignore this limit.
     pub retention_days: Option<u32>,
     /// Minimum reported seeders for a torrent (`0` turns the check off).
-    /// Usenet releases and torrents without a seeder count skip the check.
+    /// The indexer's own minimum in [`Candidate::indexer_minimum_seeders`]
+    /// wins when set. Usenet releases and torrents without a seeder count
+    /// skip the check.
     pub minimum_seeders: u32,
     /// Reference timestamp used to compute release age for Usenet retention
     /// and age scoring. `None` skips age-based rules.
@@ -301,6 +303,10 @@ pub struct Candidate<'a> {
     /// it: the smaller positive limit wins. Only ever set for Usenet
     /// releases.
     pub indexer_retention_days: Option<u32>,
+    /// Minimum seeders the indexer sets for its releases (issue #725).
+    /// `None` keeps [`Context::minimum_seeders`]; `Some(0)` turns the check
+    /// off for this indexer.
+    pub indexer_minimum_seeders: Option<u32>,
 }
 
 /// Why a release is rejected. The variants are in the order of the rules in
@@ -810,7 +816,10 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     {
         rejections.push(Rejection::RetentionExceeded);
     }
-    if too_few_seeders(release, ctx.minimum_seeders) {
+    if too_few_seeders(
+        release,
+        effective_minimum_seeders(ctx.minimum_seeders, candidate),
+    ) {
         rejections.push(Rejection::TooFewSeeders);
     }
     if release.password_protected() == Some(true) {
@@ -839,6 +848,12 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         age_bucket,
         preferred_distance,
     }
+}
+
+/// The minimum seeders that applies to one candidate: the indexer's own
+/// minimum when it is set, else the configured `search.minimum_seeders`.
+fn effective_minimum_seeders(configured: u32, candidate: Candidate<'_>) -> u32 {
+    candidate.indexer_minimum_seeders.unwrap_or(configured)
 }
 
 /// Whether a torrent reports fewer seeders than the configured minimum.
@@ -1527,7 +1542,10 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         rejections.push(Rejection::RetentionExceeded);
     }
     // 16. Minimum seeders (torrents only; a hand grab does not override it).
-    if too_few_seeders(release, ctx.minimum_seeders) {
+    if too_few_seeders(
+        release,
+        effective_minimum_seeders(ctx.minimum_seeders, candidate),
+    ) {
         rejections.push(Rejection::TooFewSeeders);
     }
     // 17. Password protected NZB. The indexer gives no password to pass

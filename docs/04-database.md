@@ -143,7 +143,7 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
@@ -239,6 +239,13 @@ existed, the migration creates a `Default` row with an empty URL and assigns
 those indexers to it. Startup fills that placeholder from
 `UNSEENARR_SETTING_PROXY_URL`, or removes it and clears the assignments when
 no environment proxy is set.
+
+Migration `m0068_indexer_seed_goals` (issue #725) adds the per-indexer
+`minimum_seeders`, `seed_ratio`, `seed_time_minutes`,
+`season_pack_seed_time_minutes` and `prefer_magnet` columns. A null
+`minimum_seeders` keeps the `search.minimum_seeders` setting, a null seed
+goal keeps the download client's global rule, and existing indexers keep
+`prefer_magnet` on.
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least

@@ -34,12 +34,17 @@ const indexer: Indexer = {
   grabLimit: 0,
   grabLimitPeriod: 'day',
   requestTimeoutSeconds: 30,
+  minimumSeeders: 3,
+  seedRatio: 1.5,
+  seedTimeMinutes: 120,
+  seasonPackSeedTimeMinutes: 240,
   consecutiveFailures: 0,
   backoffUntil: null,
   enabled: false,
   enableRss: true,
   enableAutomaticSearch: true,
   enableInteractiveSearch: true,
+  preferMagnet: true,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
 };
@@ -96,6 +101,11 @@ describe('draftOf', () => {
       grabLimit: 0,
       grabLimitPeriod: 'day',
       requestTimeoutSeconds: 30,
+      minimumSeeders: null,
+      seedRatio: null,
+      seedTimeMinutes: null,
+      seasonPackSeedTimeMinutes: null,
+      preferMagnet: true,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -121,6 +131,11 @@ describe('draftOf', () => {
       grabLimit: 0,
       grabLimitPeriod: 'day',
       requestTimeoutSeconds: 30,
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true,
       enabled: false,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -142,6 +157,11 @@ describe('draftOf', () => {
       grabLimit: 0,
       grabLimitPeriod: 'day',
       requestTimeoutSeconds: 30,
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -153,6 +173,25 @@ describe('draftOf', () => {
   it('copies the stored proxy assignment', () => {
     expect(draftOf({ ...indexer, proxyId: 7 }).proxyId).toBe(7);
     expect(draftOf({ ...indexer, proxyId: null }).proxyId).toBeNull();
+  });
+
+  it('keeps unset seed goals empty and copies the magnet preference', () => {
+    expect(
+      draftOf({
+        ...indexer,
+        minimumSeeders: null,
+        seedRatio: null,
+        seedTimeMinutes: null,
+        seasonPackSeedTimeMinutes: null,
+        preferMagnet: false
+      })
+    ).toMatchObject({
+      minimumSeeders: null,
+      seedRatio: null,
+      seedTimeMinutes: null,
+      seasonPackSeedTimeMinutes: null,
+      preferMagnet: false
+    });
   });
 });
 
@@ -203,6 +242,41 @@ describe('draftProblem', () => {
     expect(draftProblem({ ...draft, queryLimit: 100, grabLimit: 5 }, true)).toBe('');
     expect(draftProblem({ ...draft, requestTimeoutSeconds: 30 }, true)).toBe('');
   });
+  it('refuses invalid seed goals and accepts empty ones', () => {
+    const draft = draftOf(indexer);
+    expect(draftProblem({ ...draft, minimumSeeders: -1 }, true)).toContain('Minimum seeders');
+    expect(draftProblem({ ...draft, minimumSeeders: 2.5 }, true)).toContain('Minimum seeders');
+    expect(draftProblem({ ...draft, seedRatio: -0.5 }, true)).toContain('Seed ratio');
+    expect(draftProblem({ ...draft, seedRatio: Number.NaN }, true)).toContain('Seed ratio');
+    expect(draftProblem({ ...draft, seedTimeMinutes: -1 }, true)).toContain('Seed time');
+    expect(draftProblem({ ...draft, seasonPackSeedTimeMinutes: -1 }, true)).toContain(
+      'Season pack seed time'
+    );
+    expect(
+      draftProblem(
+        {
+          ...draft,
+          minimumSeeders: null,
+          seedRatio: null,
+          seedTimeMinutes: null,
+          seasonPackSeedTimeMinutes: null
+        },
+        true
+      )
+    ).toBe('');
+    expect(
+      draftProblem(
+        {
+          ...draft,
+          minimumSeeders: 0,
+          seedRatio: 0,
+          seedTimeMinutes: 0,
+          seasonPackSeedTimeMinutes: 0
+        },
+        true
+      )
+    ).toBe('');
+  });
 });
 
 describe('requestBody and createRequestBody', () => {
@@ -226,6 +300,8 @@ describe('requestBody and createRequestBody', () => {
     expect(() => requestBody({ ...draftOf(indexer), requestTimeoutSeconds: 0 })).toThrow(
       'Request timeout'
     );
+    expect(() => requestBody({ ...draftOf(indexer), seedRatio: -1 })).toThrow('Seed ratio');
+    expect(() => requestBody({ ...draftOf(indexer), seedTimeMinutes: -1 })).toThrow('Seed time');
   });
 
   it('sends numbers and trims text, and includes kind on create', () => {
@@ -276,10 +352,42 @@ describe('requestBody and createRequestBody', () => {
       grabLimit: 0,
       grabLimitPeriod: 'day',
       requestTimeoutSeconds: 30,
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
       enableInteractiveSearch: true
+    });
+  });
+
+  it('sends seed goals, null for empty fields and the magnet preference', () => {
+    const draft = draftOf(indexer);
+    expect(requestBody(draft)).toMatchObject({
+      minimumSeeders: 3,
+      seedRatio: 1.5,
+      seedTimeMinutes: 120,
+      seasonPackSeedTimeMinutes: 240,
+      preferMagnet: true
+    });
+    expect(
+      requestBody({
+        ...draft,
+        minimumSeeders: null,
+        seedRatio: null,
+        seedTimeMinutes: null,
+        seasonPackSeedTimeMinutes: null,
+        preferMagnet: false
+      })
+    ).toMatchObject({
+      minimumSeeders: null,
+      seedRatio: null,
+      seedTimeMinutes: null,
+      seasonPackSeedTimeMinutes: null,
+      preferMagnet: false
     });
   });
 

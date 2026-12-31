@@ -340,6 +340,13 @@ async fn rejects_bad_input_and_duplicate_names() {
             "requestTimeoutSeconds",
             json!({ "requestTimeoutSeconds": 301 }),
         ),
+        ("minimumSeeders", json!({ "minimumSeeders": -1 })),
+        ("seedRatio", json!({ "seedRatio": -0.5 })),
+        ("seedTimeMinutes", json!({ "seedTimeMinutes": -1 })),
+        (
+            "seasonPackSeedTimeMinutes",
+            json!({ "seasonPackSeedTimeMinutes": -1 }),
+        ),
         ("kind", json!({ "kind": "rss" })),
         ("tags", json!({ "tags": [999] })),
     ] {
@@ -352,6 +359,54 @@ async fn rejects_bad_input_and_duplicate_names() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
         assert_eq!(reply["errors"][0]["field"], field);
     }
+}
+
+#[tokio::test]
+async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Seeded",
+                "url": "http://indexer.test/api",
+                "apiKey": KEY,
+                "minimumSeeders": 5,
+                "seedRatio": 1.5,
+                "seedTimeMinutes": 120,
+                "seasonPackSeedTimeMinutes": 240,
+                "preferMagnet": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["minimumSeeders"], 5);
+    assert_eq!(reply["seedRatio"], 1.5);
+    assert_eq!(reply["seedTimeMinutes"], 120);
+    assert_eq!(reply["seasonPackSeedTimeMinutes"], 240);
+    assert_eq!(reply["preferMagnet"], true);
+    let path = format!("{PATH}/{}", reply["id"]);
+
+    // Null clears a nullable goal and an absent field keeps the stored one.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "seedRatio": null,
+                "minimumSeeders": null,
+                "seedTimeMinutes": 60,
+                "preferMagnet": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["seedRatio"].is_null(), "{reply}");
+    assert!(reply["minimumSeeders"].is_null(), "{reply}");
+    assert_eq!(reply["seedTimeMinutes"], 60);
+    assert_eq!(reply["seasonPackSeedTimeMinutes"], 240);
+    assert_eq!(reply["preferMagnet"], false);
 }
 
 #[tokio::test]

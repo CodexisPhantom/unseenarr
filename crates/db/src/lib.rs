@@ -3582,4 +3582,56 @@ mod tests {
             Some(true)
         );
     }
+
+    #[tokio::test]
+    async fn m0068_indexer_seed_goals_adds_columns_with_global_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0068_indexer_seed_goals")
+            .expect("the seed goals migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES (1, 'Seed', 'torznab', 'http://seed.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        for column in [
+            "minimum_seeders",
+            "seed_ratio",
+            "seed_time_minutes",
+            "season_pack_seed_time_minutes",
+            "prefer_magnet",
+        ] {
+            assert!(columns.contains(&column.to_owned()), "{column}");
+        }
+        let prefer_magnet: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT prefer_magnet AS value FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "value")
+            .unwrap();
+        assert_eq!(prefer_magnet, 1);
+        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
+        assert_eq!(model.minimum_seeders, None);
+        assert_eq!(model.seed_ratio, None);
+        assert_eq!(model.seed_time_minutes, None);
+        assert_eq!(model.season_pack_seed_time_minutes, None);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        assert!(!columns.contains(&"prefer_magnet".to_owned()));
+        assert!(!columns.contains(&"minimum_seeders".to_owned()));
+    }
 }

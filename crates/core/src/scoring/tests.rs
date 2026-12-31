@@ -169,6 +169,7 @@ impl Fixture {
             indexer_priority: 25,
             indexer_tags: tags,
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         };
         evaluate(&self.ctx(), candidate).rejections
     }
@@ -240,6 +241,7 @@ fn title_matching_folds_diacritics() {
         indexer_priority: 25,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     };
     assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
 }
@@ -253,6 +255,7 @@ fn movie_title_matching_ignores_a_leading_the_in_both_directions() {
         indexer_priority: 25,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     };
     let mut ctx = fixture.ctx();
     ctx.movie.title = "The Example";
@@ -265,6 +268,7 @@ fn movie_title_matching_ignores_a_leading_the_in_both_directions() {
         indexer_priority: 25,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     };
     let mut ctx = fixture.ctx();
     ctx.movie.title = "Example";
@@ -665,6 +669,7 @@ fn a_movie_without_a_runtime_skips_the_size_check() {
         indexer_priority: 25,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     };
     assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
 }
@@ -784,6 +789,7 @@ fn order(fixture: &Fixture, candidates: &[(Release, i32)]) -> Vec<String> {
         indexer_priority: *priority,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     });
     rank(&fixture.ctx(), list)
         .into_iter()
@@ -912,6 +918,40 @@ fn torrents_below_the_minimum_seeders_are_rejected_at_the_boundary() {
 }
 
 #[test]
+fn the_indexer_minimum_seeders_overrides_the_configured_minimum() {
+    let mut fixture = Fixture::new();
+    fixture.minimum_seeders = 1;
+    let release = release(GOOD, 5000, Some(2));
+    let candidate = |indexer_minimum_seeders| Candidate {
+        release: (&release).into(),
+        indexer_priority: 25,
+        indexer_tags: &[],
+        indexer_retention_days: None,
+        indexer_minimum_seeders,
+    };
+    // Above the configured minimum, below the indexer's own minimum.
+    assert_eq!(
+        evaluate(&fixture.ctx(), candidate(Some(3))).rejections,
+        vec![R::TooFewSeeders]
+    );
+    assert_eq!(
+        evaluate(&fixture.ctx(), candidate(Some(2))).rejections,
+        vec![]
+    );
+    // Zero turns the check off for this indexer.
+    assert_eq!(
+        evaluate(&fixture.ctx(), candidate(Some(0))).rejections,
+        vec![]
+    );
+    // Unset keeps the configured minimum.
+    fixture.minimum_seeders = 3;
+    assert_eq!(
+        evaluate(&fixture.ctx(), candidate(None)).rejections,
+        vec![R::TooFewSeeders]
+    );
+}
+
+#[test]
 fn rejection_codes_and_reasons_are_stable_and_distinct() {
     let all = [
         R::WrongMovie,
@@ -958,6 +998,7 @@ fn decision_exposes_ranking_factors_and_rank_entries_keeps_metadata() {
                     indexer_priority: 10,
                     indexer_tags: &[],
                     indexer_retention_days: None,
+                    indexer_minimum_seeders: None,
                 },
             ),
             (
@@ -967,6 +1008,7 @@ fn decision_exposes_ranking_factors_and_rank_entries_keeps_metadata() {
                     indexer_priority: 25,
                     indexer_tags: &[],
                     indexer_retention_days: None,
+                    indexer_minimum_seeders: None,
                 },
             ),
         ],
@@ -1002,6 +1044,7 @@ fn order_mixed(fixture: &Fixture, candidates: &[(AnyRelease, i32)]) -> Vec<Strin
         indexer_priority: *priority,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     });
     rank(&fixture.ctx(), list)
         .into_iter()
@@ -1435,6 +1478,7 @@ fn usenet_age_replaces_seeders_and_falls_through_to_size_within_same_bucket() {
             indexer_priority: 25,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         },
     );
     assert_eq!(decision.protocol(), Protocol::Usenet);
@@ -1618,6 +1662,7 @@ fn indexer_advertised_retention_combines_with_the_configured_limit() {
                 indexer_priority: 25,
                 indexer_tags: &[],
                 indexer_retention_days: advertised,
+                indexer_minimum_seeders: None,
             },
         );
         assert_eq!(decision.rejections, expected, "{name}");
@@ -1633,6 +1678,7 @@ fn indexer_advertised_retention_combines_with_the_configured_limit() {
             indexer_priority: 25,
             indexer_tags: &[],
             indexer_retention_days: Some(1),
+            indexer_minimum_seeders: None,
         },
     );
     assert_eq!(decision.rejections, Vec::<R>::new());
@@ -1697,6 +1743,7 @@ fn an_indexer_flag_format_scores_only_flagged_releases() {
             indexer_priority: 25,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         }
     }
 
@@ -1741,6 +1788,7 @@ fn unknown_file_flags_ignore_indexer_flag_conditions_on_both_sides() {
             indexer_priority: 25,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         },
     );
     assert_eq!(
@@ -1766,6 +1814,7 @@ fn unknown_file_flags_ignore_indexer_flag_conditions_on_both_sides() {
             indexer_priority: 25,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         },
     );
     assert_eq!(decision.custom_format_score(), 100);
@@ -1807,6 +1856,7 @@ fn higher_custom_format_score_wins_for_same_quality_but_not_over_higher_quality(
             indexer_priority: 25,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         },
     );
     assert_eq!(decision.custom_format_score(), 750);
@@ -2146,6 +2196,7 @@ impl TvFixture {
                 indexer_priority: 1,
                 indexer_tags,
                 indexer_retention_days: None,
+                indexer_minimum_seeders: None,
             },
         )
     }
@@ -2551,6 +2602,7 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
                 indexer_priority: 1,
                 indexer_tags: &[],
                 indexer_retention_days: advertised,
+                indexer_minimum_seeders: None,
             },
         )
         .rejections
@@ -2632,12 +2684,14 @@ fn tv_protocol_preference_orders_before_indexer_priority() {
             indexer_priority: 1,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         },
         Candidate {
             release: ReleaseRef::Usenet(&usenet),
             indexer_priority: 50,
             indexer_tags: &[],
             indexer_retention_days: None,
+            indexer_minimum_seeders: None,
         },
     ];
     for (preference, expected_protocol) in [
@@ -2691,6 +2745,7 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
                 indexer_priority: 1,
                 indexer_tags: &[],
                 indexer_retention_days: None,
+                indexer_minimum_seeders: None,
             })
             .collect::<Vec<_>>()
     };
@@ -3076,6 +3131,7 @@ fn a_higher_format_score_wins_a_tv_comparison_at_equal_quality() {
         indexer_priority: 1,
         indexer_tags: &[],
         indexer_retention_days: None,
+        indexer_minimum_seeders: None,
     });
     let ranked = rank_tv(&ctx, candidates);
     assert_eq!(ranked[0].candidate.release.title(), both[1].title);

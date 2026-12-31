@@ -7981,8 +7981,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -18608,6 +18608,7 @@
           "grabLimit",
           "grabLimitPeriod",
           "requestTimeoutSeconds",
+          "preferMagnet",
           "consecutiveFailures",
           "enabled",
           "enableRss",
@@ -18685,8 +18686,20 @@
             "format": "int32",
             "description": "Minimum seconds between requests to this indexer, and a floor under\nevery back-off wait (issue #336)."
           },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Releases from this indexer with fewer seeders are rejected (issue\n#725). Null keeps the `search.minimum_seeders` setting."
+          },
           "name": {
             "type": "string"
+          },
+          "preferMagnet": {
+            "type": "boolean",
+            "description": "Add a magnet link when a release has both a magnet and a torrent file\n(issue #725)."
           },
           "priority": {
             "type": "integer",
@@ -18714,6 +18727,30 @@
             "type": "integer",
             "format": "int32",
             "description": "Request timeout in seconds for every request to this indexer (issue #724)."
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes for season packs (issue #725). Null\nfalls back to `seedTimeMinutes`."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Seed ratio goal sent to qBittorrent when it adds a torrent from this\nindexer (issue #725). Null keeps the client's global rule."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes sent to qBittorrent (issue #725). Null\nkeeps the client's global rule."
           },
           "tags": {
             "type": "array",
@@ -18888,9 +18925,23 @@
             ],
             "format": "int32"
           },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored minimum seeders; `null` clears it."
+          },
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "preferMagnet": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -18928,6 +18979,30 @@
               "null"
             ],
             "format": "int32"
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored season pack seed time; `null` clears it."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Absent keeps the stored seed ratio; `null` clears it."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored seed time; `null` clears it."
           },
           "tags": {
             "type": [
@@ -21095,8 +21170,20 @@
             "format": "int32",
             "description": "Minimum seconds between requests to this indexer (and a floor under\nevery back-off wait). Defaults to 0 (no spacing or extra floor)."
           },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Releases from this indexer with fewer seeders are rejected. Absent or\nnull keeps the `search.minimum_seeders` setting; 0 turns the check\noff for this indexer."
+          },
           "name": {
             "type": "string"
+          },
+          "preferMagnet": {
+            "type": "boolean",
+            "description": "Add a magnet link when a release has both a magnet and a torrent file.\nDefaults to true."
           },
           "priority": {
             "type": "integer",
@@ -21123,6 +21210,30 @@
             "type": "integer",
             "format": "int32",
             "description": "Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724)."
+          },
+          "seasonPackSeedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes for season packs, falling back to\n`seedTimeMinutes` when null."
+          },
+          "seedRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Seed ratio goal sent to qBittorrent. Absent or null keeps the\nclient's global rule."
+          },
+          "seedTimeMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seeding time goal in minutes sent to qBittorrent. Absent or null\nkeeps the client's global rule."
           },
           "tags": {
             "type": "array",

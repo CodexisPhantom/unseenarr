@@ -2707,6 +2707,81 @@ async fn manual_search_rejects_torrents_below_the_minimum_seeders() {
     assert_eq!(results[0].0, "seeders-3");
 }
 
+#[tokio::test]
+async fn manual_search_uses_the_indexer_minimum_seeders() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    let items: Vec<MockItem<'_>> = [0u32, 1, 2, 3]
+        .into_iter()
+        .map(|seeders| MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SEED",
+            guid: Box::leak(format!("seeders-{seeders}").into_boxed_str()),
+            size: 8000 * MIB,
+            seeders,
+            peers: seeders + 2,
+            download_url: Some("http://idx.test/dl"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        })
+        .collect();
+    mount_torznab(&server, "key", torznab_feed(&items)).await;
+    fx.add_indexer(json!({
+        "name": "Idx",
+        "url": server.uri(),
+        "apiKey": "key",
+        "minimumSeeders": 3
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let results: Vec<(String, bool, Vec<String>)> = reply["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|release| {
+            (
+                release["guid"].as_str().unwrap().to_owned(),
+                release["accepted"].as_bool().unwrap(),
+                release["rejections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["code"].as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect();
+    for guid in ["seeders-0", "seeders-1", "seeders-2"] {
+        let entry = results.iter().find(|(g, _, _)| g == guid).unwrap();
+        assert!(!entry.1, "{guid} should be rejected");
+        assert_eq!(entry.2, ["too_few_seeders"], "{guid}");
+    }
+    let accepted = results.iter().find(|(g, _, _)| g == "seeders-3").unwrap();
+    assert!(accepted.1, "seeders-3 is at the indexer minimum");
+    let reason_text = reply["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|release| release["guid"] == "seeders-2")
+        .unwrap()["rejections"][0]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(!reason_text.is_empty());
+}
+
 fn nzb_feed(usenet_date: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

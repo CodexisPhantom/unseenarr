@@ -384,6 +384,11 @@ mod tests {
                 grab_limit: 0,
                 grab_limit_period: "day".into(),
                 request_timeout_seconds: crate::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                prefer_magnet: true,
                 tags: vec![],
             },
         )

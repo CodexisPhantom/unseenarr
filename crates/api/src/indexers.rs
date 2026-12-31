@@ -56,6 +56,21 @@ pub struct Indexer {
     grab_limit_period: String,
     /// Request timeout in seconds for every request to this indexer (issue #724).
     request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected (issue
+    /// #725). Null keeps the `search.minimum_seeders` setting.
+    minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to qBittorrent when it adds a torrent from this
+    /// indexer (issue #725). Null keeps the client's global rule.
+    seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes sent to qBittorrent (issue #725). Null
+    /// keeps the client's global rule.
+    seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs (issue #725). Null
+    /// falls back to `seedTimeMinutes`.
+    season_pack_seed_time_minutes: Option<i32>,
+    /// Add a magnet link when a release has both a magnet and a torrent file
+    /// (issue #725).
+    prefer_magnet: bool,
     /// Consecutive retryable failures since the last success.
     consecutive_failures: i32,
     /// Until when the indexer is backed off and skipped, when set.
@@ -132,6 +147,27 @@ pub struct NewIndexer {
     /// Request timeout in seconds, 1 to 300. Defaults to 30 (issue #724).
     #[serde(default = "default_request_timeout")]
     request_timeout_seconds: i32,
+    /// Releases from this indexer with fewer seeders are rejected. Absent or
+    /// null keeps the `search.minimum_seeders` setting; 0 turns the check
+    /// off for this indexer.
+    #[serde(default)]
+    minimum_seeders: Option<i32>,
+    /// Seed ratio goal sent to qBittorrent. Absent or null keeps the
+    /// client's global rule.
+    #[serde(default)]
+    seed_ratio: Option<f64>,
+    /// Seeding time goal in minutes sent to qBittorrent. Absent or null
+    /// keeps the client's global rule.
+    #[serde(default)]
+    seed_time_minutes: Option<i32>,
+    /// Seeding time goal in minutes for season packs, falling back to
+    /// `seedTimeMinutes` when null.
+    #[serde(default)]
+    season_pack_seed_time_minutes: Option<i32>,
+    /// Add a magnet link when a release has both a magnet and a torrent file.
+    /// Defaults to true.
+    #[serde(default = "default_true")]
+    prefer_magnet: bool,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default = "default_true")]
@@ -164,6 +200,23 @@ pub struct IndexerPatch {
     grab_limit: Option<i32>,
     grab_limit_period: Option<String>,
     request_timeout_seconds: Option<i32>,
+    /// Absent keeps the stored minimum seeders; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    minimum_seeders: Option<Option<i32>>,
+    /// Absent keeps the stored seed ratio; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<f64>, nullable = true)]
+    seed_ratio: Option<Option<f64>>,
+    /// Absent keeps the stored seed time; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    seed_time_minutes: Option<Option<i32>>,
+    /// Absent keeps the stored season pack seed time; `null` clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    season_pack_seed_time_minutes: Option<Option<i32>>,
+    prefer_magnet: Option<bool>,
     enabled: Option<bool>,
     enable_rss: Option<bool>,
     enable_automatic_search: Option<bool>,
@@ -216,6 +269,11 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         grab_limit: model.grab_limit,
         grab_limit_period: model.grab_limit_period,
         request_timeout_seconds: model.request_timeout_seconds,
+        minimum_seeders: model.minimum_seeders,
+        seed_ratio: model.seed_ratio,
+        seed_time_minutes: model.seed_time_minutes,
+        season_pack_seed_time_minutes: model.season_pack_seed_time_minutes,
+        prefer_magnet: model.prefer_magnet,
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
         enabled: model.enabled,
@@ -307,6 +365,34 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
             ),
         ));
     }
+    if let Some(minimum) = new.minimum_seeders
+        && minimum < 0
+    {
+        return Err(Problem::validation(
+            "minimumSeeders",
+            "must not be negative",
+        ));
+    }
+    if let Some(ratio) = new.seed_ratio
+        && (!ratio.is_finite() || ratio < 0.0)
+    {
+        return Err(Problem::validation("seedRatio", "must be zero or more"));
+    }
+    if new.seed_time_minutes.is_some_and(|minutes| minutes < 0) {
+        return Err(Problem::validation(
+            "seedTimeMinutes",
+            "must not be negative",
+        ));
+    }
+    if new
+        .season_pack_seed_time_minutes
+        .is_some_and(|minutes| minutes < 0)
+    {
+        return Err(Problem::validation(
+            "seasonPackSeedTimeMinutes",
+            "must not be negative",
+        ));
+    }
     Ok(Values {
         name,
         kind: new.kind,
@@ -322,6 +408,11 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         grab_limit: new.grab_limit,
         grab_limit_period,
         request_timeout_seconds: new.request_timeout_seconds,
+        minimum_seeders: new.minimum_seeders,
+        seed_ratio: new.seed_ratio,
+        seed_time_minutes: new.seed_time_minutes,
+        season_pack_seed_time_minutes: new.season_pack_seed_time_minutes,
+        prefer_magnet: new.prefer_magnet,
         enabled: new.enabled,
         enable_rss: new.enable_rss,
         enable_automatic_search: new.enable_automatic_search,
@@ -475,6 +566,17 @@ pub async fn update_indexer(
             request_timeout_seconds: body
                 .request_timeout_seconds
                 .unwrap_or(current.model.request_timeout_seconds),
+            minimum_seeders: body
+                .minimum_seeders
+                .unwrap_or(current.model.minimum_seeders),
+            seed_ratio: body.seed_ratio.unwrap_or(current.model.seed_ratio),
+            seed_time_minutes: body
+                .seed_time_minutes
+                .unwrap_or(current.model.seed_time_minutes),
+            season_pack_seed_time_minutes: body
+                .season_pack_seed_time_minutes
+                .unwrap_or(current.model.season_pack_seed_time_minutes),
+            prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),
             enabled: body.enabled.unwrap_or(current.model.enabled),
             enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
             enable_automatic_search: body
@@ -540,6 +642,23 @@ pub async fn update_indexer(
             before.request_timeout_seconds,
             after.request_timeout_seconds,
         )
+        .field(
+            "minimumSeeders",
+            before.minimum_seeders,
+            after.minimum_seeders,
+        )
+        .field("seedRatio", before.seed_ratio, after.seed_ratio)
+        .field(
+            "seedTimeMinutes",
+            before.seed_time_minutes,
+            after.seed_time_minutes,
+        )
+        .field(
+            "seasonPackSeedTimeMinutes",
+            before.season_pack_seed_time_minutes,
+            after.season_pack_seed_time_minutes,
+        )
+        .field("preferMagnet", before.prefer_magnet, after.prefer_magnet)
         .field("enabled", before.enabled, after.enabled)
         .field("enableRss", before.enable_rss, after.enable_rss)
         .field(
