@@ -380,8 +380,11 @@ fn tree_parent_id(id: u32) -> Option<u32> {
 /// little-endian number with 100000 added.
 #[must_use]
 pub fn custom_category_id(tracker_category: &str) -> u32 {
-    if let Ok(number) = tracker_category.trim().parse::<i32>() {
-        return number.wrapping_add(100_000) as u32;
+    if let Ok(number) = tracker_category.trim().parse::<i32>()
+        && number >= 0
+        && let Some(id) = number.checked_add(100_000)
+    {
+        return id as u32;
     }
     let digest = Sha1::digest(tracker_category.as_bytes());
     let value = u16::from_le_bytes([digest[0], digest[1]]);
@@ -442,7 +445,9 @@ impl CategoryMap {
                     let mapped = standard.mapped();
                     map.push_mapping(&mapping.id, mapping.desc.as_deref(), mapped.clone());
                     map.add_tree_category(mapped);
-                    if let Some(desc) = &mapping.desc {
+                    if let Some(desc) = &mapping.desc
+                        && !desc.trim().is_empty()
+                    {
                         let custom = Category {
                             id: custom_category_id(&mapping.id),
                             name: desc.clone(),
@@ -450,7 +455,7 @@ impl CategoryMap {
                         map.push_mapping(&mapping.id, Some(desc), custom.clone());
                         map.add_tree_category(custom);
                     }
-                    if mapping.is_default {
+                    if mapping.is_default && !map.defaults.contains(&mapping.id) {
                         map.defaults.push(mapping.id.clone());
                     }
                 }
@@ -539,7 +544,7 @@ impl CategoryMap {
         if tracker_category.trim().is_empty() {
             return Vec::new();
         }
-        let key = tracker_category.to_lowercase();
+        let key = tracker_category.trim().to_lowercase();
         let categories = self.matching_categories(|mapping| mapping.tracker_lower == key);
         if categories.is_empty() {
             vec![unknown_category(tracker_category)]
@@ -557,13 +562,9 @@ impl CategoryMap {
         if tracker_desc.trim().is_empty() {
             return Vec::new();
         }
-        let key = tracker_desc.to_lowercase();
-        let categories = self.matching_categories(|mapping| {
-            mapping
-                .desc_lower
-                .as_deref()
-                .is_some_and(|desc| !desc.trim().is_empty() && desc == key)
-        });
+        let key = tracker_desc.trim().to_lowercase();
+        let categories =
+            self.matching_categories(|mapping| mapping.desc_lower.as_deref() == Some(key.as_str()));
         if categories.is_empty() {
             vec![unknown_category(tracker_desc)]
         } else {
@@ -574,8 +575,8 @@ impl CategoryMap {
     fn push_mapping(&mut self, tracker: &str, desc: Option<&str>, category: Category) {
         self.mappings.push(TrackerMapping {
             tracker: tracker.to_owned(),
-            tracker_lower: tracker.to_lowercase(),
-            desc_lower: desc.map(str::to_lowercase),
+            tracker_lower: tracker.trim().to_lowercase(),
+            desc_lower: desc.map(|desc| desc.trim().to_lowercase()),
             category,
         });
     }
@@ -625,7 +626,7 @@ impl CategoryMap {
 
     fn sorted_categories(&self) -> Vec<Category> {
         let mut nodes: Vec<&CategoryNode> = self.tree.iter().collect();
-        nodes.sort_by_key(|node| sort_key(node));
+        nodes.sort_by(|left, right| sort_key(left).cmp(&sort_key(right)));
         let mut categories = Vec::new();
         for node in nodes {
             categories.push(Category {
@@ -649,11 +650,11 @@ impl StandardCategory {
     }
 }
 
-fn sort_key(node: &CategoryNode) -> String {
+fn sort_key(node: &CategoryNode) -> (bool, u32, &str) {
     if node.id >= 100_000 {
-        format!("zzz{}", node.name)
+        (true, 0, node.name.as_str())
     } else {
-        node.id.to_string()
+        (false, node.id, "")
     }
 }
 
@@ -664,10 +665,11 @@ fn unknown_category(raw: &str) -> Category {
     }
 }
 
-/// Builds the capabilities of a definition: its search modes and categories.
+/// Builds the search modes and categories of a definition.
 #[must_use]
 pub fn build_caps(definition: &Definition) -> IndexerCaps {
     let modes = &definition.caps.modes;
+    let category_map = CategoryMap::from_definition(definition);
     IndexerCaps {
         search: free_text_mode(&modes.search),
         movie_search: movie_mode(&modes.movie_search),
@@ -675,9 +677,7 @@ pub fn build_caps(definition: &Definition) -> IndexerCaps {
         limits_max: None,
         limits_default: None,
         retention_days: None,
-        categories: CategoryMap::from_definition(definition)
-            .categories()
-            .to_vec(),
+        categories: category_map.categories,
     }
 }
 

@@ -1,3 +1,4 @@
+use sha1::{Digest, Sha1};
 use unseenarr_core::indexer::Category;
 use unseenarr_core::torznab;
 
@@ -393,4 +394,141 @@ fn info_category_8000_has_prowlarr_generated_text() {
         id: 8000,
         name: "Other".to_owned()
     }));
+}
+
+#[test]
+fn custom_category_id_rejects_negative_wrapping_numbers() {
+    let digest = Sha1::digest(b"-98000");
+    let expected = 100_000 + u32::from(u16::from_le_bytes([digest[0], digest[1]]));
+    assert_eq!(custom_category_id("-98000"), expected);
+    assert_ne!(custom_category_id("-98000"), 2000);
+    assert_eq!(custom_category_id("0"), 100_000);
+    assert_eq!(custom_category_id(" 42 "), 100_042);
+    assert_eq!(custom_category_id("98000"), 198_000);
+}
+
+#[test]
+fn tracker_category_matching_trims_input_and_mappings() {
+    let definition = definition(
+        "  categorymappings:
+    - {id: \" 1 \", cat: Movies/HD, desc: \" Movies HD \"}",
+        SEARCH_ONLY,
+    );
+    let map = CategoryMap::from_definition(&definition);
+    assert_eq!(
+        map.map_tracker_category("1"),
+        [
+            Category {
+                id: 2040,
+                name: "Movies/HD".to_owned()
+            },
+            Category {
+                id: 100_001,
+                name: " Movies HD ".to_owned()
+            },
+        ]
+    );
+    assert_eq!(
+        map.map_tracker_category(" 1 "),
+        map.map_tracker_category("1")
+    );
+    assert_eq!(
+        map.map_tracker_category_desc("movies hd"),
+        map.map_tracker_category_desc(" Movies HD ")
+    );
+}
+
+#[test]
+fn blank_category_mapping_desc_skips_custom_category() {
+    let definition = definition(
+        "  categorymappings:
+    - {id: 1, cat: Movies/HD, desc: \"\"}
+    - {id: 2, cat: TV, desc: \"   \"}
+    - {id: 3, cat: Books}",
+        SEARCH_ONLY,
+    );
+    let map = CategoryMap::from_definition(&definition);
+    assert!(
+        !map.categories()
+            .iter()
+            .any(|category| category.id >= 100_000)
+    );
+    assert_eq!(
+        map.map_tracker_category("1"),
+        [Category {
+            id: 2040,
+            name: "Movies/HD".to_owned()
+        }]
+    );
+    assert_eq!(
+        map.map_tracker_category("2"),
+        [Category {
+            id: 5000,
+            name: "TV".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn default_tracker_categories_are_deduplicated() {
+    let definition = definition(
+        "  categorymappings:
+    - {id: dup, cat: Movies, desc: Movies, default: true}
+    - {id: dup, cat: TV, desc: TV, default: true}
+    - {id: other, cat: Books, default: true}",
+        SEARCH_ONLY,
+    );
+    let map = CategoryMap::from_definition(&definition);
+    assert_eq!(map.default_tracker_categories(), ["dup", "other"]);
+}
+
+#[test]
+fn custom_categories_sort_by_name_after_standard_ids() {
+    let definition = definition(
+        "  categorymappings:
+    - {id: 1, cat: Movies, desc: Zeta}
+    - {id: 2, cat: TV, desc: Alpha}
+    - {id: 3, cat: Books, desc: Beta}",
+        SEARCH_ONLY,
+    );
+    let map = CategoryMap::from_definition(&definition);
+    let ids: Vec<u32> = map
+        .categories()
+        .iter()
+        .map(|category| category.id)
+        .collect();
+    assert_eq!(ids, [2000, 5000, 7000, 100_002, 100_003, 100_001]);
+}
+
+#[test]
+fn other_parent_expands_to_misc_and_hashed_children() {
+    let definition = definition(
+        "  categorymappings:
+    - {id: misc, cat: Other/Misc}
+    - {id: hashed, cat: Other/Hashed}",
+        SEARCH_ONLY,
+    );
+    let map = CategoryMap::from_definition(&definition);
+    assert_eq!(map.expanded_categories(&[8000]), [8000, 8010, 8020]);
+    assert_eq!(map.map_caps_to_trackers(&[8000]), ["misc", "hashed"]);
+    let ids: Vec<u32> = map
+        .categories()
+        .iter()
+        .map(|category| category.id)
+        .collect();
+    assert_eq!(ids, [8000, 8010, 8020]);
+}
+
+#[test]
+fn build_caps_with_empty_search_mode_omits_free_text_search() {
+    let definition = definition(
+        "  categorymappings:
+    - {id: 1, cat: Movies}",
+        "    search: []
+    tv-search: [q, season, ep]",
+    );
+    let caps = build_caps(&definition);
+    assert!(caps.search.is_none());
+    let tv = caps.tv_search.as_ref().expect("tv mode");
+    assert!(tv.supports("q") && tv.supports("season") && tv.supports("ep"));
 }
