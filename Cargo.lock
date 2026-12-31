@@ -1496,12 +1496,14 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 name = "definitions"
 version = "0.1.0"
 dependencies = [
+ "fancy-regex",
  "indexmap 2.14.2",
  "saphyr-parser",
  "serde",
  "serde_path_to_error",
  "serde_yaml",
  "tempfile",
+ "url",
 ]
 
 [[package]]
