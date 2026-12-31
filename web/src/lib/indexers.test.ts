@@ -4,9 +4,12 @@ import {
   draftOf,
   draftProblem,
   INDEXER_KINDS,
+  INDEXER_LIMIT_PERIODS,
   indexerKindLabel,
   indexerUrlPlaceholder,
   isIndexerKind,
+  isLimitPeriod,
+  limitPeriodLabel,
   parseCategories,
   requestBody,
   testSummary,
@@ -26,6 +29,11 @@ const indexer: Indexer = {
   priority: 10,
   proxyId: 3,
   minimumDelaySeconds: 0,
+  queryLimit: 0,
+  queryLimitPeriod: 'day',
+  grabLimit: 0,
+  grabLimitPeriod: 'day',
+  requestTimeoutSeconds: 30,
   consecutiveFailures: 0,
   backoffUntil: null,
   enabled: false,
@@ -61,6 +69,18 @@ describe('kind helpers', () => {
     expect(indexerUrlPlaceholder('torznab')).toContain('prowlarr');
     expect(indexerUrlPlaceholder('newznab')).toContain('nzbgeek');
   });
+
+  it('lists the limit periods', () => {
+    expect(INDEXER_LIMIT_PERIODS).toEqual([
+      { value: 'hour', label: 'Per hour' },
+      { value: 'day', label: 'Per day' }
+    ]);
+    expect(isLimitPeriod('hour')).toBe(true);
+    expect(isLimitPeriod('day')).toBe(true);
+    expect(isLimitPeriod('week')).toBe(false);
+    expect(limitPeriodLabel('hour')).toBe('Per hour');
+    expect(limitPeriodLabel('day')).toBe('Per day');
+  });
 });
 
 describe('draftOf', () => {
@@ -71,6 +91,11 @@ describe('draftOf', () => {
       priority: 25,
       proxyId: null,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -91,6 +116,11 @@ describe('draftOf', () => {
       priority: 10,
       proxyId: 3,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
       enabled: false,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -107,6 +137,11 @@ describe('draftOf', () => {
       priority: 15,
       proxyId: 3,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
@@ -152,6 +187,22 @@ describe('draftProblem', () => {
     expect(draftProblem({ ...draft, minimumDelaySeconds: 86400 }, true)).toBe('');
     expect(draftProblem({ ...draft, minimumDelaySeconds: 0 }, true)).toBe('');
   });
+
+  it('refuses limits outside their bounds and a timeout outside 1 to 300', () => {
+    const draft = draftOf(indexer);
+    for (const queryLimit of [-1, 1_000_001, 2.5, null]) {
+      expect(draftProblem({ ...draft, queryLimit }, true)).not.toBe('');
+    }
+    for (const grabLimit of [-1, 1_000_001, 2.5, null]) {
+      expect(draftProblem({ ...draft, grabLimit }, true)).not.toBe('');
+    }
+    for (const requestTimeoutSeconds of [0, 301, 2.5, null]) {
+      expect(draftProblem({ ...draft, requestTimeoutSeconds }, true)).not.toBe('');
+    }
+    expect(draftProblem({ ...draft, queryLimit: 0, grabLimit: 0 }, true)).toBe('');
+    expect(draftProblem({ ...draft, queryLimit: 100, grabLimit: 5 }, true)).toBe('');
+    expect(draftProblem({ ...draft, requestTimeoutSeconds: 30 }, true)).toBe('');
+  });
 });
 
 describe('requestBody and createRequestBody', () => {
@@ -170,6 +221,11 @@ describe('requestBody and createRequestBody', () => {
     expect(() =>
       requestBody({ ...draftOf(indexer), minimumDelaySeconds: -1 })
     ).toThrow('Minimum delay');
+    expect(() => requestBody({ ...draftOf(indexer), queryLimit: null })).toThrow('Query limit');
+    expect(() => requestBody({ ...draftOf(indexer), grabLimit: -1 })).toThrow('Grab limit');
+    expect(() => requestBody({ ...draftOf(indexer), requestTimeoutSeconds: 0 })).toThrow(
+      'Request timeout'
+    );
   });
 
   it('sends numbers and trims text, and includes kind on create', () => {
@@ -179,13 +235,23 @@ describe('requestBody and createRequestBody', () => {
         name: ' A ',
         priority: 5,
         proxyId: 7,
-        minimumDelaySeconds: 300
+        minimumDelaySeconds: 300,
+        queryLimit: 100,
+        queryLimitPeriod: 'hour',
+        grabLimit: 10,
+        grabLimitPeriod: 'day',
+        requestTimeoutSeconds: 45
       })
     ).toMatchObject({
       name: 'A',
       priority: 5,
       proxyId: 7,
       minimumDelaySeconds: 300,
+      queryLimit: 100,
+      queryLimitPeriod: 'hour',
+      grabLimit: 10,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 45,
       categories: [2000, 2040],
       enabled: false,
       enableRss: true,
@@ -205,6 +271,11 @@ describe('requestBody and createRequestBody', () => {
       priority: 15,
       proxyId: 3,
       minimumDelaySeconds: 0,
+      queryLimit: 0,
+      queryLimitPeriod: 'day',
+      grabLimit: 0,
+      grabLimitPeriod: 'day',
+      requestTimeoutSeconds: 30,
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
