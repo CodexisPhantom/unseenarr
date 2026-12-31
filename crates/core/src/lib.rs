@@ -25,6 +25,7 @@ pub mod subtitle;
 pub mod subtitle_provider;
 pub mod tmdb;
 pub mod torrent;
+pub mod torrent_match;
 pub mod torznab;
 pub mod trash;
 pub mod tv_release;
