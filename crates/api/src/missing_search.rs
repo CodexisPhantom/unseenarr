@@ -1257,7 +1257,7 @@ async fn grab_best_tv_release<'a>(
         Ok(None) => None,
         Err(problem) => {
             tracing::warn!(
-                detail = %problem.title,
+                detail = problem.detail.as_deref().unwrap_or(&problem.title),
                 "could not grab an automatic episode search result"
             );
             None
@@ -1525,7 +1525,7 @@ async fn grab_best(state: &AppState, releases: &[crate::releases::Release], acto
         Ok(None) => 0,
         Err(problem) => {
             tracing::warn!(
-                detail = %problem.title,
+                detail = problem.detail.as_deref().unwrap_or(&problem.title),
                 "could not grab an automatic search result"
             );
             0

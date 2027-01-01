@@ -1006,7 +1006,7 @@ async fn source_header_and_unknown_callers_set_history_source() {
 }
 
 #[tokio::test]
-async fn feed_download_grab_count_and_limit_are_recorded() {
+async fn feed_download_uses_the_whole_manual_grab_limit() {
     let upstream = MockServer::start().await;
     let download_url = format!("{}/dl/file.torrent?passkey={TRACKER_KEY}", upstream.uri());
     let feed = torrent_feed(
@@ -1028,7 +1028,7 @@ async fn feed_download_grab_count_and_limit_are_recorded() {
         .await;
     app.patch_indexer(
         indexer_id,
-        json!({ "grabLimit": 1, "grabLimitPeriod": "day" }),
+        json!({ "grabLimit": 2, "grabLimitPeriod": "day" }),
     )
     .await;
     let key = app.create_key(&["search:run", "release:grab"]).await;
@@ -1042,19 +1042,21 @@ async fn feed_download_grab_count_and_limit_are_recorded() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     let link = download_link(&reply.text());
 
-    let first = app.get(&link, None, Some("Radarr/5.0")).await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
-    let second = app.get(&link, None, Some("Radarr/5.0")).await;
+    for _ in 0..2 {
+        let reply = app.get(&link, None, Some("Radarr/5.0")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    let refused = app.get(&link, None, Some("Radarr/5.0")).await;
     assert_eq!(
-        second.status,
+        refused.status,
         StatusCode::TOO_MANY_REQUESTS,
         "{}",
-        second.text()
+        refused.text()
     );
     assert!(
-        second.text().contains("<error code=\"429\""),
+        refused.text().contains("<error code=\"429\""),
         "{}",
-        second.text()
+        refused.text()
     );
 
     let stats = app
@@ -1062,7 +1064,7 @@ async fn feed_download_grab_count_and_limit_are_recorded() {
         .await;
     assert_eq!(stats.0, StatusCode::OK, "{}", stats.1);
     let entry = &stats.1["indexers"][0];
-    assert_eq!(entry["currentDay"]["grabs"], 1, "{}", stats.1);
+    assert_eq!(entry["currentDay"]["grabs"], 2, "{}", stats.1);
     assert_eq!(entry["currentDay"]["queries"], 1, "{}", stats.1);
     let rows = app.wait_for_rows(3).await;
     assert!(

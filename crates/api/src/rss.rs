@@ -250,7 +250,10 @@ async fn fetch_feed(
         model.name.clone(),
         db::indexer_history::Source::Rss,
     );
-    if let Some(limit) = crate::indexer_limits::reserve_query(state, model) {
+    let keep_for_manual = crate::indexer_ranking::enabled(state).await;
+    if let Some(limit) =
+        crate::indexer_limits::reserve_automatic_query(state, model, keep_for_manual)
+    {
         return Err(IndexerFailure::not_retryable(limit.message));
     }
     let caps = state

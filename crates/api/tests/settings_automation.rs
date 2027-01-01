@@ -402,6 +402,10 @@ async fn environment_overrides_win_and_only_block_the_overridden_field() {
             "4".to_owned(),
         ),
         (
+            "UNSEENARR_SETTING_SEARCH_RANK_AUTOMATIC_INDEXERS".to_owned(),
+            "false".to_owned(),
+        ),
+        (
             "UNSEENARR_SETTING_DOWNLOADS_STALLED_TIMEOUT_MINUTES".to_owned(),
             "90".to_owned(),
         ),
@@ -428,7 +432,11 @@ async fn environment_overrides_win_and_only_block_the_overridden_field() {
         .owner(Method::GET, "/api/v1/settings/search", None)
         .await;
     assert_eq!(body["minimumSeeders"], 4);
-    assert_eq!(body["overridden"], json!(["minimumSeeders"]));
+    assert_eq!(body["rankAutomaticIndexers"], false);
+    assert_eq!(
+        body["overridden"],
+        json!(["minimumSeeders", "rankAutomaticIndexers"])
+    );
     let (status, body) = app
         .owner(
             Method::PUT,
@@ -448,12 +456,28 @@ async fn environment_overrides_win_and_only_block_the_overridden_field() {
         .owner(
             Method::PUT,
             "/api/v1/settings/search",
+            Some(json!({ "rankAutomaticIndexers": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "setting_overridden");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_SEARCH_RANK_AUTOMATIC_INDEXERS")
+    );
+    let (status, body) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/search",
             Some(json!({ "missingRunLimit": 4 })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["minimumSeeders"], 4);
     assert_eq!(body["missingRunLimit"], 4);
+    assert_eq!(body["rankAutomaticIndexers"], false);
 
     let (_, body) = app
         .owner(Method::GET, "/api/v1/settings/downloads", None)

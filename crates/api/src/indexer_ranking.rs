@@ -143,7 +143,6 @@ fn score_indexer(
         searches += row.searches;
         result_searches += row.result_searches;
         accepted_searches += row.accepted_searches;
-        cutoff_searches += row.cutoff_searches;
         if let Some(time) = parse_timestamp(&row.last_searched_at) {
             last_searched = Some(last_searched.map_or(time, |current| current.max(time)));
         }
@@ -151,6 +150,11 @@ fn score_indexer(
             last_result = Some(last_result.map_or(time, |current| current.max(time)));
         }
         let weight = quality_weight(profile, row.quality_id, cutoff_rank);
+        if weight == 4 {
+            // History stores no format score per row, so an accepted result at
+            // or above the current quality cutoff counts as a cutoff hit.
+            cutoff_searches += row.accepted_searches.max(row.cutoff_searches);
+        }
         raw_score += row.cutoff_searches * 60 * weight
             + row.accepted_searches * 15 * weight
             + row.result_searches * 2;
@@ -194,8 +198,8 @@ fn score_indexer(
 }
 
 /// Builds the ordered query groups from indexer entries and stored counters.
-/// Indexers due a trial or test search form the first group; the rest are
-/// sorted by grade, score, priority and name and split into bounded groups.
+/// Indexers due a trial or test search form the first group together; the rest
+/// are sorted by grade, score, priority and name and split into bounded groups.
 pub(crate) fn plan_groups(
     indexers: &[Entry<'_>],
     stats: &HashMap<i32, Vec<Stats>>,
@@ -301,6 +305,104 @@ pub(crate) struct SearchOutcome {
     pub best_quality_id: i32,
 }
 
+/// The fields ranking reads from a movie or TV scoring decision.
+pub(crate) trait RankedDecision {
+    fn accepted(&self) -> bool;
+    fn quality_rank(&self) -> Option<usize>;
+    fn custom_format_score(&self) -> i32;
+    fn quality_id(&self) -> i32;
+}
+
+impl RankedDecision for scoring::Decision<'_> {
+    fn accepted(&self) -> bool {
+        scoring::Decision::accepted(self)
+    }
+
+    fn quality_rank(&self) -> Option<usize> {
+        scoring::Decision::quality_rank(self)
+    }
+
+    fn custom_format_score(&self) -> i32 {
+        scoring::Decision::custom_format_score(self)
+    }
+
+    fn quality_id(&self) -> i32 {
+        self.quality.id()
+    }
+}
+
+impl RankedDecision for scoring::TvDecision<'_> {
+    fn accepted(&self) -> bool {
+        scoring::TvDecision::accepted(self)
+    }
+
+    fn quality_rank(&self) -> Option<usize> {
+        scoring::TvDecision::quality_rank(self)
+    }
+
+    fn custom_format_score(&self) -> i32 {
+        scoring::TvDecision::custom_format_score(self)
+    }
+
+    fn quality_id(&self) -> i32 {
+        self.quality.id()
+    }
+}
+
+/// Whether an accepted decision meets the profile cutoff.
+pub(crate) fn decision_meets_cutoff<D: RankedDecision>(profile: &Profile, decision: &D) -> bool {
+    decision.accepted()
+        && scoring::meets_cutoff(
+            profile,
+            decision.quality_rank(),
+            decision.custom_format_score(),
+        )
+}
+
+/// Aggregates ranked decisions into one outcome per queried indexer.
+pub(crate) fn search_outcomes<T, D>(
+    attempted: &HashMap<i32, usize>,
+    ranked: &[(T, D)],
+    profile: &Profile,
+    indexer_id_of: impl Fn(&T) -> i32,
+) -> Vec<SearchOutcome>
+where
+    D: RankedDecision,
+{
+    let mut ids: Vec<i32> = attempted.keys().copied().collect();
+    ids.sort_unstable();
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for indexer_id in ids {
+        let results = attempted[&indexer_id];
+        let mut accepted = 0usize;
+        let mut cutoff = false;
+        let mut best: Option<(Option<usize>, i32, i32)> = None;
+        for (item, decision) in ranked {
+            if indexer_id_of(item) != indexer_id || !decision.accepted() {
+                continue;
+            }
+            accepted += 1;
+            let rank = decision.quality_rank();
+            let score = decision.custom_format_score();
+            if scoring::meets_cutoff(profile, rank, score) {
+                cutoff = true;
+            }
+            if best.is_none_or(|(best_rank, best_score, _)| (rank, score) > (best_rank, best_score))
+            {
+                best = Some((rank, score, decision.quality_id()));
+            }
+        }
+        outcomes.push(SearchOutcome {
+            indexer_id,
+            results,
+            accepted,
+            cutoff,
+            best_quality_id: best.map_or(0, |(_, _, quality_id)| quality_id),
+        });
+    }
+    outcomes
+}
+
 /// Stores the automatic search outcomes for ranking. An error is logged and
 /// never fails the search.
 pub(crate) async fn record_outcomes(
@@ -344,7 +446,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper builds one ranking row"
+    )]
     fn row(
         indexer_id: i32,
         quality_id: i32,
@@ -494,5 +599,46 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].len(), MAX_GROUP_SIZE);
         assert_eq!(groups[1].len(), 1);
+    }
+
+    #[test]
+    fn cutoff_grade_follows_the_current_profile_quality_cutoff() {
+        let now = DateTime::parse_from_rfc3339("2026-01-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let profile = unseenarr_core::profile::default_tv_profile();
+        let mut stats = HashMap::new();
+        // Old profile cutoff was 720p: all searches were cutoff hits, but the
+        // current profile cutoff is 1080p.
+        stats.insert(
+            1,
+            vec![row(
+                1,
+                Quality::Hdtv720p.id(),
+                10,
+                10,
+                10,
+                10,
+                "2026-01-09T00:00:00.000Z",
+                Some("2026-01-09T00:00:00.000Z"),
+            )],
+        );
+        // Old profile cutoff was 4K: no cutoff hits, but every result met the
+        // current 1080p cutoff.
+        stats.insert(
+            2,
+            vec![row(
+                2,
+                Quality::Bluray1080p.id(),
+                10,
+                10,
+                10,
+                0,
+                "2026-01-09T00:00:00.000Z",
+                Some("2026-01-09T00:00:00.000Z"),
+            )],
+        );
+        let groups = plan_groups(&[entry(1, 25), entry(2, 25)], &stats, &profile, now);
+        assert_eq!(groups, vec![vec![1], vec![0]]);
     }
 }
