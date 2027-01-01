@@ -13,8 +13,10 @@ use db::indexer_history::{Entry, Filter, Kind, Outcome, Source};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use unseenarr_core::indexer::{
-    Caps, DownloadedRelease, FeedPage, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery,
+    Caps, DownloadedRelease, FeedMode, FeedPage, Indexer, IndexerError, IndexerRelease, MovieQuery,
+    PageRequest, TvQuery,
 };
+use unseenarr_core::scoring::Protocol;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
@@ -150,6 +152,10 @@ impl RecordingIndexer {
 
 #[async_trait::async_trait]
 impl Indexer for RecordingIndexer {
+    fn protocol(&self) -> Protocol {
+        self.inner.protocol()
+    }
+
     async fn caps(&self) -> Result<Caps, IndexerError> {
         let started = Instant::now();
         let result = self.inner.caps().await;
@@ -196,6 +202,46 @@ impl Indexer for RecordingIndexer {
         result
     }
 
+    async fn search_movie_page(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.search_movie_page(caps, query, page).await;
+        self.record_list(Kind::Search, started, &result);
+        result
+    }
+
+    async fn search_tv_page(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.search_tv_page(caps, query, page).await;
+        self.record_list(Kind::Search, started, &result);
+        result
+    }
+
+    async fn search_text_page(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self
+            .inner
+            .search_text_page(caps, query, category_ids, page)
+            .await;
+        self.record_list(Kind::Search, started, &result);
+        result
+    }
+
     async fn latest(
         &self,
         caps: &Caps,
@@ -204,6 +250,25 @@ impl Indexer for RecordingIndexer {
     ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         let started = Instant::now();
         let result = self.inner.latest(caps, category_ids, offset).await;
+        match &result {
+            Ok(page) => {
+                let count = result_count(page.releases.len());
+                self.record(Kind::Rss, started, Some(count), Outcome::Ok);
+            }
+            Err(_) => self.record(Kind::Rss, started, None, Outcome::Failed),
+        }
+        result
+    }
+
+    async fn latest_page(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        page: PageRequest,
+        mode: FeedMode,
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
+        let started = Instant::now();
+        let result = self.inner.latest_page(caps, category_ids, page, mode).await;
         match &result {
             Ok(page) => {
                 let count = result_count(page.releases.len());

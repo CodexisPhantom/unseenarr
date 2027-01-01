@@ -851,17 +851,21 @@ Each saved Torznab or Newznab indexer is served as a Prowlarr-compatible
 per-indexer feed at `/prowlarr/{id}/api`. The feed takes the API key in
 `?apikey=` or `X-Api-Key` and needs `search:run` on that key. Feeds support
 `t=caps`, `t=search`, `t=tvsearch`, `t=movie`, `t=music` and `t=book`. Music
-and book searches use the indexer's text search. A request without a query
-or id returns the latest releases. Caps mirror the indexer's own modes,
-limits, retention and categories, with both `music-search` and
+and book searches use the indexer's text search after checking that the
+indexer advertises that mode. A request without a query or id returns the
+latest releases, sent upstream with the requested mode when the indexer
+advertises it and plain search otherwise. Caps mirror the indexer's own
+modes, limits, retention and categories, with both `music-search` and
 `audio-search` carrying the music mode.
 
 Feed item links point at `/prowlarr/{id}/download` with a signed, encrypted
-target that carries the path id and the caller's key. Downloads need
-`release:grab`. A changed, mismatched or expired link is refused, an expired
-one with `410`. The file is fetched through the indexer's client, proxy,
-pacing and timeout. Tracker URLs, tracker keys and magnet links never appear
-in the feed; the guid is a stable hash of the upstream guid.
+target that carries the path id and the id of the key that minted the link.
+A link minted for one key is refused for another key and after that key is
+revoked. Downloads need `release:grab`. A changed, mismatched or expired link
+is refused, an expired one with `410`. The file is fetched through the
+indexer's client, proxy, pacing and timeout. Tracker URLs, tracker keys and
+magnet links never appear in the feed; the guid is a stable hash of the
+upstream guid.
 
 Errors use Newznab XML `<error code="..." description="..."/>`: `100` for a
 missing or invalid key, `102` for a missing permission, `200` for a missing
@@ -872,12 +876,16 @@ an active back-off or a retryable upstream failure. A refused parameter or
 permission does not count as an indexer failure.
 
 Feed requests count in the indexer limits and history. One feed request
-reserves one query, and a download reserves one grab. Upstream caps, search
-and RSS calls write history rows with the calling app parsed from the
-`User-Agent` or `X-Prowlarr-Client` header (`sonarr`, `radarr`, `lidarr`,
-`readarr`, `whisparr`, `prowlarr` or `other`). A download writes one grab
-row once the upstream fetch starts. The API key stays out of access logs:
-the request log records the path only.
+reserves one query when it reaches the indexer, and a download reserves one
+grab when it reaches the indexer or a magnet redirect. A cached caps reply,
+an unsupported request and a local URL error do not spend quota, and a cached
+caps reply does not clear a back-off. Upstream caps, search and RSS calls
+write history rows with the calling app parsed from the `User-Agent` or
+`X-Prowlarr-Client` header value (`sonarr`, `radarr`, `lidarr`, `readarr`,
+`whisparr`, `prowlarr` or `other`). A download writes one grab row for each
+attempt that reaches the indexer, with its outcome; a local refusal before
+the request writes none. The API key stays out of access logs: the request
+log records the path only.
 
 ## Known differences
 

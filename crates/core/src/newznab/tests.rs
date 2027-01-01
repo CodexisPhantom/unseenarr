@@ -381,6 +381,75 @@ fn text_and_rss_params_follow_caps() {
 }
 
 #[test]
+fn rss_params_follow_the_requested_mode_else_search() {
+    let caps = parse_caps(
+        r#"<caps><searching>
+        <search available="yes" supportedParams="q"/>
+        <movie-search available="yes" supportedParams="q"/>
+        <tv-search available="yes" supportedParams="q"/>
+        <audio-search available="yes" supportedParams="q"/>
+        <book-search available="yes" supportedParams="q"/>
+        </searching></caps>"#,
+    )
+    .unwrap();
+    for (mode, function) in [
+        (FeedMode::Movie, "movie"),
+        (FeedMode::Tv, "tvsearch"),
+        (FeedMode::Music, "music"),
+        (FeedMode::Book, "book"),
+        (FeedMode::Search, "search"),
+    ] {
+        expect(
+            rss_params_for(&caps, &[3000], mode).unwrap(),
+            &[("t", function), ("extended", "1"), ("cat", "3000")],
+        );
+    }
+    let search_only = parse_caps(
+        r#"<caps><searching><search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    expect(
+        rss_params_for(&search_only, &[], FeedMode::Book).unwrap(),
+        &[("t", "search"), ("extended", "1")],
+    );
+    assert!(rss_params_for(&Caps::default(), &[], FeedMode::Search).is_err());
+}
+
+#[tokio::test]
+async fn paged_text_search_clamps_limit_and_sends_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Inception"))
+        .and(query_param("extended", "1"))
+        .and(query_param("limit", "30"))
+        .and(query_param("offset", "40"))
+        .respond_with(xml(DRUNKENSLUG_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(
+        r#"<caps><limits max="30" default="100"/>
+        <searching><search available="yes" supportedParams="q"/></searching>
+        </caps>"#,
+    )
+    .unwrap();
+    let releases = client(&server, "k")
+        .search_text_page(
+            &caps,
+            "Inception",
+            &[2000],
+            PageRequest {
+                limit: Some(100),
+                offset: 40,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 2);
+}
+
+#[test]
 fn nzbgeek_feed_parses_nzb_enclosures_attributes_and_age() {
     let releases = parse_feed(NZBGEEK_MOVIE).unwrap();
     // Third item has no NZB URL or link and is skipped.

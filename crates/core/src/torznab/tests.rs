@@ -166,6 +166,80 @@ fn the_feed_uses_the_movie_mode_else_the_plain_search() {
 }
 
 #[test]
+fn feed_params_follow_the_requested_mode_else_search() {
+    let caps = parse_caps(
+        r#"<caps><searching>
+        <search available="yes" supportedParams="q"/>
+        <movie-search available="yes" supportedParams="q"/>
+        <tv-search available="yes" supportedParams="q"/>
+        <music-search available="yes" supportedParams="q"/>
+        <book-search available="yes" supportedParams="q"/>
+        </searching></caps>"#,
+    )
+    .unwrap();
+    for (mode, function) in [
+        (FeedMode::Movie, "movie"),
+        (FeedMode::Tv, "tvsearch"),
+        (FeedMode::Music, "music"),
+        (FeedMode::Book, "book"),
+        (FeedMode::Search, "search"),
+    ] {
+        expect(
+            feed_params_for(&caps, &[2000], mode).unwrap(),
+            &[("t", function), ("cat", "2000")],
+        );
+    }
+    let search_only = parse_caps(
+        r#"<caps><searching><search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    expect(
+        feed_params_for(&search_only, &[3000], FeedMode::Music).unwrap(),
+        &[("t", "search"), ("cat", "3000")],
+    );
+    assert!(feed_params_for(&Caps::default(), &[], FeedMode::Search).is_err());
+    assert!(feed_params_for(&search_only, &[], FeedMode::Search).is_ok());
+    let movie_only = parse_caps(
+        r#"<caps><searching><movie-search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    assert!(feed_params_for(&movie_only, &[], FeedMode::Movie).is_ok());
+    assert!(feed_params_for(&movie_only, &[], FeedMode::Music).is_err());
+}
+
+#[tokio::test]
+async fn paged_search_clamps_limit_and_sends_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .and(query_param("limit", "30"))
+        .and(query_param("offset", "40"))
+        .respond_with(xml(JACKETT_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(
+        r#"<caps><limits max="30" default="100"/>
+        <searching><movie-search available="yes" supportedParams="q,imdbid"/></searching>
+        </caps>"#,
+    )
+    .unwrap();
+    let releases = client(&server, "k")
+        .search_movie_page(
+            &caps,
+            &query(),
+            PageRequest {
+                limit: Some(100),
+                offset: 40,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 2);
+}
+
+#[test]
 fn text_params_follow_caps() {
     let caps = parse_caps(JACKETT_CAPS).unwrap();
     expect(
