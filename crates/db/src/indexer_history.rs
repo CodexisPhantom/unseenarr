@@ -71,11 +71,30 @@ pub enum Source {
     Automatic,
     Rss,
     Test,
+    Sonarr,
+    Radarr,
+    Lidarr,
+    Readarr,
+    Whisparr,
+    Prowlarr,
+    Other,
 }
 
 impl Source {
     /// The stored spelling of every source.
-    pub const ALL: [Source; 4] = [Self::Interactive, Self::Automatic, Self::Rss, Self::Test];
+    pub const ALL: [Source; 11] = [
+        Self::Interactive,
+        Self::Automatic,
+        Self::Rss,
+        Self::Test,
+        Self::Sonarr,
+        Self::Radarr,
+        Self::Lidarr,
+        Self::Readarr,
+        Self::Whisparr,
+        Self::Prowlarr,
+        Self::Other,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -83,6 +102,13 @@ impl Source {
             Self::Automatic => "automatic",
             Self::Rss => "rss",
             Self::Test => "test",
+            Self::Sonarr => "sonarr",
+            Self::Radarr => "radarr",
+            Self::Lidarr => "lidarr",
+            Self::Readarr => "readarr",
+            Self::Whisparr => "whisparr",
+            Self::Prowlarr => "prowlarr",
+            Self::Other => "other",
         }
     }
 
@@ -90,6 +116,17 @@ impl Source {
         Self::ALL
             .into_iter()
             .find(|source| source.as_str() == value)
+    }
+
+    /// The source for a companion app name parsed from a User-Agent or the
+    /// `X-Prowlarr-Client` header. Unknown names become [`Source::Other`].
+    pub fn for_app(name: Option<&str>) -> Self {
+        let name = name.unwrap_or_default().trim();
+        Self::ALL
+            .into_iter()
+            .skip(4)
+            .find(|source| source.as_str().eq_ignore_ascii_case(name))
+            .unwrap_or(Self::Other)
     }
 }
 

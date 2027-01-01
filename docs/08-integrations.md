@@ -386,6 +386,19 @@ copy and is marked `removed`. A definition named in another definition's
 `replaces` is marked `replaced`. Both report the indexers that still use
 them. The last working version of each definition is kept for rollback.
 
+## Prowlarr per-indexer feeds (issue #731)
+
+Each saved indexer is served at `/prowlarr/{id}/api` with caps, search,
+tvsearch, movie, music and book, and its release links at
+`/prowlarr/{id}/download`. The feed mirrors Prowlarr's per-indexer answer:
+caps follow the indexer's modes, limits, retention and categories, and items
+carry `torznab:attr` or `newznab:attr` metadata with a signed proxy link in
+place of the tracker URL. Music and book requests use the text search mode.
+Downloads fetch the file through the indexer's client, proxy and pacer.
+Limits, back-off and history apply to feed requests, and history names the
+calling app as the source. See [14-compatibility.md](14-compatibility.md),
+section E.
+
 ## Newznab (M9)
 
 | | |

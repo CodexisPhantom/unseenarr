@@ -845,6 +845,40 @@ the API to its profiles and files:
   named address only by the `qualityProfileId` recorded when the row was
   written; a row with no recorded profile stays out of every address.
 
+## E. Torznab and Newznab feeds
+
+Each saved Torznab or Newznab indexer is served as a Prowlarr-compatible
+per-indexer feed at `/prowlarr/{id}/api`. The feed takes the API key in
+`?apikey=` or `X-Api-Key` and needs `search:run` on that key. Feeds support
+`t=caps`, `t=search`, `t=tvsearch`, `t=movie`, `t=music` and `t=book`. Music
+and book searches use the indexer's text search. A request without a query
+or id returns the latest releases. Caps mirror the indexer's own modes,
+limits, retention and categories, with both `music-search` and
+`audio-search` carrying the music mode.
+
+Feed item links point at `/prowlarr/{id}/download` with a signed, encrypted
+target that carries the path id and the caller's key. Downloads need
+`release:grab`. A changed, mismatched or expired link is refused, an expired
+one with `410`. The file is fetched through the indexer's client, proxy,
+pacing and timeout. Tracker URLs, tracker keys and magnet links never appear
+in the feed; the guid is a stable hash of the upstream guid.
+
+Errors use Newznab XML `<error code="..." description="..."/>`: `100` for a
+missing or invalid key, `102` for a missing permission, `200` for a missing
+`t`, `201` for an invalid parameter or link, `202` for an unknown function or
+indexer, `203` for a mode the indexer cannot serve, `410` for a disabled
+indexer or expired link, and `429` with `Retry-After` for a reached limit,
+an active back-off or a retryable upstream failure. A refused parameter or
+permission does not count as an indexer failure.
+
+Feed requests count in the indexer limits and history. One feed request
+reserves one query, and a download reserves one grab. Upstream caps, search
+and RSS calls write history rows with the calling app parsed from the
+`User-Agent` or `X-Prowlarr-Client` header (`sonarr`, `radarr`, `lidarr`,
+`readarr`, `whisparr`, `prowlarr` or `other`). A download writes one grab
+row once the upstream fetch starts. The API key stays out of access logs:
+the request log records the path only.
+
 ## Known differences
 
 - One Unseenarr serves what used to be several instances. A companion tool that

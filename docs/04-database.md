@@ -266,11 +266,12 @@ set or both are null.
 
 ## Indexer history
 
-Created by migration `m0065_indexer_history` (issue #723).
+Created by migration `m0065_indexer_history` (issue #723); the source list
+was extended by `m0070_indexer_history_app_sources` (issue #731).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexer_history` | `id` int PK, `indexer_id` int null FK indexers set null, `indexer_name` text, `kind` text (`search`, `rss`, `grab`, `login`, `caps`), `source` text (`interactive`, `automatic`, `rss`, `test`), `result_count` int null, `duration_ms` int, `outcome` text (`ok`, `failed`), `created_at` | check `kind in ('search', 'rss', 'grab', 'login', 'caps')`; check `source in ('interactive', 'automatic', 'rss', 'test')`; check `result_count is null or result_count >= 0`; check `duration_ms >= 0`; check `outcome in ('ok', 'failed')`; index(`created_at`); index(`indexer_id`, `created_at`); index(`kind`, `created_at`); index(`outcome`, `created_at`) |
+| `indexer_history` | `id` int PK, `indexer_id` int null FK indexers set null, `indexer_name` text, `kind` text (`search`, `rss`, `grab`, `login`, `caps`), `source` text (`interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr`, `other`), `result_count` int null, `duration_ms` int, `outcome` text (`ok`, `failed`), `created_at` | check `kind in ('search', 'rss', 'grab', 'login', 'caps')`; check `source in ('interactive', 'automatic', 'rss', 'test', 'sonarr', 'radarr', 'lidarr', 'readarr', 'whisparr', 'prowlarr', 'other')`; check `result_count is null or result_count >= 0`; check `duration_ms >= 0`; check `outcome in ('ok', 'failed')`; index(`created_at`); index(`indexer_id`, `created_at`); index(`kind`, `created_at`); index(`outcome`, `created_at`) |
 
 One row records one indexer request or grab attempt: a caps fetch, a search
 request (a TV search with alternative titles writes one row per title
@@ -288,7 +289,10 @@ Every source or release tried by a grab writes its own row. `source` names
 the flow that asked: `interactive` for a release list or free-text search opened by a user or a
 manual grab, `automatic` for a missing search, search on add, retry after a
 failed download, compat search command or wanted selection, `rss` for the
-RSS sync and its grabs, and `test` for the indexer test endpoint. The test
+RSS sync and its grabs, and `test` for the indexer test endpoint. Requests
+from a per-indexer feed name the companion app parsed from the `User-Agent`
+or `X-Prowlarr-Client` header: `sonarr`, `radarr`, `lidarr`, `readarr`,
+`whisparr`, `prowlarr` or `other`. The test
 sends a caps request and then a one-item feed request (`limit=1`), and
 records one `caps` row. `result_count` is the number of releases a search or
 RSS request returned and null for the other kinds. `duration_ms` is the

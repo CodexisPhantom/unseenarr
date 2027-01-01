@@ -55,6 +55,7 @@ pub mod notifications;
 mod organize;
 mod owner;
 mod profiles;
+mod prowlarr_feed;
 mod proxy;
 mod quality_definitions;
 mod queue;
@@ -1317,6 +1318,7 @@ pub fn router(state: AppState) -> Router {
     let radarr_feed_fallback = radarr_feed.clone();
     let sonarr_feed = sonarr_feed_routes().into_service(&state);
     let sonarr_feed_fallback = sonarr_feed.clone();
+    let prowlarr_feeds = prowlarr_feed::routes();
     let mcp = mcp::router(&state);
     let web_state = state.clone();
     let named_state = state.clone();
@@ -1326,6 +1328,7 @@ pub fn router(state: AppState) -> Router {
         .nest_service(sonarr::API_BASE, sonarr)
         .nest_service(radarr::FEED_BASE, radarr_feed)
         .nest_service(sonarr::FEED_BASE, sonarr_feed)
+        .merge(prowlarr_feeds)
         .merge(mcp)
         .fallback(move |req: axum::extract::Request| {
             let radarr = radarr_fallback.clone();
