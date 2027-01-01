@@ -1261,7 +1261,7 @@ fn same_resource(wanted: &RemoteIndexer, current: &RemoteIndexer) -> bool {
         .fields
         .iter_mut()
         .find(|field| field.name == "apiKey")
-        && field.value == Value::from("********")
+        && field.value == "********"
         && let Some(desired) = wanted.field_value("apiKey")
     {
         field.value = desired.clone();
