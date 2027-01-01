@@ -209,6 +209,15 @@ pub async fn set_state(
     Ok(Some(updated))
 }
 
+/// Deletes one checked release row. True when a row was removed.
+pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    Ok(cross_seeds::Entity::delete_by_id(id)
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
+}
+
 /// Every checked release still waiting for its recheck to settle after a
 /// restart.
 pub async fn list_adding(db: &DatabaseConnection) -> Result<Vec<cross_seeds::Model>, DbErr> {

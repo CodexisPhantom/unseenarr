@@ -261,10 +261,11 @@ Rules:
   which stops with shutdown. They return without waiting for a search, file
   fetch or recheck.
 - A target release is fetched once per source, target indexer and GUID,
-  compared by size and relative path, and remembered in `cross_seeds`. The
-  release size must be within two percent of the source size before the file
-  is fetched; the file match and the recheck still decide. Only `exact` and
-  `renamed` matches continue. A `renamed` match is hardlinked into
+  compared by size and relative path, and remembered in `cross_seeds`. A
+  target torrent that is already in any category of the client is rejected as
+  already in the client. The release size must be within two percent of the
+  source size before the file is fetched; the file match and the recheck still
+  decide. Only `exact` and `renamed` matches continue. A `renamed` match is hardlinked into
   `.cross-seed/<info hash>` before the add. For a folder source that folder
   sits beside the source folder; for a single-file source it sits in the
   holder folder of the source file.
@@ -272,11 +273,13 @@ Rules:
   client lock covers only the stopped upload and the category listing. The
   client then rechecks the torrent without that lock, and only a complete
   torrent (100%, `pausedUP` or `stoppedUP`) is started. Every other state
-  stays stopped.
+  stays stopped. When the torrent is already in a checking state, the existing
+  check is waited for without sending another recheck.
 - A restart or a temporary client failure between the stopped add and the
   recheck leaves the row `adding`. An unavailable client or a recheck timeout
   keeps it `adding`, so a later run settles it. Recovery rechecks the torrent
-  in the client once and starts it only when complete. A missing torrent or a
+  in the client once and starts it only when complete. A missing torrent
+  deletes the row so a later scan or RSS run can try the release again; a
   final refusal marks the row `failed`; a refused release is `rejected`.
 - A cross-seed never writes a `downloads` row, creates an import, moves or
   changes a library file. It is not a queue item.

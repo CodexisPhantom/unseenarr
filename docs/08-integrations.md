@@ -648,9 +648,10 @@ the whole history at once.
 
 The target release file is fetched through the target indexer's client, proxy,
 pacer and history, then compared with the source files by
-`core::torrent_match`. A release whose reported size is more than two percent
-from the source size is skipped before the fetch; rounding is tolerated
-because the file match and the recheck still decide.
+`core::torrent_match`. A torrent already present in any category of the client
+is rejected as already in the client. A release whose reported size is more
+than two percent from the source size is skipped before the fetch; rounding is
+tolerated because the file match and the recheck still decide.
 
 Only an `exact` or `renamed` match continues. The torrent is uploaded stopped
 with `add_existing_stopped` on top of the existing files with `contentLayout`
@@ -665,10 +666,12 @@ paths from the client keep the client's separator style through
 The client lock covers only the stopped upload and the listing. qBittorrent
 then rechecks the torrent without that lock, through `settle_existing`, and
 only a complete torrent in `pausedUP` or `stoppedUP` is started; a torrent
-under 100% stays stopped. A restart or temporary client failure between the
-stopped add and the recheck leaves the row `adding` and is settled by a later
-run; an unavailable client or recheck timeout keeps it `adding`, while a
-missing torrent or final refusal marks it `failed`.
+under 100% stays stopped. When the torrent is already checking, the running
+check is waited for without sending another recheck. A restart or temporary
+client failure between the stopped add and the recheck leaves the row `adding`
+and is settled by a later run; an unavailable client or recheck timeout keeps
+it `adding`, a missing torrent deletes the row so a later scan or RSS run can
+try again, and a final refusal marks it `failed`.
 
 The checked release is stored before the add in `cross_seeds` with the target
 indexer, GUID, match kind and seeding obligation. The obligation uses the same

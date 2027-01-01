@@ -853,16 +853,18 @@ impl QbClient {
     ) -> Result<Option<RecheckResult>, QbError> {
         check_category(category)?;
         let wanted = check_info_hash(info_hash)?;
-        if !self
+        let Some(listed) = self
             .torrents(category)
             .await?
-            .iter()
-            .any(|torrent| torrent.hash == wanted)
-        {
+            .into_iter()
+            .find(|torrent| torrent.hash == wanted)
+        else {
             return Ok(None);
-        }
+        };
         let deadline = Instant::now() + poll.deadline;
-        self.recheck(&wanted).await?;
+        if !listed.is_checking() {
+            self.recheck(&wanted).await?;
+        }
         let checked = self
             .wait_for_recheck(category, &wanted, poll, deadline)
             .await?;
@@ -3714,6 +3716,32 @@ Found",
             .await;
         assert!(result.is_err(), "{result:?}");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn settle_existing_waits_for_a_running_recheck_without_posting_again() {
+        for state in ["checkingUP", "checkingDL", "checkingResumeData"] {
+            let server = MockServer::start().await;
+            let client = logged_in(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/v2/torrents/recheck"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let checking = torrent_json(state);
+            let complete = torrent_json("pausedUP");
+            info_responses(&server, &[&checking, &checking, &complete]).await;
+            let result = client
+                .settle_existing_with("unseenarr", OURS, false, fast_poll())
+                .await;
+            assert_eq!(
+                result,
+                Ok(Some(RecheckResult::Complete { started: false })),
+                "{state}"
+            );
+            server.verify().await;
+        }
     }
 
     #[tokio::test]

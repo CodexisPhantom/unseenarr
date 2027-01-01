@@ -304,13 +304,13 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
             mark_row(state, row.id, "incomplete", Some(&reason)).await;
         }
         Ok(None) => {
-            mark_row(
-                state,
-                row.id,
-                "failed",
-                Some("the torrent is not in the client"),
-            )
-            .await;
+            if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
+                tracing::warn!(
+                    cross_seed_id = row.id,
+                    %error,
+                    "could not delete the cross-seed row whose torrent is missing"
+                );
+            }
         }
         Err(error) if is_final_qb_error(&error) => {
             mark_row(state, row.id, "failed", Some(&error.to_string())).await;
@@ -530,12 +530,21 @@ async fn load_sources(state: &AppState) -> Vec<SourceSnapshot> {
                 continue;
             }
         };
-        let client_hashes: Arc<HashSet<String>> = Arc::new(
-            torrents
-                .iter()
-                .map(|torrent| torrent.hash.to_ascii_lowercase())
-                .collect(),
-        );
+        let client_hashes: Arc<HashSet<String>> = match qb.all_torrents().await {
+            Ok(all) => Arc::new(
+                all.into_iter()
+                    .map(|torrent| torrent.hash.to_ascii_lowercase())
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    client_id = model.id,
+                    %error,
+                    "cross-seed cannot list all torrents of the client"
+                );
+                continue;
+            }
+        };
         let mut by_hash: HashMap<String, Torrent> = torrents
             .into_iter()
             .map(|torrent| (torrent.hash.to_ascii_lowercase(), torrent))
