@@ -3,7 +3,7 @@
 
 use axum::Json;
 use axum::extract::State;
-use db::settings::set_i64;
+use db::settings::{set_bool, set_i64};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -11,6 +11,7 @@ use crate::AppState;
 use crate::access::{Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::indexer_ranking::{RANKING_KEY, setting as ranking_setting};
 use crate::missing_search::{
     DEFAULT_INDEXER_DELAY_MS, DEFAULT_MISSING_SEARCH_LIMIT, INDEXER_DELAY_KEY,
     MISSING_SEARCH_LIMIT_KEY,
@@ -31,6 +32,8 @@ pub struct SearchSettings {
     missing_run_limit: i64,
     /// Pause between two searches of a missing-search run, in milliseconds.
     missing_search_delay_ms: i64,
+    /// Rank indexers for automatic searches by past results (issue #740).
+    rank_automatic_indexers: bool,
     /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
     /// are read-only: a change is refused with 409 `setting_overridden`.
     overridden: Vec<&'static str>,
@@ -43,6 +46,7 @@ pub struct SearchSettingsPatch {
     minimum_seeders: Option<i64>,
     missing_run_limit: Option<i64>,
     missing_search_delay_ms: Option<i64>,
+    rank_automatic_indexers: Option<bool>,
 }
 
 const FIELDS: [(&str, &str); 3] = [
@@ -50,6 +54,8 @@ const FIELDS: [(&str, &str); 3] = [
     ("missingRunLimit", MISSING_SEARCH_LIMIT_KEY),
     ("missingSearchDelayMs", INDEXER_DELAY_KEY),
 ];
+
+const RANKING_FIELD: &str = "rankAutomaticIndexers";
 
 const RANGES: [(i64, i64); 3] = [
     (0, MAX_MINIMUM_SEEDERS),
@@ -70,6 +76,14 @@ async fn setting(state: &AppState, key: &str, default: i64) -> Result<i64, Probl
 }
 
 async fn current(state: &AppState) -> Result<SearchSettings, Problem> {
+    let mut overridden: Vec<&'static str> = FIELDS
+        .iter()
+        .filter(|(_, key)| state.settings_overrides.contains(key))
+        .map(|(field, _)| *field)
+        .collect();
+    if state.settings_overrides.contains(RANKING_KEY) {
+        overridden.push(RANKING_FIELD);
+    }
     Ok(SearchSettings {
         minimum_seeders: setting(state, MINIMUM_SEEDERS_KEY, DEFAULT_MINIMUM_SEEDERS)
             .await?
@@ -84,11 +98,8 @@ async fn current(state: &AppState) -> Result<SearchSettings, Problem> {
         missing_search_delay_ms: setting(state, INDEXER_DELAY_KEY, DEFAULT_INDEXER_DELAY_MS)
             .await?
             .max(0),
-        overridden: FIELDS
-            .iter()
-            .filter(|(_, key)| state.settings_overrides.contains(key))
-            .map(|(field, _)| *field)
-            .collect(),
+        rank_automatic_indexers: ranking_setting(state).await?,
+        overridden,
     })
 }
 
@@ -147,6 +158,9 @@ pub async fn update_settings(
             ));
         }
     }
+    if body.rank_automatic_indexers.is_some() && state.settings_overrides.contains(RANKING_KEY) {
+        return Err(Problem::setting_overridden(RANKING_KEY));
+    }
 
     let before = current(&state).await?;
     if let Some(value) = body.minimum_seeders {
@@ -161,6 +175,11 @@ pub async fn update_settings(
     }
     if let Some(value) = body.missing_search_delay_ms {
         set_i64(&state.db, INDEXER_DELAY_KEY, value)
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(value) = body.rank_automatic_indexers {
+        set_bool(&state.db, RANKING_KEY, value)
             .await
             .map_err(internal)?;
     }
@@ -181,6 +200,11 @@ pub async fn update_settings(
             "missingSearchDelayMs",
             before.missing_search_delay_ms,
             after.missing_search_delay_ms,
+        )
+        .field(
+            "rankAutomaticIndexers",
+            before.rank_automatic_indexers,
+            after.rank_automatic_indexers,
         );
     let event = Event::new("setting.updated")
         .target("setting", "search")

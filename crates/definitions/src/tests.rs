@@ -1413,3 +1413,27 @@ fn errors_include_file_path_and_reason() {
         "large.yml: definition file exceeds the 262144 byte limit"
     );
 }
+
+#[test]
+fn static_fields_read_text_and_case_fallbacks_only() {
+    let yaml = minimal().replace(
+        "    download:\n      selector: a.download\n      attribute: href",
+        "    download:\n      selector: a.download\n      attribute: href\n    minimumratio:\n      text: 1.0\n    minimumseedtime:\n      case:\n        img[title=\"H&R\"]: 259200\n        \"*\": 86400\n    imdb:\n      selector: td.imdb",
+    );
+    let definition = parse_ok(&yaml);
+    assert_eq!(definition.static_field("minimumratio"), Some("1.0"));
+    assert_eq!(definition.static_field("minimumseedtime"), Some("86400"));
+    assert_eq!(definition.static_field("imdb"), None);
+    assert_eq!(definition.static_field("missing"), None);
+}
+
+#[test]
+fn a_static_field_prefers_an_exact_name_over_a_prefixed_one() {
+    let yaml = minimal().replace(
+        "    download:\n      selector: a.download\n      attribute: href",
+        "    download:\n      selector: a.download\n      attribute: href\n    minimumratio_freeleech:\n      text: 0\n    minimumratio:\n      text: 1.0",
+    );
+    let definition = parse_ok(&yaml);
+    assert_eq!(definition.static_field("minimumratio"), Some("1.0"));
+    assert_eq!(definition.static_field("minimumratio_freeleech"), Some("0"));
+}

@@ -711,6 +711,7 @@ pub(crate) async fn search_movie_profile(
     actor: &str,
 ) -> Result<MovieReleases, Problem> {
     let scoring_input = scoring_input(&state, &movie, profile_id).await?;
+    let mut now = Utc::now();
 
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
@@ -722,186 +723,22 @@ pub(crate) async fn search_movie_profile(
     let proxy_ids: Vec<_> = enabled_indexers.iter().map(|i| i.model.proxy_id).collect();
     let factory = IndexerFactory::new(&state, proxy_ids).await;
     let source = db::indexer_history::Source::from(search_kind);
+    let ranking = matches!(search_kind, db::indexers::SearchKind::Automatic)
+        && crate::indexer_ranking::enabled(&state).await;
+    let groups = if ranking {
+        crate::indexer_ranking::plan(
+            &state,
+            &enabled_indexers,
+            db::indexer_ranking::MediaKind::Movie,
+            &scoring_input.profile,
+            now,
+        )
+        .await
+    } else {
+        vec![(0..enabled_indexers.len()).collect()]
+    };
 
-    let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
-    let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
-    let backoff_now = Utc::now();
-
-    for (order, indexer) in enabled_indexers.into_iter().enumerate() {
-        let model = indexer.model;
-        if let Err(error) = IndexerFactory::check_kind(&model.kind) {
-            ordered_errors.push((
-                order,
-                IndexerSearchError::plain(model.id, model.name, error.message()),
-            ));
-            continue;
-        }
-        // A backed-off indexer is not hit at all (issue #336); the skip
-        // itself is not a failure and does not extend the back-off.
-        if let Some(message) = skipped_message(&model, backoff_now) {
-            ordered_errors.push((order, IndexerSearchError::backed_off(&model, message)));
-            continue;
-        }
-        let api_key = match decrypt(&state.secrets, &model.api_key) {
-            Ok(key) => key,
-            Err(_) => {
-                ordered_errors.push((
-                    order,
-                    IndexerSearchError::plain(
-                        model.id,
-                        model.name,
-                        "The stored API key cannot be read; enter it again".to_owned(),
-                    ),
-                ));
-                continue;
-            }
-        };
-        let categories: Vec<i32> = match serde_json::from_value(model.categories.clone()) {
-            Ok(categories) => categories,
-            Err(_) => {
-                ordered_errors.push((
-                    order,
-                    IndexerSearchError::plain(
-                        model.id,
-                        model.name,
-                        "The stored categories could not be read".to_owned(),
-                    ),
-                ));
-                continue;
-            }
-        };
-        let client = match factory.build(&state, &model, api_key.expose()) {
-            Ok(client) => client,
-            Err(error) => {
-                ordered_errors.push((
-                    order,
-                    IndexerSearchError::plain(model.id, model.name, error.message()),
-                ));
-                continue;
-            }
-        };
-        if let Some(limit) = crate::indexer_limits::reserve_query(&state, &model) {
-            ordered_errors.push((order, IndexerSearchError::limit_reached(&model, limit)));
-            continue;
-        }
-
-        let indexer_id = model.id;
-        let indexer_name = model.name;
-        let client = crate::indexer_history::recorded_client(
-            state.indexer_history.clone(),
-            client,
-            indexer_id,
-            indexer_name.clone(),
-            source,
-        );
-        let indexer_url = model.url;
-        let indexer_kind = model.kind;
-        let stored_key = model.api_key;
-        let indexer_priority = model.priority;
-        let indexer_tags = indexer.tags;
-        let indexer_minimum_seeders = model
-            .minimum_seeders
-            .and_then(|value| u32::try_from(value).ok());
-        let tmdb_id = Some(movie.model.tmdb_id);
-        let imdb_id = movie.model.imdb_id.clone();
-        let title = movie.model.title.clone();
-        let year = Some(movie.model.year);
-        let caps_cache = state.indexer_caps.clone();
-
-        join_set.spawn(async move {
-            let query = MovieQuery {
-                tmdb_id,
-                imdb_id,
-                title,
-                year,
-                categories,
-            };
-            let result = async {
-                let caps = caps_cache
-                    .caps(
-                        indexer_id,
-                        &indexer_url,
-                        &indexer_kind,
-                        &stored_key,
-                        client.as_ref(),
-                    )
-                    .await?;
-                let retention_days = caps.retention_days;
-                let items = client.search_movie(&caps, &query).await?;
-                Ok::<_, IndexerError>((items, retention_days))
-            }
-            .await
-            .map_err(|error| IndexerFailure::from_indexer(&error));
-            IndexerOutcome {
-                order,
-                indexer_id,
-                indexer_name,
-                indexer_priority,
-                indexer_tags,
-                indexer_minimum_seeders,
-                result,
-            }
-        });
-    }
-
-    let mut fetched_batches: Vec<(usize, Vec<FetchedRelease>)> = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(outcome) => match outcome.result {
-                Ok((found, retention_days)) => {
-                    record_success(&state, outcome.indexer_id).await;
-                    let batch = found
-                        .into_iter()
-                        .map(|payload| FetchedRelease {
-                            indexer_id: outcome.indexer_id,
-                            indexer_name: outcome.indexer_name.clone(),
-                            indexer_priority: outcome.indexer_priority,
-                            indexer_tags: outcome.indexer_tags.clone(),
-                            indexer_retention_days: retention_days,
-                            indexer_minimum_seeders: outcome.indexer_minimum_seeders,
-                            payload,
-                        })
-                        .collect();
-                    fetched_batches.push((outcome.order, batch));
-                }
-                Err(failure) => {
-                    tracing::warn!(
-                        indexer_id = outcome.indexer_id,
-                        indexer = %outcome.indexer_name,
-                        error = %failure.message,
-                        "indexer search failed"
-                    );
-                    let recorded = record_failure(&state, outcome.indexer_id, &failure).await;
-                    let mut error = IndexerSearchError::plain(
-                        outcome.indexer_id,
-                        outcome.indexer_name,
-                        failure.message,
-                    );
-                    if let Some((failures, until)) = recorded {
-                        error.consecutive_failures = Some(failures);
-                        error.backoff_until = until;
-                    }
-                    ordered_errors.push((outcome.order, error));
-                }
-            },
-            Err(error) => {
-                tracing::error!(%error, "indexer search task failed");
-            }
-        }
-    }
-
-    fetched_batches.sort_by_key(|(order, _)| *order);
-    let fetched: Vec<FetchedRelease> = fetched_batches
-        .into_iter()
-        .flat_map(|(_, batch)| batch)
-        .collect();
-
-    ordered_errors.sort_by_key(|(order, _)| *order);
-    let indexer_errors: Vec<IndexerSearchError> =
-        ordered_errors.into_iter().map(|(_, error)| error).collect();
-
-    let now = Utc::now();
-    let scoring_ctx = scoring::Context {
+    let mut scoring_ctx = scoring::Context {
         movie: scoring::Movie {
             title: &movie.model.title,
             year: u16::try_from(movie.model.year).ok(),
@@ -924,6 +761,245 @@ pub(crate) async fn search_movie_profile(
         now: Some(now),
     };
 
+    let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
+    let mut fetched: Vec<FetchedRelease> = Vec::new();
+    let mut attempted: HashMap<i32, usize> = HashMap::new();
+    let backoff_now = now;
+
+    for (group_index, group) in groups.iter().enumerate() {
+        let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
+        for &index_pos in group {
+            let order = index_pos;
+            let indexer = &enabled_indexers[index_pos];
+            let model = &indexer.model;
+            if let Err(error) = IndexerFactory::check_kind(&model.kind) {
+                if ranking {
+                    crate::indexer_ranking::log_skip(
+                        model,
+                        &format!("cannot be used: {}", error.message()),
+                    );
+                }
+                ordered_errors.push((
+                    order,
+                    IndexerSearchError::plain(model.id, model.name.clone(), error.message()),
+                ));
+                continue;
+            }
+            // A backed-off indexer is not hit at all (issue #336); the skip
+            // itself is not a failure and does not extend the back-off.
+            if let Some(message) = skipped_message(model, backoff_now) {
+                if ranking {
+                    crate::indexer_ranking::log_skip(model, &message);
+                }
+                ordered_errors.push((order, IndexerSearchError::backed_off(model, message)));
+                continue;
+            }
+            let api_key = match decrypt(&state.secrets, &model.api_key) {
+                Ok(key) => key,
+                Err(_) => {
+                    let message = "The stored API key cannot be read; enter it again";
+                    if ranking {
+                        crate::indexer_ranking::log_skip(model, message);
+                    }
+                    ordered_errors.push((
+                        order,
+                        IndexerSearchError::plain(model.id, model.name.clone(), message.to_owned()),
+                    ));
+                    continue;
+                }
+            };
+            let categories: Vec<i32> = match serde_json::from_value(model.categories.clone()) {
+                Ok(categories) => categories,
+                Err(_) => {
+                    let message = "The stored categories could not be read";
+                    if ranking {
+                        crate::indexer_ranking::log_skip(model, message);
+                    }
+                    ordered_errors.push((
+                        order,
+                        IndexerSearchError::plain(model.id, model.name.clone(), message.to_owned()),
+                    ));
+                    continue;
+                }
+            };
+            let client = match factory.build(&state, model, api_key.expose()) {
+                Ok(client) => client,
+                Err(error) => {
+                    if ranking {
+                        crate::indexer_ranking::log_skip(model, &error.message());
+                    }
+                    ordered_errors.push((
+                        order,
+                        IndexerSearchError::plain(model.id, model.name.clone(), error.message()),
+                    ));
+                    continue;
+                }
+            };
+            let limit = if ranking {
+                crate::indexer_limits::reserve_automatic_query(&state, model, true)
+            } else {
+                crate::indexer_limits::reserve_query(&state, model)
+            };
+            if let Some(limit) = limit {
+                if ranking {
+                    crate::indexer_ranking::log_skip(model, &limit.message);
+                }
+                ordered_errors.push((order, IndexerSearchError::limit_reached(model, limit)));
+                continue;
+            }
+
+            let indexer_id = model.id;
+            let indexer_name = model.name.clone();
+            let client = crate::indexer_history::recorded_client(
+                state.indexer_history.clone(),
+                client,
+                indexer_id,
+                indexer_name.clone(),
+                source,
+            );
+            let indexer_url = model.url.clone();
+            let indexer_kind = model.kind.clone();
+            let stored_key = model.api_key.clone();
+            let indexer_priority = model.priority;
+            let indexer_tags = indexer.tags.clone();
+            let indexer_minimum_seeders = model
+                .minimum_seeders
+                .and_then(|value| u32::try_from(value).ok());
+            let tmdb_id = Some(movie.model.tmdb_id);
+            let imdb_id = movie.model.imdb_id.clone();
+            let title = movie.model.title.clone();
+            let year = Some(movie.model.year);
+            let caps_cache = state.indexer_caps.clone();
+
+            join_set.spawn(async move {
+                let query = MovieQuery {
+                    tmdb_id,
+                    imdb_id,
+                    title,
+                    year,
+                    categories,
+                };
+                let result = async {
+                    let caps = caps_cache
+                        .caps(
+                            indexer_id,
+                            &indexer_url,
+                            &indexer_kind,
+                            &stored_key,
+                            client.as_ref(),
+                        )
+                        .await?;
+                    let retention_days = caps.retention_days;
+                    let items = client.search_movie(&caps, &query).await?;
+                    Ok::<_, IndexerError>((items, retention_days))
+                }
+                .await
+                .map_err(|error| IndexerFailure::from_indexer(&error));
+                IndexerOutcome {
+                    order,
+                    indexer_id,
+                    indexer_name,
+                    indexer_priority,
+                    indexer_tags,
+                    indexer_minimum_seeders,
+                    result,
+                }
+            });
+        }
+
+        let mut group_batches: Vec<(usize, Vec<FetchedRelease>)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(outcome) => match outcome.result {
+                    Ok((found, retention_days)) => {
+                        attempted.insert(outcome.indexer_id, found.len());
+                        record_success(&state, outcome.indexer_id).await;
+                        let batch = found
+                            .into_iter()
+                            .map(|payload| FetchedRelease {
+                                indexer_id: outcome.indexer_id,
+                                indexer_name: outcome.indexer_name.clone(),
+                                indexer_priority: outcome.indexer_priority,
+                                indexer_tags: outcome.indexer_tags.clone(),
+                                indexer_retention_days: retention_days,
+                                indexer_minimum_seeders: outcome.indexer_minimum_seeders,
+                                payload,
+                            })
+                            .collect();
+                        group_batches.push((outcome.order, batch));
+                    }
+                    Err(failure) => {
+                        tracing::warn!(
+                            indexer_id = outcome.indexer_id,
+                            indexer = %outcome.indexer_name,
+                            error = %failure.message,
+                            "indexer search failed"
+                        );
+                        let recorded = record_failure(&state, outcome.indexer_id, &failure).await;
+                        let mut error = IndexerSearchError::plain(
+                            outcome.indexer_id,
+                            outcome.indexer_name,
+                            failure.message,
+                        );
+                        if let Some((failures, until)) = recorded {
+                            error.consecutive_failures = Some(failures);
+                            error.backoff_until = until;
+                        }
+                        ordered_errors.push((outcome.order, error));
+                    }
+                },
+                Err(error) => {
+                    tracing::error!(%error, "indexer search task failed");
+                }
+            }
+        }
+        group_batches.sort_by_key(|(order, _)| *order);
+        let group_start = fetched.len();
+        for (_, batch) in group_batches {
+            fetched.extend(batch);
+        }
+        if ranking && group_index + 1 < groups.len() {
+            let decisions = scoring::rank_entries(
+                &scoring_ctx,
+                fetched[group_start..].iter().map(|item| {
+                    let release: ReleaseRef<'_> = (&item.payload).into();
+                    let candidate = scoring::Candidate {
+                        release,
+                        indexer_priority: item.indexer_priority,
+                        indexer_tags: &item.indexer_tags,
+                        indexer_retention_days: item.indexer_retention_days,
+                        indexer_minimum_seeders: item.indexer_minimum_seeders,
+                    };
+                    (item, candidate)
+                }),
+            );
+            let cutoff_met = decisions.iter().any(|(_, decision)| {
+                crate::indexer_ranking::decision_meets_cutoff(&scoring_input.profile, decision)
+            });
+            drop(decisions);
+            if cutoff_met {
+                for later in &groups[group_index + 1..] {
+                    for &pos in later {
+                        crate::indexer_ranking::log_skip(
+                            &enabled_indexers[pos].model,
+                            "a release in an earlier group met the quality profile cutoff",
+                        );
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if !ranking {
+        now = Utc::now();
+        scoring_ctx.now = Some(now);
+    }
+
+    ordered_errors.sort_by_key(|(order, _)| *order);
+    let indexer_errors: Vec<IndexerSearchError> =
+        ordered_errors.into_iter().map(|(_, error)| error).collect();
+
     let ranked = scoring::rank_entries(
         &scoring_ctx,
         fetched.iter().map(|item| {
@@ -938,6 +1014,22 @@ pub(crate) async fn search_movie_profile(
             (item, candidate)
         }),
     );
+
+    if ranking {
+        let outcomes = crate::indexer_ranking::search_outcomes(
+            &attempted,
+            &ranked,
+            &scoring_input.profile,
+            |item| item.indexer_id,
+        );
+        crate::indexer_ranking::record_outcomes(
+            &state,
+            db::indexer_ranking::MediaKind::Movie,
+            now,
+            &outcomes,
+        )
+        .await;
+    }
 
     let now_secs = now.timestamp();
     let facts: Vec<SourceFacts<'_>> = ranked
@@ -987,6 +1079,8 @@ pub(crate) async fn search_movie_profile(
                     guid: release.guid.clone(),
                     title: release.title.clone(),
                     indexer_flags: release.indexer_flags.clone(),
+                    minimum_ratio: release.minimum_ratio,
+                    minimum_seed_time_seconds: release.minimum_seed_time_seconds,
                     download_url: release.download_url.clone(),
                     magnet_url: release.magnet_url.clone(),
                     info_hash: release.info_hash.clone(),

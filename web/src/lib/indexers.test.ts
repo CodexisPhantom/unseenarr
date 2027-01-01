@@ -41,6 +41,7 @@ const indexer: Indexer = {
   seedRatio: 1.5,
   seedTimeMinutes: 120,
   seasonPackSeedTimeMinutes: 240,
+  seedRule: 'both',
   consecutiveFailures: 0,
   backoffUntil: null,
   enabled: false,
@@ -140,6 +141,7 @@ describe('draftOf', () => {
       seedRatio: null,
       seedTimeMinutes: null,
       seasonPackSeedTimeMinutes: null,
+      seedRule: 'both',
       preferMagnet: true,
       enabled: true,
       enableRss: true,
@@ -170,6 +172,7 @@ describe('draftOf', () => {
       seedRatio: 1.5,
       seedTimeMinutes: 120,
       seasonPackSeedTimeMinutes: 240,
+      seedRule: 'both',
       preferMagnet: true,
       enabled: false,
       enableRss: true,
@@ -196,6 +199,7 @@ describe('draftOf', () => {
       seedRatio: 1.5,
       seedTimeMinutes: 120,
       seasonPackSeedTimeMinutes: 240,
+      seedRule: 'both',
       preferMagnet: true,
       enabled: true,
       enableRss: true,
@@ -225,6 +229,7 @@ describe('draftOf', () => {
       seedRatio: null,
       seedTimeMinutes: null,
       seasonPackSeedTimeMinutes: null,
+      seedRule: 'both',
       preferMagnet: false
     });
   });
@@ -286,6 +291,7 @@ describe('draftProblem', () => {
     );
     expect(draftProblem({ ...draft, seedRatio: -0.5 }, true)).toContain('Seed ratio');
     expect(draftProblem({ ...draft, seedRatio: Number.NaN }, true)).toContain('Seed ratio');
+    expect(draftProblem({ ...draft, seedRule: 'all' as never }, true)).toContain('Seed obligation');
     expect(draftProblem({ ...draft, seedTimeMinutes: -1 }, true)).toContain('Seed time');
     expect(draftProblem({ ...draft, seedTimeMinutes: 2_147_483_648 }, true)).toContain('Seed time');
     expect(draftProblem({ ...draft, seasonPackSeedTimeMinutes: -1 }, true)).toContain(
@@ -398,6 +404,7 @@ describe('requestBody and createRequestBody', () => {
       seedRatio: 1.5,
       seedTimeMinutes: 120,
       seasonPackSeedTimeMinutes: 240,
+      seedRule: 'both',
       preferMagnet: true,
       enabled: true,
       enableRss: true,
@@ -413,6 +420,7 @@ describe('requestBody and createRequestBody', () => {
       seedRatio: 1.5,
       seedTimeMinutes: 120,
       seasonPackSeedTimeMinutes: 240,
+      seedRule: 'both',
       preferMagnet: true
     });
     expect(

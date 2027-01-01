@@ -143,12 +143,12 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `seed_rule` text default `both`, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
-| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
+| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `seed_obligation` json null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
 | `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
@@ -195,7 +195,8 @@ values. A grab stores the flags the indexer reported on its download row and
 the import copies them to the file row. Null means the flags are unknown:
 rows written before the migration, files adopted from disk, and files from a
 source that reported no usable flags. An empty array is known to have no
-flags.
+flags. `downloads.seed_obligation` is written by the grab from the tracker
+minimums and the indexer rules.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
 stored without a show profile before imports and adoption assigned one. An
@@ -247,6 +248,15 @@ Migration `m0068_indexer_seed_goals` (issue #725) adds the per-indexer
 goal keeps the download client's global rule, and existing indexers keep
 `prefer_magnet` on.
 
+Migration `m0070_seed_obligations` (issue #738) adds `indexers.seed_rule` and
+`downloads.seed_obligation`. `seed_rule` is `both` or `either` and defaults to
+`both`. `downloads.seed_obligation` stores the seeding obligation of a grabbed
+torrent as JSON with `minimumRatio`, `minimumSeedTimeSeconds` and `rule`. Null
+means no obligation: Usenet downloads and torrents whose feed, definition and
+indexer state no minimum. A non-null value that cannot be decoded is treated
+as an open obligation, so automatic cleanup keeps the torrent and manual
+removal asks for confirmation.
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -266,11 +276,12 @@ set or both are null.
 
 ## Indexer history
 
-Created by migration `m0065_indexer_history` (issue #723).
+Created by migration `m0065_indexer_history` (issue #723); the source list
+was extended by `m0072_indexer_history_app_sources` (issue #731).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexer_history` | `id` int PK, `indexer_id` int null FK indexers set null, `indexer_name` text, `kind` text (`search`, `rss`, `grab`, `login`, `caps`), `source` text (`interactive`, `automatic`, `rss`, `test`), `result_count` int null, `duration_ms` int, `outcome` text (`ok`, `failed`), `created_at` | check `kind in ('search', 'rss', 'grab', 'login', 'caps')`; check `source in ('interactive', 'automatic', 'rss', 'test')`; check `result_count is null or result_count >= 0`; check `duration_ms >= 0`; check `outcome in ('ok', 'failed')`; index(`created_at`); index(`indexer_id`, `created_at`); index(`kind`, `created_at`); index(`outcome`, `created_at`) |
+| `indexer_history` | `id` int PK, `indexer_id` int null FK indexers set null, `indexer_name` text, `kind` text (`search`, `rss`, `grab`, `login`, `caps`), `source` text (`interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr`, `other`), `result_count` int null, `duration_ms` int, `outcome` text (`ok`, `failed`), `created_at` | check `kind in ('search', 'rss', 'grab', 'login', 'caps')`; check `source in ('interactive', 'automatic', 'rss', 'test', 'sonarr', 'radarr', 'lidarr', 'readarr', 'whisparr', 'prowlarr', 'other')`; check `result_count is null or result_count >= 0`; check `duration_ms >= 0`; check `outcome in ('ok', 'failed')`; index(`created_at`); index(`indexer_id`, `created_at`); index(`kind`, `created_at`); index(`outcome`, `created_at`) |
 
 One row records one indexer request or grab attempt: a caps fetch, a search
 request (a TV search with alternative titles writes one row per title
@@ -288,7 +299,10 @@ Every source or release tried by a grab writes its own row. `source` names
 the flow that asked: `interactive` for a release list or free-text search opened by a user or a
 manual grab, `automatic` for a missing search, search on add, retry after a
 failed download, compat search command or wanted selection, `rss` for the
-RSS sync and its grabs, and `test` for the indexer test endpoint. The test
+RSS sync and its grabs, and `test` for the indexer test endpoint. Requests
+from a per-indexer feed name the companion app parsed from the `User-Agent`
+or `X-Prowlarr-Client` header: `sonarr`, `radarr`, `lidarr`, `readarr`,
+`whisparr`, `prowlarr` or `other`. The test
 sends a caps request and then a one-item feed request (`limit=1`), and
 records one `caps` row. `result_count` is the number of releases a search or
 RSS request returned and null for the other kinds. `duration_ms` is the
@@ -353,6 +367,22 @@ counted in memory; an indexer without a limit keeps no stored row, so its
 count starts over on restart. A period change drops the row for that limit so
 its window starts over. Graceful shutdown flushes queued counter writes.
 Deleting an indexer deletes its rows and its in-memory counters.
+
+## Indexer ranking
+
+Created by migration `m0071_indexer_ranking` (issue #740).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_ranking` | `indexer_id` int FK cascade, `media_kind` text (`movie`, `show`), `quality_id` int default 0, `searches` int, `result_searches` int, `accepted_searches` int, `cutoff_searches` int, `last_searched_at` text, `last_result_at` text null | PK(`indexer_id`, `media_kind`, `quality_id`); check `media_kind in ('movie', 'show')`; checks all counts and `quality_id` are at least 0; index(`media_kind`, `indexer_id`) |
+
+One row holds the automatic search outcomes of one indexer for one media kind
+and best accepted quality (0 when no release was accepted). Searches,
+result, accepted and cutoff counts accumulate; `last_searched_at` is the
+latest attempt and `last_result_at` the latest attempt that returned a
+release. Deleting an indexer deletes its rows. Ranking reads this table
+instead of scanning `indexer_history`, so its size stays bounded by indexers,
+media kinds and qualities.
 
 ## Subtitle tables (M10)
 

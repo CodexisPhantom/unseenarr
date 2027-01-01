@@ -409,6 +409,8 @@ fn standalone_release(title: &str) -> CachedRelease {
         guid: format!("guid:{title}"),
         title: title.into(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
         download_url: Some("http://tracker.test/dl?apikey=secret-download-key".into()),
         magnet_url: Some(format!("magnet:?xt=urn:btih:{HASH}&dn={title}")),
         info_hash: Some(HASH.into()),

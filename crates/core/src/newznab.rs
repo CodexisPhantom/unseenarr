@@ -16,7 +16,9 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
-use crate::indexer::{DownloadedRelease, FeedPage, IndexerHttp, append_page};
+use crate::indexer::{
+    DownloadedRelease, FeedMode, FeedPage, IndexerHttp, PageRequest, append_page,
+};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as NewznabError, MovieQuery, SearchMode, TvQuery,
@@ -154,6 +156,9 @@ pub fn parse_caps(xml: &str) -> Result<Caps, NewznabError> {
         search: searching.and_then(|s| mode(s, "search")),
         movie_search: searching.and_then(|s| mode(s, "movie-search")),
         tv_search: searching.and_then(|s| mode(s, "tv-search")),
+        music_search: searching
+            .and_then(|s| mode(s, "music-search").or_else(|| mode(s, "audio-search"))),
+        book_search: searching.and_then(|s| mode(s, "book-search")),
         limits_max: limits.and_then(|n| n.attribute("max")?.parse().ok()),
         limits_default: limits.and_then(|n| n.attribute("default")?.parse().ok()),
         retention_days: retention.and_then(|n| n.attribute("days")?.parse().ok()),
@@ -511,14 +516,31 @@ pub fn text_params(caps: &Caps, query: &str, category_ids: &[i32]) -> Result<Par
 /// The query parameters of the latest-releases RSS feed: a movie search
 /// without a query, or a plain search when the indexer has no movie mode.
 pub fn rss_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, NewznabError> {
-    let function = match (&caps.movie_search, &caps.search) {
-        (Some(_), _) => "movie",
-        (None, Some(_)) => "search",
-        (None, None) => {
-            return Err(NewznabError::Unsupported(
-                "the indexer advertises no search".to_owned(),
-            ));
-        }
+    rss_params_for(caps, category_ids, FeedMode::Auto)
+}
+
+/// The query parameters of the latest-releases feed for an explicit mode.
+/// A requested mode the indexer does not advertise falls back to the plain
+/// search when it has one.
+pub fn rss_params_for(
+    caps: &Caps,
+    category_ids: &[i32],
+    mode: FeedMode,
+) -> Result<Params, NewznabError> {
+    let missing = || NewznabError::Unsupported("the indexer advertises no search".to_owned());
+    let search = || caps.search.as_ref().map(|_| "search").ok_or_else(missing);
+    let function = match mode {
+        FeedMode::Auto => match (&caps.movie_search, &caps.search) {
+            (Some(_), _) => "movie",
+            (None, Some(_)) => "search",
+            (None, None) => return Err(missing()),
+        },
+        FeedMode::Movie if caps.movie_search.is_some() => "movie",
+        FeedMode::Tv if caps.tv_search.is_some() => "tvsearch",
+        FeedMode::Music if caps.music_search.is_some() => "music",
+        FeedMode::Book if caps.book_search.is_some() => "book",
+        FeedMode::Search => search()?,
+        FeedMode::Movie | FeedMode::Tv | FeedMode::Music | FeedMode::Book => search()?,
     };
     let mut params: Params = vec![("t", function.to_owned()), ("extended", "1".to_owned())];
     params.extend(categories(category_ids));
@@ -564,8 +586,22 @@ impl NewznabClient {
         caps: &Caps,
         query: &MovieQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
+        self.search_movie_page(caps, query, PageRequest::default())
+            .await
+    }
+
+    /// Movie search with an explicit limit and offset.
+    pub async fn search_movie_page(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+        page: PageRequest,
+    ) -> Result<Vec<NzbRelease>, NewznabError> {
+        if page.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut params = movie_params(caps, query)?;
-        append_page(&mut params, caps, 0);
+        append_page(&mut params, caps, page);
         parse_feed(&self.get(&params).await?)
     }
 
@@ -574,8 +610,22 @@ impl NewznabClient {
         caps: &Caps,
         query: &TvQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
+        self.search_tv_page(caps, query, PageRequest::default())
+            .await
+    }
+
+    /// TV search with an explicit limit and offset.
+    pub async fn search_tv_page(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+        page: PageRequest,
+    ) -> Result<Vec<NzbRelease>, NewznabError> {
+        if page.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut params = tv_params(caps, query)?;
-        append_page(&mut params, caps, 0);
+        append_page(&mut params, caps, page);
         parse_feed(&self.get(&params).await?)
     }
 
@@ -585,8 +635,23 @@ impl NewznabClient {
         query: &str,
         category_ids: &[i32],
     ) -> Result<Vec<NzbRelease>, NewznabError> {
+        self.search_text_page(caps, query, category_ids, PageRequest::default())
+            .await
+    }
+
+    /// Text search with an explicit limit and offset.
+    pub async fn search_text_page(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+        page: PageRequest,
+    ) -> Result<Vec<NzbRelease>, NewznabError> {
+        if page.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut params = text_params(caps, query, category_ids)?;
-        append_page(&mut params, caps, 0);
+        append_page(&mut params, caps, page);
         parse_feed(&self.get(&params).await?)
     }
 
@@ -598,8 +663,34 @@ impl NewznabClient {
         category_ids: &[i32],
         offset: u32,
     ) -> Result<FeedPage<NzbRelease>, NewznabError> {
-        let mut params = rss_params(caps, category_ids)?;
-        append_page(&mut params, caps, offset);
+        self.rss_page(
+            caps,
+            category_ids,
+            PageRequest {
+                limit: None,
+                offset,
+            },
+            FeedMode::Auto,
+        )
+        .await
+    }
+
+    /// The newest releases for an explicit mode and page.
+    pub async fn rss_page(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        page: PageRequest,
+        mode: FeedMode,
+    ) -> Result<FeedPage<NzbRelease>, NewznabError> {
+        if page.limit == Some(0) {
+            return Ok(FeedPage {
+                releases: Vec::new(),
+                item_count: 0,
+            });
+        }
+        let mut params = rss_params_for(caps, category_ids, mode)?;
+        append_page(&mut params, caps, page);
         parse_feed_page(&self.get(&params).await?)
     }
 

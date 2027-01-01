@@ -15,8 +15,10 @@ use roxmltree::{Document, Node};
 
 use crate::http::{OutboundClient, RequestPacer};
 use crate::indexer::{
-    DownloadedRelease, FeedPage, INDEXER_FLAG_FREELEECH, IndexerHttp, append_page,
+    DownloadedRelease, FeedMode, FeedPage, INDEXER_FLAG_FREELEECH, IndexerHttp, PageRequest,
+    append_page,
 };
+use crate::seed_obligation::{parse_minimum_ratio, parse_seed_time_seconds};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as TorznabError, MovieQuery, SearchMode, TvQuery,
@@ -26,7 +28,7 @@ pub use crate::indexer::{
 use crate::http::UrlError;
 
 /// One result item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub title: String,
     pub guid: String,
@@ -43,6 +45,11 @@ pub struct Release {
     /// Radarr indexer flags (`G_Freeleech` is 1, `G_Internal` is 32),
     /// derived from the volume factors and tags in the feed.
     pub indexer_flags: Vec<i32>,
+    /// Tracker minimum ratio from `minimumratio`, when the feed states one.
+    pub minimum_ratio: Option<f64>,
+    /// Tracker minimum seed time in seconds from `minimumseedtime`, when the
+    /// feed states one.
+    pub minimum_seed_time_seconds: Option<i64>,
 }
 
 pub struct TorznabClient {
@@ -128,6 +135,9 @@ pub fn parse_caps(xml: &str) -> Result<Caps, TorznabError> {
         search: searching.and_then(|s| mode(s, "search")),
         movie_search: searching.and_then(|s| mode(s, "movie-search")),
         tv_search: searching.and_then(|s| mode(s, "tv-search")),
+        music_search: searching
+            .and_then(|s| mode(s, "music-search").or_else(|| mode(s, "audio-search"))),
+        book_search: searching.and_then(|s| mode(s, "book-search")),
         limits_max: limits.and_then(|n| n.attribute("max")?.parse().ok()),
         limits_default: limits.and_then(|n| n.attribute("default")?.parse().ok()),
         retention_days: None,
@@ -220,6 +230,8 @@ fn release(item: Node) -> Option<Release> {
         return None;
     }
     let number = |name: &str| attrs(item, name).next().and_then(|v| v.parse::<u64>().ok());
+    let ratio = |name: &str| attrs(item, name).find_map(parse_minimum_ratio);
+    let seconds = |name: &str| attrs(item, name).find_map(parse_seed_time_seconds);
     let mut categories: Vec<u32> = attrs(item, "category")
         .filter_map(|v| v.parse().ok())
         .collect();
@@ -253,6 +265,8 @@ fn release(item: Node) -> Option<Release> {
         download_url,
         magnet_url,
         indexer_flags: indexer_flags(item),
+        minimum_ratio: ratio("minimumratio"),
+        minimum_seed_time_seconds: seconds("minimumseedtime"),
         title,
     })
 }
@@ -444,14 +458,31 @@ pub fn text_params(caps: &Caps, query: &str, category_ids: &[i32]) -> Result<Par
 /// The query parameters of the latest-releases feed: a movie search without
 /// a query, or a plain search when the indexer has no movie mode.
 pub fn feed_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, TorznabError> {
-    let function = match (&caps.movie_search, &caps.search) {
-        (Some(_), _) => "movie",
-        (None, Some(_)) => "search",
-        (None, None) => {
-            return Err(TorznabError::Unsupported(
-                "the indexer advertises no search".to_owned(),
-            ));
-        }
+    feed_params_for(caps, category_ids, FeedMode::Auto)
+}
+
+/// The query parameters of the latest-releases feed for an explicit mode.
+/// A requested mode the indexer does not advertise falls back to the plain
+/// search when it has one.
+pub fn feed_params_for(
+    caps: &Caps,
+    category_ids: &[i32],
+    mode: FeedMode,
+) -> Result<Params, TorznabError> {
+    let missing = || TorznabError::Unsupported("the indexer advertises no search".to_owned());
+    let search = || caps.search.as_ref().map(|_| "search").ok_or_else(missing);
+    let function = match mode {
+        FeedMode::Auto => match (&caps.movie_search, &caps.search) {
+            (Some(_), _) => "movie",
+            (None, Some(_)) => "search",
+            (None, None) => return Err(missing()),
+        },
+        FeedMode::Movie if caps.movie_search.is_some() => "movie",
+        FeedMode::Tv if caps.tv_search.is_some() => "tvsearch",
+        FeedMode::Music if caps.music_search.is_some() => "music",
+        FeedMode::Book if caps.book_search.is_some() => "book",
+        FeedMode::Search => search()?,
+        FeedMode::Movie | FeedMode::Tv | FeedMode::Music | FeedMode::Book => search()?,
     };
     let mut params: Params = vec![("t", function.to_owned())];
     params.extend(categories(category_ids));
@@ -497,8 +528,22 @@ impl TorznabClient {
         caps: &Caps,
         query: &MovieQuery,
     ) -> Result<Vec<Release>, TorznabError> {
+        self.search_movie_page(caps, query, PageRequest::default())
+            .await
+    }
+
+    /// Movie search with an explicit limit and offset.
+    pub async fn search_movie_page(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+        page: PageRequest,
+    ) -> Result<Vec<Release>, TorznabError> {
+        if page.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut params = movie_params(caps, query)?;
-        append_page(&mut params, caps, 0);
+        append_page(&mut params, caps, page);
         parse_feed(&self.get(&params).await?)
     }
 
@@ -507,8 +552,22 @@ impl TorznabClient {
         caps: &Caps,
         query: &TvQuery,
     ) -> Result<Vec<Release>, TorznabError> {
+        self.search_tv_page(caps, query, PageRequest::default())
+            .await
+    }
+
+    /// TV search with an explicit limit and offset.
+    pub async fn search_tv_page(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+        page: PageRequest,
+    ) -> Result<Vec<Release>, TorznabError> {
+        if page.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut params = tv_params(caps, query)?;
-        append_page(&mut params, caps, 0);
+        append_page(&mut params, caps, page);
         parse_feed(&self.get(&params).await?)
     }
 
@@ -519,8 +578,23 @@ impl TorznabClient {
         query: &str,
         category_ids: &[i32],
     ) -> Result<Vec<Release>, TorznabError> {
+        self.search_text_page(caps, query, category_ids, PageRequest::default())
+            .await
+    }
+
+    /// Text search with an explicit limit and offset.
+    pub async fn search_text_page(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+        page: PageRequest,
+    ) -> Result<Vec<Release>, TorznabError> {
+        if page.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut params = text_params(caps, query, category_ids)?;
-        append_page(&mut params, caps, 0);
+        append_page(&mut params, caps, page);
         parse_feed(&self.get(&params).await?)
     }
 
@@ -532,8 +606,34 @@ impl TorznabClient {
         category_ids: &[i32],
         offset: u32,
     ) -> Result<FeedPage<Release>, TorznabError> {
-        let mut params = feed_params(caps, category_ids)?;
-        append_page(&mut params, caps, offset);
+        self.latest_page(
+            caps,
+            category_ids,
+            PageRequest {
+                limit: None,
+                offset,
+            },
+            FeedMode::Auto,
+        )
+        .await
+    }
+
+    /// The newest releases for an explicit mode and page.
+    pub async fn latest_page(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        page: PageRequest,
+        mode: FeedMode,
+    ) -> Result<FeedPage<Release>, TorznabError> {
+        if page.limit == Some(0) {
+            return Ok(FeedPage {
+                releases: Vec::new(),
+                item_count: 0,
+            });
+        }
+        let mut params = feed_params_for(caps, category_ids, mode)?;
+        append_page(&mut params, caps, page);
         parse_feed_page(&self.get(&params).await?)
     }
 

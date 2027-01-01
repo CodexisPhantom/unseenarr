@@ -166,6 +166,80 @@ fn the_feed_uses_the_movie_mode_else_the_plain_search() {
 }
 
 #[test]
+fn feed_params_follow_the_requested_mode_else_search() {
+    let caps = parse_caps(
+        r#"<caps><searching>
+        <search available="yes" supportedParams="q"/>
+        <movie-search available="yes" supportedParams="q"/>
+        <tv-search available="yes" supportedParams="q"/>
+        <music-search available="yes" supportedParams="q"/>
+        <book-search available="yes" supportedParams="q"/>
+        </searching></caps>"#,
+    )
+    .unwrap();
+    for (mode, function) in [
+        (FeedMode::Movie, "movie"),
+        (FeedMode::Tv, "tvsearch"),
+        (FeedMode::Music, "music"),
+        (FeedMode::Book, "book"),
+        (FeedMode::Search, "search"),
+    ] {
+        expect(
+            feed_params_for(&caps, &[2000], mode).unwrap(),
+            &[("t", function), ("cat", "2000")],
+        );
+    }
+    let search_only = parse_caps(
+        r#"<caps><searching><search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    expect(
+        feed_params_for(&search_only, &[3000], FeedMode::Music).unwrap(),
+        &[("t", "search"), ("cat", "3000")],
+    );
+    assert!(feed_params_for(&Caps::default(), &[], FeedMode::Search).is_err());
+    assert!(feed_params_for(&search_only, &[], FeedMode::Search).is_ok());
+    let movie_only = parse_caps(
+        r#"<caps><searching><movie-search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    assert!(feed_params_for(&movie_only, &[], FeedMode::Movie).is_ok());
+    assert!(feed_params_for(&movie_only, &[], FeedMode::Music).is_err());
+}
+
+#[tokio::test]
+async fn paged_search_clamps_limit_and_sends_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .and(query_param("limit", "30"))
+        .and(query_param("offset", "40"))
+        .respond_with(xml(JACKETT_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(
+        r#"<caps><limits max="30" default="100"/>
+        <searching><movie-search available="yes" supportedParams="q,imdbid"/></searching>
+        </caps>"#,
+    )
+    .unwrap();
+    let releases = client(&server, "k")
+        .search_movie_page(
+            &caps,
+            &query(),
+            PageRequest {
+                limit: Some(100),
+                offset: 40,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 2);
+}
+
+#[test]
 fn text_params_follow_caps() {
     let caps = parse_caps(JACKETT_CAPS).unwrap();
     expect(
@@ -340,6 +414,98 @@ fn volume_factors_and_tags_become_indexer_flags() {
     );
     assert!(item(&attr("downloadvolumefactor", "soon")).is_empty());
     assert!(item("").is_empty());
+}
+
+#[test]
+fn minimum_ratio_and_seed_time_are_read_from_feed_attributes() {
+    let parse = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    let release = parse(
+        &[
+            attr("minimumratio", "1.5"),
+            attr("minimumseedtime", "172800"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_ratio, Some(1.5));
+    assert_eq!(release.minimum_seed_time_seconds, Some(172_800));
+    // Zero is a stated minimum; negative and unreadable values are ignored.
+    let release = parse(&[attr("minimumratio", "0"), attr("minimumseedtime", "0")].concat());
+    assert_eq!(release.minimum_ratio, Some(0.0));
+    assert_eq!(release.minimum_seed_time_seconds, Some(0));
+    let release = parse(
+        &[
+            attr("minimumratio", "-1"),
+            attr("minimumseedtime", "-5"),
+            attr("minimumseedtime", "soon"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_ratio, None);
+    assert_eq!(release.minimum_seed_time_seconds, None);
+    let release = parse("");
+    assert_eq!(release.minimum_ratio, None);
+    assert_eq!(release.minimum_seed_time_seconds, None);
+}
+
+#[test]
+fn a_negative_minimum_before_a_valid_one_keeps_the_valid_value() {
+    let parse = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    let release = parse(
+        &[
+            attr("minimumratio", "-1"),
+            attr("minimumratio", "1.5"),
+            attr("minimumseedtime", "-5"),
+            attr("minimumseedtime", "172800"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_ratio, Some(1.5));
+    assert_eq!(release.minimum_seed_time_seconds, Some(172_800));
+}
+
+#[test]
+fn a_fractional_seed_time_rounds_up_and_a_huge_one_is_ignored() {
+    let parse = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    let release = parse(&attr("minimumseedtime", "3600.9"));
+    assert_eq!(release.minimum_seed_time_seconds, Some(3_601));
+    let release = parse(
+        &[
+            attr("minimumseedtime", "1e20"),
+            attr("minimumseedtime", "7200"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_seed_time_seconds, Some(7_200));
 }
 
 #[test]

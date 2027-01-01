@@ -4708,7 +4708,7 @@
           {
             "name": "source",
             "in": "query",
-            "description": "Only rows from this source: `interactive`, `automatic`, `rss` or `test`.",
+            "description": "Only rows from this source: `interactive`, `automatic`, `rss`, `test`,\n`sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr` or\n`other`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -8219,8 +8219,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -9181,6 +9181,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "confirm",
+            "in": "query",
+            "description": "Confirm removing the queue row when its torrent still has an open\nseeding obligation (default false). A removal without it answers 409\n`seeding_obligation`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9208,7 +9217,7 @@
             }
           },
           "409": {
-            "description": "A download import is in progress, or the stored client credentials cannot be read",
+            "description": "A download import is in progress, the stored client credentials cannot be read, or the torrent has an open seeding obligation and `confirm` is not set",
             "content": {
               "application/json": {
                 "schema": {
@@ -19106,6 +19115,7 @@
           "grabLimit",
           "grabLimitPeriod",
           "requestTimeoutSeconds",
+          "seedRule",
           "preferMagnet",
           "consecutiveFailures",
           "enabled",
@@ -19241,6 +19251,10 @@
             ],
             "format": "double",
             "description": "Seed ratio goal sent to qBittorrent when it adds a torrent from this\nindexer (issue #725). Null keeps the client's global rule."
+          },
+          "seedRule": {
+            "type": "string",
+            "description": "How a seeding obligation from this indexer combines its ratio and\nseed time minimums (issue #738): `both` (default) or `either`."
           },
           "seedTimeMinutes": {
             "type": [
@@ -19410,6 +19424,10 @@
             "format": "double",
             "description": "Absent keeps the stored value; `null` clears it."
           },
+          "seedRule": {
+            "type": "string",
+            "description": "`both` or `either` (issue #738). Absent keeps the stored rule."
+          },
           "seedTimeMinutes": {
             "type": [
               "integer",
@@ -19500,7 +19518,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`interactive`, `automatic`, `rss` or `test`."
+            "description": "`interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`,\n`lidarr`, `readarr`, `whisparr`, `prowlarr` or `other`."
           }
         }
       },
@@ -19687,6 +19705,10 @@
             ],
             "format": "double",
             "description": "Absent keeps the stored seed ratio; `null` clears it."
+          },
+          "seedRule": {
+            "type": "string",
+            "description": "`both` or `either` (issue #738). Absent keeps the stored rule."
           },
           "seedTimeMinutes": {
             "type": [
@@ -22145,6 +22167,10 @@
             ],
             "format": "double",
             "description": "Seed ratio goal sent to qBittorrent. Absent or null keeps the\nclient's global rule."
+          },
+          "seedRule": {
+            "type": "string",
+            "description": "How a seeding obligation combines ratio and seed time (issue #738):\n`both` (default) or `either`."
           },
           "seedTimeMinutes": {
             "type": [
@@ -25073,6 +25099,7 @@
           "minimumSeeders",
           "missingRunLimit",
           "missingSearchDelayMs",
+          "rankAutomaticIndexers",
           "overridden"
         ],
         "properties": {
@@ -25097,6 +25124,10 @@
               "type": "string"
             },
             "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "rankAutomaticIndexers": {
+            "type": "boolean",
+            "description": "Rank indexers for automatic searches by past results (issue #740)."
           }
         }
       },
@@ -25124,6 +25155,12 @@
               "null"
             ],
             "format": "int64"
+          },
+          "rankAutomaticIndexers": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },

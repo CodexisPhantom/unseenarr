@@ -366,6 +366,7 @@ async fn add_tagged_indexer(state: &AppState, server: &MockServer, tags: Vec<i32
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,
@@ -406,6 +407,7 @@ async fn add_indexer_kind(
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,
@@ -440,6 +442,7 @@ async fn add_spaced_indexer(state: &AppState, server: &MockServer, seconds: i32)
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,
@@ -1771,6 +1774,7 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,
@@ -1870,6 +1874,7 @@ async fn manual_season_search_groups_same_pack_and_grabs_the_alternate_source() 
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,
@@ -2011,6 +2016,7 @@ async fn tv_proper_and_v2_do_not_group_with_the_original() {
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,
@@ -2252,6 +2258,18 @@ async fn a_season_pack_grab_sends_the_season_pack_seed_time() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download = db::downloads::find(
+        &app.state.db,
+        grabbed["downloadId"].as_i64().unwrap() as i32,
+    )
+    .await
+    .unwrap()
+    .expect("the season pack download row");
+    let obligation = db::downloads::stored_seed_obligation(&download)
+        .obligation()
+        .expect("stored obligation");
+    assert_eq!(obligation.minimum_ratio, None);
+    assert_eq!(obligation.minimum_seed_time_seconds, Some(240 * 60));
     qbittorrent.verify().await;
 }
 
@@ -6988,6 +7006,35 @@ async fn a_same_name_episode_upgrade_replaces_the_file_and_recycles_the_old_one(
     db::settings::set_string(&state.db, "recycle_bin.path", &bin.path().to_string_lossy())
         .await
         .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client_id = db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: server.uri(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: true,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
     let file_name = "Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv";
     let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
     let old_source = old_downloads.path().join(file_name);
@@ -7001,6 +7048,24 @@ async fn a_same_name_episode_upgrade_replaces_the_file_and_recycles_the_old_one(
         "hash-old",
     )
     .await;
+    let old_row = db::downloads::find(&state.db, old_download)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut old_row: db::entities::downloads::ActiveModel = old_row.into();
+    old_row.download_client_id = Set(Some(client_id));
+    old_row.seed_obligation = Set(Some(
+        serde_json::to_value(
+            unseenarr_core::seed_obligation::SeedObligation::new(
+                Some(1.5),
+                Some(172_800),
+                unseenarr_core::seed_obligation::SeedRule::Both,
+            )
+            .expect("obligation"),
+        )
+        .unwrap(),
+    ));
+    old_row.update(&state.db).await.unwrap();
     db::downloads::set_content_path(&state.db, old_download, &old_source.to_string_lossy())
         .await
         .unwrap();
@@ -7045,6 +7110,14 @@ async fn a_same_name_episode_upgrade_replaces_the_file_and_recycles_the_old_one(
     assert_ne!(files[0].id, old_file);
     assert_eq!(files[0].show_profile_id, Some(profile_id));
     assert_eq!(recycled_file(bin.path(), relative), b"old episode");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    );
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -7490,6 +7563,8 @@ fn cached_tv_release(
         guid: format!("guid-{hash}"),
         title: title.to_owned(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
         download_url: None,
         magnet_url: Some(format!("magnet:?xt=urn:btih:{hash}&dn={title}")),
         info_hash: Some(hash.to_owned()),
@@ -9419,6 +9494,7 @@ async fn a_failed_tv_download_retry_skips_an_indexer_with_automatic_search_off()
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,

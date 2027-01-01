@@ -5109,6 +5109,11 @@ export interface components {
              */
             seedRatio?: number | null;
             /**
+             * @description How a seeding obligation from this indexer combines its ratio and
+             *     seed time minimums (issue #738): `both` (default) or `either`.
+             */
+            seedRule: string;
+            /**
              * Format: int32
              * @description Seeding time goal in minutes sent to qBittorrent (issue #725). Null
              *     keeps the client's global rule.
@@ -5175,6 +5180,8 @@ export interface components {
              * @description Absent keeps the stored value; `null` clears it.
              */
             seedRatio?: number | null;
+            /** @description `both` or `either` (issue #738). Absent keeps the stored rule. */
+            seedRule?: string;
             /**
              * Format: int32
              * @description Absent keeps the stored value; `null` clears it.
@@ -5213,7 +5220,10 @@ export interface components {
              * @description Releases a search or RSS request returned; null for the other kinds.
              */
             resultCount?: number | null;
-            /** @description `interactive`, `automatic`, `rss` or `test`. */
+            /**
+             * @description `interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`,
+             *     `lidarr`, `readarr`, `whisparr`, `prowlarr` or `other`.
+             */
             source: string;
         };
         IndexerHistoryPage: {
@@ -5272,6 +5282,8 @@ export interface components {
              * @description Absent keeps the stored seed ratio; `null` clears it.
              */
             seedRatio?: number | null;
+            /** @description `both` or `either` (issue #738). Absent keeps the stored rule. */
+            seedRule?: string;
             /**
              * Format: int32
              * @description Absent keeps the stored seed time; `null` clears it.
@@ -6216,6 +6228,11 @@ export interface components {
              *     client's global rule.
              */
             seedRatio?: number | null;
+            /**
+             * @description How a seeding obligation combines ratio and seed time (issue #738):
+             *     `both` (default) or `either`.
+             */
+            seedRule?: string;
             /**
              * Format: int32
              * @description Seeding time goal in minutes sent to qBittorrent. Absent or null
@@ -7409,6 +7426,8 @@ export interface components {
              *     are read-only: a change is refused with 409 `setting_overridden`.
              */
             overridden: string[];
+            /** @description Rank indexers for automatic searches by past results (issue #740). */
+            rankAutomaticIndexers: boolean;
         };
         /** @description A field that is absent keeps the stored value. */
         SearchSettingsPatch: {
@@ -7418,6 +7437,7 @@ export interface components {
             missingRunLimit?: number | null;
             /** Format: int64 */
             missingSearchDelayMs?: number | null;
+            rankAutomaticIndexers?: boolean | null;
         };
         /** @description What one search did. */
         SearchSummary: {
@@ -11972,7 +11992,11 @@ export interface operations {
                 indexerId?: number;
                 /** @description Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`. */
                 kind?: string;
-                /** @description Only rows from this source: `interactive`, `automatic`, `rss` or `test`. */
+                /**
+                 * @description Only rows from this source: `interactive`, `automatic`, `rss`, `test`,
+                 *     `sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr` or
+                 *     `other`.
+                 */
                 source?: string;
                 /** @description Only rows with this outcome: `ok` or `failed`. */
                 outcome?: string;
@@ -15426,6 +15450,12 @@ export interface operations {
                 removeFromClient?: boolean;
                 /** @description Add the release to the blocklist of its movie or show so it is not grabbed again (default false). */
                 blocklist?: boolean;
+                /**
+                 * @description Confirm removing the queue row when its torrent still has an open
+                 *     seeding obligation (default false). A removal without it answers 409
+                 *     `seeding_obligation`.
+                 */
+                confirm?: boolean;
             };
             header?: never;
             path: {
@@ -15461,7 +15491,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A download import is in progress, or the stored client credentials cannot be read */
+            /** @description A download import is in progress, the stored client credentials cannot be read, or the torrent has an open seeding obligation and `confirm` is not set */
             409: {
                 headers: {
                     [name: string]: unknown;

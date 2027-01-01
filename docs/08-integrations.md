@@ -200,6 +200,15 @@ drops its counters. Changing a limit's period drops its stored count, so the
 new window starts over at the first request; letting a window pass also starts
 over.
 
+Automatic searches also rank and group indexers (`search.rank_automatic_indexers`,
+see [07-release-scoring.md](07-release-scoring.md), "Automatic indexer
+ranking"). While the setting is on, automatic queries, RSS polls and automatic
+grabs keep part of an indexer's limit free for manual searches and grabs: a
+limit of 2 or more keeps a fifth rounded down, at least one slot. The skip
+message names the reserved share. Manual searches and grabs still use the
+whole limit. Prowlarr feed searches and downloads by the calling app use the
+whole limit, like manual searches and grabs.
+
 The indexer's `request_timeout_seconds` (1 to 300, default 30) bounds every
 request made through its client: caps, search, RSS, test and the release
 file download. A request that times out fails as unavailable and follows
@@ -386,6 +395,20 @@ copy and is marked `removed`. A definition named in another definition's
 `replaces` is marked `replaced`. Both report the indexers that still use
 them. The last working version of each definition is kept for rollback.
 
+## Prowlarr per-indexer feeds (issue #731)
+
+Each saved indexer is served at `/prowlarr/{id}/api` with caps, search,
+tvsearch, movie, music and book, and its release links at
+`/prowlarr/{id}/download`. The feed mirrors Prowlarr's per-indexer answer:
+caps follow the indexer's modes, limits, retention and categories, and items
+carry `torznab:attr` or `newznab:attr` metadata with a signed proxy link in
+place of the tracker URL. Music and book requests use the text search mode.
+Downloads fetch the file through the indexer's client, proxy and pacer.
+Limits, back-off and history apply to feed requests, and history names the
+calling app as the source. Feed searches and downloads use the whole limit,
+like manual searches and grabs, and do not keep the manual reserve. See
+[14-compatibility.md](14-compatibility.md), section E.
+
 ## Newznab (M9)
 
 | | |
@@ -531,6 +554,15 @@ Rules of the client in `core` (`qbittorrent.rs`):
   when set) to qBittorrent with `torrents/setShareLimits`. An unset goal is
   sent as -2, which keeps the client's global limit, and an indexer with no
   goal sends no share limit call.
+- A torrent grab also stores the seeding obligation on the download row. The
+  minimums come from `minimumratio` and `minimumseedtime` in the Torznab
+  feed, else from the literal `text` or `case` `*` field of a definition
+  linked to the indexer. The indexer's `seed_ratio`, `seed_time_minutes` (or
+  `season_pack_seed_time_minutes` for a season pack) and `seed_rule` override
+  them. `seed_rule` is `both` (default) or `either`. With `both`, a ratio and
+  a time minimum are both required; with `either`, one is enough. A seed time
+  minimum uses the client-reported `seeding_time` and counts only while the
+  client reports the torrent complete and seeding or stopped after seeding.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.
@@ -550,8 +582,10 @@ Rules of the client in `core` (`qbittorrent.rs`):
   torrent of a client
   with the option on, on each poll, and deletes a finished torrent only
   after listing it again in the same call, so a torrent that resumed seeding
-  since the first listing is left alone. With the option off no delete call
-  is sent for an imported torrent.
+  since the first listing is left alone. A torrent with an open seeding
+  obligation on any row for it, including a non-null obligation that cannot
+  be decoded, is never deleted, even when the client reports seeding finished.
+  With the option off no delete call is sent for an imported torrent.
 
 ## SABnzbd (M9)
 

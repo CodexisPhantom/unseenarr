@@ -198,6 +198,20 @@ impl IndexerCapsCache {
         state.in_flight.remove(&indexer_id);
     }
 
+    /// The cached capabilities of `indexer_id` when the entry is fresh,
+    /// without contacting the indexer.
+    pub(crate) fn cached(
+        &self,
+        indexer_id: i32,
+        url: &str,
+        kind: &str,
+        stored_key: &str,
+    ) -> Option<Caps> {
+        let identity = Identity::new(url, kind, stored_key);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.lookup_at(indexer_id, &identity, Instant::now())
+    }
+
     /// The capabilities of `indexer_id`, read through `client` when the cache
     /// misses or expired. Concurrent misses for the same indexer share one
     /// request. A failed caps request is not stored.
@@ -209,6 +223,22 @@ impl IndexerCapsCache {
         stored_key: &str,
         client: &dyn Indexer,
     ) -> Result<Caps, IndexerError> {
+        self.caps_with_cache(indexer_id, url, kind, stored_key, client)
+            .await
+            .map(|(caps, _)| caps)
+    }
+
+    /// Like [`IndexerCapsCache::caps`], also reporting whether this request
+    /// sent the upstream caps query rather than reading the cache or waiting
+    /// on another request's fetch.
+    pub(crate) async fn caps_with_cache(
+        &self,
+        indexer_id: i32,
+        url: &str,
+        kind: &str,
+        stored_key: &str,
+        client: &dyn Indexer,
+    ) -> Result<(Caps, bool), IndexerError> {
         let identity = Identity::new(url, kind, stored_key);
         enum Plan {
             Cached(Caps),
@@ -251,7 +281,7 @@ impl IndexerCapsCache {
             }
         };
         match plan {
-            Plan::Cached(caps) => Ok(caps),
+            Plan::Cached(caps) => Ok((caps, false)),
             Plan::Wait {
                 _in_flight: _,
                 mut receiver,
@@ -265,7 +295,7 @@ impl IndexerCapsCache {
                     .clone()
                     .expect("wait_for returns a set value");
                 match result {
-                    Ok(caps) => Ok(caps),
+                    Ok(caps) => Ok((caps, false)),
                     Err(SharedError(error)) => Err(error),
                 }
             }
@@ -312,7 +342,7 @@ impl IndexerCapsCache {
                 }
                 guard.armed = false;
                 in_flight.result.send_replace(Some(shared));
-                fetched
+                fetched.map(|caps| (caps, true))
             }
         }
     }

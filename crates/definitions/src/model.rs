@@ -1042,6 +1042,9 @@ pub struct Field {
 }
 
 fn validate_fields(fields: &[Field]) -> Result<(), String> {
+    if fields.len() > 128 {
+        return Err("fields must contain at most 128 entries".to_owned());
+    }
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for field in fields {
         *counts.entry(field.name.as_str()).or_default() += 1;
@@ -1438,4 +1441,34 @@ pub struct Definition {
     pub search: Search,
     /// Download link resolution.
     pub download: Option<Download>,
+}
+
+impl Definition {
+    /// The literal value of the search field `name`, when the definition
+    /// states one without reading a page. The `text` block wins over a `case`
+    /// fallback branch `*`; a field with only a selector has no static value.
+    #[must_use]
+    pub fn static_field(&self, name: &str) -> Option<&str> {
+        let field = self
+            .search
+            .fields
+            .iter()
+            .find(|field| field.name.base_name() == name)
+            .or_else(|| {
+                self.search.fields.iter().find(|field| {
+                    field
+                        .name
+                        .base_name()
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('_'))
+                })
+            })?;
+        let value = field
+            .selector
+            .text
+            .as_deref()
+            .or_else(|| field.selector.case.get("*").map(String::as_str))?;
+        let value = value.trim();
+        (!value.is_empty()).then_some(value)
+    }
 }

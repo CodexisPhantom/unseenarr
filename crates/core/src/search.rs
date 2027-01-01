@@ -35,7 +35,7 @@ pub enum CachedTarget {
 }
 
 /// Everything a later grab needs for one searched release.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CachedRelease {
     pub target: CachedTarget,
     pub indexer_id: i32,
@@ -44,6 +44,10 @@ pub struct CachedRelease {
     pub title: String,
     /// Radarr indexer flags the indexer reported for the release.
     pub indexer_flags: Vec<i32>,
+    /// Tracker minimum ratio the release carries, when known.
+    pub minimum_ratio: Option<f64>,
+    /// Tracker minimum seed time in seconds the release carries, when known.
+    pub minimum_seed_time_seconds: Option<i64>,
     pub download_url: Option<String>,
     pub magnet_url: Option<String>,
     pub info_hash: Option<String>,
@@ -240,6 +244,8 @@ mod tests {
             guid: format!("guid:{title}"),
             title: title.to_owned(),
             indexer_flags: Vec::new(),
+            minimum_ratio: None,
+            minimum_seed_time_seconds: None,
             download_url: Some(format!("https://tracker.example/dl/{title}")),
             magnet_url: None,
             info_hash: Some("aabbccddeeff00112233445566778899aabbccdd".to_owned()),

@@ -164,6 +164,7 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["grabLimit"], 0);
     assert_eq!(reply["grabLimitPeriod"], "day");
     assert_eq!(reply["requestTimeoutSeconds"], 30);
+    assert_eq!(reply["seedRule"], "both");
     assert_eq!(reply["consecutiveFailures"], 0);
     assert!(reply["backoffUntil"].is_null(), "{reply}");
     assert_eq!(reply["enabled"], true);
@@ -347,6 +348,7 @@ async fn rejects_bad_input_and_duplicate_names() {
             "seasonPackSeedTimeMinutes",
             json!({ "seasonPackSeedTimeMinutes": -1 }),
         ),
+        ("seedRule", json!({ "seedRule": "maybe" })),
         ("kind", json!({ "kind": "rss" })),
         ("tags", json!({ "tags": [999] })),
     ] {
@@ -376,6 +378,7 @@ async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
                 "seedRatio": 1.5,
                 "seedTimeMinutes": 120,
                 "seasonPackSeedTimeMinutes": 240,
+                "seedRule": "either",
                 "preferMagnet": true
             })),
         )
@@ -385,6 +388,7 @@ async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
     assert_eq!(reply["seedRatio"], 1.5);
     assert_eq!(reply["seedTimeMinutes"], 120);
     assert_eq!(reply["seasonPackSeedTimeMinutes"], 240);
+    assert_eq!(reply["seedRule"], "either");
     assert_eq!(reply["preferMagnet"], true);
     let path = format!("{PATH}/{}", reply["id"]);
 
@@ -397,6 +401,7 @@ async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
                 "seedRatio": null,
                 "minimumSeeders": null,
                 "seedTimeMinutes": 60,
+                "seedRule": "both",
                 "preferMagnet": false
             })),
         )
@@ -406,7 +411,34 @@ async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
     assert!(reply["minimumSeeders"].is_null(), "{reply}");
     assert_eq!(reply["seedTimeMinutes"], 60);
     assert_eq!(reply["seasonPackSeedTimeMinutes"], 240);
+    assert_eq!(reply["seedRule"], "both");
     assert_eq!(reply["preferMagnet"], false);
+}
+
+#[tokio::test]
+async fn seed_rule_rejects_null_in_patch_and_bulk_edit() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let path = format!("{PATH}/{id}");
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "seedRule": null })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "seedRule");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "seedRule": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "seedRule");
+
+    let (status, reply) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["seedRule"], "both");
 }
 
 #[tokio::test]
@@ -1162,6 +1194,7 @@ async fn bulk_priority_edit_keeps_limits_timeout_and_seed_goals() {
                 "seedRatio": 1.5,
                 "seedTimeMinutes": 120,
                 "seasonPackSeedTimeMinutes": 240,
+                "seedRule": "either",
             })),
         )
         .await;
@@ -1185,6 +1218,7 @@ async fn bulk_priority_edit_keeps_limits_timeout_and_seed_goals() {
     assert_eq!(reply[0]["seedRatio"], 1.5, "{reply}");
     assert_eq!(reply[0]["seedTimeMinutes"], 120, "{reply}");
     assert_eq!(reply[0]["seasonPackSeedTimeMinutes"], 240, "{reply}");
+    assert_eq!(reply[0]["seedRule"], "either", "{reply}");
 
     let (status, reply) = app
         .owner(
@@ -1196,10 +1230,12 @@ async fn bulk_priority_edit_keeps_limits_timeout_and_seed_goals() {
                 "seedRatio": 2.0,
                 "seedTimeMinutes": 130,
                 "seasonPackSeedTimeMinutes": 250,
+                "seedRule": "both",
             })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["seedRule"], "both", "{reply}");
     let filter = db::audit::Filter {
         action: Some("indexer.updated".into()),
         ..Default::default()
@@ -1214,6 +1250,7 @@ async fn bulk_priority_edit_keeps_limits_timeout_and_seed_goals() {
         "seedRatio",
         "seedTimeMinutes",
         "seasonPackSeedTimeMinutes",
+        "seedRule",
     ] {
         assert!(
             data.get(field).is_some(),

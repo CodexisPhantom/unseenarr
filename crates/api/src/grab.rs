@@ -32,6 +32,9 @@ use unseenarr_core::release as movie_release;
 use unseenarr_core::sabnzbd::SabError;
 use unseenarr_core::scoring::{Protocol, matched_episode_ids, quality_of};
 use unseenarr_core::search::{CachedRelease, CachedTarget};
+use unseenarr_core::seed_obligation::{
+    SeedObligation, SeedRule, parse_minimum_ratio, parse_seed_time_seconds,
+};
 use unseenarr_core::torrent;
 use unseenarr_core::tv_release;
 use utoipa::ToSchema;
@@ -637,8 +640,11 @@ async fn send_standalone_to_client(
     }
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
     let contacts_indexer = delivery_contacts_indexer(release, indexer.as_ref());
+    let keep_for_manual = source == db::indexer_history::Source::Automatic
+        && crate::indexer_ranking::enabled(state).await;
     if let Some(stored) = indexer.as_ref()
-        && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
+        && let Some(limit) =
+            crate::indexer_limits::reserve_grab(state, &stored.model, keep_for_manual)
     {
         let mut problem = Problem::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1075,8 +1081,11 @@ async fn send_to_client_inner(
     // starts, so it neither spends an attempt nor writes a grab history row.
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
     let contacts_indexer = delivery_contacts_indexer(release, indexer.as_ref());
+    let keep_for_manual = source == db::indexer_history::Source::Automatic
+        && crate::indexer_ranking::enabled(state).await;
     if let Some(stored) = indexer.as_ref()
-        && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
+        && let Some(limit) =
+            crate::indexer_limits::reserve_grab(state, &stored.model, keep_for_manual)
     {
         let mut problem = Problem::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1103,6 +1112,7 @@ async fn send_to_client_inner(
         let delivery = fetch_delivery(state, release, indexer.as_ref())
             .await
             .map_err(GrabFailure::retry)?;
+        let seed_obligation = grab_seed_obligation(state, release, indexer.as_ref()).await;
         let category = client.model.category.clone();
         // The per-client lock serializes the listing, add, insert and rollback.
         // Grabs for different profiles hold different profile locks, so without
@@ -1135,7 +1145,7 @@ async fn send_to_client_inner(
                 movie_id,
                 movie_profile_id,
             } => {
-                db::downloads::create_with_client_item_added_and_flags(
+                db::downloads::create_with_client_item_added_flags_and_obligation(
                     &state.db,
                     db::downloads::NewDownload {
                         movie_id: *movie_id,
@@ -1151,6 +1161,7 @@ async fn send_to_client_inner(
                     },
                     client_item_added,
                     &release.indexer_flags,
+                    seed_obligation.as_ref(),
                 )
                 .await
             }
@@ -1160,7 +1171,7 @@ async fn send_to_client_inner(
                 episode_ids,
                 ..
             } => {
-                db::downloads::create_for_show_with_client_item_added_and_flags(
+                db::downloads::create_for_show_with_client_item_added_flags_and_obligation(
                     &state.db,
                     db::downloads::NewShowDownload {
                         show_id: *show_id,
@@ -1177,6 +1188,7 @@ async fn send_to_client_inner(
                     },
                     client_item_added,
                     &release.indexer_flags,
+                    seed_obligation.as_ref(),
                 )
                 .await
             }
@@ -1513,6 +1525,111 @@ fn seed_limits(
     limits.is_set().then_some(limits)
 }
 
+/// Whether the release is a season pack, whose separate seed time applies.
+fn is_season_pack(release: &CachedRelease) -> bool {
+    matches!(&release.target, CachedTarget::Tv { .. })
+        && matches!(
+            unseenarr_core::tv_release::parse(&release.title).release_type,
+            unseenarr_core::tv_release::TvReleaseType::SeasonPack
+                | unseenarr_core::tv_release::TvReleaseType::MultiSeasonPack
+        )
+}
+
+/// The literal `minimumratio` and `minimumseedtime` of a stored definition.
+/// Dynamic selectors need a fetched page and give no value here.
+async fn definition_seed_minimums(
+    state: &AppState,
+    definition_id: &str,
+) -> (Option<f64>, Option<i64>) {
+    let row = match db::definitions::find(&state.db, definition_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return (None, None),
+        Err(error) => {
+            tracing::warn!(
+                definition_id,
+                %error,
+                "could not read the indexer definition seed minimums"
+            );
+            return (None, None);
+        }
+    };
+    let Some(schema) = u32::try_from(row.schema_version)
+        .ok()
+        .and_then(|number| definitions::SchemaVersion::from_number(number).ok())
+    else {
+        tracing::warn!(
+            definition_id,
+            schema_version = row.schema_version,
+            "unknown schema version for the indexer definition seed minimums"
+        );
+        return (None, None);
+    };
+    let definition = match definitions::parse_definition(&row.definition_id, schema, &row.content) {
+        Ok(definition) => definition,
+        Err(error) => {
+            tracing::warn!(
+                definition_id,
+                %error,
+                "could not parse the indexer definition seed minimums"
+            );
+            return (None, None);
+        }
+    };
+    let ratio = definition
+        .static_field("minimumratio")
+        .and_then(parse_minimum_ratio);
+    let time = definition
+        .static_field("minimumseedtime")
+        .and_then(parse_seed_time_seconds);
+    (ratio, time)
+}
+
+/// Builds the seeding obligation stored with a torrent grab (issue #738):
+/// the feed or definition minimum, overridden by the indexer's seed rules.
+async fn grab_seed_obligation(
+    state: &AppState,
+    release: &CachedRelease,
+    indexer: Option<&db::indexers::Indexer>,
+) -> Option<SeedObligation> {
+    if release.protocol == USENET {
+        return None;
+    }
+    let season_pack = is_season_pack(release);
+    let (rule, override_ratio, override_time_minutes) = match indexer {
+        Some(indexer) => {
+            let rule = SeedRule::parse(&indexer.model.seed_rule).unwrap_or(SeedRule::Both);
+            let time = if season_pack {
+                indexer
+                    .model
+                    .season_pack_seed_time_minutes
+                    .or(indexer.model.seed_time_minutes)
+            } else {
+                indexer.model.seed_time_minutes
+            };
+            (rule, indexer.model.seed_ratio, time)
+        }
+        None => (SeedRule::Both, None, None),
+    };
+    let ratio_provided = override_ratio.is_some() || release.minimum_ratio.is_some();
+    let time_provided =
+        override_time_minutes.is_some() || release.minimum_seed_time_seconds.is_some();
+    let (definition_ratio, definition_time) = if ratio_provided && time_provided {
+        (None, None)
+    } else {
+        match indexer.and_then(|indexer| indexer.model.definition_id.as_deref()) {
+            Some(definition_id) => definition_seed_minimums(state, definition_id).await,
+            None => (None, None),
+        }
+    };
+    SeedObligation::resolve(
+        release.minimum_ratio.or(definition_ratio),
+        release.minimum_seed_time_seconds.or(definition_time),
+        override_ratio,
+        override_time_minutes,
+        rule,
+    )
+}
+
 /// Sends the indexer's seed goals to qBittorrent for a torrent the grab just
 /// added (issue #725). A refusal is logged without failing the grab.
 async fn apply_seed_goals(
@@ -1521,12 +1638,7 @@ async fn apply_seed_goals(
     indexer: &db::entities::indexers::Model,
     release: &CachedRelease,
 ) {
-    let season_pack = matches!(&release.target, CachedTarget::Tv { .. })
-        && matches!(
-            unseenarr_core::tv_release::parse(&release.title).release_type,
-            unseenarr_core::tv_release::TvReleaseType::SeasonPack
-                | unseenarr_core::tv_release::TvReleaseType::MultiSeasonPack
-        );
+    let season_pack = is_season_pack(release);
     let Some(limits) = seed_limits(
         indexer.seed_ratio,
         indexer.seed_time_minutes,
@@ -1647,6 +1759,8 @@ async fn fetch_delivery(
         group: None,
         password_protected: None,
         indexer_flags: release.indexer_flags.clone(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
     };
     let downloaded = client.download_release(&item).await.map_err(|error| {
         let detail =

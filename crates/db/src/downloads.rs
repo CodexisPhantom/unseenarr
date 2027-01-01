@@ -12,6 +12,7 @@ use sea_orm::{
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
 use unseenarr_core::download::{DownloadState, Tracking, transition};
+use unseenarr_core::seed_obligation::SeedObligation;
 
 /// Terminal download states that no longer belong in the active queue.
 pub const FINAL_STATES: &[&str] = &["imported", "failed", "removed"];
@@ -182,9 +183,63 @@ fn flags_json(indexer_flags: &[i32]) -> serde_json::Value {
     serde_json::json!(indexer_flags)
 }
 
+fn obligation_json(obligation: &SeedObligation) -> Option<serde_json::Value> {
+    serde_json::to_value(obligation).ok()
+}
+
+/// The seeding obligation stored with a download row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoredSeedObligation {
+    /// The column is null: the download has no obligation.
+    None,
+    /// The column holds a valid obligation.
+    Present(SeedObligation),
+    /// The column is non-null but cannot be decoded into a usable obligation.
+    Unreadable(String),
+}
+
+impl StoredSeedObligation {
+    /// The obligation when the stored value is valid.
+    #[must_use]
+    pub fn obligation(&self) -> Option<SeedObligation> {
+        match self {
+            Self::Present(obligation) => Some(*obligation),
+            Self::None | Self::Unreadable(_) => None,
+        }
+    }
+}
+
+/// Decodes the seeding obligation stored with a download row. A non-null
+/// value that cannot be decoded is reported as
+/// [`StoredSeedObligation::Unreadable`] so callers fail closed instead of
+/// treating it as no obligation.
+#[must_use]
+pub fn stored_seed_obligation(row: &downloads::Model) -> StoredSeedObligation {
+    let Some(value) = row.seed_obligation.as_ref() else {
+        return StoredSeedObligation::None;
+    };
+    let obligation = match serde_json::from_value::<SeedObligation>(value.clone()) {
+        Ok(obligation) => obligation,
+        Err(error) => return StoredSeedObligation::Unreadable(error.to_string()),
+    };
+    if obligation
+        .minimum_ratio
+        .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
+        || obligation
+            .minimum_seed_time_seconds
+            .is_some_and(|seconds| seconds < 0)
+        || (obligation.minimum_ratio.is_none() && obligation.minimum_seed_time_seconds.is_none())
+    {
+        return StoredSeedObligation::Unreadable(
+            "stored obligation has no valid minimum".to_owned(),
+        );
+    }
+    StoredSeedObligation::Present(obligation)
+}
+
 /// Inserts a new download row and returns it. Its indexer flags are unknown.
 pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, false, None).await
+    create_with_flags(db, new, false, None, None).await
 }
 
 /// Inserts a new download row with the indexer flags of its release.
@@ -193,7 +248,7 @@ pub async fn create_with_indexer_flags(
     new: NewDownload,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, false, Some(indexer_flags)).await
+    create_with_flags(db, new, false, Some(indexer_flags), None).await
 }
 
 /// Inserts a new download row that records whether its grab added the client
@@ -203,7 +258,7 @@ pub async fn create_with_client_item_added(
     new: NewDownload,
     client_item_added: bool,
 ) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, client_item_added, None).await
+    create_with_flags(db, new, client_item_added, None, None).await
 }
 
 /// [`create_with_client_item_added`] with the indexer flags of the release.
@@ -213,7 +268,25 @@ pub async fn create_with_client_item_added_and_flags(
     client_item_added: bool,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, client_item_added, Some(indexer_flags)).await
+    create_with_flags(db, new, client_item_added, Some(indexer_flags), None).await
+}
+
+/// Inserts a download row with the seed obligation stored by its grab.
+pub async fn create_with_client_item_added_flags_and_obligation(
+    db: &DatabaseConnection,
+    new: NewDownload,
+    client_item_added: bool,
+    indexer_flags: &[i32],
+    seed_obligation: Option<&SeedObligation>,
+) -> Result<downloads::Model, DbErr> {
+    create_with_flags(
+        db,
+        new,
+        client_item_added,
+        Some(indexer_flags),
+        seed_obligation,
+    )
+    .await
 }
 
 async fn create_with_flags(
@@ -221,6 +294,7 @@ async fn create_with_flags(
     new: NewDownload,
     client_item_added: bool,
     indexer_flags: Option<&[i32]>,
+    seed_obligation: Option<&SeedObligation>,
 ) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
@@ -234,6 +308,7 @@ async fn create_with_flags(
         client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
         indexer_flags: Set(indexer_flags.map(flags_json)),
+        seed_obligation: Set(seed_obligation.and_then(obligation_json)),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
         size: Set(new.size),
@@ -310,7 +385,7 @@ pub async fn create_for_show(
     db: &DatabaseConnection,
     new: NewShowDownload,
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, false, None).await
+    create_for_show_with_flags(db, new, false, None, None).await
 }
 
 /// Inserts a show download with the indexer flags of its release.
@@ -319,7 +394,7 @@ pub async fn create_for_show_with_indexer_flags(
     new: NewShowDownload,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, false, Some(indexer_flags)).await
+    create_for_show_with_flags(db, new, false, Some(indexer_flags), None).await
 }
 
 /// Inserts a show download and its episode links, recording whether its grab
@@ -329,7 +404,7 @@ pub async fn create_for_show_with_client_item_added(
     new: NewShowDownload,
     client_item_added: bool,
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, client_item_added, None).await
+    create_for_show_with_flags(db, new, client_item_added, None, None).await
 }
 
 /// [`create_for_show_with_client_item_added`] with the indexer flags of the
@@ -340,7 +415,25 @@ pub async fn create_for_show_with_client_item_added_and_flags(
     client_item_added: bool,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, client_item_added, Some(indexer_flags)).await
+    create_for_show_with_flags(db, new, client_item_added, Some(indexer_flags), None).await
+}
+
+/// Inserts a show download with the seed obligation stored by its grab.
+pub async fn create_for_show_with_client_item_added_flags_and_obligation(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+    client_item_added: bool,
+    indexer_flags: &[i32],
+    seed_obligation: Option<&SeedObligation>,
+) -> Result<downloads::Model, DbErr> {
+    create_for_show_with_flags(
+        db,
+        new,
+        client_item_added,
+        Some(indexer_flags),
+        seed_obligation,
+    )
+    .await
 }
 
 async fn create_for_show_with_flags(
@@ -348,6 +441,7 @@ async fn create_for_show_with_flags(
     new: NewShowDownload,
     client_item_added: bool,
     indexer_flags: Option<&[i32]>,
+    seed_obligation: Option<&SeedObligation>,
 ) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
@@ -362,6 +456,7 @@ async fn create_for_show_with_flags(
         client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
         indexer_flags: Set(indexer_flags.map(flags_json)),
+        seed_obligation: Set(seed_obligation.and_then(obligation_json)),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
         size: Set(new.size),
@@ -417,6 +512,24 @@ pub async fn list_for_client_item(
         .filter(downloads::Column::DownloadClientId.eq(download_client_id))
         .filter(downloads::Column::ClientDownloadId.eq(key))
         .order_by_desc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Every download row of one client that references any of
+/// `client_download_ids`, final rows included. Used to re-check active rows
+/// and seeding obligations under the per-client lock before deleting items.
+pub async fn list_for_client_items(
+    db: &DatabaseConnection,
+    download_client_id: i32,
+    client_download_ids: &[String],
+) -> Result<Vec<downloads::Model>, DbErr> {
+    if client_download_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    downloads::Entity::find()
+        .filter(downloads::Column::DownloadClientId.eq(download_client_id))
+        .filter(downloads::Column::ClientDownloadId.is_in(client_download_ids.iter().cloned()))
         .all(db)
         .await
 }

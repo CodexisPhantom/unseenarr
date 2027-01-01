@@ -421,6 +421,8 @@ fn cached_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
         guid: "guid:matrix".to_owned(),
         title: "The.Matrix.1999.1080p.BluRay".to_owned(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
         download_url: None,
         magnet_url: Some(format!(
             "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.1080p.BluRay"
@@ -448,6 +450,8 @@ fn cached_tv_release(show_id: i32, episode_id: i32, quality_id: i32, title: &str
         guid: "guid:episode".to_owned(),
         title: title.to_owned(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
         download_url: None,
         magnet_url: Some(format!("magnet:?xt=urn:btih:{HASH}&dn={title}")),
         info_hash: Some(HASH.to_owned()),

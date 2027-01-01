@@ -8,19 +8,28 @@
 //! The template engine renders the Go-style template subset definitions use,
 //! under fixed source, output, loop and nesting limits.
 //! Filter evaluation runs value filters and row filters with the limits from
-//! ADR 0016. The source reader reads the repository archive and a user-supplied
-//! folder under the same limits (issue #712).
+//! ADR 0016. The selector layer compiles and matches HTML and XML CSS selectors
+//! and JSON paths, and the response reader turns HTML, JSON and XML pages into
+//! rows and fields under the same limits (issue #708). The source reader reads
+//! the repository archive and a user-supplied folder under the same limits
+//! (issue #712).
 
 pub mod categories;
 mod filters;
 pub mod model;
 mod parse;
+pub mod response;
 mod schema;
+pub mod selector;
 pub mod source;
 pub mod template;
 
 #[cfg(test)]
 mod categories_tests;
+#[cfg(test)]
+mod response_tests;
+#[cfg(test)]
+mod selector_tests;
 #[cfg(test)]
 mod template_tests;
 #[cfg(test)]
@@ -42,6 +51,11 @@ pub use filters::{
     MAX_FILTERS_PER_FIELD, MAX_REGEX_APPLICATIONS, MAX_REGEX_PATTERN_BYTES, NoTemplateExpansion,
     RowFilterInput, TemplateExpander, format_filter_date, parse_unknown_date,
 };
+pub use response::{
+    DEFAULT_PARSE_TIMEOUT, MAX_DOCUMENT_DEPTH, MAX_DOCUMENT_NODES, MAX_FIELDS_PER_ROW, MAX_ROWS,
+    PageFormat, ParsedRow, ReadResponse, ResponseError, ResponseReader, SkippedRow,
+};
+pub use selector::{SelectorError, css_compiles, json_compiles, xml_css_compiles};
 pub use source::{
     Candidate, FileError, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES,
     MAX_ARCHIVE_UNPACKED_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_FILES, MAX_STORED_BYTES, Parsed,

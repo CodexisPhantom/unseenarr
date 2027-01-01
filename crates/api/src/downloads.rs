@@ -14,6 +14,8 @@ use db::entities::download_clients;
 use unseenarr_core::download::{
     ClientHealth, DownloadState, Observation, PollSettings, Tracking, poll,
 };
+use unseenarr_core::qbittorrent::Torrent;
+use unseenarr_core::seed_obligation::SeedObligation;
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
@@ -536,10 +538,57 @@ async fn delete_from_client(
     Ok(())
 }
 
+/// The seeding obligations of the rows that reference one client item. An
+/// unreadable stored obligation fails closed.
+#[derive(Default)]
+struct ClientObligations {
+    obligations: Vec<SeedObligation>,
+    unreadable: bool,
+}
+
+impl ClientObligations {
+    fn is_met_by(&self, torrent: &Torrent) -> bool {
+        !self.unreadable
+            && self
+                .obligations
+                .iter()
+                .all(|obligation| obligation.is_met_by(torrent))
+    }
+}
+
+/// Adds one row's stored obligation to `obligations`, logging a row whose
+/// non-null obligation cannot be decoded.
+fn record_obligation(
+    obligations: &mut HashMap<String, ClientObligations>,
+    key: &str,
+    row: &db::entities::downloads::Model,
+) {
+    match db::downloads::stored_seed_obligation(row) {
+        db::downloads::StoredSeedObligation::None => {}
+        db::downloads::StoredSeedObligation::Present(obligation) => {
+            obligations
+                .entry(key.to_owned())
+                .or_default()
+                .obligations
+                .push(obligation);
+        }
+        db::downloads::StoredSeedObligation::Unreadable(error) => {
+            tracing::error!(
+                download_id = row.id,
+                %error,
+                "stored seeding obligation cannot be decoded; treating it as open"
+            );
+            obligations.entry(key.to_owned()).or_default().unreadable = true;
+        }
+    }
+}
+
 /// Removes a failed download's client item with its data unless another row
 /// still shares the item: an imported row keeps seeding its data, and an
 /// active row belongs to a later grab. A lookup error also leaves the item in
-/// the client. Runs under the per-client lock used by grabs.
+/// the client. A stored seeding obligation (including an unreadable one) also
+/// leaves the item in the client, because this path cannot prove it is met.
+/// Runs under the per-client lock used by grabs.
 async fn remove_failed_from_client(
     state: &AppState,
     client: &download_clients::Model,
@@ -570,6 +619,25 @@ async fn remove_failed_from_client(
             client_id = client.id,
             client_download_id,
             "the failed download's client item is shared; leaving it in the client"
+        );
+        return;
+    }
+    if rows.iter().any(|row| {
+        let stored = db::downloads::stored_seed_obligation(row);
+        if let db::downloads::StoredSeedObligation::Unreadable(ref error) = stored {
+            tracing::error!(
+                download_id = row.id,
+                %error,
+                "stored seeding obligation cannot be decoded; leaving the failed torrent in the client"
+            );
+        }
+        !matches!(stored, db::downloads::StoredSeedObligation::None)
+    }) {
+        tracing::warn!(
+            download_id,
+            client_id = client.id,
+            client_download_id,
+            "the failed download has a seeding obligation; leaving it in the client"
         );
         return;
     }
@@ -609,16 +677,25 @@ async fn remove_completed(state: &AppState) {
             return;
         }
     };
-    let mut by_client: HashMap<i32, (download_clients::Model, Vec<String>)> = HashMap::new();
+    struct ClientSweep {
+        client: download_clients::Model,
+        keys: HashSet<String>,
+        obligations: HashMap<String, ClientObligations>,
+    }
+    let mut by_client: HashMap<i32, ClientSweep> = HashMap::new();
     for row in imported {
         let Some(client) = row.client else { continue };
-        by_client
-            .entry(client.id)
-            .or_insert_with(|| (client, Vec::new()))
-            .1
-            .push(row.download.client_download_id);
+        let key = db::downloads::client_item_key(&client.kind, &row.download.client_download_id);
+        let sweep = by_client.entry(client.id).or_insert_with(|| ClientSweep {
+            client,
+            keys: HashSet::new(),
+            obligations: HashMap::new(),
+        });
+        sweep.keys.insert(key.clone());
+        record_obligation(&mut sweep.obligations, &key, &row.download);
     }
-    for (client, keys) in by_client.values() {
+    for sweep in by_client.values() {
+        let client = &sweep.client;
         let connected = match connect(state, client) {
             Ok(connected) => connected,
             Err(problem) => {
@@ -649,14 +726,19 @@ async fn remove_completed(state: &AppState) {
                 )
             })
             .collect();
-        let mut finished: Vec<String> = keys
+        let mut finished: Vec<String> = sweep
+            .keys
             .iter()
-            .map(|key| db::downloads::client_item_key(&client.kind, key))
             .filter(|hash| {
-                by_hash
-                    .get(hash)
-                    .is_some_and(unseenarr_core::qbittorrent::Torrent::seeding_finished)
+                by_hash.get(*hash).is_some_and(|torrent| {
+                    torrent.seeding_finished()
+                        && sweep
+                            .obligations
+                            .get(*hash)
+                            .is_none_or(|obligations| obligations.is_met_by(torrent))
+                })
             })
+            .cloned()
             .collect();
         finished.sort();
         finished.dedup();
@@ -673,34 +755,42 @@ async fn remove_completed(state: &AppState) {
             );
             continue;
         };
-        let active = match db::downloads::list_active_for_client(&state.db, client.id).await {
+        // Re-read every row sharing a finished item under the lock so an
+        // import that completed during the listing cannot hide its obligation
+        // or an active row.
+        let rows = match db::downloads::list_for_client_items(&state.db, client.id, &finished).await
+        {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(
                     client_id = client.id,
                     %error,
-                    "remove completed sweep cannot re-check active downloads"
+                    "remove completed sweep cannot re-check downloads"
                 );
                 continue;
             }
         };
-        let active_hashes: HashSet<String> = active
-            .iter()
-            .map(|row| db::downloads::client_item_key(&client.kind, &row.client_download_id))
-            .collect();
+        let mut active_hashes: HashSet<String> = HashSet::new();
+        let mut obligations: HashMap<String, ClientObligations> = HashMap::new();
+        for row in &rows {
+            let key = db::downloads::client_item_key(&client.kind, &row.client_download_id);
+            if !db::downloads::is_final_state(&row.state) {
+                active_hashes.insert(key.clone());
+            }
+            record_obligation(&mut obligations, &key, row);
+        }
         finished.retain(|hash| !active_hashes.contains(hash));
         if finished.is_empty() {
             continue;
         }
-        match qb
-            .delete(
-                &client.category,
-                &finished,
-                true,
-                unseenarr_core::qbittorrent::Torrent::seeding_finished,
-            )
-            .await
-        {
+        let keep = |torrent: &Torrent| {
+            let key = db::downloads::client_item_key(&client.kind, &torrent.hash);
+            torrent.seeding_finished()
+                && obligations
+                    .get(&key)
+                    .is_none_or(|obligations| obligations.is_met_by(torrent))
+        };
+        match qb.delete(&client.category, &finished, true, keep).await {
             Ok(deleted) => {
                 if !deleted.is_empty() {
                     tracing::info!(

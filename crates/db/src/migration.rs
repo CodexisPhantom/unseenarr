@@ -81,6 +81,9 @@ impl MigratorTrait for Migrator {
             Box::new(M0067IndexerLimits),
             Box::new(M0068IndexerSeedGoals),
             Box::new(M0069DefinitionRollbackHash),
+            Box::new(M0070SeedObligations),
+            Box::new(M0071IndexerRanking),
+            Box::new(M0072IndexerHistoryAppSources),
         ]
     }
 }
@@ -4773,5 +4776,193 @@ impl MigrationTrait for M0069DefinitionRollbackHash {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "definitions", "rolled_back_hash").await
+    }
+}
+
+struct M0070SeedObligations;
+
+impl MigrationName for M0070SeedObligations {
+    fn name(&self) -> &str {
+        "m0070_seed_obligations"
+    }
+}
+
+/// Per-indexer seed obligation rules and the seeding obligation stored with
+/// each torrent download (issue #738, docs/04-database.md). An indexer
+/// without a rule keeps both minima required, and existing download rows
+/// have no obligation.
+#[async_trait::async_trait]
+impl MigrationTrait for M0070SeedObligations {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "seed_rule",
+            "ALTER TABLE indexers ADD COLUMN seed_rule text NOT NULL DEFAULT 'both' CHECK (seed_rule IN ('either', 'both'))",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seed_obligation",
+            "ALTER TABLE downloads ADD COLUMN seed_obligation json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "seed_obligation").await?;
+        drop_column_if_exists(manager, "indexers", "seed_rule").await
+    }
+}
+
+struct M0071IndexerRanking;
+
+impl MigrationName for M0071IndexerRanking {
+    fn name(&self) -> &str {
+        "m0071_indexer_ranking"
+    }
+}
+
+/// Automatic search results per indexer, media kind and accepted quality
+/// (issue #740, docs/04-database.md, "Indexer ranking"). One row holds the
+/// running counts for one indexer and quality so ranking reads a bounded
+/// table instead of scanning the request history.
+#[async_trait::async_trait]
+impl MigrationTrait for M0071IndexerRanking {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS indexer_ranking (
+    indexer_id integer NOT NULL REFERENCES indexers (id) ON DELETE CASCADE,
+    media_kind text NOT NULL CHECK (media_kind IN ('movie', 'show')),
+    quality_id integer NOT NULL DEFAULT 0 CHECK (quality_id >= 0),
+    searches integer NOT NULL DEFAULT 0 CHECK (searches >= 0),
+    result_searches integer NOT NULL DEFAULT 0 CHECK (result_searches >= 0),
+    accepted_searches integer NOT NULL DEFAULT 0 CHECK (accepted_searches >= 0),
+    cutoff_searches integer NOT NULL DEFAULT 0 CHECK (cutoff_searches >= 0),
+    last_searched_at text NOT NULL,
+    last_result_at text,
+    PRIMARY KEY (indexer_id, media_kind, quality_id)
+);
+CREATE INDEX IF NOT EXISTS indexer_ranking_media_idx
+    ON indexer_ranking (media_kind, indexer_id);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS indexer_ranking_media_idx; \
+             DROP TABLE IF EXISTS indexer_ranking",
+        )
+        .await
+    }
+}
+
+struct M0072IndexerHistoryAppSources;
+
+impl MigrationName for M0072IndexerHistoryAppSources {
+    fn name(&self) -> &str {
+        "m0072_indexer_history_app_sources"
+    }
+}
+
+/// The source of a feed request is the companion app that asked for it
+/// (issue #731, docs/04-database.md, "Indexer history"). SQLite cannot widen
+/// a CHECK in place, so the table is rebuilt and its rows are copied.
+const M0072_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS indexer_history_new;
+CREATE TABLE indexer_history_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    indexer_name text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('search', 'rss', 'grab', 'login', 'caps')),
+    source text NOT NULL CHECK (source IN ('interactive', 'automatic', 'rss', 'test', 'sonarr', 'radarr', 'lidarr', 'readarr', 'whisparr', 'prowlarr', 'other')),
+    result_count integer CHECK (result_count IS NULL OR result_count >= 0),
+    duration_ms integer NOT NULL CHECK (duration_ms >= 0),
+    outcome text NOT NULL CHECK (outcome IN ('ok', 'failed')),
+    created_at text NOT NULL
+);
+INSERT INTO indexer_history_new (id, indexer_id, indexer_name, kind, source, result_count, duration_ms, outcome, created_at)
+SELECT id, indexer_id, indexer_name, kind, source, result_count, duration_ms, outcome, created_at
+FROM indexer_history;
+DROP TABLE indexer_history;
+ALTER TABLE indexer_history_new RENAME TO indexer_history;
+CREATE INDEX IF NOT EXISTS indexer_history_created_at_idx
+    ON indexer_history (created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
+    ON indexer_history (indexer_id, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_kind_created_at_idx
+    ON indexer_history (kind, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
+    ON indexer_history (outcome, created_at);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0072_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS indexer_history_old;
+CREATE TABLE indexer_history_old (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    indexer_name text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('search', 'rss', 'grab', 'login', 'caps')),
+    source text NOT NULL CHECK (source IN ('interactive', 'automatic', 'rss', 'test')),
+    result_count integer CHECK (result_count IS NULL OR result_count >= 0),
+    duration_ms integer NOT NULL CHECK (duration_ms >= 0),
+    outcome text NOT NULL CHECK (outcome IN ('ok', 'failed')),
+    created_at text NOT NULL
+);
+INSERT INTO indexer_history_old (id, indexer_id, indexer_name, kind, source, result_count, duration_ms, outcome, created_at)
+SELECT id, indexer_id, indexer_name, kind,
+    CASE WHEN source IN ('interactive', 'automatic', 'rss', 'test') THEN source ELSE 'interactive' END,
+    result_count, duration_ms, outcome, created_at
+FROM indexer_history;
+DROP TABLE indexer_history;
+ALTER TABLE indexer_history_old RENAME TO indexer_history;
+CREATE INDEX IF NOT EXISTS indexer_history_created_at_idx
+    ON indexer_history (created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
+    ON indexer_history (indexer_id, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_kind_created_at_idx
+    ON indexer_history (kind, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
+    ON indexer_history (outcome, created_at);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0072IndexerHistoryAppSources {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0072_UP, "m0072_indexer_history_app_sources").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0072_DOWN, "m0072_indexer_history_app_sources").await
     }
 }

@@ -682,6 +682,7 @@ settings_section!(
         minimum_seeders: Option<i64>,
         missing_run_limit: Option<i64>,
         missing_search_delay_ms: Option<i64>,
+        rank_automatic_indexers: Option<bool>,
     }
 );
 
@@ -1663,7 +1664,7 @@ impl Catalog {
                 },
                 ToolDef {
                     name: "remove_queue_item",
-                    description: "Remove an active download from the queue. removeFromClient defaults to true and deletes the item and its files from the download client. blocklist defaults to false. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
+                    description: "Remove an active download from the queue. removeFromClient defaults to true and deletes the item and its files from the download client. blocklist defaults to false. A download with an open seeding obligation answers 409 seeding_obligation and cannot be confirmed through this tool; confirm it in the web interface. Needs approval before it runs and never auto-approves. MCP clients must confirm through elicitation.",
                     permission: Some(Permission::QueueManage),
                     risk: Risk::Destructive,
                     input_schema: schema_of::<RemoveQueueItemInput>(),
@@ -2370,6 +2371,7 @@ mod tests {
                 .description
                 .contains("removeFromClient defaults to true")
         );
+        assert!(remove.description.contains("409 seeding_obligation"));
         for (name, permission) in [
             ("delete_movie", Permission::LibraryDelete),
             ("delete_show", Permission::LibraryDelete),

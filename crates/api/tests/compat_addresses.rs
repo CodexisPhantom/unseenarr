@@ -1241,6 +1241,7 @@ async fn add_movie_indexer(app: &App, server: &MockServer) {
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,

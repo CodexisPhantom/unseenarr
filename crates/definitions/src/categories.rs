@@ -9,7 +9,8 @@ use sha1::{Digest, Sha1};
 use unseenarr_core::indexer::{Caps as IndexerCaps, Category, SearchMode};
 
 use crate::model::{
-    Categories, Definition, MovieSearchParam, SearchParam, SettingField, SettingType, TvSearchParam,
+    BookSearchParam, Categories, Definition, MovieSearchParam, MusicSearchParam, SearchParam,
+    SettingField, SettingType, TvSearchParam,
 };
 
 /// One standard Newznab category with its Prowlarr id and name.
@@ -674,11 +675,54 @@ pub fn build_caps(definition: &Definition) -> IndexerCaps {
         search: free_text_mode(&modes.search),
         movie_search: movie_mode(&modes.movie_search),
         tv_search: tv_mode(&modes.tv_search),
+        music_search: music_mode(&modes.music_search),
+        book_search: book_mode(&modes.book_search),
         limits_max: None,
         limits_default: None,
         retention_days: None,
         categories: category_map.categories,
     }
+}
+
+fn music_mode(params: &[MusicSearchParam]) -> Option<SearchMode> {
+    if params.is_empty() {
+        return None;
+    }
+    let mut output = vec!["q".to_owned()];
+    let ordered = [
+        ("album", MusicSearchParam::Album),
+        ("artist", MusicSearchParam::Artist),
+        ("label", MusicSearchParam::Label),
+        ("track", MusicSearchParam::Track),
+        ("year", MusicSearchParam::Year),
+        ("genre", MusicSearchParam::Genre),
+    ];
+    for (name, param) in ordered {
+        if params.contains(&param) {
+            output.push(name.to_owned());
+        }
+    }
+    Some(SearchMode { params: output })
+}
+
+fn book_mode(params: &[BookSearchParam]) -> Option<SearchMode> {
+    if params.is_empty() {
+        return None;
+    }
+    let mut output = vec!["q".to_owned()];
+    let ordered = [
+        ("title", BookSearchParam::Title),
+        ("author", BookSearchParam::Author),
+        ("publisher", BookSearchParam::Publisher),
+        ("year", BookSearchParam::Year),
+        ("genre", BookSearchParam::Genre),
+    ];
+    for (name, param) in ordered {
+        if params.contains(&param) {
+            output.push(name.to_owned());
+        }
+    }
+    Some(SearchMode { params: output })
 }
 
 fn free_text_mode(params: &[SearchParam]) -> Option<SearchMode> {

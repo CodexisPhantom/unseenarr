@@ -13,6 +13,7 @@ use serde_json::json;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::Torrent;
 use unseenarr_core::sabnzbd::QueueItem as SabSlot;
+use unseenarr_core::seed_obligation::SeedObligation;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
@@ -75,6 +76,11 @@ pub struct RemoveQueueQuery {
     /// Add the release to the blocklist of its movie or show so it is not grabbed again (default false).
     #[serde(default)]
     pub blocklist: bool,
+    /// Confirm removing the queue row when its torrent still has an open
+    /// seeding obligation (default false). A removal without it answers 409
+    /// `seeding_obligation`.
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 #[derive(Clone)]
@@ -451,7 +457,7 @@ async fn active_queue_items_with(
         (status = 204, description = "Removed from queue"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such active download", body = Problem),
-        (status = 409, description = "A download import is in progress, or the stored client credentials cannot be read", body = Problem),
+        (status = 409, description = "A download import is in progress, the stored client credentials cannot be read, or the torrent has an open seeding obligation and `confirm` is not set", body = Problem),
         (status = 502, description = "The download client refused or failed the delete", body = Problem),
     )
 )]
@@ -490,8 +496,18 @@ pub async fn remove_queue_item(
     let library_id =
         ensure_root_folder_access(&state, &caller, Permission::QueueManage, root_folder_id).await?;
 
-    let (previous, removed_from_client) =
-        remove_download(&state, id, query.remove_from_client, query.blocklist).await?;
+    let RemovedDownload {
+        previous,
+        removed_from_client,
+        open_obligation,
+    } = remove_download(
+        &state,
+        id,
+        query.remove_from_client,
+        query.blocklist,
+        query.confirm,
+    )
+    .await?;
 
     // A blocklisting from the queue belongs in the history trail too.
     if query.blocklist
@@ -532,17 +548,23 @@ pub async fn remove_queue_item(
         }
     }
 
+    let mut data = json!({
+        "releaseTitle": previous.release_title,
+        "removeFromClient": removed_from_client,
+        "removeFromClientRequested": query.remove_from_client,
+        "clientItemKept": query.remove_from_client
+            && previous.download_client_id.is_some()
+            && !removed_from_client,
+        "blocklist": query.blocklist,
+        "confirmed": query.confirm,
+        "seedObligationOpen": open_obligation.is_some(),
+    });
+    if let Some(OpenSeedObligation::Stored(obligation)) = &open_obligation {
+        data["seedObligation"] = serde_json::to_value(obligation).unwrap_or_default();
+    }
     let event = Event::new("queue.removed")
         .target("download", id)
-        .data(json!({
-            "releaseTitle": previous.release_title,
-            "removeFromClient": removed_from_client,
-            "removeFromClientRequested": query.remove_from_client,
-            "clientItemKept": query.remove_from_client
-                && previous.download_client_id.is_some()
-                && !removed_from_client,
-            "blocklist": query.blocklist,
-        }));
+        .data(data);
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
 
     state.publish_download_state_changed_in_library(id, &previous.state, "removed", library_id);
@@ -550,23 +572,125 @@ pub async fn remove_queue_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// An open seeding obligation that blocks an unconfirmed manual removal.
+#[derive(Debug)]
+enum OpenSeedObligation {
+    Stored(SeedObligation),
+    Unreadable,
+}
+
+/// What one manual removal did.
+#[derive(Debug)]
+struct RemovedDownload {
+    previous: db::entities::downloads::Model,
+    removed_from_client: bool,
+    open_obligation: Option<OpenSeedObligation>,
+}
+
+fn seeding_obligation_problem(obligation: &OpenSeedObligation) -> Problem {
+    let mut problem = Problem::conflict(
+        "seeding_obligation",
+        "The torrent still has an open seeding obligation",
+    );
+    problem.detail = Some(match obligation {
+        OpenSeedObligation::Stored(obligation) => format!(
+            "The torrent must meet its seeding obligation before removal: {obligation}. Confirm to remove it anyway."
+        ),
+        OpenSeedObligation::Unreadable => {
+            "The stored seeding obligation cannot be read. Confirm to remove it anyway.".to_owned()
+        }
+    });
+    problem
+}
+
+/// The open seeding obligation of `download`, when one applies. A stored
+/// obligation that cannot be decoded is open. A torrent the client reports
+/// as meeting its obligation is not open; an unreachable or missing client
+/// leaves the obligation open.
+async fn open_seed_obligation(
+    state: &AppState,
+    download: &db::entities::downloads::Model,
+) -> Option<OpenSeedObligation> {
+    let obligation = match db::downloads::stored_seed_obligation(download) {
+        db::downloads::StoredSeedObligation::None => return None,
+        db::downloads::StoredSeedObligation::Present(obligation) => obligation,
+        db::downloads::StoredSeedObligation::Unreadable(error) => {
+            tracing::error!(
+                download_id = download.id,
+                %error,
+                "stored seeding obligation cannot be decoded; requiring confirmation"
+            );
+            return Some(OpenSeedObligation::Unreadable);
+        }
+    };
+    let Some(client_id) = download.download_client_id else {
+        return Some(OpenSeedObligation::Stored(obligation));
+    };
+    let Ok(Some(stored)) = db::download_clients::find(&state.db, client_id).await else {
+        return Some(OpenSeedObligation::Stored(obligation));
+    };
+    let client = stored.model;
+    if client.kind != "qbittorrent" || !client.enabled {
+        return Some(OpenSeedObligation::Stored(obligation));
+    }
+    let qb = match connect(state, &client) {
+        Ok(ConnectedClient::Qbittorrent(qb)) => qb,
+        _ => return Some(OpenSeedObligation::Stored(obligation)),
+    };
+    let key = db::downloads::client_item_key(&client.kind, &download.client_download_id);
+    match qb.torrents(&client.category).await {
+        Ok(torrents) => torrents
+            .iter()
+            .find(|torrent| db::downloads::client_item_key(&client.kind, &torrent.hash) == key)
+            .filter(|torrent| obligation.is_met_by(torrent))
+            .map_or(Some(OpenSeedObligation::Stored(obligation)), |_| None),
+        Err(_) => Some(OpenSeedObligation::Stored(obligation)),
+    }
+}
+
 /// Removes one non-final download from the queue. The import claim keeps a
 /// concurrent importer from claiming the row while the client delete runs;
 /// the state machine records the `Removed` move after the client answers.
 /// The per-client lock stays held until that move commits, so a concurrent
-/// grab of the same hash waits and sees the row as `Removed`.
+/// grab of the same hash waits and sees the row as `Removed`. The seeding
+/// obligation is checked after both locks and on the current row.
 async fn remove_download(
     state: &AppState,
     id: i32,
     remove_from_client: bool,
     add_to_blocklist: bool,
-) -> Result<(db::entities::downloads::Model, bool), Problem> {
+    confirm: bool,
+) -> Result<RemovedDownload, Problem> {
     let _claim = crate::importer::ImportClaim::try_new(state, id).ok_or_else(|| {
         Problem::conflict(
             "import_in_progress",
             "A download import is already in progress",
         )
     })?;
+    let first = db::downloads::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    if db::downloads::is_final_state(&first.state) {
+        return Err(Problem::not_found());
+    }
+    let client_id = if remove_from_client {
+        first.download_client_id
+    } else {
+        None
+    };
+    let _client_guard = if let Some(client_id) = client_id {
+        // Keep this guard until the row is removed so a grab of the same
+        // hash cannot see it as active after the client delete succeeded.
+        Some(
+            state
+                .grabs
+                .acquire(&crate::grab::client_lock_key(client_id))
+                .await,
+        )
+    } else {
+        None
+    };
     let existing = db::downloads::find(&state.db, id)
         .await
         .map_err(failed)?
@@ -574,20 +698,19 @@ async fn remove_download(
     if db::downloads::is_final_state(&existing.state) {
         return Err(Problem::not_found());
     }
+    let open_obligation = open_seed_obligation(state, &existing).await;
+    if let Some(obligation) = &open_obligation
+        && !confirm
+    {
+        return Err(seeding_obligation_problem(obligation));
+    }
     let mut removed_from_client = false;
-    let _client_guard = if remove_from_client
-        && let Some(client_id) = existing.download_client_id
+    if let Some(client_id) = client_id
         && let Some(stored_client) = db::download_clients::find(&state.db, client_id)
             .await
             .map_err(failed)?
     {
         let model = stored_client.model;
-        // Keep this guard until the row is removed so a grab of the same
-        // hash cannot see it as active after the client delete succeeded.
-        let guard = state
-            .grabs
-            .acquire(&crate::grab::client_lock_key(client_id))
-            .await;
         let rows =
             db::downloads::list_for_client_item(&state.db, client_id, &existing.client_download_id)
                 .await
@@ -615,16 +738,17 @@ async fn remove_download(
             }
             removed_from_client = true;
         }
-        Some(guard)
-    } else {
-        None
-    };
+    }
     let previous =
         db::downloads::mark_removed(&state.db, id, add_to_blocklist, "Removed from queue")
             .await
             .map_err(failed)?
             .ok_or_else(Problem::not_found)?;
-    Ok((previous, removed_from_client))
+    Ok(RemovedDownload {
+        previous,
+        removed_from_client,
+        open_obligation,
+    })
 }
 
 /// What a manual import retry did.
@@ -1073,7 +1197,9 @@ mod tests {
         let (db, _dir) = db::testing::temp_db().await;
         let state = crate::AppState::new(db, "test secret", None).await.unwrap();
         let _held = crate::importer::ImportClaim::try_new(&state, 7).unwrap();
-        let problem = remove_download(&state, 7, false, false).await.unwrap_err();
+        let problem = remove_download(&state, 7, false, false, false)
+            .await
+            .unwrap_err();
         assert_eq!(problem.status, 409);
         assert_eq!(problem.code, "import_in_progress");
     }
@@ -1212,7 +1338,8 @@ mod tests {
         let write_lock = db::begin_immediate(&blocker).await.unwrap();
         let runner = state.clone();
         let id = download.id;
-        let task = tokio::spawn(async move { remove_download(&runner, id, true, false).await });
+        let task =
+            tokio::spawn(async move { remove_download(&runner, id, true, false, false).await });
 
         let mut deleted = false;
         for _ in 0..200 {
@@ -1238,9 +1365,9 @@ mod tests {
         );
 
         write_lock.rollback().await.unwrap();
-        let (previous, removed_from_client) = task.await.unwrap().unwrap();
-        assert_eq!(previous.state, "downloading");
-        assert!(removed_from_client);
+        let removed = task.await.unwrap().unwrap();
+        assert_eq!(removed.previous.state, "downloading");
+        assert!(removed.removed_from_client);
         assert_eq!(
             db::downloads::find(&state.db, download.id)
                 .await

@@ -249,6 +249,28 @@ impl ShareLimits {
 }
 
 impl Torrent {
+    /// True when the client reports the torrent complete and actively
+    /// uploading: uploading, stalled or forced.
+    pub fn is_seeding(&self) -> bool {
+        self.is_complete() && matches!(self.state.as_str(), "uploading" | "stalledUP" | "forcedUP")
+    }
+
+    /// True when the torrent is complete and its reported seeding time counts
+    /// toward an obligation: actively seeding, queued to seed, or paused or
+    /// stopped. A torrent paused or stopped by its seeding limit still
+    /// qualifies once `seeding_time` meets the minimum.
+    pub fn is_complete_for_seeding(&self) -> bool {
+        self.is_complete()
+            && matches!(
+                self.state.as_str(),
+                "uploading" | "stalledUP" | "forcedUP" | "queuedUP" | "pausedUP" | "stoppedUP"
+            )
+    }
+
+    fn is_complete(&self) -> bool {
+        self.progress.is_finite() && self.progress >= 1.0
+    }
+
     /// True while qBittorrent is checking the files of the torrent.
     pub fn is_checking(&self) -> bool {
         matches!(
@@ -2212,6 +2234,49 @@ Found",
             seeding_time: 3_600,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_active_upload_states_are_seeding() {
+        for state in ["uploading", "stalledUP", "forcedUP"] {
+            assert!(finished_torrent(state, 1.0).is_seeding(), "{state}");
+        }
+        for state in [
+            "queuedUP",
+            "pausedUP",
+            "stoppedUP",
+            "downloading",
+            "stalledDL",
+            "error",
+            "missingFiles",
+        ] {
+            assert!(!finished_torrent(state, 1.0).is_seeding(), "{state}");
+        }
+        assert!(!finished_torrent("uploading", 0.9).is_seeding());
+    }
+
+    #[test]
+    fn complete_for_seeding_states_include_queued_paused_and_stopped() {
+        for state in [
+            "uploading",
+            "stalledUP",
+            "forcedUP",
+            "queuedUP",
+            "pausedUP",
+            "stoppedUP",
+        ] {
+            assert!(
+                finished_torrent(state, 1.0).is_complete_for_seeding(),
+                "{state}"
+            );
+        }
+        for state in ["downloading", "pausedDL", "checkingUP", "error"] {
+            assert!(
+                !finished_torrent(state, 1.0).is_complete_for_seeding(),
+                "{state}"
+            );
+        }
+        assert!(!finished_torrent("pausedUP", 0.9).is_complete_for_seeding());
     }
 
     #[test]

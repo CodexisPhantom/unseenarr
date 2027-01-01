@@ -127,6 +127,8 @@ impl TestIndexer {
             group: None,
             password_protected: None,
             indexer_flags: vec![1],
+            minimum_ratio: None,
+            minimum_seed_time_seconds: None,
         }
     }
 }
@@ -783,6 +785,22 @@ async fn a_download_error_element_is_classified_and_a_large_500_stays_http_500()
         Err(HttpFailure::HttpStatus { status, .. }) => assert_eq!(status, 500),
         other => panic!("expected HTTP 500, got {other:?}"),
     }
+}
+
+#[test]
+fn scrub_removes_base_url_host_origin_and_query_values() {
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        "https://indexer.example:8443/api?passkey=base-secret",
+        "api-key",
+    );
+    let scrubbed = http.scrub(
+        "failed at https://indexer.example:8443/api?passkey=base-secret and indexer.example"
+            .to_owned(),
+    );
+    assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
+    assert!(!scrubbed.contains("indexer.example"), "{scrubbed}");
+    assert!(!scrubbed.contains("base-secret"), "{scrubbed}");
 }
 
 #[tokio::test]

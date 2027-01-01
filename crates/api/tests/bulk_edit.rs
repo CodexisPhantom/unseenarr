@@ -14,6 +14,9 @@ use db::entities::{movie_files, movies, role_permissions, roles, user_role_libra
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
@@ -1071,6 +1074,111 @@ async fn bulk_delete_movies_keeps_folders_and_exclusions_by_default() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn bulk_deleting_movies_and_shows_does_not_remove_torrents() {
+    let lib = library().await;
+    let qb = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&qb)
+        .await;
+    let client_id = db::download_clients::create(
+        &lib.app.state.db,
+        db::download_clients::Values {
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: qb.uri(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: true,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
+    let movie = seed_movie(&lib, lib.root, 101, "Alpha", &[]).await;
+    let show = seed_show(&lib, 1001, "Alpha Show", &[1]).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(172_800), SeedRule::Both).expect("obligation");
+    db::downloads::create_with_client_item_added_flags_and_obligation(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: movie,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: "a".repeat(40),
+            release_title: "Alpha.2020.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "imported".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+    let episodes = db::shows::episodes_of_shows(&lib.app.state.db, &[show])
+        .await
+        .unwrap();
+    db::downloads::create_for_show_with_client_item_added_flags_and_obligation(
+        &lib.app.state.db,
+        db::downloads::NewShowDownload {
+            show_id: show,
+            show_profile_id: None,
+            episode_ids: vec![episodes[0].id],
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: "b".repeat(40),
+            release_title: "Alpha.Show.S01E01.1080p.WEB-DL".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "imported".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/movies/bulk-delete",
+            Some(json!({ "ids": [movie] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["deleted"].as_array().unwrap().len(), 1, "{reply}");
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/shows/bulk-delete",
+            Some(json!({ "ids": [show] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["deleted"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(qb.received_requests().await.unwrap_or_default().is_empty());
+    qb.verify().await;
 }
 
 #[tokio::test]

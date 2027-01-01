@@ -19,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use unseenarr_core::search::{CachedRelease, CachedTarget, SearchCache};
+use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
 use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -223,6 +224,7 @@ impl App {
                 seed_ratio: None,
                 seed_time_minutes: None,
                 season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
                 prefer_magnet: true,
                 enabled: true,
                 enable_rss: true,
@@ -268,6 +270,7 @@ impl App {
                 seed_ratio: None,
                 seed_time_minutes: None,
                 season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
                 prefer_magnet: true,
                 enabled: true,
                 enable_rss: true,
@@ -438,6 +441,8 @@ fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> Cache
         guid: "guid:matrix".to_owned(),
         title: "The.Matrix.1999.1080p.BluRay".to_owned(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
         download_url: None,
         magnet_url: Some(format!(
             "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.1080p.BluRay"
@@ -3296,6 +3301,160 @@ async fn grab_sends_the_indexer_seed_goals_to_qbittorrent() {
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn grab_stores_the_feed_obligation_with_the_indexer_rules() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{indexer_id}"),
+            Some(json!({
+                "seedRatio": 2.0,
+                "seedTimeMinutes": 90,
+                "seedRule": "either"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_id = indexer_id;
+    release.minimum_ratio = Some(1.0);
+    release.minimum_seed_time_seconds = Some(1_000);
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let download = db::downloads::find(&app.state.db, reply["downloadId"].as_i64().unwrap() as i32)
+        .await
+        .unwrap()
+        .expect("the download row exists");
+    let obligation = db::downloads::stored_seed_obligation(&download)
+        .obligation()
+        .expect("stored obligation");
+    assert_eq!(obligation.minimum_ratio, Some(2.0));
+    assert_eq!(obligation.minimum_seed_time_seconds, Some(5_400));
+    assert_eq!(obligation.rule, SeedRule::Either);
+    assert_eq!(
+        download.seed_obligation,
+        Some(json!({
+            "minimumRatio": 2.0,
+            "minimumSeedTimeSeconds": 5400,
+            "rule": "either"
+        }))
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn grab_stores_the_definition_obligation_and_defaults_to_both() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let indexer_id = app.add_indexer(&server, "key").await;
+    let content = r#"id: tracker
+name: Tracker
+description: A tracker
+language: en-US
+type: private
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+  rows:
+    selector: "table tr"
+  fields:
+    category:
+      selector: a.category
+    title:
+      selector: a.title
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+    minimumratio:
+      text: 2.0
+    minimumseedtime:
+      text: 172800
+"#;
+    db::definitions::sync(
+        &app.state.db,
+        Some(db::definitions::SourceInput {
+            values: vec![db::definitions::Values {
+                definition_id: "tracker".into(),
+                name: "Tracker".into(),
+                description: "A tracker".into(),
+                schema_version: 11,
+                source: db::definitions::CUSTOM.into(),
+                content: content.into(),
+                content_hash: "hash".into(),
+                source_commit: None,
+                replaces: Vec::new(),
+            }],
+            errors: Vec::new(),
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let indexer = db::entities::indexers::Entity::find_by_id(indexer_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: db::entities::indexers::ActiveModel = indexer.into();
+    active.definition_id = Set(Some("tracker".into()));
+    active.update(&app.state.db).await.unwrap();
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_id = indexer_id;
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let download = db::downloads::find(&app.state.db, reply["downloadId"].as_i64().unwrap() as i32)
+        .await
+        .unwrap()
+        .expect("the download row exists");
+    assert_eq!(
+        db::downloads::stored_seed_obligation(&download).obligation(),
+        Some(SeedObligation {
+            minimum_ratio: Some(2.0),
+            minimum_seed_time_seconds: Some(172_800),
+            rule: SeedRule::Both,
+        })
+    );
     server.verify().await;
 }
 

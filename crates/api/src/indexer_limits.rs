@@ -311,21 +311,50 @@ fn message(kind: Kind, limit: i32, period: Period, available_again: &str) -> Str
     )
 }
 
+/// The share of a limit kept for manual searches and grabs (issue #740).
+/// Limits of two or more keep a fifth, rounded down with a minimum of one.
+fn manual_reserve(limit: i32) -> i32 {
+    if limit >= 2 { (limit / 5).max(1) } else { 0 }
+}
+
 fn reserve(
     state: &AppState,
     model: &db::entities::indexers::Model,
     kind: Kind,
+    keep_for_manual: bool,
 ) -> Option<LimitReached> {
     let (limit, period) = config(model, kind);
+    let effective = if keep_for_manual && limit > 0 {
+        limit - manual_reserve(limit)
+    } else {
+        limit
+    };
     match state
         .indexer_limits
-        .reserve(model.id, kind, limit, period, Utc::now())
+        .reserve(model.id, kind, effective, period, Utc::now())
     {
         Reservation::Allowed { .. } => None,
         Reservation::Limited { resets_at, .. } => {
             let available_again = db::indexer_usage::format_timestamp(resets_at);
+            let text = if effective < limit {
+                let what = match kind {
+                    Kind::Query => "Query",
+                    Kind::Grab => "Grab",
+                };
+                let activity = match kind {
+                    Kind::Query => "automatic searches",
+                    Kind::Grab => "automatic grabs",
+                };
+                format!(
+                    "{what} limit for {activity} reached ({effective} of {limit} per {} usable; {} kept for manual searches and grabs); the indexer is available again at {available_again}",
+                    period.as_str(),
+                    limit - effective
+                )
+            } else {
+                message(kind, limit, period, &available_again)
+            };
             Some(LimitReached {
-                message: message(kind, limit, period, &available_again),
+                message: text,
                 available_again,
             })
         }
@@ -333,21 +362,41 @@ fn reserve(
 }
 
 /// Counts one query for `model`, or returns the skip when its query limit is
-/// reached.
+/// reached. Manual searches use the whole limit.
 pub(crate) fn reserve_query(
     state: &AppState,
     model: &db::entities::indexers::Model,
 ) -> Option<LimitReached> {
-    reserve(state, model, Kind::Query)
+    reserve(state, model, Kind::Query, false)
+}
+
+/// Counts one automatic query for `model`. With `keep_for_manual`, part of
+/// the limit stays free for manual searches.
+pub(crate) fn reserve_automatic_query(
+    state: &AppState,
+    model: &db::entities::indexers::Model,
+    keep_for_manual: bool,
+) -> Option<LimitReached> {
+    reserve(state, model, Kind::Query, keep_for_manual)
 }
 
 /// Counts one grab for `model`, or returns the refusal when its grab limit is
-/// reached.
+/// reached. With `keep_for_manual`, part of the limit stays free for manual
+/// grabs.
 pub(crate) fn reserve_grab(
     state: &AppState,
     model: &db::entities::indexers::Model,
+    keep_for_manual: bool,
 ) -> Option<LimitReached> {
-    reserve(state, model, Kind::Grab)
+    reserve(state, model, Kind::Grab, keep_for_manual)
+}
+
+/// Returns one query reservation when no upstream request was sent.
+pub(crate) fn refund_query(state: &AppState, model: &db::entities::indexers::Model) {
+    let (limit, period) = config(model, Kind::Query);
+    state
+        .indexer_limits
+        .refund(model.id, Kind::Query, period, limit, Utc::now());
 }
 
 /// Returns one grab reservation taken by [`reserve_grab`] when the grab was
@@ -534,6 +583,18 @@ mod tests {
         let rows = db::indexer_usage::list_all(&db).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].used, 0);
+    }
+
+    #[test]
+    fn manual_reserve_keeps_a_fifth_with_a_minimum_of_one() {
+        assert_eq!(manual_reserve(0), 0);
+        assert_eq!(manual_reserve(1), 0);
+        assert_eq!(manual_reserve(2), 1);
+        assert_eq!(manual_reserve(4), 1);
+        assert_eq!(manual_reserve(5), 1);
+        assert_eq!(manual_reserve(9), 1);
+        assert_eq!(manual_reserve(10), 2);
+        assert_eq!(manual_reserve(20), 4);
     }
 
     #[tokio::test]

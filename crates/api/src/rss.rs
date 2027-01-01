@@ -99,6 +99,8 @@ impl PayloadExt for IndexerRelease {
             guid: self.guid.clone(),
             title: self.title.clone(),
             indexer_flags: self.indexer_flags.clone(),
+            minimum_ratio: self.minimum_ratio,
+            minimum_seed_time_seconds: self.minimum_seed_time_seconds,
             download_url: self.download_url.clone(),
             magnet_url: self.magnet_url.clone(),
             info_hash: self.info_hash.clone(),
@@ -126,6 +128,8 @@ impl PayloadExt for IndexerRelease {
             guid: self.guid.clone(),
             title: self.title.clone(),
             indexer_flags: self.indexer_flags.clone(),
+            minimum_ratio: self.minimum_ratio,
+            minimum_seed_time_seconds: self.minimum_seed_time_seconds,
             download_url: self.download_url.clone(),
             magnet_url: self.magnet_url.clone(),
             info_hash: self.info_hash.clone(),
@@ -246,7 +250,10 @@ async fn fetch_feed(
         model.name.clone(),
         db::indexer_history::Source::Rss,
     );
-    if let Some(limit) = crate::indexer_limits::reserve_query(state, model) {
+    let keep_for_manual = crate::indexer_ranking::enabled(state).await;
+    if let Some(limit) =
+        crate::indexer_limits::reserve_automatic_query(state, model, keep_for_manual)
+    {
         return Err(IndexerFailure::not_retryable(limit.message));
     }
     let caps = state

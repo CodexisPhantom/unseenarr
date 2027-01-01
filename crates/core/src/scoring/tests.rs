@@ -4,7 +4,8 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 
 use super::{
     Candidate, Context, Existing, Movie, Protocol, ProtocolPreference, Rejection as R, ReleaseRef,
-    below_cutoff, evaluate, normalize_release_title, rank, wants_file,
+    below_cutoff, cutoff_rank_in, evaluate, meets_cutoff, normalize_release_title, quality_rank_in,
+    rank, wants_file,
 };
 use crate::custom_format::{CustomFormat, Field, MediaKind, ScoredFormat, Specification};
 use crate::newznab::NzbRelease;
@@ -31,6 +32,8 @@ fn release(title: &str, size_mb: u64, seeders: Option<u32>) -> Release {
         published: None,
         categories: Vec::new(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
     }
 }
 
@@ -3163,4 +3166,17 @@ fn a_higher_format_score_wins_a_tv_comparison_at_equal_quality() {
     let ranked = rank_tv(&ctx, candidates);
     assert_eq!(ranked[0].candidate.release.title(), both[1].title);
     assert_eq!(ranked[0].custom_format_score(), 10);
+}
+
+#[test]
+fn meets_cutoff_needs_both_the_quality_and_format_cutoffs() {
+    let mut profile = profile("any");
+    profile.cutoff_format_score = 10;
+    let below_cutoff_rank = quality_rank_in(&profile, Quality::WebDl1080p);
+    let at_cutoff_rank = quality_rank_in(&profile, Quality::Bluray1080p);
+    assert!(cutoff_rank_in(&profile).is_some());
+    assert!(!meets_cutoff(&profile, at_cutoff_rank, 0));
+    assert!(meets_cutoff(&profile, at_cutoff_rank, 10));
+    assert!(!meets_cutoff(&profile, below_cutoff_rank, 100));
+    assert!(!meets_cutoff(&profile, None, 100));
 }

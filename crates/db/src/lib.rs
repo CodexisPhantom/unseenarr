@@ -35,6 +35,7 @@ pub mod history;
 pub mod import_exclusions;
 pub mod import_sources;
 pub mod indexer_history;
+pub mod indexer_ranking;
 pub mod indexer_usage;
 pub mod indexers;
 pub mod libraries;
@@ -3699,15 +3700,134 @@ mod tests {
             .try_get("", "value")
             .unwrap();
         assert_eq!(prefer_magnet, 1);
-        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
-        assert_eq!(model.minimum_seeders, None);
-        assert_eq!(model.seed_ratio, None);
-        assert_eq!(model.seed_time_minutes, None);
-        assert_eq!(model.season_pack_seed_time_minutes, None);
+        // Read the columns directly: the current entity also has columns
+        // from later migrations that this schema does not have yet.
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT minimum_seeders, seed_ratio, seed_time_minutes, season_pack_seed_time_minutes \
+                 FROM indexers WHERE id = 1"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "minimum_seeders").unwrap(),
+            None
+        );
+        assert_eq!(row.try_get::<Option<f64>>("", "seed_ratio").unwrap(), None);
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "seed_time_minutes").unwrap(),
+            None
+        );
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "season_pack_seed_time_minutes")
+                .unwrap(),
+            None
+        );
 
         migration::Migrator::down(&db, Some(1)).await.unwrap();
         let columns = table_columns(&db, "indexers").await;
         assert!(!columns.contains(&"prefer_magnet".to_owned()));
         assert!(!columns.contains(&"minimum_seeders".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn m0070_seed_obligations_adds_rule_and_obligation_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0070_seed_obligations")
+            .expect("the seed obligations migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        for sql in [
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES (1, 'Seed', 'torznab', 'http://seed.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO root_folders (id, path, library_id, created_at) \
+             VALUES (1, '/media', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 'existing-hash', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"seed_rule".to_owned()));
+        assert!(
+            table_columns(&db, "downloads")
+                .await
+                .contains(&"seed_obligation".to_owned())
+        );
+        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
+        assert_eq!(model.seed_rule, "both");
+        let existing = crate::downloads::find(&db, 1).await.unwrap().unwrap();
+        assert_eq!(
+            crate::downloads::stored_seed_obligation(&existing),
+            crate::downloads::StoredSeedObligation::None,
+            "existing download rows have no seed obligation"
+        );
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "indexers")
+                .await
+                .contains(&"seed_rule".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "downloads")
+                .await
+                .contains(&"seed_obligation".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn m0071_indexer_ranking_migrates_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0071_indexer_ranking")
+            .expect("the indexer ranking migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        assert!(
+            !tables(&db)
+                .await
+                .iter()
+                .any(|name| name == "indexer_ranking")
+        );
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexer_ranking").await;
+        for column in [
+            "indexer_id",
+            "media_kind",
+            "quality_id",
+            "searches",
+            "result_searches",
+            "accepted_searches",
+            "cutoff_searches",
+            "last_searched_at",
+            "last_result_at",
+        ] {
+            assert!(columns.contains(&column.to_owned()), "{column}");
+        }
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !tables(&db)
+                .await
+                .iter()
+                .any(|name| name == "indexer_ranking")
+        );
     }
 }

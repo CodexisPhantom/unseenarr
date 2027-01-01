@@ -331,6 +331,56 @@ reaches the run limit, the current episode's own search still runs, so the
 run can exceed the limit by at most one search. An episode is never stamped
 and then left unsearched because of the limit.
 
+## Automatic indexer ranking
+
+Automatic searches (missing search, search on add, retry after a failed
+download and compat search commands) rank indexers by past results when
+`search.rank_automatic_indexers` is on (`true` by default). Manual searches
+never use the ranking, and turning the setting off restores the previous
+behaviour of querying every eligible indexer in one group.
+
+Each automatic search records one outcome per queried indexer: the media kind
+(`movie` or `show`), the best accepted release quality, whether any release
+came back, whether one was accepted, and whether an accepted release met both
+the quality cutoff and `cutoffFormatScore`. Ranking weights cutoff hits more
+than accepted matches, accepted matches more than raw results, and a quality
+at or above the cutoff of the current profile more than one below it. The
+grade is computed against the current profile quality cutoff: accepted rows
+whose quality is at or above that cutoff count as cutoff hits. Stored history
+has no format score per row, so with a non-zero `cutoffFormatScore` an
+accepted row at or above the quality cutoff counts as a cutoff hit even when
+its format score was below the cutoff. Ties break by the indexer priority
+(lower wins) and then name. The counters live in `indexer_ranking`
+(docs/04-database.md).
+
+Indexers are queried in groups:
+
+- A new indexer is in the first group for its first 3 automatic searches, so
+  it builds a record even when a better indexer would already meet the
+  cutoff.
+- An indexer with no returned result for 7 days gets a test search, at most
+  once per 24 hours. It joins the first group of that search.
+- The other indexers are ordered by grade, score, priority and name, then
+  split into groups of at most 4 indexers. Each group runs in parallel.
+
+The first group is not limited to 4 indexers: every indexer due a trial or test
+search joins it together, so a fresh install or a long quiet period can query
+several indexers in parallel. The 4-indexer limit applies to the ranked groups.
+
+After a group answers, if any accepted release meets both the quality cutoff
+and `cutoffFormatScore`, the search stops. Later indexers are not queried and
+the log names each one with the reason that an earlier group met the cutoff.
+Every other skip logs its reason too: back-off, a reached limit, a reserved
+share, unreadable settings or an unusable kind.
+
+While the setting is on, automatic searches, RSS polls and automatic grabs keep
+part of a query or grab limit free for manual searches and grabs. A limit of 2
+or more keeps a fifth of the limit rounded down, with at least one slot. For
+example, a limit of 10 keeps 2 slots for manual use and lets automatic searches
+use 8. The skip message names the limit and the reserved share. A limit of 1
+keeps no reserve. Prowlarr feed searches and downloads requested by a calling
+app count as manual use and can spend the whole limit.
+
 ## Implementation notes
 
 The rules live in `crates/core/src/scoring.rs`, including the blocklist
