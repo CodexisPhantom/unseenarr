@@ -30,8 +30,19 @@ pub(crate) enum JsonFilter {
     Not(Box<JsonSelector>),
 }
 
+const MAX_JSON_SELECTOR_NESTING: usize = 32;
+
 impl JsonSelector {
     pub(crate) fn parse(source: &str) -> Result<Self, CssError> {
+        Self::parse_at_depth(source, 0)
+    }
+
+    fn parse_at_depth(source: &str, depth: usize) -> Result<Self, CssError> {
+        if depth > MAX_JSON_SELECTOR_NESTING {
+            return Err(CssError::new(format!(
+                "invalid JSON selector `{source}`: nesting exceeds {MAX_JSON_SELECTOR_NESTING} levels"
+            )));
+        }
         let source = source.trim();
         let (path_text, suffix) = split_path(source);
         let path = parse_json_path(path_text)?;
@@ -62,8 +73,12 @@ impl JsonSelector {
             let argument = &after_colon[open + 1..close];
             let filter = match name.as_str() {
                 "contains" => JsonFilter::Contains(parse_contains_argument(argument)),
-                "has" => JsonFilter::Has(Box::new(JsonSelector::parse(argument.trim())?)),
-                "not" => JsonFilter::Not(Box::new(JsonSelector::parse(argument.trim())?)),
+                "has" => {
+                    JsonFilter::Has(Box::new(Self::parse_at_depth(argument.trim(), depth + 1)?))
+                }
+                "not" => {
+                    JsonFilter::Not(Box::new(Self::parse_at_depth(argument.trim(), depth + 1)?))
+                }
                 other => {
                     return Err(CssError::new(format!(
                         "invalid JSON selector `{source}`: unsupported selector `:{other}`"
@@ -328,13 +343,39 @@ fn split_path(source: &str) -> (&str, &str) {
             '\'' | '"' => quote = Some(character),
             '[' => bracket_depth += 1,
             ']' => bracket_depth -= 1,
-            ':' if bracket_depth == 0 => {
+            ':' if bracket_depth == 0 && starts_filter(&source[index..]) => {
                 return (source[..index].trim(), &source[index..]);
             }
             _ => {}
         }
     }
     (source.trim(), "")
+}
+
+fn starts_filter(rest: &str) -> bool {
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    if after_colon.trim().is_empty() {
+        return true;
+    }
+    let name_len = after_colon
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if name_len == 0 {
+        return false;
+    }
+    let name = &after_colon[..name_len];
+    let remainder = after_colon[name_len..].trim_start();
+    if remainder.starts_with('(') {
+        return true;
+    }
+    remainder.is_empty()
+        && ["contains", "has", "not"]
+            .iter()
+            .any(|filter| name.eq_ignore_ascii_case(filter))
 }
 
 fn find_matching_paren(source: &str, open: usize) -> Option<usize> {
@@ -579,5 +620,25 @@ mod tests {
         assert_eq!(parse_json_path("$").expect("root").len(), 0);
         assert!(parse_bracket_step("?", "$").is_err());
         assert!(parse_bracket_step("", "$").is_err());
+    }
+
+    #[test]
+    fn colons_in_unquoted_property_names_belong_to_the_key() {
+        let json: Value =
+            serde_json::from_str(r#"{"data": {"ns:title": "Namespaced"}}"#).expect("json");
+        let selector = JsonSelector::parse("data.ns:title").expect("selector");
+        assert_eq!(selector.evaluate(&json), Some(&Value::from("Namespaced")));
+        assert!(JsonSelector::parse("data.ns:title:contains(Namespaced)").is_ok());
+        assert!(JsonSelector::parse("data:unknown(x)").is_err());
+    }
+
+    #[test]
+    fn deeply_nested_json_selectors_are_rejected() {
+        let deep = format!("{}a{}", ":not(".repeat(2000), ")".repeat(2000));
+        let error = JsonSelector::parse(&deep).expect_err("deep selector");
+        assert!(error.reason.contains("nesting"), "{}", error.reason);
+        let has = format!("{}a{}", ":has(".repeat(2000), ")".repeat(2000));
+        let error = JsonSelector::parse(&has).expect_err("deep has selector");
+        assert!(error.reason.contains("nesting"), "{}", error.reason);
     }
 }

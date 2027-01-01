@@ -9,8 +9,9 @@ mod html;
 mod json;
 mod xml;
 
-use std::fmt;
 use std::time::{Duration, Instant};
+
+use thiserror::Error;
 
 use chrono::{DateTime, FixedOffset};
 use encoding_rs::Encoding;
@@ -58,7 +59,16 @@ impl PageFormat {
 }
 
 /// A response that could not be parsed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "{}",
+    response_error_message(
+        .definition.as_str(),
+        .field.as_deref(),
+        .filter.as_deref(),
+        .reason.as_str(),
+    )
+)]
 pub struct ResponseError {
     /// The definition id.
     pub definition: String,
@@ -70,22 +80,29 @@ pub struct ResponseError {
     pub reason: String,
 }
 
-impl fmt::Display for ResponseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.definition.is_empty() {
-            write!(f, "{}: ", self.definition)?;
-        }
-        if let Some(field) = &self.field {
-            write!(f, "{field}: ")?;
-        }
-        if let Some(filter) = &self.filter {
-            write!(f, "filter `{filter}`: ")?;
-        }
-        f.write_str(&self.reason)
+fn response_error_message(
+    definition: &str,
+    field: Option<&str>,
+    filter: Option<&str>,
+    reason: &str,
+) -> String {
+    let mut message = String::new();
+    if !definition.is_empty() {
+        message.push_str(definition);
+        message.push_str(": ");
     }
+    if let Some(field) = field {
+        message.push_str(field);
+        message.push_str(": ");
+    }
+    if let Some(filter) = filter {
+        message.push_str("filter `");
+        message.push_str(filter);
+        message.push_str("`: ");
+    }
+    message.push_str(reason);
+    message
 }
-
-impl std::error::Error for ResponseError {}
 
 /// One row skipped because a required field was missing or a row was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,8 +242,8 @@ impl<'a> ResponseReader<'a> {
                     reason: format!("unknown encoding `{}`", self.definition.encoding.trim()),
                 }
             })?;
-        let (text, _, _) = encoding.decode(body);
-        let text = text.into_owned();
+        let (decoded, _, _) = encoding.decode(body);
+        let text = decoded.as_ref();
         let deadline = Instant::now() + self.timeout;
         let mut state = ParseState::new(
             self.definition,
@@ -249,13 +266,13 @@ impl<'a> ResponseReader<'a> {
             }
         }
         if format == PageFormat::Json {
-            return json::read(&mut state, &text);
+            return json::read(&mut state, text);
         }
         if !state.definition.search.preprocessing_filters.is_empty() {
             let context = state.base.clone();
             let filters = &state.definition.search.preprocessing_filters;
             let filtered = state.apply_filters(
-                text,
+                text.to_owned(),
                 filters,
                 &context,
                 Some("search.preprocessingfilters"),
@@ -266,9 +283,9 @@ impl<'a> ResponseReader<'a> {
             return html::read(&mut state, &filtered);
         }
         if format == PageFormat::Xml {
-            xml::read(&mut state, &text)
+            xml::read(&mut state, text)
         } else {
-            html::read(&mut state, &text)
+            html::read(&mut state, text)
         }
     }
 }
@@ -501,9 +518,7 @@ impl RowState {
     }
 
     pub(super) fn date_missing(&self) -> bool {
-        self.fields
-            .get("date")
-            .is_none_or(|value| value.trim().is_empty())
+        row_release_text(&self.fields, "date").trim().is_empty()
     }
 
     pub(super) fn set_date(&mut self, value: String) {
@@ -537,12 +552,56 @@ const OPTIONAL_FIELDS: &[&str] = &[
 ];
 
 fn field_is_optional(field: &Field) -> bool {
-    OPTIONAL_FIELDS.contains(&field.name.as_str())
+    OPTIONAL_FIELDS.contains(&field.name.base_name())
         || field
             .name
             .modifiers()
             .any(|modifier| modifier == "optional")
         || field.selector.optional
+}
+
+/// Whether any top-level selector branch starts with `:root`, which runs the
+/// query against the whole document instead of the current row.
+pub(super) fn selector_uses_root(selector: &str) -> bool {
+    let mut start = 0_usize;
+    let mut depth = 0_i64;
+    let mut quote: Option<char> = None;
+    let mut chars = selector.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if let Some(active) = quote {
+            if character == '\\' {
+                chars.next();
+            } else if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\\' => {
+                chars.next();
+            }
+            '\'' | '"' => quote = Some(character),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                if branch_starts_with_root(&selector[start..index]) {
+                    return true;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    branch_starts_with_root(&selector[start..])
+}
+
+fn branch_starts_with_root(selector: &str) -> bool {
+    let Some(rest) = selector.trim_start().strip_prefix(":root") else {
+        return false;
+    };
+    !rest.chars().next().is_some_and(|character| {
+        character.is_alphanumeric() || character == '-' || character == '_'
+    })
 }
 
 pub(super) fn row_release_text(fields: &IndexMap<String, String>, base: &str) -> String {
