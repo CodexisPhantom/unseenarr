@@ -258,6 +258,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         enable_automatic_search: Set(values.enable_automatic_search),
         enable_interactive_search: Set(values.enable_interactive_search),
         enable_cross_seed: Set(values.enable_cross_seed),
+        cross_seed_enabled_at: Set(values.enable_cross_seed.then(crate::now)),
         minimum_delay_seconds: Set(checked_minimum_delay(values.minimum_delay_seconds)),
         query_limit: Set(checked_limit(values.query_limit)),
         query_limit_period: Set(checked_period(&values.query_limit_period)),
@@ -309,6 +310,13 @@ pub async fn update_in(
     // new endpoint at once instead of waiting out the old one's failure.
     let identity_changed =
         stored.url != values.url || stored.kind != values.kind || stored.api_key != values.api_key;
+    let cross_seed_enabled_at = if !stored.enable_cross_seed && values.enable_cross_seed {
+        Some(crate::now())
+    } else if !values.enable_cross_seed {
+        None
+    } else {
+        stored.cross_seed_enabled_at.clone()
+    };
     let mut indexer: indexers::ActiveModel = stored.into();
     indexer.name = Set(values.name);
     indexer.kind = Set(values.kind);
@@ -323,6 +331,7 @@ pub async fn update_in(
     indexer.enable_automatic_search = Set(values.enable_automatic_search);
     indexer.enable_interactive_search = Set(values.enable_interactive_search);
     indexer.enable_cross_seed = Set(values.enable_cross_seed);
+    indexer.cross_seed_enabled_at = Set(cross_seed_enabled_at);
     indexer.minimum_delay_seconds = Set(checked_minimum_delay(values.minimum_delay_seconds));
     indexer.query_limit = Set(checked_limit(values.query_limit));
     indexer.query_limit_period = Set(checked_period(&values.query_limit_period));
@@ -757,6 +766,7 @@ mod tests {
             enable_automatic_search: values.enable_automatic_search,
             enable_interactive_search: values.enable_interactive_search,
             enable_cross_seed: values.enable_cross_seed,
+            cross_seed_enabled_at: None,
             created_at: String::new(),
             rss_last_seen_guid: None,
             rss_last_seen_at: None,

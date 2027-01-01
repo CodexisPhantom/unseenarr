@@ -1079,7 +1079,8 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     }
 
     // RSS results also find matching releases for older completed downloads.
-    // A cross-seed failure never fails the RSS run or moves its markers.
+    // The worker runs off this path, and a cross-seed failure never fails the
+    // RSS run or holds its markers.
     let feeds: Vec<(i32, String, Vec<IndexerRelease>)> = fetched
         .iter()
         .map(|feed| {
@@ -1090,9 +1091,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             )
         })
         .collect();
-    if let Err(error) = crate::cross_seed::on_rss(state, &feeds).await {
-        tracing::warn!(%error, "cross-seed after RSS failed");
-    }
+    crate::cross_seed::trigger_rss(state, feeds);
 
     // A run that lost its last usable client must not mark any release seen.
     if has_payloads && !clients.has_usable() {

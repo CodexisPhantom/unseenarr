@@ -704,6 +704,7 @@ impl Scheduler {
         for task in &self.tasks {
             handles.spawn(task_loop(self.clone(), task.clone()));
         }
+        handles.spawn(crate::cross_seed::worker(self.state.clone()));
     }
 
     /// The token whose cancellation begins shutdown for this scheduler.

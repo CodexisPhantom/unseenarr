@@ -500,9 +500,7 @@ impl Poller {
         }
 
         remove_completed(state).await;
-        if let Err(error) = crate::cross_seed::after_poll(state).await {
-            tracing::warn!(%error, "cross-seed after poll failed");
-        }
+        crate::cross_seed::trigger_poll(state);
         Ok(Summary {
             active,
             changed,
@@ -1151,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn remove_completed_skips_a_busy_client_lock_and_runs_on_a_later_sweep() {
         use sea_orm::ConnectionTrait as _;
-        use wiremock::matchers::{method, path, query_param};
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let (db, _dir) = db::testing::temp_db().await;
@@ -1168,7 +1166,6 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v2/torrents/info"))
-            .and(query_param("category", "unseenarr"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!([{
                     "hash": "aaaabbbbccccddddeeeeffff0000111122223333",

@@ -1,6 +1,7 @@
 //! Cross-seeding completed downloads (issue #746).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use api::AppState;
 use api::downloads::Poller;
@@ -11,13 +12,15 @@ use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
-use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const CATEGORY: &str = "unseenarr";
 const SOURCE_HASH: &str = "1111111111111111111111111111111111111111";
 const TARGET_HASH: &str = "a805d0e7b651acc7a53443c25e96ca80e1c41e30";
 const V1_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/v1.torrent");
+const MULTI_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/multi_v1.torrent");
+const MULTI_HASH: &str = "ba1f111bd41514f0ba7eb6353e1b6775d08d30e6";
 const CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
 
 struct Fixture {
@@ -29,6 +32,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::new_with_source("Matrixtest").await
+    }
+
+    async fn new_with_source(source_name: &str) -> Self {
         let (db, dir) = db::testing::temp_db().await;
         let state = AppState::new(db, "test secret", None).await.unwrap();
         let movies = dir.path().join("movies");
@@ -82,7 +89,7 @@ impl Fixture {
             .join("downloads")
             .join("The.Matrix.1999.1080p.BluRay.x264-GRP");
         std::fs::create_dir_all(&release).unwrap();
-        let source_content = release.join("Matrixtest");
+        let source_content = release.join(source_name);
         std::fs::write(&source_content, vec![0u8; 12_345]).unwrap();
         Self {
             state,
@@ -93,6 +100,17 @@ impl Fixture {
     }
 
     async fn add_client(&self, uri: &str, remove_completed: bool) -> i32 {
+        self.add_client_mapped(uri, remove_completed, None, None)
+            .await
+    }
+
+    async fn add_client_mapped(
+        &self,
+        uri: &str,
+        remove_completed: bool,
+        remote_path: Option<&str>,
+        local_path: Option<&str>,
+    ) -> i32 {
         db::download_clients::create(
             &self.state.db,
             db::download_clients::Values {
@@ -106,8 +124,8 @@ impl Fixture {
                 )),
                 api_key: None,
                 category: CATEGORY.into(),
-                remote_path: None,
-                local_path: None,
+                remote_path: remote_path.map(str::to_owned),
+                local_path: local_path.map(str::to_owned),
                 enabled: true,
                 remove_completed,
                 priority: 25,
@@ -126,6 +144,27 @@ impl Fixture {
         indexer_id: Option<i32>,
         state: &str,
     ) -> i32 {
+        let completed_at = (state == "completed").then(db::now);
+        self.add_source_with(
+            client_id,
+            indexer_id,
+            SOURCE_HASH,
+            state,
+            completed_at.as_deref(),
+            12_345,
+        )
+        .await
+    }
+
+    async fn add_source_with(
+        &self,
+        client_id: i32,
+        indexer_id: Option<i32>,
+        hash: &str,
+        state: &str,
+        completed_at: Option<&str>,
+        size: i64,
+    ) -> i32 {
         let row = db::downloads::create(
             &self.state.db,
             NewDownload {
@@ -133,11 +172,11 @@ impl Fixture {
                 movie_profile_id: None,
                 indexer_id,
                 download_client_id: Some(client_id),
-                client_download_id: SOURCE_HASH.into(),
+                client_download_id: hash.into(),
                 release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
                 quality_id: 7,
                 custom_format_score: 0,
-                size: 12_345,
+                size,
                 state: state.into(),
             },
         )
@@ -150,6 +189,11 @@ impl Fixture {
         )
         .await
         .unwrap();
+        if let Some(completed_at) = completed_at {
+            let mut active: db::entities::downloads::ActiveModel = row.clone().into();
+            active.completed_at = Set(Some(completed_at.to_owned()));
+            active.update(&self.state.db).await.unwrap();
+        }
         row.id
     }
 
@@ -192,6 +236,10 @@ impl Fixture {
     }
 
     fn source_torrent(&self, progress: f64) -> Value {
+        self.source_torrent_for(SOURCE_HASH, 12_345, progress)
+    }
+
+    fn source_torrent_for(&self, hash: &str, size: i64, progress: f64) -> Value {
         let content = self.source_content.to_string_lossy().into_owned();
         let save = self
             .source_content
@@ -200,12 +248,12 @@ impl Fixture {
             .to_string_lossy()
             .into_owned();
         json!([{
-            "hash": SOURCE_HASH,
+            "hash": hash,
             "name": "The.Matrix.1999.1080p.BluRay.x264-GRP",
             "category": CATEGORY,
             "state": "uploading",
             "progress": progress,
-            "size": 12_345_i64,
+            "size": size,
             "ratio": 0.0,
             "seeding_time": 0,
             "save_path": save,
@@ -260,6 +308,7 @@ async fn mount_search(server: &MockServer, feed_body: &str) {
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
         .and(query_param("apikey", "key"))
         .respond_with(xml(feed_body))
         .mount(server)
@@ -303,7 +352,6 @@ async fn qb_info_responses(server: &MockServer, responses: &[Value]) {
     for (index, body) in responses.iter().enumerate() {
         let mock = Mock::given(method("GET"))
             .and(path("/api/v2/torrents/info"))
-            .and(query_param("category", CATEGORY))
             .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()));
         let mock = if index + 1 < responses.len() {
             mock.up_to_n_times(1)
@@ -315,17 +363,42 @@ async fn qb_info_responses(server: &MockServer, responses: &[Value]) {
 }
 
 fn target_torrent(state: &str, progress: f64) -> Value {
+    target_torrent_with(TARGET_HASH, 12_345, state, progress)
+}
+
+fn target_torrent_with(hash: &str, size: i64, state: &str, progress: f64) -> Value {
     json!([{
-        "hash": TARGET_HASH,
+        "hash": hash,
         "name": "The.Matrix.1999.1080p.BluRay.x264-GRP",
         "category": CATEGORY,
         "state": state,
         "progress": progress,
-        "size": 12_345_i64,
+        "size": size,
         "ratio": 0.0,
         "seeding_time": 0,
         "save_path": "/downloads",
         "content_path": "/downloads/Matrixtest",
+    }])
+}
+
+fn source_torrent_raw(
+    hash: &str,
+    size: i64,
+    content_path: &str,
+    save_path: &str,
+    progress: f64,
+) -> Value {
+    json!([{
+        "hash": hash,
+        "name": "The.Matrix.1999.1080p.BluRay.x264-GRP",
+        "category": CATEGORY,
+        "state": "uploading",
+        "progress": progress,
+        "size": size,
+        "ratio": 0.0,
+        "seeding_time": 0,
+        "save_path": save_path,
+        "content_path": content_path,
     }])
 }
 
@@ -372,6 +445,13 @@ async fn mount_qb_start(server: &MockServer, calls: u64) {
         .await;
 }
 
+fn empty_rss_feed() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><title>Test</title></channel></rss>"#
+        .to_owned()
+}
+
 #[tokio::test]
 async fn a_completed_download_is_cross_seeded_without_an_import_or_library_change() {
     let fixture = Fixture::new().await;
@@ -381,6 +461,7 @@ async fn a_completed_download_is_cross_seeded_without_an_import_or_library_chang
     mount_qb_add(&qb).await;
     mount_qb_start(&qb, 1).await;
     let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
     let source_id = fixture
         .add_source_download(client_id, None, "completed")
         .await;
@@ -392,12 +473,12 @@ async fn a_completed_download_is_cross_seeded_without_an_import_or_library_chang
     )
     .await;
     mount_tracker_file(&tracker, V1_TORRENT.to_vec(), 1).await;
-    fixture.add_indexer(&tracker.uri(), "Target", true).await;
     qb_info_responses(
         &qb,
         &[
             fixture.source_torrent(1.0),
             fixture.source_torrent(1.0),
+            source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("pausedUP", 1.0),
@@ -497,6 +578,7 @@ async fn a_torrent_below_full_after_the_recheck_never_starts() {
     mount_qb_add(&qb).await;
     mount_qb_start(&qb, 0).await;
     let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
     fixture
         .add_source_download(client_id, None, "completed")
         .await;
@@ -508,12 +590,12 @@ async fn a_torrent_below_full_after_the_recheck_never_starts() {
     )
     .await;
     mount_tracker_file(&tracker, V1_TORRENT.to_vec(), 1).await;
-    fixture.add_indexer(&tracker.uri(), "Target", true).await;
     qb_info_responses(
         &qb,
         &[
             fixture.source_torrent(1.0),
             fixture.source_torrent(1.0),
+            source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("pausedUP", 0.75),
@@ -688,9 +770,6 @@ async fn the_scan_stays_inside_the_query_limit() {
     let qb = MockServer::start().await;
     mount_qb_base(&qb).await;
     let client_id = fixture.add_client(&qb.uri(), false).await;
-    fixture
-        .add_source_download(client_id, None, "completed")
-        .await;
     let indexer_id = fixture.add_indexer(&tracker.uri(), "Target", true).await;
     let model = db::indexers::find(&fixture.state.db, indexer_id)
         .await
@@ -727,6 +806,9 @@ async fn the_scan_stays_inside_the_query_limit() {
     db::indexers::update(&fixture.state.db, indexer_id, values)
         .await
         .unwrap();
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
     let url = format!("{}/dl/1.torrent", tracker.uri());
     let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
     Mock::given(method("GET"))
@@ -781,12 +863,6 @@ async fn the_scan_stays_inside_the_grab_limit() {
     let qb = MockServer::start().await;
     mount_qb_base(&qb).await;
     let client_id = fixture.add_client(&qb.uri(), false).await;
-    fixture
-        .add_source_download(client_id, None, "completed")
-        .await;
-    // Make the source file a different size so the first release is rejected
-    // after its file was fetched, and the second needs another grab slot.
-    std::fs::write(&fixture.source_content, vec![0u8; 999]).unwrap();
     let model = fixture.add_indexer(&tracker.uri(), "Target", true).await;
     let stored = db::indexers::find(&fixture.state.db, model)
         .await
@@ -823,6 +899,12 @@ async fn the_scan_stays_inside_the_grab_limit() {
     db::indexers::update(&fixture.state.db, model, values)
         .await
         .unwrap();
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    // Make the source file a different size so the first release is rejected
+    // after its file was fetched, and the second needs another grab slot.
+    std::fs::write(&fixture.source_content, vec![0u8; 999]).unwrap();
     let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
     let url = format!("{}/dl/1.torrent", tracker.uri());
     // Both candidates have the source size so both are fetched if allowed.
@@ -871,9 +953,6 @@ async fn seeding_obligations_and_share_limits_apply_to_the_cross_seed() {
         .mount_as_scoped(&qb)
         .await;
     let client_id = fixture.add_client(&qb.uri(), false).await;
-    fixture
-        .add_source_download(client_id, None, "completed")
-        .await;
     let indexer_id = fixture.add_indexer(&tracker.uri(), "Target", true).await;
     let stored = db::indexers::find(&fixture.state.db, indexer_id)
         .await
@@ -910,6 +989,9 @@ async fn seeding_obligations_and_share_limits_apply_to_the_cross_seed() {
     db::indexers::update(&fixture.state.db, indexer_id, values)
         .await
         .unwrap();
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
     let url = format!("{}/dl/1.torrent", tracker.uri());
     let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
     mount_search(
@@ -923,6 +1005,7 @@ async fn seeding_obligations_and_share_limits_apply_to_the_cross_seed() {
         &[
             fixture.source_torrent(1.0),
             fixture.source_torrent(1.0),
+            source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("pausedUP", 1.0),
@@ -982,6 +1065,7 @@ async fn rss_results_find_matches_for_older_downloads() {
             fixture.source_torrent(1.0),
             source_and_target("checkingUP", 0.0),
             source_and_target("checkingUP", 0.0),
+            source_and_target("checkingUP", 0.0),
             source_and_target("pausedUP", 1.0),
         ],
     )
@@ -1024,6 +1108,486 @@ async fn rss_results_find_matches_for_older_downloads() {
     let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].state, "seeding");
+    tracker.verify().await;
+    qb.verify().await;
+}
+
+#[tokio::test]
+async fn the_poll_and_rss_return_while_a_recheck_waits() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    mount_qb_add(&qb).await;
+    mount_qb_start(&qb, 0).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    let url = format!("{}/dl/1.torrent", tracker.uri());
+    let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
+    mount_search(
+        &tracker,
+        &feed(&[(title, "target-guid", 12_345, Some(&url), None)]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("apikey", "key"))
+        .and(query_param_is_missing("imdbid"))
+        .respond_with(xml(&empty_rss_feed()))
+        .mount(&tracker)
+        .await;
+    mount_tracker_file(&tracker, V1_TORRENT.to_vec(), 1).await;
+    qb_info_responses(
+        &qb,
+        &[
+            fixture.source_torrent(1.0),
+            fixture.source_torrent(1.0),
+            source_and_target("checkingUP", 0.0),
+            source_and_target("checkingUP", 0.0),
+            source_and_target("checkingUP", 0.0),
+        ],
+    )
+    .await;
+    let shutdown = fixture.state.shutdown.clone();
+    let handle = tokio::spawn(api::cross_seed::worker(fixture.state.clone()));
+    api::cross_seed::trigger_poll(&fixture.state);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let received = qb.received_requests().await.unwrap_or_default();
+        if received
+            .iter()
+            .any(|request| request.url.path() == "/api/v2/torrents/recheck")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never reached the recheck"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut poller = Poller::new();
+    tokio::time::timeout(Duration::from_secs(2), poller.poll(&fixture.state, 1000, 2))
+        .await
+        .expect("the download poll waited for the recheck")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), api::rss::run(&fixture.state))
+        .await
+        .expect("the RSS run waited for the recheck")
+        .unwrap();
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the worker did not stop with shutdown")
+        .unwrap();
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "adding");
+    assert!(
+        qb.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.url.path() != "/api/v2/torrents/start"),
+        "an interrupted recheck must not start the torrent"
+    );
+}
+
+#[tokio::test]
+async fn completion_search_covers_only_downloads_completed_after_the_switch_turned_on() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    let old_one = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let old_two = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let old_three = "cccccccccccccccccccccccccccccccccccccccc";
+    let old_one_id = fixture
+        .add_source_with(
+            client_id,
+            None,
+            old_one,
+            "imported",
+            Some("2020-01-01T00:00:00.000Z"),
+            12_345,
+        )
+        .await;
+    let old_two_id = fixture
+        .add_source_with(
+            client_id,
+            None,
+            old_two,
+            "imported",
+            Some("2021-01-01T00:00:00.000Z"),
+            12_345,
+        )
+        .await;
+    let old_three_id = fixture
+        .add_source_with(client_id, None, old_three, "imported", None, 12_345)
+        .await;
+    let new_id = fixture
+        .add_source_with(
+            client_id,
+            None,
+            SOURCE_HASH,
+            "completed",
+            Some(&db::now()),
+            12_345,
+        )
+        .await;
+    let mut torrents = Vec::new();
+    for hash in [old_one, old_two, old_three, SOURCE_HASH] {
+        let mut list = fixture.source_torrent_for(hash, 12_345, 1.0);
+        torrents.push(list.as_array_mut().unwrap().remove(0));
+    }
+    let all_sources = json!(torrents);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "key"))
+        .respond_with(xml(CAPS))
+        .mount(&tracker)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .and(query_param("apikey", "key"))
+        .respond_with(xml(&feed(&[])))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    qb_info_responses(&qb, &[all_sources]).await;
+
+    api::cross_seed::after_poll(&fixture.state).await.unwrap();
+
+    let tracking = db::cross_seeds::source_tracking(&fixture.state.db)
+        .await
+        .unwrap();
+    assert!(
+        tracking
+            .get(&old_one_id)
+            .and_then(|row| row.searched_at.as_ref())
+            .is_none()
+    );
+    assert!(
+        tracking
+            .get(&old_two_id)
+            .and_then(|row| row.searched_at.as_ref())
+            .is_none()
+    );
+    assert!(
+        tracking
+            .get(&old_three_id)
+            .and_then(|row| row.searched_at.as_ref())
+            .is_none()
+    );
+    assert!(
+        tracking
+            .get(&new_id)
+            .and_then(|row| row.searched_at.as_ref())
+            .is_some()
+    );
+    let requests = tracker.received_requests().await.unwrap_or_default();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == "movie"))
+            .count(),
+        1,
+        "only the newly completed source was searched"
+    );
+}
+
+#[tokio::test]
+async fn renamed_single_file_cross_seed_links_inside_the_holder_with_remote_separators() {
+    let fixture = Fixture::new_with_source("Old.Movie.mkv").await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    mount_qb_add(&qb).await;
+    mount_qb_start(&qb, 1).await;
+    let local_downloads = fixture.dir.path().join("downloads");
+    let client_id = fixture
+        .add_client_mapped(
+            &qb.uri(),
+            false,
+            Some(r"D:\downloads"),
+            Some(&local_downloads.to_string_lossy()),
+        )
+        .await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    let url = format!("{}/dl/1.torrent", tracker.uri());
+    let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
+    mount_search(
+        &tracker,
+        &feed(&[(title, "target-guid", 12_345, Some(&url), None)]),
+    )
+    .await;
+    mount_tracker_file(&tracker, V1_TORRENT.to_vec(), 1).await;
+    let remote_content = r"D:\downloads\The.Matrix.1999.1080p.BluRay.x264-GRP\Old.Movie.mkv";
+    let remote_save = r"D:\downloads\The.Matrix.1999.1080p.BluRay.x264-GRP";
+    let source = source_torrent_raw(SOURCE_HASH, 12_345, remote_content, remote_save, 1.0);
+    let mut combined = source.clone();
+    let mut target = target_torrent("checkingUP", 0.0);
+    combined
+        .as_array_mut()
+        .unwrap()
+        .push(target.as_array_mut().unwrap().remove(0));
+    let mut complete = source.clone();
+    let mut complete_target = target_torrent("pausedUP", 1.0);
+    complete
+        .as_array_mut()
+        .unwrap()
+        .push(complete_target.as_array_mut().unwrap().remove(0));
+    qb_info_responses(
+        &qb,
+        &[
+            source.clone(),
+            source,
+            combined.clone(),
+            combined.clone(),
+            combined,
+            complete,
+        ],
+    )
+    .await;
+
+    api::cross_seed::after_poll(&fixture.state).await.unwrap();
+
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "seeding", "{rows:?}");
+    assert_eq!(rows[0].match_kind.as_deref(), Some("renamed"));
+    let expected_remote =
+        format!(r"D:\downloads\The.Matrix.1999.1080p.BluRay.x264-GRP\.cross-seed\{TARGET_HASH}");
+    assert_eq!(
+        rows[0].target_save_path.as_deref(),
+        Some(expected_remote.as_str())
+    );
+    let expected_local = local_downloads
+        .join("The.Matrix.1999.1080p.BluRay.x264-GRP")
+        .join(".cross-seed")
+        .join(TARGET_HASH)
+        .join("Matrixtest");
+    assert!(expected_local.is_file(), "{}", expected_local.display());
+    qb.verify().await;
+}
+
+#[tokio::test]
+async fn renamed_folder_cross_seed_links_beside_the_source_folder() {
+    let mut fixture = Fixture::new().await;
+    fixture.source_content = fixture.dir.path().join("downloads").join("MultiRelease");
+    std::fs::create_dir_all(&fixture.source_content).unwrap();
+    std::fs::write(fixture.source_content.join("old-movie.mkv"), vec![1u8; 100]).unwrap();
+    std::fs::write(fixture.source_content.join("old-extra.srt"), vec![2u8; 200]).unwrap();
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    mount_qb_add(&qb).await;
+    mount_qb_start(&qb, 1).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    fixture
+        .add_source_with(
+            client_id,
+            None,
+            SOURCE_HASH,
+            "completed",
+            Some(&db::now()),
+            300,
+        )
+        .await;
+    let url = format!("{}/dl/1.torrent", tracker.uri());
+    let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
+    mount_search(
+        &tracker,
+        &feed(&[(title, "target-guid", 300, Some(&url), None)]),
+    )
+    .await;
+    mount_tracker_file(&tracker, MULTI_TORRENT.to_vec(), 1).await;
+    let source = fixture.source_torrent_for(SOURCE_HASH, 300, 1.0);
+    let mut combined_checking = source.clone();
+    let mut target = target_torrent_with(MULTI_HASH, 300, "checkingUP", 0.0);
+    combined_checking
+        .as_array_mut()
+        .unwrap()
+        .push(target.as_array_mut().unwrap().remove(0));
+    let mut complete = source.clone();
+    let mut target = target_torrent_with(MULTI_HASH, 300, "pausedUP", 1.0);
+    complete
+        .as_array_mut()
+        .unwrap()
+        .push(target.as_array_mut().unwrap().remove(0));
+    qb_info_responses(
+        &qb,
+        &[
+            source.clone(),
+            source,
+            combined_checking.clone(),
+            combined_checking.clone(),
+            combined_checking,
+            complete,
+        ],
+    )
+    .await;
+
+    api::cross_seed::after_poll(&fixture.state).await.unwrap();
+
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "seeding");
+    assert_eq!(rows[0].match_kind.as_deref(), Some("renamed"));
+    let expected_local = fixture
+        .source_content
+        .parent()
+        .unwrap()
+        .join(".cross-seed")
+        .join(MULTI_HASH);
+    assert_eq!(
+        rows[0].target_save_path.as_deref(),
+        Some(expected_local.to_string_lossy().as_ref())
+    );
+    assert!(expected_local.join("movie.mkv").is_file());
+    assert!(expected_local.join("extra.srt").is_file());
+    qb.verify().await;
+}
+
+#[tokio::test]
+async fn a_temporary_client_error_keeps_adding_then_a_later_resume_settles() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    mount_qb_start(&qb, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/recheck"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&qb)
+        .await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    let source_id = fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    let target_id = fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    db::cross_seeds::insert_checked(
+        &fixture.state.db,
+        db::cross_seeds::NewCrossSeed {
+            download_client_id: Some(client_id),
+            source_download_id: Some(source_id),
+            source_indexer_id: None,
+            target_indexer_id: Some(target_id),
+            source_hash: SOURCE_HASH.into(),
+            source_release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
+            target_indexer_name: "Target".into(),
+            target_guid: "target-guid".into(),
+            target_release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
+            target_info_hash: Some(TARGET_HASH.into()),
+            target_save_path: Some("/downloads".into()),
+            match_kind: Some("exact".into()),
+            state: "adding".into(),
+            reason: None,
+            seed_obligation: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&qb)
+        .await;
+    qb_info_responses(
+        &qb,
+        &[
+            target_torrent("pausedUP", 1.0),
+            target_torrent("checkingUP", 1.0),
+            target_torrent("pausedUP", 1.0),
+        ],
+    )
+    .await;
+
+    api::cross_seed::resume_pending(&fixture.state)
+        .await
+        .unwrap();
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows[0].state, "adding", "{rows:?}");
+    assert!(
+        qb.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.url.path() != "/api/v2/torrents/start")
+    );
+
+    api::cross_seed::resume_pending(&fixture.state)
+        .await
+        .unwrap();
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows[0].state, "seeding", "{rows:?}");
+    qb.verify().await;
+}
+
+#[tokio::test]
+async fn a_rounded_release_size_within_two_percent_still_matches() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    mount_qb_add(&qb).await;
+    mount_qb_start(&qb, 1).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    let url = format!("{}/dl/1.torrent", tracker.uri());
+    let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
+    mount_search(
+        &tracker,
+        &feed(&[
+            (title, "far-guid", 13_000, Some(&url), None),
+            (title, "near-guid", 12_450, Some(&url), None),
+        ]),
+    )
+    .await;
+    mount_tracker_file(&tracker, V1_TORRENT.to_vec(), 1).await;
+    qb_info_responses(
+        &qb,
+        &[
+            fixture.source_torrent(1.0),
+            fixture.source_torrent(1.0),
+            source_and_target("checkingUP", 0.0),
+            source_and_target("checkingUP", 0.0),
+            source_and_target("checkingUP", 0.0),
+            source_and_target("pausedUP", 1.0),
+        ],
+    )
+    .await;
+
+    api::cross_seed::after_poll(&fixture.state).await.unwrap();
+
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "seeding");
+    assert_eq!(rows[0].target_guid, "near-guid");
     tracker.verify().await;
     qb.verify().await;
 }

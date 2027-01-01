@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
-use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -290,7 +290,6 @@ async fn mount_qb_torrents(
     ]);
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", "radarr"))
         .respond_with(ResponseTemplate::new(200).set_body_json(payload))
         .mount(server)
         .await;
@@ -1083,7 +1082,6 @@ async fn retry_refreshes_the_content_path_from_the_client() {
     std::fs::write(&moved, b"movie").unwrap();
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", "radarr"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "hash": TORRENT_HASH,
             "name": "The.Matrix.1999.1080p.BluRay",
@@ -1745,7 +1743,6 @@ async fn deleting_a_queue_torrent_keeps_files_a_cross_seed_torrent_uses() {
     let other = "2222222222222222222222222222222222222222";
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", "radarr"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {
                 "hash": TORRENT_HASH,

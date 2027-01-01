@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -43,6 +43,100 @@ const SCAN_BATCH: usize = 5;
 pub const CROSS_SEED_TAG: &str = "cross-seed";
 /// The lock key shared by every cross-seed run and resume.
 const RUN_LOCK: &str = "cross_seed";
+
+/// Jobs queued by the download poll and RSS sync. The poll and RSS return
+/// without waiting; the worker processes them one at a time and stops with
+/// shutdown.
+#[derive(Clone, Default)]
+pub(crate) struct Trigger {
+    inner: Arc<TriggerInner>,
+}
+
+#[derive(Default)]
+struct TriggerInner {
+    notify: tokio::sync::Notify,
+    pending: Mutex<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    poll: bool,
+    rss: Vec<(i32, String, Vec<IndexerRelease>)>,
+}
+
+impl Trigger {
+    fn poll(&self) {
+        self.lock().poll = true;
+        self.inner.notify.notify_one();
+    }
+
+    fn rss(&self, feeds: Vec<(i32, String, Vec<IndexerRelease>)>) {
+        if feeds.is_empty() {
+            return;
+        }
+        self.lock().rss.extend(feeds);
+        self.inner.notify.notify_one();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn take(&self) -> Option<Pending> {
+        let mut pending = self.lock();
+        if !pending.poll && pending.rss.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut *pending))
+    }
+}
+
+/// Queues the completion search after a download poll. Returns at once.
+pub fn trigger_poll(state: &AppState) {
+    state.cross_seed_trigger.poll();
+}
+
+/// Queues RSS results for cross-seed matching. Returns at once.
+pub fn trigger_rss(state: &AppState, feeds: Vec<(i32, String, Vec<IndexerRelease>)>) {
+    state.cross_seed_trigger.rss(feeds);
+}
+
+/// The background worker for queued completion and RSS jobs. It stops when
+/// the shutdown token is cancelled, including while a job is in flight.
+pub async fn worker(state: AppState) {
+    loop {
+        if let Some(pending) = state.cross_seed_trigger.take() {
+            let work = process_pending(&state, pending);
+            tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => break,
+                _ = work => {}
+            }
+            continue;
+        }
+        let notified = state.cross_seed_trigger.inner.notify.notified();
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            _ = notified => {}
+        }
+    }
+}
+
+async fn process_pending(state: &AppState, pending: Pending) {
+    if pending.poll
+        && let Err(error) = after_poll(state).await
+    {
+        tracing::warn!(%error, "cross-seed completion job failed");
+    }
+    for feed in pending.rss {
+        if let Err(error) = on_rss(state, &[feed]).await {
+            tracing::warn!(%error, "cross-seed RSS job failed");
+        }
+    }
+}
 
 #[derive(Clone)]
 struct SourceSnapshot {
@@ -218,10 +312,18 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
             )
             .await;
         }
-        Err(error) => {
+        Err(error) if is_final_qb_error(&error) => {
             mark_row(state, row.id, "failed", Some(&error.to_string())).await;
         }
+        Err(error) => {
+            tracing::warn!(cross_seed_id = row.id, %error, "cross-seed resume will retry a temporary client error");
+            mark_row(state, row.id, "adding", Some(&error.to_string())).await;
+        }
     }
+}
+
+fn is_final_qb_error(error: &QbError) -> bool {
+    matches!(error, QbError::Release(_))
 }
 
 async fn apply_row_seed_goals(
@@ -285,7 +387,27 @@ pub async fn after_poll(state: &AppState) -> Result<(), String> {
         {
             continue;
         }
-        search_source(state, &source, &targets).await;
+        // Only a download that completed after cross-seeding was turned on
+        // belongs to the completion trigger. Older torrents are left to the
+        // slow scan and RSS matching.
+        let Some(completed_at) = source.download.completed_at.as_deref() else {
+            continue;
+        };
+        let eligible: Vec<db::indexers::Indexer> = targets
+            .iter()
+            .filter(|indexer| {
+                indexer
+                    .model
+                    .cross_seed_enabled_at
+                    .as_deref()
+                    .is_some_and(|enabled| enabled <= completed_at)
+            })
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        search_source(state, &source, &eligible).await;
         if let Err(error) =
             db::cross_seeds::mark_searched(&state.db, source.download.id, &now).await
         {
@@ -620,7 +742,7 @@ fn candidate_matches_source(source: &SourceSnapshot, release: &IndexerRelease) -
         return false;
     }
     if let (Some(want), Some(got)) = (source.size, release.size)
-        && want != got
+        && !sizes_within_tolerance(want, got)
     {
         return false;
     }
@@ -651,6 +773,14 @@ fn candidate_matches_source(source: &SourceSnapshot, release: &IndexerRelease) -
                 .zip(got.year)
                 .is_none_or(|(left, right)| left == right)
     }
+}
+
+/// Trackers often round a release size. Allow two percent before fetching
+/// the torrent file; the file match and the recheck still decide.
+fn sizes_within_tolerance(first: u64, second: u64) -> bool {
+    let difference = first.abs_diff(second);
+    let largest = first.max(second);
+    u128::from(difference) * 100 <= u128::from(largest) * 2
 }
 
 async fn already_checked(
@@ -924,12 +1054,10 @@ async fn process_candidate(
         .map(|meta| meta.is_file())
         .unwrap_or(false);
     let remote_holder = if local_is_file {
-        Path::new(remote_content)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(remote_content))
+        crate::import_sources::remote_parent(remote_content)
+            .unwrap_or_else(|| remote_content.to_owned())
     } else {
-        PathBuf::from(remote_content)
+        remote_content.to_owned()
     };
     let local_holder = if local_is_file {
         Path::new(&source.local_content)
@@ -941,22 +1069,28 @@ async fn process_candidate(
     };
     let match_kind = matched.kind.to_string();
     let (save_path_remote, hardlink_target) = match matched.kind {
-        MatchKind::Exact => (remote_holder.to_string_lossy().into_owned(), None),
+        MatchKind::Exact => (remote_holder, None),
         MatchKind::Renamed => {
-            let base_remote = remote_holder
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| remote_holder.clone());
-            let base_local = local_holder
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| local_holder.clone());
-            let remote_target = base_remote.join(".cross-seed").join(&target_hash);
+            let base_remote = if local_is_file {
+                remote_holder.clone()
+            } else {
+                crate::import_sources::remote_parent(&remote_holder)
+                    .unwrap_or_else(|| remote_holder.clone())
+            };
+            let base_local = if local_is_file {
+                local_holder.clone()
+            } else {
+                local_holder
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| local_holder.clone())
+            };
+            let remote_target = crate::import_sources::remote_join(
+                &base_remote,
+                &[".cross-seed", target_hash.as_str()],
+            );
             let local_target = base_local.join(".cross-seed").join(&target_hash);
-            (
-                remote_target.to_string_lossy().into_owned(),
-                Some(local_target),
-            )
+            (remote_target, Some(local_target))
         }
         _ => unreachable!("only exact and renamed matches continue"),
     };
@@ -1029,14 +1163,10 @@ async fn process_candidate(
             return CandidateOutcome::Checked;
         }
         Err(problem) => {
-            mark_row(state, row.id, "failed", Some(&problem.title)).await;
+            mark_row(state, row.id, "adding", Some(&problem.title)).await;
             return CandidateOutcome::Checked;
         }
     };
-    let _client_guard = state
-        .grabs
-        .acquire(&client_lock_key(source.client.id))
-        .await;
     let tags = [CROSS_SEED_TAG.to_owned()];
     let existing = ExistingTorrent {
         save_path: &save_path_remote,
@@ -1046,10 +1176,17 @@ async fn process_candidate(
         start: true,
     };
     let filename = torrent_filename(&release.title);
-    let result = qb
-        .add_existing(&filename, &bytes, &target_hash, &existing)
-        .await;
-    let succeeded = result.is_ok();
+    // Hold the client lock only for the stopped upload and the listing, so a
+    // grab or delete is not blocked while qBittorrent rechecks the files.
+    let upload = {
+        let _client_guard = state
+            .grabs
+            .acquire(&client_lock_key(source.client.id))
+            .await;
+        qb.add_existing_stopped(&filename, &bytes, &target_hash, &existing)
+            .await
+    };
+    let succeeded = upload.is_ok();
     crate::indexer_history::record_grab(
         &state.indexer_history,
         Some(model.id),
@@ -1058,24 +1195,58 @@ async fn process_candidate(
         started,
         succeeded,
     );
-    match result {
-        Ok(RecheckResult::Complete { .. }) => {
+    let listed_hash = match upload {
+        Ok(hash) => hash,
+        Err(error) if is_final_qb_error(&error) => {
+            mark_row(state, row.id, "rejected", Some(&error.to_string())).await;
+            return CandidateOutcome::Checked;
+        }
+        Err(error) => {
+            tracing::warn!(
+                cross_seed_id = row.id,
+                %error,
+                "cross-seed add will retry a temporary client error"
+            );
+            mark_row(state, row.id, "adding", Some(&error.to_string())).await;
+            return CandidateOutcome::Checked;
+        }
+    };
+    match qb
+        .settle_existing(&source.client.category, &listed_hash, true)
+        .await
+    {
+        Ok(Some(RecheckResult::Complete { .. })) => {
             apply_seed_goals(&qb, &target_hash, model, &cached).await;
             mark_row(state, row.id, "seeding", None).await;
             CandidateOutcome::Added
         }
-        Ok(RecheckResult::Incomplete { progress }) => {
+        Ok(Some(RecheckResult::Incomplete { progress })) => {
             apply_seed_goals(&qb, &target_hash, model, &cached).await;
             let reason = format!("the recheck left the torrent at {:.0}%", progress * 100.0);
             mark_row(state, row.id, "incomplete", Some(&reason)).await;
             CandidateOutcome::Checked
         }
+        Ok(None) => {
+            mark_row(
+                state,
+                row.id,
+                "failed",
+                Some("the torrent is not in the client"),
+            )
+            .await;
+            CandidateOutcome::Checked
+        }
+        Err(error) if is_final_qb_error(&error) => {
+            mark_row(state, row.id, "rejected", Some(&error.to_string())).await;
+            CandidateOutcome::Checked
+        }
         Err(error) => {
-            let (state_str, reason) = match error {
-                QbError::Release(_) => ("rejected", error.to_string()),
-                _ => ("failed", error.to_string()),
-            };
-            mark_row(state, row.id, state_str, Some(&reason)).await;
+            tracing::warn!(
+                cross_seed_id = row.id,
+                %error,
+                "cross-seed recheck will retry a temporary client error"
+            );
+            mark_row(state, row.id, "adding", Some(&error.to_string())).await;
             CandidateOutcome::Checked
         }
     }

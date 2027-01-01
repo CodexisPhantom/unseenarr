@@ -4996,6 +4996,13 @@ impl MigrationTrait for M0076CrossSeeding {
             "ALTER TABLE indexers ADD COLUMN enable_cross_seed boolean NOT NULL DEFAULT FALSE",
         )
         .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "cross_seed_enabled_at",
+            "ALTER TABLE indexers ADD COLUMN cross_seed_enabled_at text",
+        )
+        .await?;
         execute_sql(
             manager,
             r#"
@@ -5050,6 +5057,7 @@ CREATE INDEX IF NOT EXISTS cross_seeds_source_idx
              DROP TABLE IF EXISTS cross_seed_sources",
         )
         .await?;
+        drop_column_if_exists(manager, "indexers", "cross_seed_enabled_at").await?;
         drop_column_if_exists(manager, "indexers", "enable_cross_seed").await
     }
 }

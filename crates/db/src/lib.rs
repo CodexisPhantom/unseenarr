@@ -3860,11 +3860,9 @@ mod tests {
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
         migration::Migrator::up(&db, Some(1)).await.unwrap();
-        assert!(
-            table_columns(&db, "indexers")
-                .await
-                .contains(&"enable_cross_seed".to_owned())
-        );
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"enable_cross_seed".to_owned()));
+        assert!(columns.contains(&"cross_seed_enabled_at".to_owned()));
         let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
         assert!(!model.enable_cross_seed);
         let names = tables(&db).await;
