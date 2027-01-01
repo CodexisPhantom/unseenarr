@@ -5,6 +5,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
+	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
@@ -410,32 +411,36 @@
 						Use this seed time for season packs. Empty uses the seed time above.
 					</p>
 				</div>
-				<div class="grid gap-2">
-					<Label for="indexer-seed-rule">Seed obligation rule</Label>
-					<Select.Root
-						type="single"
-						value={draft.seedRule}
-						onValueChange={(value) => {
-							if (isSeedRule(value)) draft.seedRule = value;
-						}}
-					>
-						<Select.Trigger id="indexer-seed-rule" class="w-full">
-							{SEED_RULES.find((option) => option.value === draft.seedRule)?.label ??
-								'Both ratio and time'}
-						</Select.Trigger>
-						<Select.Content>
-							{#each SEED_RULES as option (option.value)}
-								<Select.Item value={option.value} label={option.label}>
-									{option.label}
-								</Select.Item>
-							{/each}
-						</Select.Content>
-					</Select.Root>
-					<FieldError message={fieldErrors.seedRule} />
-					<p class="text-xs text-muted-foreground">
-						Require both the seed ratio and the time, or either one alone.
-					</p>
-				</div>
+				<Field.FieldGroup class="gap-2">
+					<Field.Field class="gap-2">
+						<Field.FieldLabel for="indexer-seed-rule">Seed obligation rule</Field.FieldLabel>
+						<Select.Root
+							type="single"
+							value={draft.seedRule}
+							onValueChange={(value) => {
+								if (isSeedRule(value)) draft.seedRule = value;
+							}}
+						>
+							<Select.Trigger id="indexer-seed-rule" class="w-full">
+								{SEED_RULES.find((option) => option.value === draft.seedRule)?.label ??
+									'Both ratio and time'}
+							</Select.Trigger>
+							<Select.Content>
+								<Select.Group>
+									{#each SEED_RULES as option (option.value)}
+										<Select.Item value={option.value} label={option.label}>
+											{option.label}
+										</Select.Item>
+									{/each}
+								</Select.Group>
+							</Select.Content>
+						</Select.Root>
+						<FieldError message={fieldErrors.seedRule} />
+						<Field.Description class="text-xs">
+							Require both the seed ratio and the time, or either one alone.
+						</Field.Description>
+					</Field.Field>
+				</Field.FieldGroup>
 			</fieldset>
 			{#if tags.length > 0}
 				<fieldset class="grid gap-2">

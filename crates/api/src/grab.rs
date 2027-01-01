@@ -32,7 +32,9 @@ use unseenarr_core::release as movie_release;
 use unseenarr_core::sabnzbd::SabError;
 use unseenarr_core::scoring::{Protocol, matched_episode_ids, quality_of};
 use unseenarr_core::search::{CachedRelease, CachedTarget};
-use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
+use unseenarr_core::seed_obligation::{
+    SeedObligation, SeedRule, parse_minimum_ratio, parse_seed_time_seconds,
+};
 use unseenarr_core::torrent;
 use unseenarr_core::tv_release;
 use utoipa::ToSchema;
@@ -1110,6 +1112,7 @@ async fn send_to_client_inner(
         let delivery = fetch_delivery(state, release, indexer.as_ref())
             .await
             .map_err(GrabFailure::retry)?;
+        let seed_obligation = grab_seed_obligation(state, release, indexer.as_ref()).await;
         let category = client.model.category.clone();
         // The per-client lock serializes the listing, add, insert and rollback.
         // Grabs for different profiles hold different profile locks, so without
@@ -1137,7 +1140,6 @@ async fn send_to_client_inner(
         }
         let size = i64::try_from(release.size.unwrap_or(0)).unwrap_or(i64::MAX);
         let client_item_added = added_by_grab == AddedByGrab::Yes;
-        let seed_obligation = grab_seed_obligation(state, release, indexer.as_ref()).await;
         let inserted = match &release.target {
             CachedTarget::Movie {
                 movie_id,
@@ -1533,47 +1535,52 @@ fn is_season_pack(release: &CachedRelease) -> bool {
         )
 }
 
-fn parse_seed_time(value: &str) -> Option<i64> {
-    let value = value.trim();
-    value
-        .parse::<i64>()
-        .ok()
-        .or_else(|| {
-            value
-                .parse::<f64>()
-                .ok()
-                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                .map(|seconds| seconds as i64)
-        })
-        .filter(|seconds| *seconds >= 0)
-}
-
 /// The literal `minimumratio` and `minimumseedtime` of a stored definition.
 /// Dynamic selectors need a fetched page and give no value here.
 async fn definition_seed_minimums(
     state: &AppState,
     definition_id: &str,
 ) -> (Option<f64>, Option<i64>) {
-    let Ok(Some(row)) = db::definitions::find(&state.db, definition_id).await else {
-        return (None, None);
+    let row = match db::definitions::find(&state.db, definition_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return (None, None),
+        Err(error) => {
+            tracing::warn!(
+                definition_id,
+                %error,
+                "could not read the indexer definition seed minimums"
+            );
+            return (None, None);
+        }
     };
     let Some(schema) = u32::try_from(row.schema_version)
         .ok()
         .and_then(|number| definitions::SchemaVersion::from_number(number).ok())
     else {
+        tracing::warn!(
+            definition_id,
+            schema_version = row.schema_version,
+            "unknown schema version for the indexer definition seed minimums"
+        );
         return (None, None);
     };
-    let Ok(definition) = definitions::parse_definition(&row.definition_id, schema, &row.content)
-    else {
-        return (None, None);
+    let definition = match definitions::parse_definition(&row.definition_id, schema, &row.content) {
+        Ok(definition) => definition,
+        Err(error) => {
+            tracing::warn!(
+                definition_id,
+                %error,
+                "could not parse the indexer definition seed minimums"
+            );
+            return (None, None);
+        }
     };
     let ratio = definition
         .static_field("minimumratio")
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|ratio| ratio.is_finite() && *ratio >= 0.0);
+        .and_then(parse_minimum_ratio);
     let time = definition
         .static_field("minimumseedtime")
-        .and_then(parse_seed_time);
+        .and_then(parse_seed_time_seconds);
     (ratio, time)
 }
 
@@ -1587,13 +1594,6 @@ async fn grab_seed_obligation(
     if release.protocol == USENET {
         return None;
     }
-    let (definition_ratio, definition_time) =
-        match indexer.and_then(|indexer| indexer.model.definition_id.as_deref()) {
-            Some(definition_id) => definition_seed_minimums(state, definition_id).await,
-            None => (None, None),
-        };
-    let reported_ratio = release.minimum_ratio.or(definition_ratio);
-    let reported_time = release.minimum_seed_time_seconds.or(definition_time);
     let season_pack = is_season_pack(release);
     let (rule, override_ratio, override_time_minutes) = match indexer {
         Some(indexer) => {
@@ -1610,9 +1610,20 @@ async fn grab_seed_obligation(
         }
         None => (SeedRule::Both, None, None),
     };
+    let ratio_provided = override_ratio.is_some() || release.minimum_ratio.is_some();
+    let time_provided =
+        override_time_minutes.is_some() || release.minimum_seed_time_seconds.is_some();
+    let (definition_ratio, definition_time) = if ratio_provided && time_provided {
+        (None, None)
+    } else {
+        match indexer.and_then(|indexer| indexer.model.definition_id.as_deref()) {
+            Some(definition_id) => definition_seed_minimums(state, definition_id).await,
+            None => (None, None),
+        }
+    };
     SeedObligation::resolve(
-        reported_ratio,
-        reported_time,
+        release.minimum_ratio.or(definition_ratio),
+        release.minimum_seed_time_seconds.or(definition_time),
         override_ratio,
         override_time_minutes,
         rule,

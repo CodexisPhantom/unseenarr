@@ -562,7 +562,7 @@ Rules of the client in `core` (`qbittorrent.rs`):
   them. `seed_rule` is `both` (default) or `either`. With `both`, a ratio and
   a time minimum are both required; with `either`, one is enough. A seed time
   minimum uses the client-reported `seeding_time` and counts only while the
-  client reports a seeding state.
+  client reports the torrent complete and seeding or stopped after seeding.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.
@@ -583,9 +583,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
   with the option on, on each poll, and deletes a finished torrent only
   after listing it again in the same call, so a torrent that resumed seeding
   since the first listing is left alone. A torrent with an open seeding
-  obligation on any imported row for it is never deleted, even when the
-  client reports seeding finished. With the option off no delete call is sent
-  for an imported torrent.
+  obligation on any row for it, including a non-null obligation that cannot
+  be decoded, is never deleted, even when the client reports seeding finished.
+  With the option off no delete call is sent for an imported torrent.
 
 ## SABnzbd (M9)
 

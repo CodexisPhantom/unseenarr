@@ -15,29 +15,30 @@
 		item: QueueItem | null;
 	} = $props();
 
+	const itemId = $derived(item?.id);
 	let removeFromClient = $derived.by(() => {
 		void open;
-		void item;
+		void itemId;
 		return true;
 	});
 	let blocklist = $derived.by(() => {
 		void open;
-		void item;
+		void itemId;
 		return false;
 	});
 	let failure = $derived.by(() => {
 		void open;
-		void item;
+		void itemId;
 		return '';
 	});
 	let obligationWarning = $derived.by(() => {
 		void open;
-		void item;
+		void itemId;
 		return '';
 	});
 	let confirmRequired = $derived.by(() => {
 		void open;
-		void item;
+		void itemId;
 		return false;
 	});
 
@@ -98,7 +99,7 @@
 			</Label>
 		</div>
 		{#if obligationWarning}
-			<Alert.Root>
+			<Alert.Root variant="destructive">
 				<Alert.Title>Open seeding obligation</Alert.Title>
 				<Alert.Description>{obligationWarning}</Alert.Description>
 			</Alert.Root>

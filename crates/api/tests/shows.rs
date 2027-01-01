@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1205,6 +1206,81 @@ async fn deleting_a_show_removes_it() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = lib.app.owner(Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_a_show_does_not_remove_the_torrent() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let episode = season_one_episode(&show, 0);
+    let (_, folder) = with_episode_file(
+        &lib,
+        &show,
+        "Season 1/Test.Show.S01E01.mkv",
+        &[episode],
+        3,
+        true,
+    )
+    .await;
+    let qb = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&qb)
+        .await;
+    let client_id = add_qb_client(&lib, &qb).await;
+    seed_imported_show_download(&lib, &show, client_id, &"e".repeat(40)).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{show_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.exists());
+    assert!(qb.received_requests().await.unwrap_or_default().is_empty());
+    qb.verify().await;
+}
+
+#[tokio::test]
+async fn deleting_an_episode_file_does_not_remove_the_torrent() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap();
+    let episode = season_one_episode(&show, 0);
+    let relative = "Season 1/Test.Show.S01E01.mkv";
+    let (fid, folder) = with_episode_file(&lib, &show, relative, &[episode], 3, true).await;
+    let qb = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&qb)
+        .await;
+    let client_id = add_qb_client(&lib, &qb).await;
+    seed_imported_show_download(&lib, &show, client_id, &"f".repeat(40)).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{show_id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.join(relative).exists());
+    assert!(qb.received_requests().await.unwrap_or_default().is_empty());
+    qb.verify().await;
 }
 
 #[tokio::test]
@@ -2829,6 +2905,71 @@ async fn with_episode_file_at(
         .unwrap();
     }
     (i64::from(file.id), folder)
+}
+
+fn open_obligation() -> SeedObligation {
+    SeedObligation::new(Some(1.5), Some(172_800), SeedRule::Both).expect("obligation")
+}
+
+async fn add_qb_client(lib: &Library, server: &MockServer) -> i32 {
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "qBit",
+                "kind": "qbittorrent",
+                "url": server.uri(),
+                "username": "admin",
+                "password": "pw",
+                "category": "radarr",
+                "removeCompleted": true,
+                "enabled": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    reply["id"].as_i64().unwrap() as i32
+}
+
+async fn seed_imported_show_download(
+    lib: &Library,
+    show: &Value,
+    client_id: i32,
+    client_download_id: &str,
+) {
+    let show_id = show["id"].as_i64().unwrap() as i32;
+    let profile_id = show["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let episode_id = show["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|season| season["seasonNumber"] == 1)
+        .unwrap()["episodes"][0]["id"]
+        .as_i64()
+        .unwrap() as i32;
+    db::downloads::create_for_show_with_client_item_added_flags_and_obligation(
+        &lib.app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: Some(profile_id),
+            episode_ids: vec![episode_id],
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: client_download_id.into(),
+            release_title: "Test.Show.S01E01.1080p.WEB-DL".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "imported".into(),
+        },
+        false,
+        &[],
+        Some(&open_obligation()),
+    )
+    .await
+    .unwrap();
 }
 
 fn contains_file(dir: &std::path::Path, name: &str) -> bool {

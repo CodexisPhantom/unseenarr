@@ -2265,7 +2265,9 @@ async fn a_season_pack_grab_sends_the_season_pack_seed_time() {
     .await
     .unwrap()
     .expect("the season pack download row");
-    let obligation = db::downloads::seed_obligation_of(&download).expect("stored obligation");
+    let obligation = db::downloads::stored_seed_obligation(&download)
+        .obligation()
+        .expect("stored obligation");
     assert_eq!(obligation.minimum_ratio, None);
     assert_eq!(obligation.minimum_seed_time_seconds, Some(240 * 60));
     qbittorrent.verify().await;
@@ -7004,6 +7006,35 @@ async fn a_same_name_episode_upgrade_replaces_the_file_and_recycles_the_old_one(
     db::settings::set_string(&state.db, "recycle_bin.path", &bin.path().to_string_lossy())
         .await
         .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client_id = db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: server.uri(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: true,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
     let file_name = "Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv";
     let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
     let old_source = old_downloads.path().join(file_name);
@@ -7017,6 +7048,24 @@ async fn a_same_name_episode_upgrade_replaces_the_file_and_recycles_the_old_one(
         "hash-old",
     )
     .await;
+    let old_row = db::downloads::find(&state.db, old_download)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut old_row: db::entities::downloads::ActiveModel = old_row.into();
+    old_row.download_client_id = Set(Some(client_id));
+    old_row.seed_obligation = Set(Some(
+        serde_json::to_value(
+            unseenarr_core::seed_obligation::SeedObligation::new(
+                Some(1.5),
+                Some(172_800),
+                unseenarr_core::seed_obligation::SeedRule::Both,
+            )
+            .expect("obligation"),
+        )
+        .unwrap(),
+    ));
+    old_row.update(&state.db).await.unwrap();
     db::downloads::set_content_path(&state.db, old_download, &old_source.to_string_lossy())
         .await
         .unwrap();
@@ -7061,6 +7110,14 @@ async fn a_same_name_episode_upgrade_replaces_the_file_and_recycles_the_old_one(
     assert_ne!(files[0].id, old_file);
     assert_eq!(files[0].show_profile_id, Some(profile_id));
     assert_eq!(recycled_file(bin.path(), relative), b"old episode");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    );
+    server.verify().await;
 }
 
 #[tokio::test]

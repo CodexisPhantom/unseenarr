@@ -1550,3 +1550,189 @@ async fn manual_removal_without_an_open_obligation_needs_no_confirmation() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+#[tokio::test]
+async fn manual_removal_with_a_corrupt_obligation_needs_confirmation() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "corrupt-obligation".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let row = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: db::entities::downloads::ActiveModel = row.into();
+    active.seed_obligation = Set(Some(json!({ "minimumRatio": "1.5" })));
+    active.update(&app.state.db).await.unwrap();
+
+    let path = format!("/api/v1/queue/{}", download.id);
+    let (status, body) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "seeding_obligation");
+
+    let (status, body) = app
+        .owner(Method::DELETE, &format!("{path}?confirm=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "removed"
+    );
+    let (entries, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("queue.removed".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    let data = entries[0].data.as_ref().expect("queue.removed payload");
+    assert_eq!(data["confirmed"], true);
+    assert_eq!(data["seedObligationOpen"], true);
+}
+
+#[tokio::test]
+async fn confirmed_removal_with_client_deletes_the_torrent() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, 0.5, 1_000_000, 120, "downloading").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    let download = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+
+    let query = format!("/api/v1/queue/{}?removeFromClient=true", download.id);
+    let (status, body) = app.owner(Method::DELETE, &query, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = app
+        .owner(Method::DELETE, &format!("{query}&confirm=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "removed"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn confirmed_removal_with_an_unreachable_client_leaves_the_row() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    let download = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!(
+                "/api/v1/queue/{}?removeFromClient=true&confirm=true",
+                download.id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "downloading"
+    );
+    server.verify().await;
+}

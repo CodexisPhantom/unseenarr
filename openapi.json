@@ -19425,10 +19425,7 @@
             "description": "Absent keeps the stored value; `null` clears it."
           },
           "seedRule": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "`both` or `either` (issue #738). Absent keeps the stored rule."
           },
           "seedTimeMinutes": {
@@ -19710,10 +19707,7 @@
             "description": "Absent keeps the stored seed ratio; `null` clears it."
           },
           "seedRule": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "`both` or `either` (issue #738). Absent keeps the stored rule."
           },
           "seedTimeMinutes": {

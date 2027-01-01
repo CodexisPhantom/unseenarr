@@ -5181,7 +5181,7 @@ export interface components {
              */
             seedRatio?: number | null;
             /** @description `both` or `either` (issue #738). Absent keeps the stored rule. */
-            seedRule?: string | null;
+            seedRule?: string;
             /**
              * Format: int32
              * @description Absent keeps the stored value; `null` clears it.
@@ -5283,7 +5283,7 @@ export interface components {
              */
             seedRatio?: number | null;
             /** @description `both` or `either` (issue #738). Absent keeps the stored rule. */
-            seedRule?: string | null;
+            seedRule?: string;
             /**
              * Format: int32
              * @description Absent keeps the stored seed time; `null` clears it.
