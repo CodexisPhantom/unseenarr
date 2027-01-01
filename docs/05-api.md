@@ -675,7 +675,8 @@ spaced by `search.missing_search_delay_ms`.
 request rows, newest first: `{ items, page, pageSize, total }` with the
 paging of the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
 `?indexerId=` narrows to one indexer, `?kind=` to `search`, `rss`, `grab`,
-`login` or `caps`, `?source=` to `interactive`, `automatic`, `rss` or `test`,
+`login` or `caps`, `?source=` to `interactive`, `automatic`, `rss`, `test`,
+`sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr` or `other`,
 and `?outcome=` to `ok` or `failed`; an unknown value answers 422. Each item
 carries `id`, `indexerId` (null after the indexer is deleted), `indexerName`,
 `kind`, `source`, `resultCount` (releases a search or RSS request returned;

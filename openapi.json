@@ -4708,7 +4708,7 @@
           {
             "name": "source",
             "in": "query",
-            "description": "Only rows from this source: `interactive`, `automatic`, `rss` or `test`.",
+            "description": "Only rows from this source: `interactive`, `automatic`, `rss`, `test`,\n`sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr` or\n`other`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -19500,7 +19500,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`interactive`, `automatic`, `rss` or `test`."
+            "description": "`interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`,\n`lidarr`, `readarr`, `whisparr`, `prowlarr` or `other`."
           }
         }
       },

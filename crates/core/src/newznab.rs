@@ -154,6 +154,9 @@ pub fn parse_caps(xml: &str) -> Result<Caps, NewznabError> {
         search: searching.and_then(|s| mode(s, "search")),
         movie_search: searching.and_then(|s| mode(s, "movie-search")),
         tv_search: searching.and_then(|s| mode(s, "tv-search")),
+        music_search: searching
+            .and_then(|s| mode(s, "music-search").or_else(|| mode(s, "audio-search"))),
+        book_search: searching.and_then(|s| mode(s, "book-search")),
         limits_max: limits.and_then(|n| n.attribute("max")?.parse().ok()),
         limits_default: limits.and_then(|n| n.attribute("default")?.parse().ok()),
         retention_days: retention.and_then(|n| n.attribute("days")?.parse().ok()),

@@ -81,6 +81,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0067IndexerLimits),
             Box::new(M0068IndexerSeedGoals),
             Box::new(M0069DefinitionRollbackHash),
+            Box::new(M0070IndexerHistoryAppSources),
         ]
     }
 }
@@ -4773,5 +4774,101 @@ impl MigrationTrait for M0069DefinitionRollbackHash {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "definitions", "rolled_back_hash").await
+    }
+}
+
+struct M0070IndexerHistoryAppSources;
+
+impl MigrationName for M0070IndexerHistoryAppSources {
+    fn name(&self) -> &str {
+        "m0070_indexer_history_app_sources"
+    }
+}
+
+/// The source of a feed request is the companion app that asked for it
+/// (issue #731, docs/04-database.md, "Indexer history"). SQLite cannot widen
+/// a CHECK in place, so the table is rebuilt and its rows are copied.
+const M0070_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS indexer_history_new;
+CREATE TABLE indexer_history_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    indexer_name text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('search', 'rss', 'grab', 'login', 'caps')),
+    source text NOT NULL CHECK (source IN ('interactive', 'automatic', 'rss', 'test', 'sonarr', 'radarr', 'lidarr', 'readarr', 'whisparr', 'prowlarr', 'other')),
+    result_count integer CHECK (result_count IS NULL OR result_count >= 0),
+    duration_ms integer NOT NULL CHECK (duration_ms >= 0),
+    outcome text NOT NULL CHECK (outcome IN ('ok', 'failed')),
+    created_at text NOT NULL
+);
+INSERT INTO indexer_history_new (id, indexer_id, indexer_name, kind, source, result_count, duration_ms, outcome, created_at)
+SELECT id, indexer_id, indexer_name, kind, source, result_count, duration_ms, outcome, created_at
+FROM indexer_history;
+DROP TABLE indexer_history;
+ALTER TABLE indexer_history_new RENAME TO indexer_history;
+CREATE INDEX IF NOT EXISTS indexer_history_created_at_idx
+    ON indexer_history (created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
+    ON indexer_history (indexer_id, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_kind_created_at_idx
+    ON indexer_history (kind, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
+    ON indexer_history (outcome, created_at);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0070_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS indexer_history_old;
+CREATE TABLE indexer_history_old (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    indexer_name text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('search', 'rss', 'grab', 'login', 'caps')),
+    source text NOT NULL CHECK (source IN ('interactive', 'automatic', 'rss', 'test')),
+    result_count integer CHECK (result_count IS NULL OR result_count >= 0),
+    duration_ms integer NOT NULL CHECK (duration_ms >= 0),
+    outcome text NOT NULL CHECK (outcome IN ('ok', 'failed')),
+    created_at text NOT NULL
+);
+INSERT INTO indexer_history_old (id, indexer_id, indexer_name, kind, source, result_count, duration_ms, outcome, created_at)
+SELECT id, indexer_id, indexer_name, kind,
+    CASE WHEN source IN ('interactive', 'automatic', 'rss', 'test') THEN source ELSE 'interactive' END,
+    result_count, duration_ms, outcome, created_at
+FROM indexer_history;
+DROP TABLE indexer_history;
+ALTER TABLE indexer_history_old RENAME TO indexer_history;
+CREATE INDEX IF NOT EXISTS indexer_history_created_at_idx
+    ON indexer_history (created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_indexer_id_created_at_idx
+    ON indexer_history (indexer_id, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_kind_created_at_idx
+    ON indexer_history (kind, created_at);
+CREATE INDEX IF NOT EXISTS indexer_history_outcome_created_at_idx
+    ON indexer_history (outcome, created_at);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0070IndexerHistoryAppSources {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0070_UP, "m0070_indexer_history_app_sources").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0070_DOWN, "m0070_indexer_history_app_sources").await
     }
 }

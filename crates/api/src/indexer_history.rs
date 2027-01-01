@@ -247,7 +247,9 @@ pub struct IndexerHistoryParams {
     indexer_id: Option<i32>,
     /// Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`.
     kind: Option<String>,
-    /// Only rows from this source: `interactive`, `automatic`, `rss` or `test`.
+    /// Only rows from this source: `interactive`, `automatic`, `rss`, `test`,
+    /// `sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr` or
+    /// `other`.
     source: Option<String>,
     /// Only rows with this outcome: `ok` or `failed`.
     outcome: Option<String>,
@@ -266,7 +268,8 @@ pub struct IndexerHistoryItem {
     pub indexer_name: String,
     /// `search`, `rss`, `grab`, `login` or `caps`.
     pub kind: String,
-    /// `interactive`, `automatic`, `rss` or `test`.
+    /// `interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`,
+    /// `lidarr`, `readarr`, `whisparr`, `prowlarr` or `other`.
     pub source: String,
     /// Releases a search or RSS request returned; null for the other kinds.
     pub result_count: Option<i32>,
@@ -319,7 +322,10 @@ pub async fn list_history(
     };
     let source = match params.source.as_deref() {
         Some(value) => Some(Source::parse(value).ok_or_else(|| {
-            Problem::validation("source", "must be interactive, automatic, rss or test")
+            Problem::validation(
+                "source",
+                "must be interactive, automatic, rss, test, sonarr, radarr, lidarr, readarr, whisparr, prowlarr or other",
+            )
         })?),
         None => None,
     };

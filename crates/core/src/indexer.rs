@@ -187,6 +187,8 @@ pub struct Caps {
     pub search: Option<SearchMode>,
     pub movie_search: Option<SearchMode>,
     pub tv_search: Option<SearchMode>,
+    pub music_search: Option<SearchMode>,
+    pub book_search: Option<SearchMode>,
     /// Maximum and default result limits from `<limits max= default=/>`.
     pub limits_max: Option<u32>,
     pub limits_default: Option<u32>,
@@ -359,6 +361,10 @@ pub struct FeedPage<T> {
 /// kind.
 #[async_trait]
 pub trait Indexer: Send + Sync {
+    /// The release protocol the implementation serves.
+    fn protocol(&self) -> Protocol {
+        Protocol::Torrent
+    }
     async fn caps(&self) -> Result<Caps, IndexerError>;
     async fn search_movie(
         &self,
@@ -507,6 +513,10 @@ impl TorznabIndexer {
 
 #[async_trait]
 impl Indexer for TorznabIndexer {
+    fn protocol(&self) -> Protocol {
+        Protocol::Torrent
+    }
+
     async fn caps(&self) -> Result<Caps, IndexerError> {
         self.client.caps().await
     }
@@ -605,6 +615,10 @@ impl NewznabIndexer {
 
 #[async_trait]
 impl Indexer for NewznabIndexer {
+    fn protocol(&self) -> Protocol {
+        Protocol::Usenet
+    }
+
     async fn caps(&self) -> Result<Caps, IndexerError> {
         self.client.caps().await
     }

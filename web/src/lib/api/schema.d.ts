@@ -5213,7 +5213,10 @@ export interface components {
              * @description Releases a search or RSS request returned; null for the other kinds.
              */
             resultCount?: number | null;
-            /** @description `interactive`, `automatic`, `rss` or `test`. */
+            /**
+             * @description `interactive`, `automatic`, `rss`, `test`, `sonarr`, `radarr`,
+             *     `lidarr`, `readarr`, `whisparr`, `prowlarr` or `other`.
+             */
             source: string;
         };
         IndexerHistoryPage: {
@@ -11972,7 +11975,11 @@ export interface operations {
                 indexerId?: number;
                 /** @description Only rows of this kind: `search`, `rss`, `grab`, `login` or `caps`. */
                 kind?: string;
-                /** @description Only rows from this source: `interactive`, `automatic`, `rss` or `test`. */
+                /**
+                 * @description Only rows from this source: `interactive`, `automatic`, `rss`, `test`,
+                 *     `sonarr`, `radarr`, `lidarr`, `readarr`, `whisparr`, `prowlarr` or
+                 *     `other`.
+                 */
                 source?: string;
                 /** @description Only rows with this outcome: `ok` or `failed`. */
                 outcome?: string;
