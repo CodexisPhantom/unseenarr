@@ -81,6 +81,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0067IndexerLimits),
             Box::new(M0068IndexerSeedGoals),
             Box::new(M0069DefinitionRollbackHash),
+            Box::new(M0070SeedObligations),
         ]
     }
 }
@@ -4773,5 +4774,46 @@ impl MigrationTrait for M0069DefinitionRollbackHash {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "definitions", "rolled_back_hash").await
+    }
+}
+
+struct M0070SeedObligations;
+
+impl MigrationName for M0070SeedObligations {
+    fn name(&self) -> &str {
+        "m0070_seed_obligations"
+    }
+}
+
+/// Per-indexer seed obligation rules and the seeding obligation stored with
+/// each torrent download (issue #738, docs/04-database.md). An indexer
+/// without a rule keeps both minima required, and existing download rows
+/// have no obligation.
+#[async_trait::async_trait]
+impl MigrationTrait for M0070SeedObligations {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "seed_rule",
+            "ALTER TABLE indexers ADD COLUMN seed_rule text NOT NULL DEFAULT 'both' CHECK (seed_rule IN ('either', 'both'))",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seed_obligation",
+            "ALTER TABLE downloads ADD COLUMN seed_obligation json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "seed_obligation").await?;
+        drop_column_if_exists(manager, "indexers", "seed_rule").await
     }
 }

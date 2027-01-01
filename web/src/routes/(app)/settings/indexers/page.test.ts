@@ -65,6 +65,7 @@ const indexer: Indexer = {
 	grabLimit: 0,
 	grabLimitPeriod: 'day',
 	requestTimeoutSeconds: 30,
+	seedRule: 'both',
 	consecutiveFailures: 0,
 	backoffUntil: null,
 	enabled: true,

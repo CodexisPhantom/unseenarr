@@ -531,6 +531,15 @@ Rules of the client in `core` (`qbittorrent.rs`):
   when set) to qBittorrent with `torrents/setShareLimits`. An unset goal is
   sent as -2, which keeps the client's global limit, and an indexer with no
   goal sends no share limit call.
+- A torrent grab also stores the seeding obligation on the download row. The
+  minimums come from `minimumratio` and `minimumseedtime` in the Torznab
+  feed, else from the literal `text` or `case` `*` field of a definition
+  linked to the indexer. The indexer's `seed_ratio`, `seed_time_minutes` (or
+  `season_pack_seed_time_minutes` for a season pack) and `seed_rule` override
+  them. `seed_rule` is `both` (default) or `either`. With `both`, a ratio and
+  a time minimum are both required; with `either`, one is enough. A seed time
+  minimum uses the client-reported `seeding_time` and counts only while the
+  client reports a seeding state.
 - A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
   an active download. The poller keeps it in `Downloading`, not completed and
   not lost, and does not count its time toward the stall limit.
@@ -550,8 +559,10 @@ Rules of the client in `core` (`qbittorrent.rs`):
   torrent of a client
   with the option on, on each poll, and deletes a finished torrent only
   after listing it again in the same call, so a torrent that resumed seeding
-  since the first listing is left alone. With the option off no delete call
-  is sent for an imported torrent.
+  since the first listing is left alone. A torrent with an open seeding
+  obligation on any imported row for it is never deleted, even when the
+  client reports seeding finished. With the option off no delete call is sent
+  for an imported torrent.
 
 ## SABnzbd (M9)
 

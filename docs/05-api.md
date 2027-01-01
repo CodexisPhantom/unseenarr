@@ -302,10 +302,15 @@ entry uses the same key as scoring: the row's movie or show and its normalized
 release title. The download moves to `Removed` through the state machine. A
 removal while an import is in progress answers 409 `import_in_progress` and
 changes nothing; a missing or final row answers 404; a failure to delete from
-the client answers 502 and leaves the row unchanged. The 204 response has no
-body and does not say whether the client item was kept, so the remove dialog
-cannot show that difference without an API change. The `queue.removed` audit
-event records `removeFromClient` as whether the item was deleted,
+the client answers 502 and leaves the row unchanged. When the torrent still
+has an open seeding obligation, a removal without `confirm=true` answers 409
+`seeding_obligation` and leaves the row unchanged; the detail names the
+obligation. `confirm` defaults to false. A confirmed removal proceeds and the
+`queue.removed` audit event records `confirmed`, `seedObligationOpen` and the
+stored `seedObligation` object when one is open. The 204 response has no body
+and does not say whether the client item was kept, so the remove dialog cannot
+show that difference without an API change. The `queue.removed` audit event
+records `removeFromClient` as whether the item was deleted,
 `removeFromClientRequested` as the request value, and `clientItemKept` when a
 requested delete left the item in the client.
 
@@ -528,7 +533,7 @@ change to several indexers in one transaction. The body carries `ids`
 `proxyId`, `enableRss`, `enableAutomaticSearch`,
 `enableInteractiveSearch`, `queryLimit`, `queryLimitPeriod`, `grabLimit`,
 `grabLimitPeriod`, `requestTimeoutSeconds`, `minimumSeeders`, `seedRatio`,
-`seedTimeMinutes`, `seasonPackSeedTimeMinutes`, `preferMagnet` and the tag
+`seedTimeMinutes`, `seasonPackSeedTimeMinutes`, `seedRule`, `preferMagnet` and the tag
 fields `tags`, `addTags` and `removeTags`. An absent field keeps the stored
 value on every indexer. `proxyId: null` connects directly and a null seed
 goal clears it. `priority` must be from 1 to 50, limits and timeout follow

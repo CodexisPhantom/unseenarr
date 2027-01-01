@@ -11,6 +11,7 @@ use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
 use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1389,4 +1390,163 @@ async fn delete_queue_item_without_a_client_does_not_keep_a_client_item() {
     assert_eq!(data["removeFromClient"], false);
     assert_eq!(data["removeFromClientRequested"], true);
     assert_eq!(data["clientItemKept"], false);
+}
+
+#[tokio::test]
+async fn manual_removal_with_an_open_obligation_needs_confirmation_and_is_audited() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(172_800), SeedRule::Both).expect("obligation");
+    let download = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "open-obligation".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+
+    let path = format!("/api/v1/queue/{}", download.id);
+    let (status, body) = app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "seeding_obligation");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("minimum ratio 1.5"), "{detail}");
+    assert!(
+        detail.contains("minimum seed time 172800 seconds"),
+        "{detail}"
+    );
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "downloading"
+    );
+    let (entries, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("queue.removed".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(
+        entries.is_empty(),
+        "a refused removal is not recorded as removed"
+    );
+
+    let (status, body) = app
+        .owner(Method::DELETE, &format!("{path}?confirm=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "removed"
+    );
+    let (entries, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("queue.removed".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    let data = entries[0].data.as_ref().expect("queue.removed payload");
+    assert_eq!(data["confirmed"], true);
+    assert_eq!(data["seedObligationOpen"], true);
+    assert_eq!(
+        data["seedObligation"],
+        json!({
+            "minimumRatio": 1.5,
+            "minimumSeedTimeSeconds": 172800,
+            "rule": "both"
+        })
+    );
+}
+
+#[tokio::test]
+async fn manual_removal_without_an_open_obligation_needs_no_confirmation() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": TORRENT_HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": "radarr",
+            "state": "stoppedUP",
+            "progress": 1.0,
+            "ratio": 2.0,
+            "seeding_time": 172_800,
+            "ratio_limit": 1.0,
+            "seeding_time_limit": -1,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    let download = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/queue/{}?removeFromClient=false", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }

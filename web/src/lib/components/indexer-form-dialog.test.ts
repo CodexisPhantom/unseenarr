@@ -36,6 +36,7 @@ const existing: Indexer = {
 	seedRatio: 1.5,
 	seedTimeMinutes: 120,
 	seasonPackSeedTimeMinutes: 240,
+	seedRule: 'both',
 	consecutiveFailures: 0,
 	backoffUntil: null,
 	enabled: true,
@@ -255,6 +256,7 @@ describe('indexer-form-dialog', () => {
 		await fireEvent.input(ratio, { target: { value: '1.5' } });
 		await fireEvent.input(seedTime, { target: { value: '90' } });
 		await fireEvent.input(packTime, { target: { value: '360' } });
+		await chooseSelect('indexer-seed-rule', 'Either ratio or time');
 		await fireEvent.click(magnet);
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
@@ -267,6 +269,7 @@ describe('indexer-form-dialog', () => {
 						seedRatio: 1.5,
 						seedTimeMinutes: 90,
 						seasonPackSeedTimeMinutes: 360,
+						seedRule: 'either',
 						preferMagnet: false
 					})
 				})

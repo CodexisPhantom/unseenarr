@@ -14,6 +14,7 @@ use db::entities::download_clients;
 use unseenarr_core::download::{
     ClientHealth, DownloadState, Observation, PollSettings, Tracking, poll,
 };
+use unseenarr_core::seed_obligation::SeedObligation;
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
@@ -609,16 +610,32 @@ async fn remove_completed(state: &AppState) {
             return;
         }
     };
-    let mut by_client: HashMap<i32, (download_clients::Model, Vec<String>)> = HashMap::new();
+    type ImportedRows = Vec<(String, Option<SeedObligation>)>;
+    let mut by_client: HashMap<i32, (download_clients::Model, ImportedRows)> = HashMap::new();
     for row in imported {
         let Some(client) = row.client else { continue };
+        let key = db::downloads::client_item_key(&client.kind, &row.download.client_download_id);
+        let obligation = db::downloads::seed_obligation_of(&row.download);
         by_client
             .entry(client.id)
             .or_insert_with(|| (client, Vec::new()))
             .1
-            .push(row.download.client_download_id);
+            .push((key, obligation));
     }
-    for (client, keys) in by_client.values() {
+    for (client, entries) in by_client.values() {
+        let mut obligations: HashMap<String, Vec<SeedObligation>> = HashMap::new();
+        let mut keys: Vec<String> = Vec::with_capacity(entries.len());
+        for (key, obligation) in entries {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+            if let Some(obligation) = obligation {
+                obligations
+                    .entry(key.clone())
+                    .or_default()
+                    .push(*obligation);
+            }
+        }
         let connected = match connect(state, client) {
             Ok(connected) => connected,
             Err(problem) => {
@@ -651,12 +668,15 @@ async fn remove_completed(state: &AppState) {
             .collect();
         let mut finished: Vec<String> = keys
             .iter()
-            .map(|key| db::downloads::client_item_key(&client.kind, key))
             .filter(|hash| {
-                by_hash
-                    .get(hash)
-                    .is_some_and(unseenarr_core::qbittorrent::Torrent::seeding_finished)
+                by_hash.get(*hash).is_some_and(|torrent| {
+                    torrent.seeding_finished()
+                        && obligations.get(*hash).is_none_or(|list| {
+                            list.iter().all(|obligation| obligation.is_met_by(torrent))
+                        })
+                })
             })
+            .cloned()
             .collect();
         finished.sort();
         finished.dedup();
@@ -692,15 +712,13 @@ async fn remove_completed(state: &AppState) {
         if finished.is_empty() {
             continue;
         }
-        match qb
-            .delete(
-                &client.category,
-                &finished,
-                true,
-                unseenarr_core::qbittorrent::Torrent::seeding_finished,
-            )
-            .await
-        {
+        let keep = |torrent: &unseenarr_core::qbittorrent::Torrent| {
+            torrent.seeding_finished()
+                && obligations
+                    .get(&db::downloads::client_item_key(&client.kind, &torrent.hash))
+                    .is_none_or(|list| list.iter().all(|obligation| obligation.is_met_by(torrent)))
+        };
+        match qb.delete(&client.category, &finished, true, keep).await {
             Ok(deleted) => {
                 if !deleted.is_empty() {
                     tracing::info!(

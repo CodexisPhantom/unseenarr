@@ -414,6 +414,8 @@ fn cached_release(
         guid: format!("guid:{title}"),
         title: title.into(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
         download_url: Some(DOWNLOAD_URL.into()),
         magnet_url: Some(MAGNET.into()),
         info_hash: Some(HASH.into()),

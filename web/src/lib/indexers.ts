@@ -7,6 +7,7 @@ export type IndexerStat = components['schemas']['IndexerStat'];
 export type IndexerLimitUse = components['schemas']['LimitUse'];
 export type IndexerKind = 'torznab' | 'newznab';
 export type LimitPeriod = 'hour' | 'day';
+export type SeedRule = 'either' | 'both';
 
 export const INDEXER_PERIODS = [
   { value: 'hour', label: 'Last hour' },
@@ -48,6 +49,15 @@ export const INDEXER_LIMIT_PERIODS: readonly { value: LimitPeriod; label: string
   { value: 'hour', label: 'Per hour' },
   { value: 'day', label: 'Per day' }
 ];
+
+export const SEED_RULES: readonly { value: SeedRule; label: string }[] = [
+  { value: 'both', label: 'Both ratio and time' },
+  { value: 'either', label: 'Either ratio or time' }
+];
+
+export function isSeedRule(value: string): value is SeedRule {
+  return value === 'either' || value === 'both';
+}
 
 export function isLimitPeriod(value: string): value is LimitPeriod {
   return value === 'hour' || value === 'day';
@@ -106,6 +116,8 @@ export interface Draft {
   seedTimeMinutes: number | null;
   /** Seed time for season packs in minutes. Null falls back to `seedTimeMinutes`. */
   seasonPackSeedTimeMinutes: number | null;
+  /** How a seeding obligation combines the ratio and seed time minimums. */
+  seedRule: SeedRule;
   /** Add a magnet link when a release has both a magnet and a torrent file. */
   preferMagnet: boolean;
   enabled: boolean;
@@ -141,6 +153,7 @@ export function draftOf(indexer: Indexer | null): Draft {
     seedRatio: indexer?.seedRatio ?? null,
     seedTimeMinutes: indexer?.seedTimeMinutes ?? null,
     seasonPackSeedTimeMinutes: indexer?.seasonPackSeedTimeMinutes ?? null,
+    seedRule: indexer && isSeedRule(indexer.seedRule) ? indexer.seedRule : 'both',
     preferMagnet: indexer?.preferMagnet ?? true,
     enabled: indexer?.enabled ?? true,
     enableRss: indexer?.enableRss ?? true,
@@ -183,6 +196,9 @@ function validOptionalRatio(value: number | null): boolean {
 
 /** Why the seed goal fields cannot be saved, or an empty string. */
 function seedGoalProblem(draft: Draft): string {
+  if (!isSeedRule(draft.seedRule)) {
+    return 'Seed obligation rule is both or either.';
+  }
   if (!validOptionalWholeNumber(draft.minimumSeeders)) {
     return 'Minimum seeders is a whole number from 0 to 2147483647, or empty.';
   }
@@ -278,6 +294,7 @@ export function requestBody(draft: Draft) {
     seedRatio: draft.seedRatio,
     seedTimeMinutes: draft.seedTimeMinutes,
     seasonPackSeedTimeMinutes: draft.seasonPackSeedTimeMinutes,
+    seedRule: draft.seedRule,
     preferMagnet: draft.preferMagnet,
     enabled: draft.enabled,
     enableRss: draft.enableRss,

@@ -9181,6 +9181,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "confirm",
+            "in": "query",
+            "description": "Confirm removing the queue row when its torrent still has an open\nseeding obligation (default false). A removal without it answers 409\n`seeding_obligation`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9208,7 +9217,7 @@
             }
           },
           "409": {
-            "description": "A download import is in progress, or the stored client credentials cannot be read",
+            "description": "A download import is in progress, the stored client credentials cannot be read, or the torrent has an open seeding obligation and `confirm` is not set",
             "content": {
               "application/json": {
                 "schema": {
@@ -19106,6 +19115,7 @@
           "grabLimit",
           "grabLimitPeriod",
           "requestTimeoutSeconds",
+          "seedRule",
           "preferMagnet",
           "consecutiveFailures",
           "enabled",
@@ -19241,6 +19251,10 @@
             ],
             "format": "double",
             "description": "Seed ratio goal sent to qBittorrent when it adds a torrent from this\nindexer (issue #725). Null keeps the client's global rule."
+          },
+          "seedRule": {
+            "type": "string",
+            "description": "How a seeding obligation from this indexer combines its ratio and\nseed time minimums (issue #738): `both` (default) or `either`."
           },
           "seedTimeMinutes": {
             "type": [
@@ -19409,6 +19423,13 @@
             ],
             "format": "double",
             "description": "Absent keeps the stored value; `null` clears it."
+          },
+          "seedRule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`both` or `either` (issue #738). Absent keeps the stored rule."
           },
           "seedTimeMinutes": {
             "type": [
@@ -19687,6 +19708,13 @@
             ],
             "format": "double",
             "description": "Absent keeps the stored seed ratio; `null` clears it."
+          },
+          "seedRule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`both` or `either` (issue #738). Absent keeps the stored rule."
           },
           "seedTimeMinutes": {
             "type": [
@@ -22145,6 +22173,10 @@
             ],
             "format": "double",
             "description": "Seed ratio goal sent to qBittorrent. Absent or null keeps the\nclient's global rule."
+          },
+          "seedRule": {
+            "type": "string",
+            "description": "How a seeding obligation combines ratio and seed time (issue #738):\n`both` (default) or `either`."
           },
           "seedTimeMinutes": {
             "type": [

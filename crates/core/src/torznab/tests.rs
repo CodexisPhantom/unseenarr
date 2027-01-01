@@ -343,6 +343,47 @@ fn volume_factors_and_tags_become_indexer_flags() {
 }
 
 #[test]
+fn minimum_ratio_and_seed_time_are_read_from_feed_attributes() {
+    let parse = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    let release = parse(
+        &[
+            attr("minimumratio", "1.5"),
+            attr("minimumseedtime", "172800"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_ratio, Some(1.5));
+    assert_eq!(release.minimum_seed_time_seconds, Some(172_800));
+    // Zero is a stated minimum; negative and unreadable values are ignored.
+    let release = parse(&[attr("minimumratio", "0"), attr("minimumseedtime", "0")].concat());
+    assert_eq!(release.minimum_ratio, Some(0.0));
+    assert_eq!(release.minimum_seed_time_seconds, Some(0));
+    let release = parse(
+        &[
+            attr("minimumratio", "-1"),
+            attr("minimumseedtime", "-5"),
+            attr("minimumseedtime", "soon"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_ratio, None);
+    assert_eq!(release.minimum_seed_time_seconds, None);
+    let release = parse("");
+    assert_eq!(release.minimum_ratio, None);
+    assert_eq!(release.minimum_seed_time_seconds, None);
+}
+
+#[test]
 fn error_elements_are_named() {
     assert_eq!(parse_feed(ERROR_CREDENTIALS), Err(TorznabError::ApiKey));
     assert_eq!(parse_caps(ERROR_CREDENTIALS), Err(TorznabError::ApiKey));

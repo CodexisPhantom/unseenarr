@@ -588,6 +588,8 @@ pub async fn search_releases(
                                 guid: release.guid.clone(),
                                 title: release.title.clone(),
                                 indexer_flags: release.indexer_flags.clone(),
+                                minimum_ratio: release.minimum_ratio,
+                                minimum_seed_time_seconds: release.minimum_seed_time_seconds,
                                 download_url: release.download_url.clone(),
                                 magnet_url: release.magnet_url.clone(),
                                 info_hash: release.info_hash.clone(),
@@ -708,6 +710,8 @@ mod tests {
             group: None,
             password_protected: None,
             indexer_flags: Vec::new(),
+            minimum_ratio: None,
+            minimum_seed_time_seconds: None,
         }
     }
 

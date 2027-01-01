@@ -127,6 +127,8 @@ impl TestIndexer {
             group: None,
             password_protected: None,
             indexer_flags: vec![1],
+            minimum_ratio: None,
+            minimum_seed_time_seconds: None,
         }
     }
 }

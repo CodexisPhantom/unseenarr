@@ -388,6 +388,7 @@ mod tests {
                 seed_ratio: None,
                 seed_time_minutes: None,
                 season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
                 prefer_magnet: true,
                 tags: vec![],
             },

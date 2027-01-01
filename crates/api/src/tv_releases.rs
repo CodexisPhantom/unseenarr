@@ -1006,6 +1006,8 @@ pub(crate) async fn search_tv(
                     guid: release.guid.clone(),
                     title: release.title.clone(),
                     indexer_flags: release.indexer_flags.clone(),
+                    minimum_ratio: release.minimum_ratio,
+                    minimum_seed_time_seconds: release.minimum_seed_time_seconds,
                     download_url: release.download_url.clone(),
                     magnet_url: release.magnet_url.clone(),
                     info_hash: release.info_hash.clone(),

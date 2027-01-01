@@ -26,7 +26,7 @@ pub use crate::indexer::{
 use crate::http::UrlError;
 
 /// One result item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub title: String,
     pub guid: String,
@@ -43,6 +43,11 @@ pub struct Release {
     /// Radarr indexer flags (`G_Freeleech` is 1, `G_Internal` is 32),
     /// derived from the volume factors and tags in the feed.
     pub indexer_flags: Vec<i32>,
+    /// Tracker minimum ratio from `minimumratio`, when the feed states one.
+    pub minimum_ratio: Option<f64>,
+    /// Tracker minimum seed time in seconds from `minimumseedtime`, when the
+    /// feed states one.
+    pub minimum_seed_time_seconds: Option<i64>,
 }
 
 pub struct TorznabClient {
@@ -220,6 +225,22 @@ fn release(item: Node) -> Option<Release> {
         return None;
     }
     let number = |name: &str| attrs(item, name).next().and_then(|v| v.parse::<u64>().ok());
+    let ratio = |name: &str| {
+        attrs(item, name)
+            .find_map(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let seconds = |name: &str| {
+        attrs(item, name).find_map(|value| {
+            let text = value.trim();
+            text.parse::<i64>().ok().or_else(|| {
+                text.parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map(|value| value as i64)
+            })
+        })
+    };
     let mut categories: Vec<u32> = attrs(item, "category")
         .filter_map(|v| v.parse().ok())
         .collect();
@@ -253,6 +274,8 @@ fn release(item: Node) -> Option<Release> {
         download_url,
         magnet_url,
         indexer_flags: indexer_flags(item),
+        minimum_ratio: ratio("minimumratio"),
+        minimum_seed_time_seconds: seconds("minimumseedtime").filter(|seconds| *seconds >= 0),
         title,
     })
 }

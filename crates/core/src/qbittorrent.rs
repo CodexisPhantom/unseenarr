@@ -249,6 +249,17 @@ impl ShareLimits {
 }
 
 impl Torrent {
+    /// True when the client reports the torrent complete and seeding:
+    /// uploading, stalled, queued, forced or paused after completion.
+    pub fn is_seeding(&self) -> bool {
+        self.progress.is_finite()
+            && self.progress >= 1.0
+            && matches!(
+                self.state.as_str(),
+                "uploading" | "stalledUP" | "forcedUP" | "queuedUP" | "pausedUP" | "stoppedUP"
+            )
+    }
+
     /// True while qBittorrent is checking the files of the torrent.
     pub fn is_checking(&self) -> bool {
         matches!(

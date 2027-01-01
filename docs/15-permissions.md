@@ -28,11 +28,11 @@ in `crates/core` compares this table with the enum.
 | `search:run` | Start a manual or automatic search, including the free-text search across indexers |
 | `release:grab` | Send a chosen release to a download client; a free-text match to a library movie or show also needs this permission in the target's library |
 | `queue:read` | See downloads and their progress |
-| `queue:manage` | Remove, retry or blocklist downloads; match a failed import to a movie or show, and map a failed TV import's files to episodes; send a free-text release with no library match to a download client |
+| `queue:manage` | Remove, retry or blocklist downloads; confirm a removal with an open seeding obligation; match a failed import to a movie or show, and map a failed TV import's files to episodes; send a free-text release with no library match to a download client |
 | `import:run` | Adopt a library folder; import files from a folder on the server (a download client's local path only with `import:run` in every library); run an import from Radarr/Sonarr/Prowlarr. An import adds new root folders only with `settings:manage` |
 | `subtitles:manage` | Create, edit and delete language profiles; set the language profile of a movie and the default profile; scan for, search, download and delete subtitles (M10) |
 | `indexers:read` | See indexers without secrets |
-| `indexers:manage` | Create, edit, delete and test indexers |
+| `indexers:manage` | Create, edit, delete and test indexers, including seeding rules |
 | `clients:read` | See download clients without secrets |
 | `clients:manage` | Create, edit, delete and test download clients |
 | `profiles:read` | See quality profiles, qualities, quality definitions, custom formats and the TRaSH guide browser |
@@ -309,7 +309,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /download-clients` | `clients:read` |
 | `POST /download-clients`, `PATCH /download-clients/{id}`, `DELETE /download-clients/{id}`, `POST /download-clients/{id}/test` | `clients:manage` |
 | `GET /queue`, `GET /history` | `queue:read` |
-| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `GET /queue/{id}/files`, `GET /blocklist`, `DELETE /blocklist/{id}` | `queue:manage` |
+| `DELETE /queue/{id}` (including `confirm=true` for an open seeding obligation), `POST /queue/{id}/retry`, `GET /queue/{id}/files`, `GET /blocklist`, `DELETE /blocklist/{id}` | `queue:manage` |
 | `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie and show pickers |
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
