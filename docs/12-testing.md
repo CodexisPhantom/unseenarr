@@ -52,7 +52,10 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
   (with the other dashboard reads and the ICS feed, inventoried like
   Radarr's).
 - `fixtures/prowlarr`: v1 GET /api/v1/indexer and GET /api/v1/system/status
-  answers, shaped from the API schema.
+  answers, shaped from the API schema, and the pinned Prowlarr OpenAPI
+  document `openapi-3.2.1.5871.json`. The contract test in
+  `crates/arr-compat/tests/prowlarr_schema.rs` validates the v1 DTOs against
+  it, and `crates/api/tests/prowlarr_api.rs` checks the live responses.
 - `fixtures/ai/hostile_media.json`: hostile release names and file names that
   ask a model to widen its tools or skip approval. The injection tests feed
   them through the real tool allow-list and approval code with a fake
@@ -95,8 +98,9 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
    Sonarr document answers `200` to every write, so our `201` creates and
    `204` series delete are listed as status deviations in
    `crates/arr-compat/tests/sonarr_schema.rs` rather than matching it.
-2. Schema check: each of our responses validates against the pinned Radarr
-   or Sonarr OpenAPI document. No field in the upstream schema is omitted.
+2. Schema check: each of our responses validates against the pinned Radarr,
+   Sonarr or Prowlarr OpenAPI document. No field in the upstream schema is
+   omitted.
 3. Shape check: for the same request, our response has the same set of keys
    and types as the recorded (or schema-shaped) one.
 4. Client check: one test per app replays the exact request sequence that
