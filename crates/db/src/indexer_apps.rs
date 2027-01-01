@@ -252,26 +252,25 @@ pub async fn links_for(
 }
 
 /// Inserts or updates the link that says Unseenarr owns `app_indexer_id`
-/// in `app_id` for the local indexer named `local_name`.
+/// in `app_id` for the local indexer `local_indexer_id` named `local_name`.
 pub async fn link_put(
     db: &DatabaseConnection,
     app_id: i32,
     app_indexer_id: i32,
     indexer_id: Option<i32>,
+    local_indexer_id: i32,
     local_name: &str,
     source: &str,
 ) -> Result<(), DbErr> {
     let now = crate::now();
     let txn = db.begin().await?;
     // A local indexer has one feed per app; replace an old remote id.
-    if let Some(indexer_id) = indexer_id {
-        indexer_app_links::Entity::delete_many()
-            .filter(indexer_app_links::Column::AppId.eq(app_id))
-            .filter(indexer_app_links::Column::IndexerId.eq(indexer_id))
-            .filter(indexer_app_links::Column::AppIndexerId.ne(app_indexer_id))
-            .exec(&txn)
-            .await?;
-    }
+    indexer_app_links::Entity::delete_many()
+        .filter(indexer_app_links::Column::AppId.eq(app_id))
+        .filter(indexer_app_links::Column::LocalIndexerId.eq(local_indexer_id))
+        .filter(indexer_app_links::Column::AppIndexerId.ne(app_indexer_id))
+        .exec(&txn)
+        .await?;
     indexer_app_links::Entity::delete_many()
         .filter(indexer_app_links::Column::AppId.eq(app_id))
         .filter(indexer_app_links::Column::AppIndexerId.eq(app_indexer_id))
@@ -281,6 +280,7 @@ pub async fn link_put(
         app_id: Set(app_id),
         app_indexer_id: Set(app_indexer_id),
         indexer_id: Set(indexer_id),
+        local_indexer_id: Set(local_indexer_id),
         local_name: Set(local_name.to_owned()),
         source: Set(source.to_owned()),
         created_at: Set(now.clone()),
@@ -289,6 +289,16 @@ pub async fn link_put(
     .insert(&txn)
     .await?;
     txn.commit().await?;
+    Ok(())
+}
+
+/// Drops every link of one app entry, for example when its URL changes to
+/// another app instance.
+pub async fn clear_links(db: &DatabaseConnection, app_id: i32) -> Result<(), DbErr> {
+    indexer_app_links::Entity::delete_many()
+        .filter(indexer_app_links::Column::AppId.eq(app_id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -362,10 +372,10 @@ mod tests {
         )
         .await
         .unwrap();
-        link_put(&db, app.model.id, 11, Some(5), "Tracker", LINK_CREATED)
+        link_put(&db, app.model.id, 11, Some(5), 5, "Tracker", LINK_CREATED)
             .await
             .unwrap();
-        link_put(&db, app.model.id, 22, Some(5), "Tracker", LINK_CREATED)
+        link_put(&db, app.model.id, 22, Some(5), 5, "Tracker", LINK_CREATED)
             .await
             .unwrap();
         let links = links_for(&db, app.model.id).await.unwrap();

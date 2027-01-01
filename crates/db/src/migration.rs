@@ -5006,15 +5006,18 @@ CREATE TABLE IF NOT EXISTS indexer_app_links (
     app_id integer NOT NULL REFERENCES indexer_apps (id) ON DELETE CASCADE,
     app_indexer_id integer NOT NULL,
     indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    local_indexer_id integer NOT NULL,
     local_name text NOT NULL,
     source text NOT NULL CHECK (source IN ('created', 'taken_over')),
     created_at text NOT NULL,
     updated_at text NOT NULL,
     PRIMARY KEY (app_id, app_indexer_id),
-    UNIQUE (app_id, indexer_id)
+    UNIQUE (app_id, local_indexer_id)
 );
 CREATE INDEX IF NOT EXISTS indexer_app_links_indexer_id_idx
     ON indexer_app_links (indexer_id);
+CREATE INDEX IF NOT EXISTS indexer_app_links_local_indexer_id_idx
+    ON indexer_app_links (local_indexer_id);
 "#;
 
 #[async_trait::async_trait]

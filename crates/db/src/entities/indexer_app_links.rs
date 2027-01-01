@@ -9,6 +9,8 @@ pub struct Model {
     pub app_indexer_id: i32,
     /// The local indexer, or null after it was deleted.
     pub indexer_id: Option<i32>,
+    /// The local indexer id this link was made for, kept after deletion.
+    pub local_indexer_id: i32,
     /// The local indexer name when the link was last written.
     pub local_name: String,
     /// `created` or `taken_over`.
