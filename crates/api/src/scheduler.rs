@@ -483,6 +483,12 @@ impl Scheduler {
             })
         });
 
+        let cross_seed_state = state.clone();
+        let cross_seed: TaskHandler = Arc::new(move || {
+            let state = cross_seed_state.clone();
+            Box::pin(async move { crate::cross_seed::run(&state).await.map(|()| None) })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -568,6 +574,11 @@ impl Scheduler {
                         max_seconds: None,
                     },
                     definitions_update,
+                ),
+                Task::new(
+                    crate::cross_seed::TASK_NAME,
+                    Interval::Fixed(crate::cross_seed::SCAN_INTERVAL_SECONDS),
+                    cross_seed,
                 ),
                 Task::new(
                     crate::recycle_bin::CLEANUP_TASK,

@@ -500,6 +500,9 @@ impl Poller {
         }
 
         remove_completed(state).await;
+        if let Err(error) = crate::cross_seed::after_poll(state).await {
+            tracing::warn!(%error, "cross-seed after poll failed");
+        }
         Ok(Summary {
             active,
             changed,
@@ -525,7 +528,7 @@ async fn delete_from_client(
     let connected = connect(state, client).map_err(|problem| problem.title.clone())?;
     match connected {
         ConnectedClient::Qbittorrent(qb) => {
-            qb.delete(&client.category, &[key.to_owned()], true, |_| true)
+            qb.delete_keeping_shared_files(&client.category, &[key.to_owned()], |_| true)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -790,7 +793,10 @@ async fn remove_completed(state: &AppState) {
                     .get(&key)
                     .is_none_or(|obligations| obligations.is_met_by(torrent))
         };
-        match qb.delete(&client.category, &finished, true, keep).await {
+        match qb
+            .delete_keeping_shared_files(&client.category, &finished, keep)
+            .await
+        {
             Ok(deleted) => {
                 if !deleted.is_empty() {
                     tracing::info!(

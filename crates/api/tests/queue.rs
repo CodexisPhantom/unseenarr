@@ -1736,3 +1736,81 @@ async fn confirmed_removal_with_an_unreachable_client_leaves_the_row() {
     );
     server.verify().await;
 }
+
+#[tokio::test]
+async fn deleting_a_queue_torrent_keeps_files_a_cross_seed_torrent_uses() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let other = "2222222222222222222222222222222222222222";
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", "radarr"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": TORRENT_HASH,
+                "name": "Shared",
+                "category": "radarr",
+                "state": "downloading",
+                "progress": 0.5,
+                "size": 10_000_000_000_i64,
+                "content_path": "/downloads/Shared/Shared.mkv",
+            },
+            {
+                "hash": other,
+                "name": "Shared",
+                "category": "radarr",
+                "state": "uploading",
+                "progress": 1.0,
+                "size": 10_000_000_000_i64,
+                "content_path": "/downloads/Shared/Shared.mkv",
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains(TORRENT_HASH))
+        .and(body_string_contains("deleteFiles=false"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains("deleteFiles=true"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/queue/{}?removeFromClient=true", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    server.verify().await;
+}

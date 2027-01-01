@@ -358,6 +358,7 @@ async fn the_built_in_tasks_are_registered() {
             "ai.rules",
             "trash.sync",
             "definitions.sync",
+            "cross_seed.scan",
             "recycle_bin.cleanup",
             "movies.missing_search",
             "library.disk_scan",
@@ -372,7 +373,7 @@ async fn the_built_in_tasks_are_registered() {
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 20);
+    assert_eq!(rows.len(), 21);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(
         names,
@@ -382,6 +383,7 @@ async fn the_built_in_tasks_are_registered() {
             "ai.rules",
             "audit_log.prune",
             "backups.create",
+            "cross_seed.scan",
             "definitions.sync",
             "downloads.poll",
             "events.prune",
@@ -423,6 +425,7 @@ async fn the_built_in_tasks_are_registered() {
     assert_eq!(interval_of("rss.sync"), 1800);
     assert!(interval_of("trash.sync") >= 3600);
     assert_eq!(interval_of("definitions.sync"), 86400);
+    assert_eq!(interval_of("cross_seed.scan"), 21_600);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

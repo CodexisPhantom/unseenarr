@@ -88,6 +88,8 @@ pub struct Indexer {
     /// Use this indexer for interactive searches started by a user
     /// (issue #722).
     enable_interactive_search: bool,
+    /// Use this indexer as a target for cross-seeding (issue #746).
+    enable_cross_seed: bool,
     /// An indexer without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
     tags: Vec<i32>,
@@ -188,6 +190,10 @@ pub struct NewIndexer {
     enable_automatic_search: bool,
     #[serde(default = "default_true")]
     enable_interactive_search: bool,
+    /// Use this indexer as a target for cross-seeding (issue #746).
+    /// Defaults to false.
+    #[serde(default)]
+    enable_cross_seed: bool,
     #[serde(default)]
     tags: Vec<i32>,
 }
@@ -237,6 +243,8 @@ pub struct IndexerPatch {
     enable_rss: Option<bool>,
     enable_automatic_search: Option<bool>,
     enable_interactive_search: Option<bool>,
+    /// Use this indexer as a target for cross-seeding (issue #746).
+    enable_cross_seed: Option<bool>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
 }
@@ -265,6 +273,8 @@ pub struct IndexerBulkPatch {
     enable_rss: Option<bool>,
     enable_automatic_search: Option<bool>,
     enable_interactive_search: Option<bool>,
+    /// Use this indexer as a target for cross-seeding (issue #746).
+    enable_cross_seed: Option<bool>,
     query_limit: Option<i32>,
     query_limit_period: Option<String>,
     grab_limit: Option<i32>,
@@ -379,6 +389,11 @@ fn indexer_changes(before: &Indexer, after: &Indexer) -> Changes {
             before.enable_interactive_search,
             after.enable_interactive_search,
         )
+        .field(
+            "enableCrossSeed",
+            before.enable_cross_seed,
+            after.enable_cross_seed,
+        )
         .field("tags", &before.tags, &after.tags)
 }
 
@@ -433,6 +448,7 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         enable_rss: model.enable_rss,
         enable_automatic_search: model.enable_automatic_search,
         enable_interactive_search: model.enable_interactive_search,
+        enable_cross_seed: model.enable_cross_seed,
         tags: stored.tags,
         created_at: model.created_at,
     })
@@ -577,6 +593,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         enable_rss: new.enable_rss,
         enable_automatic_search: new.enable_automatic_search,
         enable_interactive_search: new.enable_interactive_search,
+        enable_cross_seed: new.enable_cross_seed,
         tags: new.tags,
     })
 }
@@ -751,6 +768,9 @@ pub async fn update_indexer(
             enable_interactive_search: body
                 .enable_interactive_search
                 .unwrap_or(current.model.enable_interactive_search),
+            enable_cross_seed: body
+                .enable_cross_seed
+                .unwrap_or(current.model.enable_cross_seed),
             tags: body.tags.unwrap_or_else(|| current.tags.clone()),
         };
         let updated = db::indexers::update_in(&txn, id, checked(merged, api_key)?)
@@ -964,6 +984,9 @@ pub async fn bulk_update_indexers(
                 enable_interactive_search: body
                     .enable_interactive_search
                     .unwrap_or(current.model.enable_interactive_search),
+                enable_cross_seed: body
+                    .enable_cross_seed
+                    .unwrap_or(current.model.enable_cross_seed),
                 tags,
             };
             let updated =

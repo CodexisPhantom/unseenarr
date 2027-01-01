@@ -1568,6 +1568,7 @@ impl Run<'_> {
                         enable_rss: item.enable_rss,
                         enable_automatic_search: item.enable_automatic_search,
                         enable_interactive_search: item.enable_interactive_search,
+                        enable_cross_seed: false,
                         tags: self.local_tags(&item.tags),
                     },
                 )
@@ -1677,6 +1678,7 @@ impl Run<'_> {
                                 enable_rss: item.enable_rss,
                                 enable_automatic_search: item.enable_automatic_search,
                                 enable_interactive_search: item.enable_interactive_search,
+                                enable_cross_seed: false,
                                 tags: Vec::new(),
                             },
                         )
@@ -2917,6 +2919,7 @@ impl SonarrRun<'_> {
                         enable_rss: item.enable_rss,
                         enable_automatic_search: item.enable_automatic_search,
                         enable_interactive_search: item.enable_interactive_search,
+                        enable_cross_seed: false,
                         tags: self.local_tags(&item.tags),
                     },
                 )

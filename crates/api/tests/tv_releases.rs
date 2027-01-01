@@ -372,6 +372,7 @@ async fn add_tagged_indexer(state: &AppState, server: &MockServer, tags: Vec<i32
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags,
         },
     )
@@ -413,6 +414,7 @@ async fn add_indexer_kind(
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -448,6 +450,7 @@ async fn add_spaced_indexer(state: &AppState, server: &MockServer, seconds: i32)
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -1780,6 +1783,7 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -1880,6 +1884,7 @@ async fn manual_season_search_groups_same_pack_and_grabs_the_alternate_source() 
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -2022,6 +2027,7 @@ async fn tv_proper_and_v2_do_not_group_with_the_original() {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -9500,6 +9506,7 @@ async fn a_failed_tv_download_retry_skips_an_indexer_with_automatic_search_off()
             enable_rss: true,
             enable_automatic_search: false,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )

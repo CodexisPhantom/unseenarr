@@ -43,6 +43,9 @@ pub struct Values {
     pub enable_automatic_search: bool,
     /// Use this indexer for interactive searches (issue #722).
     pub enable_interactive_search: bool,
+    /// Use this indexer as a target for cross-seeding (issue #746). Off by
+    /// default.
+    pub enable_cross_seed: bool,
     /// Minimum seconds between requests to this indexer, and floor under
     /// every back-off wait (issue #336). The API validates the range;
     /// imports pass 0.
@@ -94,6 +97,7 @@ impl fmt::Debug for Values {
             .field("enable_rss", &self.enable_rss)
             .field("enable_automatic_search", &self.enable_automatic_search)
             .field("enable_interactive_search", &self.enable_interactive_search)
+            .field("enable_cross_seed", &self.enable_cross_seed)
             .field("minimum_delay_seconds", &self.minimum_delay_seconds)
             .field("query_limit", &self.query_limit)
             .field("query_limit_period", &self.query_limit_period)
@@ -253,6 +257,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         enable_rss: Set(values.enable_rss),
         enable_automatic_search: Set(values.enable_automatic_search),
         enable_interactive_search: Set(values.enable_interactive_search),
+        enable_cross_seed: Set(values.enable_cross_seed),
         minimum_delay_seconds: Set(checked_minimum_delay(values.minimum_delay_seconds)),
         query_limit: Set(checked_limit(values.query_limit)),
         query_limit_period: Set(checked_period(&values.query_limit_period)),
@@ -317,6 +322,7 @@ pub async fn update_in(
     indexer.enable_rss = Set(values.enable_rss);
     indexer.enable_automatic_search = Set(values.enable_automatic_search);
     indexer.enable_interactive_search = Set(values.enable_interactive_search);
+    indexer.enable_cross_seed = Set(values.enable_cross_seed);
     indexer.minimum_delay_seconds = Set(checked_minimum_delay(values.minimum_delay_seconds));
     indexer.query_limit = Set(checked_limit(values.query_limit));
     indexer.query_limit_period = Set(checked_period(&values.query_limit_period));
@@ -578,6 +584,7 @@ mod tests {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             minimum_delay_seconds: 0,
             query_limit: 0,
             query_limit_period: "day".into(),
@@ -749,6 +756,7 @@ mod tests {
             enable_rss: values.enable_rss,
             enable_automatic_search: values.enable_automatic_search,
             enable_interactive_search: values.enable_interactive_search,
+            enable_cross_seed: values.enable_cross_seed,
             created_at: String::new(),
             rss_last_seen_guid: None,
             rss_last_seen_at: None,

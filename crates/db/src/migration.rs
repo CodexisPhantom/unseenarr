@@ -84,6 +84,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0070SeedObligations),
             Box::new(M0071IndexerRanking),
             Box::new(M0072IndexerHistoryAppSources),
+            // M0073 to M0075 are reserved for parallel branches.
+            Box::new(M0076CrossSeeding),
         ]
     }
 }
@@ -4964,5 +4966,90 @@ impl MigrationTrait for M0072IndexerHistoryAppSources {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         run_rebuild(manager, M0072_DOWN, "m0072_indexer_history_app_sources").await
+    }
+}
+struct M0076CrossSeeding;
+
+impl MigrationName for M0076CrossSeeding {
+    fn name(&self) -> &str {
+        "m0076_cross_seeding"
+    }
+}
+
+/// Cross-seed settings, checked releases and source tracking (issue #746,
+/// docs/04-database.md, "Cross-seed tables"). The per-indexer switch defaults
+/// off. `cross_seed_sources` remembers when a source torrent was searched or
+/// scanned. `cross_seeds` remembers every checked target release, its result
+/// and the seeding obligation of a torrent added to the client. The unique
+/// index makes a checked release one row per source and target indexer.
+#[async_trait::async_trait]
+impl MigrationTrait for M0076CrossSeeding {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "enable_cross_seed",
+            "ALTER TABLE indexers ADD COLUMN enable_cross_seed boolean NOT NULL DEFAULT FALSE",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS cross_seed_sources (
+    download_id integer PRIMARY KEY REFERENCES downloads (id) ON DELETE CASCADE,
+    searched_at text,
+    scanned_at text,
+    created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cross_seed_sources_scanned_at_idx
+    ON cross_seed_sources (scanned_at);
+
+CREATE TABLE IF NOT EXISTS cross_seeds (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    download_client_id integer REFERENCES download_clients (id) ON DELETE SET NULL,
+    source_download_id integer REFERENCES downloads (id) ON DELETE SET NULL,
+    source_indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    target_indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    source_hash text NOT NULL,
+    source_release_title text NOT NULL,
+    target_indexer_name text NOT NULL,
+    target_guid text NOT NULL,
+    target_release_title text NOT NULL,
+    target_info_hash text,
+    target_save_path text,
+    match_kind text CHECK (match_kind IS NULL OR match_kind IN ('exact', 'renamed', 'partial', 'no match')),
+    state text NOT NULL CHECK (state IN ('adding', 'seeding', 'incomplete', 'rejected', 'failed')),
+    reason text,
+    seed_obligation json,
+    created_at text NOT NULL,
+    updated_at text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cross_seeds_checked_idx
+    ON cross_seeds (download_client_id, source_hash, target_indexer_id, target_guid);
+CREATE INDEX IF NOT EXISTS cross_seeds_state_idx
+    ON cross_seeds (state);
+CREATE INDEX IF NOT EXISTS cross_seeds_source_idx
+    ON cross_seeds (download_client_id, source_hash);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS cross_seeds_source_idx; \
+             DROP INDEX IF EXISTS cross_seeds_state_idx; \
+             DROP INDEX IF EXISTS cross_seeds_checked_idx; \
+             DROP TABLE IF EXISTS cross_seeds; \
+             DROP INDEX IF EXISTS cross_seed_sources_scanned_at_idx; \
+             DROP TABLE IF EXISTS cross_seed_sources",
+        )
+        .await?;
+        drop_column_if_exists(manager, "indexers", "enable_cross_seed").await
     }
 }

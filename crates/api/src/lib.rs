@@ -18,6 +18,7 @@ mod calendar;
 mod collections;
 pub mod compat;
 mod compat_addresses;
+pub mod cross_seed;
 mod custom_formats;
 mod dashboard;
 pub mod definitions;

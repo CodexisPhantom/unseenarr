@@ -303,6 +303,7 @@ impl App {
                 enable_rss: true,
                 enable_automatic_search,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )

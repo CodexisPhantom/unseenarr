@@ -182,6 +182,7 @@ impl Fixture {
                 enable_rss,
                 enable_automatic_search: true,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )
@@ -1219,6 +1220,7 @@ impl Fixture {
                 enable_rss: true,
                 enable_automatic_search: true,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )

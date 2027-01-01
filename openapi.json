@@ -8219,8 +8219,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -19122,6 +19122,7 @@
           "enableRss",
           "enableAutomaticSearch",
           "enableInteractiveSearch",
+          "enableCrossSeed",
           "tags",
           "createdAt"
         ],
@@ -19156,6 +19157,10 @@
           "enableAutomaticSearch": {
             "type": "boolean",
             "description": "Use this indexer for automatic searches: missing search, search on\nadd and failed-download retry (issue #722)."
+          },
+          "enableCrossSeed": {
+            "type": "boolean",
+            "description": "Use this indexer as a target for cross-seeding (issue #746)."
           },
           "enableInteractiveSearch": {
             "type": "boolean",
@@ -19308,6 +19313,13 @@
               "boolean",
               "null"
             ]
+          },
+          "enableCrossSeed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Use this indexer as a target for cross-seeding (issue #746)."
           },
           "enableInteractiveSearch": {
             "type": [
@@ -19596,6 +19608,13 @@
               "boolean",
               "null"
             ]
+          },
+          "enableCrossSeed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Use this indexer as a target for cross-seeding (issue #746)."
           },
           "enableInteractiveSearch": {
             "type": [
@@ -22083,6 +22102,10 @@
           },
           "enableAutomaticSearch": {
             "type": "boolean"
+          },
+          "enableCrossSeed": {
+            "type": "boolean",
+            "description": "Use this indexer as a target for cross-seeding (issue #746).\nDefaults to false."
           },
           "enableInteractiveSearch": {
             "type": "boolean"
