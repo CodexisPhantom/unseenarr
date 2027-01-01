@@ -75,8 +75,16 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), TagError> {
                AND NOT EXISTS (SELECT 1 FROM movie_tags WHERE tag_id = ?)
                AND NOT EXISTS (SELECT 1 FROM show_tags WHERE tag_id = ?)
                AND NOT EXISTS (SELECT 1 FROM indexer_tags WHERE tag_id = ?)
-               AND NOT EXISTS (SELECT 1 FROM download_client_tags WHERE tag_id = ?)"#,
-            [id.into(), id.into(), id.into(), id.into(), id.into()],
+               AND NOT EXISTS (SELECT 1 FROM download_client_tags WHERE tag_id = ?)
+               AND NOT EXISTS (SELECT 1 FROM indexer_app_tags WHERE tag_id = ?)"#,
+            [
+                id.into(),
+                id.into(),
+                id.into(),
+                id.into(),
+                id.into(),
+                id.into(),
+            ],
         ))
         .await?;
     if result.rows_affected() == 0 {

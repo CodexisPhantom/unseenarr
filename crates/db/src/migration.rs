@@ -84,6 +84,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0070SeedObligations),
             Box::new(M0071IndexerRanking),
             Box::new(M0072IndexerHistoryAppSources),
+            // 0073 is reserved for a parallel branch.
+            Box::new(M0074IndexerSync),
         ]
     }
 }
@@ -4964,5 +4966,74 @@ impl MigrationTrait for M0072IndexerHistoryAppSources {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         run_rebuild(manager, M0072_DOWN, "m0072_indexer_history_app_sources").await
+    }
+}
+
+struct M0074IndexerSync;
+
+impl MigrationName for M0074IndexerSync {
+    fn name(&self) -> &str {
+        "m0074_indexer_sync"
+    }
+}
+
+const M0074_UP: &str = r#"
+CREATE TABLE IF NOT EXISTS indexer_apps (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL,
+    name text NOT NULL UNIQUE,
+    url text NOT NULL,
+    api_key text NOT NULL,
+    categories json NOT NULL DEFAULT '[]',
+    sync_level text NOT NULL DEFAULT 'off' CHECK (sync_level IN ('off', 'add_remove', 'full')),
+    feed_api_key text NOT NULL,
+    feed_api_key_id integer REFERENCES api_keys (id) ON DELETE SET NULL,
+    last_sync_at text,
+    last_sync_status text,
+    last_sync_error text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS indexer_app_tags (
+    app_id integer NOT NULL REFERENCES indexer_apps (id) ON DELETE CASCADE,
+    tag_id integer NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+    PRIMARY KEY (app_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS indexer_app_tags_tag_id_idx ON indexer_app_tags (tag_id);
+
+CREATE TABLE IF NOT EXISTS indexer_app_links (
+    app_id integer NOT NULL REFERENCES indexer_apps (id) ON DELETE CASCADE,
+    app_indexer_id integer NOT NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    local_name text NOT NULL,
+    source text NOT NULL CHECK (source IN ('created', 'taken_over')),
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (app_id, app_indexer_id),
+    UNIQUE (app_id, indexer_id)
+);
+CREATE INDEX IF NOT EXISTS indexer_app_links_indexer_id_idx
+    ON indexer_app_links (indexer_id);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0074IndexerSync {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0074_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS indexer_app_links; \
+             DROP TABLE IF EXISTS indexer_app_tags; \
+             DROP TABLE IF EXISTS indexer_apps",
+        )
+        .await
     }
 }
