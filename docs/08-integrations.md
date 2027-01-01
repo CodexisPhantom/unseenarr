@@ -409,10 +409,10 @@ latest-release queries build one request per selected `search.paths` entry:
   second encoding step applies to it too. An empty input is skipped unless
   `allowEmptyInputs` is set. `queryseparator` joins GET query pairs, and a GET
   URL already sent in the same search is skipped.
-- Query names and values, and POST form fields, are URL-encoded in the
-  definition's `encoding`; path templates keep UTF-8 URL encoding as in
-  Prowlarr. Characters the encoding cannot represent become `?` before the
-  percent encoding. An unknown encoding fails as a `Definition` error.
+- Query and POST form values are URL-encoded in the definition's `encoding`;
+  names are sent as the definition writes them, as in Prowlarr. Path
+  templates keep UTF-8 URL encoding. Characters the encoding cannot represent
+  become `?` before the percent encoding. An unknown encoding fails as a `Definition` error.
 - Paths are chosen by mapping the query's Newznab categories to tracker
   categories, falling back to the definition's default categories. A path's
   `categories` filter selects or excludes it the way Prowlarr does.

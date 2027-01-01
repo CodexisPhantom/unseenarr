@@ -1361,7 +1361,7 @@ settings: []
 search:
   path: search
   inputs:
-    $raw: "q={{ .Keywords }}"
+    $raw: "q={{ .Keywords }}&cat%5B%5D=1"
   rows:
     selector: "table tr"
   fields:
@@ -1389,10 +1389,10 @@ search:
         .expect("unicode query");
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].url.query(), Some("q=a%2Bb"));
+    assert_eq!(requests[0].url.query(), Some("q=a%2Bb&cat%5B%5D=1"));
     assert_eq!(
         requests[1].url.query(),
-        Some("q=%25D1%2582%25D0%25B5%25D1%2581%25D1%2582")
+        Some("q=%25D1%2582%25D0%25B5%25D1%2581%25D1%2582&cat%5B%5D=1")
     );
     server.verify().await;
 }

@@ -532,6 +532,8 @@ fn tv_episode_string(season: Option<u16>, episode: Option<u16>) -> Option<String
     })
 }
 
+/// Joins request pairs. Like Prowlarr, only values are encoded, so a name such
+/// as `cat%5B%5D` from a definition is not encoded twice.
 fn encode_pairs(
     pairs: &[(String, String)],
     separator: &str,
@@ -542,7 +544,7 @@ fn encode_pairs(
         if index > 0 {
             encoded.push_str(separator);
         }
-        encoded.push_str(&url_encode_encoded(key, encoding));
+        encoded.push_str(key);
         encoded.push('=');
         encoded.push_str(&url_encode_encoded(value, encoding));
     }
