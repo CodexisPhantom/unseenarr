@@ -1,5 +1,7 @@
 //! HTTP API: routes, the OpenAPI document and the Axum router.
 
+#![recursion_limit = "256"]
+
 pub mod access;
 mod ai_approvals;
 pub mod ai_chat;
@@ -39,6 +41,7 @@ mod indexer_factory;
 mod indexer_history;
 mod indexer_limits;
 mod indexer_ranking;
+pub mod indexer_sync;
 mod indexers;
 mod libraries;
 mod library;
@@ -1169,6 +1172,25 @@ pub fn routes() -> ApiRouter {
             routes!(indexers::bulk_delete_indexers),
         )
         .require(Permission::IndexersManage, routes!(indexers::test_indexers))
+        .require(
+            Permission::IndexersManage,
+            routes!(
+                indexer_sync::list_apps,
+                indexer_sync::create_app,
+                indexer_sync::update_app,
+                indexer_sync::delete_app
+            ),
+        )
+        .require(Permission::IndexersManage, routes!(indexer_sync::sync_all))
+        .require(Permission::IndexersManage, routes!(indexer_sync::sync_one))
+        .require(
+            Permission::IndexersManage,
+            routes!(indexer_sync::takeover_preview, indexer_sync::takeover),
+        )
+        .require(
+            Permission::IndexersManage,
+            routes!(indexer_sync::get_settings, indexer_sync::update_settings),
+        )
         .require(
             Permission::ClientsRead,
             routes!(download_clients::list_clients),

@@ -31,6 +31,7 @@ mod history;
 mod import_settings;
 mod import_sources;
 mod indexer_history;
+mod indexer_sync;
 mod indexers;
 mod library;
 mod library_access_scope;
