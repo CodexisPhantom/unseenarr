@@ -711,7 +711,7 @@ pub(crate) async fn search_movie_profile(
     actor: &str,
 ) -> Result<MovieReleases, Problem> {
     let scoring_input = scoring_input(&state, &movie, profile_id).await?;
-    let now = Utc::now();
+    let mut now = Utc::now();
 
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
@@ -738,7 +738,7 @@ pub(crate) async fn search_movie_profile(
         vec![(0..enabled_indexers.len()).collect()]
     };
 
-    let scoring_ctx = scoring::Context {
+    let mut scoring_ctx = scoring::Context {
         movie: scoring::Movie {
             title: &movie.model.title,
             year: u16::try_from(movie.model.year).ok(),
@@ -870,7 +870,6 @@ pub(crate) async fn search_movie_profile(
             let title = movie.model.title.clone();
             let year = Some(movie.model.year);
             let caps_cache = state.indexer_caps.clone();
-            attempted.insert(indexer_id, 0);
 
             join_set.spawn(async move {
                 let query = MovieQuery {
@@ -955,13 +954,14 @@ pub(crate) async fn search_movie_profile(
             }
         }
         group_batches.sort_by_key(|(order, _)| *order);
+        let group_start = fetched.len();
         for (_, batch) in group_batches {
             fetched.extend(batch);
         }
         if ranking && group_index + 1 < groups.len() {
             let decisions = scoring::rank_entries(
                 &scoring_ctx,
-                fetched.iter().map(|item| {
+                fetched[group_start..].iter().map(|item| {
                     let release: ReleaseRef<'_> = (&item.payload).into();
                     let candidate = scoring::Candidate {
                         release,
@@ -974,12 +974,7 @@ pub(crate) async fn search_movie_profile(
                 }),
             );
             let cutoff_met = decisions.iter().any(|(_, decision)| {
-                decision.accepted()
-                    && scoring::meets_cutoff(
-                        &scoring_input.profile,
-                        decision.quality_rank(),
-                        decision.custom_format_score(),
-                    )
+                crate::indexer_ranking::decision_meets_cutoff(&scoring_input.profile, decision)
             });
             drop(decisions);
             if cutoff_met {
@@ -994,6 +989,11 @@ pub(crate) async fn search_movie_profile(
                 break;
             }
         }
+    }
+
+    if !ranking {
+        now = Utc::now();
+        scoring_ctx.now = Some(now);
     }
 
     ordered_errors.sort_by_key(|(order, _)| *order);
@@ -1016,36 +1016,12 @@ pub(crate) async fn search_movie_profile(
     );
 
     if ranking {
-        let profile = &scoring_input.profile;
-        let mut outcomes = Vec::with_capacity(attempted.len());
-        for (&indexer_id, &results) in &attempted {
-            let mut accepted = 0usize;
-            let mut cutoff = false;
-            let mut best: Option<(Option<usize>, i32, i32)> = None;
-            for (item, decision) in &ranked {
-                if item.indexer_id != indexer_id || !decision.accepted() {
-                    continue;
-                }
-                accepted += 1;
-                let rank = decision.quality_rank();
-                let score = decision.custom_format_score();
-                if scoring::meets_cutoff(profile, rank, score) {
-                    cutoff = true;
-                }
-                if best.is_none_or(|(best_rank, best_score, _)| {
-                    (rank, score) > (best_rank, best_score)
-                }) {
-                    best = Some((rank, score, decision.quality.id()));
-                }
-            }
-            outcomes.push(crate::indexer_ranking::SearchOutcome {
-                indexer_id,
-                results,
-                accepted,
-                cutoff,
-                best_quality_id: best.map_or(0, |(_, _, quality_id)| quality_id),
-            });
-        }
+        let outcomes = crate::indexer_ranking::search_outcomes(
+            &attempted,
+            &ranked,
+            &scoring_input.profile,
+            |item| item.indexer_id,
+        );
         crate::indexer_ranking::record_outcomes(
             &state,
             db::indexer_ranking::MediaKind::Movie,

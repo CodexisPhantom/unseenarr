@@ -82,8 +82,12 @@ pub async fn record(db: &DatabaseConnection, outcome: &Outcome) -> Result<(), Db
             result_searches = result_searches + excluded.result_searches, \
             accepted_searches = accepted_searches + excluded.accepted_searches, \
             cutoff_searches = cutoff_searches + excluded.cutoff_searches, \
-            last_searched_at = excluded.last_searched_at, \
-            last_result_at = COALESCE(excluded.last_result_at, indexer_ranking.last_result_at)",
+            last_searched_at = MAX(indexer_ranking.last_searched_at, excluded.last_searched_at), \
+            last_result_at = CASE \
+                WHEN excluded.last_result_at IS NULL THEN indexer_ranking.last_result_at \
+                WHEN indexer_ranking.last_result_at IS NULL THEN excluded.last_result_at \
+                ELSE MAX(indexer_ranking.last_result_at, excluded.last_result_at) \
+            END",
         [
             outcome.indexer_id.into(),
             outcome.media_kind.as_str().to_owned().into(),
@@ -217,5 +221,48 @@ mod tests {
         assert_eq!(shows[0].quality_id, 0);
         assert_eq!(shows[0].searches, 1);
         assert_eq!(shows[0].last_result_at, None);
+    }
+
+    #[tokio::test]
+    async fn record_keeps_newer_timestamps_when_an_earlier_search_finishes_last() {
+        let (db, _dir) = temp_db().await;
+        let id = seed_indexer(&db, "Alpha").await;
+        let outcome = |searched_at: &str, result_at: Option<&str>| Outcome {
+            indexer_id: id,
+            media_kind: MediaKind::Movie,
+            quality_id: 7,
+            result_searches: result_at.is_some(),
+            accepted_searches: result_at.is_some(),
+            cutoff_searches: result_at.is_some(),
+            searched_at: searched_at.into(),
+            result_at: result_at.map(str::to_owned),
+        };
+        record(&db, &outcome("2026-01-01T00:00:00.000Z", None))
+            .await
+            .unwrap();
+        record(
+            &db,
+            &outcome("2026-01-03T00:00:00.000Z", Some("2026-01-03T00:00:00.000Z")),
+        )
+        .await
+        .unwrap();
+        record(&db, &outcome("2026-01-02T00:00:00.000Z", None))
+            .await
+            .unwrap();
+        record(
+            &db,
+            &outcome("2026-01-01T12:00:00.000Z", Some("2026-01-01T12:00:00.000Z")),
+        )
+        .await
+        .unwrap();
+
+        let movies = list_for_media(&db, MediaKind::Movie).await.unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].searches, 4);
+        assert_eq!(movies[0].last_searched_at, "2026-01-03T00:00:00.000Z");
+        assert_eq!(
+            movies[0].last_result_at.as_deref(),
+            Some("2026-01-03T00:00:00.000Z")
+        );
     }
 }

@@ -202,10 +202,12 @@ over.
 
 Automatic searches also rank and group indexers (`search.rank_automatic_indexers`,
 see [07-release-scoring.md](07-release-scoring.md), "Automatic indexer
-ranking"). While the setting is on, automatic queries and grabs keep part of
-an indexer's limit free for manual searches and grabs: a limit of 2 or more
-keeps a fifth rounded down, at least one slot. The skip message names the
-reserved share. Manual searches and grabs still use the whole limit.
+ranking"). While the setting is on, automatic queries, RSS polls and automatic
+grabs keep part of an indexer's limit free for manual searches and grabs: a
+limit of 2 or more keeps a fifth rounded down, at least one slot. The skip
+message names the reserved share. Manual searches and grabs still use the
+whole limit. Prowlarr feed searches and downloads by the calling app use the
+whole limit, like manual searches and grabs.
 
 The indexer's `request_timeout_seconds` (1 to 300, default 30) bounds every
 request made through its client: caps, search, RSS, test and the release
@@ -403,8 +405,9 @@ carry `torznab:attr` or `newznab:attr` metadata with a signed proxy link in
 place of the tracker URL. Music and book requests use the text search mode.
 Downloads fetch the file through the indexer's client, proxy and pacer.
 Limits, back-off and history apply to feed requests, and history names the
-calling app as the source. See [14-compatibility.md](14-compatibility.md),
-section E.
+calling app as the source. Feed searches and downloads use the whole limit,
+like manual searches and grabs, and do not keep the manual reserve. See
+[14-compatibility.md](14-compatibility.md), section E.
 
 ## Newznab (M9)
 

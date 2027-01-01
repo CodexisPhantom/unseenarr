@@ -1982,3 +1982,33 @@ async fn a_query_limit_skips_rss_without_backing_the_indexer_off() {
     assert_eq!(indexer.model.consecutive_failures, 0);
     assert!(indexer.model.backoff_until.is_none());
 }
+
+#[tokio::test]
+async fn an_rss_query_limit_keeps_part_free_for_manual_use() {
+    let torznab = MockServer::start().await;
+    mount_torznab(&torznab, feed(&[])).await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut active: db::entities::indexers::ActiveModel = indexer.model.into();
+    active.query_limit = Set(2);
+    active.query_limit_period = Set("hour".into());
+    active.update(&fixture.state.db).await.unwrap();
+
+    api::rss::run(&fixture.state).await.unwrap();
+    let requests = torznab.received_requests().await.unwrap().len();
+    let failure = api::rss::run(&fixture.state).await.unwrap_err();
+    assert!(
+        failure.contains(
+            "Query limit for automatic searches reached (1 of 2 per hour usable; 1 kept for manual searches and grabs)"
+        ),
+        "{failure}"
+    );
+    assert_eq!(torznab.received_requests().await.unwrap().len(), requests);
+}

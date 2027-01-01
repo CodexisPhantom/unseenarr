@@ -669,7 +669,7 @@ pub(crate) async fn search_tv(
     let source = db::indexer_history::Source::from(search_kind);
     let ranking = matches!(search_kind, db::indexers::SearchKind::Automatic)
         && crate::indexer_ranking::enabled(&state).await;
-    let now = Utc::now();
+    let mut now = Utc::now();
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let show_tags = db::shows::tag_ids_of(&state.db, show.id)
         .await
@@ -678,7 +678,7 @@ pub(crate) async fn search_tv(
     let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, show.id)
         .await
         .map_err(failed)?;
-    let context = TvContext {
+    let mut context = TvContext {
         show: TvShow {
             title: &show.title,
             original_title: show.original_title.as_deref(),
@@ -703,6 +703,16 @@ pub(crate) async fn search_tv(
         protocol_preference: input.protocol_preference,
         retention_days: input.retention_days,
         now: Some(now),
+    };
+    let season_target_ids: Option<Vec<i32>> = match target {
+        TvTarget::Season(season) => Some(
+            tv_episodes
+                .iter()
+                .filter(|episode| episode.season == season)
+                .map(|episode| episode.id)
+                .collect(),
+        ),
+        TvTarget::Episode(_) => None,
     };
     let groups = if ranking {
         crate::indexer_ranking::plan(
@@ -831,7 +841,6 @@ pub(crate) async fn search_tv(
             let imdb_id = show.imdb_id.clone();
             let query_titles = query_titles.clone();
             let caps_cache = state.indexer_caps.clone();
-            attempted.insert(indexer_id, 0);
             join_set.spawn(async move {
                 let query = TvQuery {
                     tvdb_id,
@@ -964,13 +973,14 @@ pub(crate) async fn search_tv(
             }
         }
         group_batches.sort_by_key(|(order, _)| *order);
+        let group_start = fetched.len();
         for (_, batch) in group_batches {
             fetched.extend(batch);
         }
         if ranking && group_index + 1 < groups.len() {
             let decisions = scoring::rank_tv_entries(
                 &context,
-                fetched.iter().map(|item| {
+                fetched[group_start..].iter().map(|item| {
                     let release: ReleaseRef<'_> = (&item.payload).into();
                     (
                         item,
@@ -985,12 +995,11 @@ pub(crate) async fn search_tv(
                 }),
             );
             let cutoff_met = decisions.iter().any(|(_, decision)| {
-                decision.accepted()
-                    && scoring::meets_cutoff(
-                        &input.profile,
-                        decision.quality_rank(),
-                        decision.custom_format_score(),
-                    )
+                crate::indexer_ranking::decision_meets_cutoff(&input.profile, decision)
+                    && season_target_ids.as_ref().is_none_or(|ids| {
+                        ids.iter()
+                            .all(|id| decision.covered_episode_ids.contains(id))
+                    })
             });
             drop(decisions);
             if cutoff_met {
@@ -1005,6 +1014,10 @@ pub(crate) async fn search_tv(
                 break;
             }
         }
+    }
+    if !ranking {
+        now = Utc::now();
+        context.now = Some(now);
     }
     ordered_errors.sort_by_key(|(order, _)| *order);
     let indexer_errors: Vec<IndexerSearchError> =
@@ -1028,35 +1041,10 @@ pub(crate) async fn search_tv(
     );
 
     if ranking {
-        let mut outcomes = Vec::with_capacity(attempted.len());
-        for (&indexer_id, &results) in &attempted {
-            let mut accepted = 0usize;
-            let mut cutoff = false;
-            let mut best: Option<(Option<usize>, i32, i32)> = None;
-            for (item, decision) in &ranked {
-                if item.indexer_id != indexer_id || !decision.accepted() {
-                    continue;
-                }
-                accepted += 1;
-                let rank = decision.quality_rank();
-                let score = decision.custom_format_score();
-                if scoring::meets_cutoff(&input.profile, rank, score) {
-                    cutoff = true;
-                }
-                if best.is_none_or(|(best_rank, best_score, _)| {
-                    (rank, score) > (best_rank, best_score)
-                }) {
-                    best = Some((rank, score, decision.quality.id()));
-                }
-            }
-            outcomes.push(crate::indexer_ranking::SearchOutcome {
-                indexer_id,
-                results,
-                accepted,
-                cutoff,
-                best_quality_id: best.map_or(0, |(_, _, quality_id)| quality_id),
+        let outcomes =
+            crate::indexer_ranking::search_outcomes(&attempted, &ranked, &input.profile, |item| {
+                item.indexer_id
             });
-        }
         crate::indexer_ranking::record_outcomes(
             &state,
             db::indexer_ranking::MediaKind::Show,
