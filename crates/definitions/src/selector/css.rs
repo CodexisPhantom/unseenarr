@@ -1311,3 +1311,292 @@ fn parse_nth(raw: &str) -> Result<(i64, i64), String> {
         Ok((0, b))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tree {
+        nodes: Vec<Node>,
+    }
+
+    struct Node {
+        name: String,
+        attrs: Vec<(String, String)>,
+        children: Vec<usize>,
+        text: String,
+        parent: Option<usize>,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            Self {
+                nodes: vec![Node {
+                    name: "document".to_owned(),
+                    attrs: Vec::new(),
+                    children: Vec::new(),
+                    text: String::new(),
+                    parent: None,
+                }],
+            }
+        }
+
+        fn add(&mut self, parent: usize, name: &str, attrs: &[(&str, &str)], text: &str) -> usize {
+            let id = self.nodes.len();
+            self.nodes.push(Node {
+                name: name.to_owned(),
+                attrs: attrs
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                children: Vec::new(),
+                text: text.to_owned(),
+                parent: Some(parent),
+            });
+            self.nodes[parent].children.push(id);
+            id
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct E<'a> {
+        tree: &'a Tree,
+        id: usize,
+    }
+
+    impl<'a> ElementNode for E<'a> {
+        fn name(&self) -> &str {
+            &self.tree.nodes[self.id].name
+        }
+
+        fn attr(&self, name: &str) -> Option<&str> {
+            self.tree.nodes[self.id]
+                .attrs
+                .iter()
+                .find(|(attribute, _)| attribute == name)
+                .map(|(_, value)| value.as_str())
+        }
+
+        fn parent_element(&self) -> Option<Self> {
+            let parent = self.tree.nodes[self.id].parent?;
+            if parent == 0 {
+                None
+            } else {
+                Some(Self {
+                    tree: self.tree,
+                    id: parent,
+                })
+            }
+        }
+
+        fn prev_element_sibling(&self) -> Option<Self> {
+            let parent = self.tree.nodes[self.id].parent?;
+            let siblings = &self.tree.nodes[parent].children;
+            let position = siblings.iter().position(|id| *id == self.id)?;
+            siblings[..position].last().map(|id| Self {
+                tree: self.tree,
+                id: *id,
+            })
+        }
+
+        fn next_element_sibling(&self) -> Option<Self> {
+            let parent = self.tree.nodes[self.id].parent?;
+            let siblings = &self.tree.nodes[parent].children;
+            let position = siblings.iter().position(|id| *id == self.id)?;
+            siblings[position + 1..].first().map(|id| Self {
+                tree: self.tree,
+                id: *id,
+            })
+        }
+
+        fn same_element(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+
+        fn each_child_element(&self, f: &mut dyn FnMut(Self)) {
+            for id in &self.tree.nodes[self.id].children {
+                f(Self {
+                    tree: self.tree,
+                    id: *id,
+                });
+            }
+        }
+
+        fn append_text(&self, out: &mut String) {
+            let node = &self.tree.nodes[self.id];
+            out.push_str(&node.text);
+            for id in &node.children {
+                Self {
+                    tree: self.tree,
+                    id: *id,
+                }
+                .append_text(out);
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            let node = &self.tree.nodes[self.id];
+            node.children.is_empty() && node.text.is_empty()
+        }
+    }
+
+    fn sample() -> (Tree, usize) {
+        let mut tree = Tree::new();
+        let root = tree.add(
+            0,
+            "div",
+            &[("id", "root"), ("data-ci", "AbC"), ("lang", "en-US")],
+            "",
+        );
+        let list = tree.add(root, "ul", &[("class", "list big")], "");
+        let first = tree.add(
+            list,
+            "li",
+            &[("data-tags", "alpha beta"), ("data-x", "on")],
+            "One",
+        );
+        let second = tree.add(list, "li", &[("data-tags", "gamma")], "Two");
+        let para = tree.add(root, "p", &[], "Para");
+        tree.add(para, "span", &[("class", "x")], "Inner");
+        let empty = tree.add(root, "br", &[], "");
+        let _ = empty;
+        let sibling = tree.add(root, "h1", &[], "Title");
+        let text = tree.add(root, "em", &[], "contains me");
+        let _ = (first, second, sibling, text);
+        (tree, root)
+    }
+
+    fn matches(tree: &Tree, id: usize, selector: &str) -> bool {
+        let parsed = CssSelector::parse(selector, false).expect("selector compiles");
+        parsed.matcher(None).matches(E { tree, id })
+    }
+
+    #[test]
+    fn attribute_operators_and_case_flag_match() {
+        let (tree, root) = sample();
+        let list = tree.nodes[root].children[0];
+        let first = tree.nodes[list].children[0];
+        let second = tree.nodes[list].children[1];
+        assert!(!matches(&tree, list, "ul#root"));
+        assert!(matches(&tree, list, "ul.list.big"));
+        assert!(matches(&tree, list, "ul[class~=\"big\"]"));
+        assert!(!matches(&tree, list, "ul[class~=\"huge\"]"));
+        assert!(matches(&tree, root, "div[lang|=\"en\"]"));
+        assert!(!matches(&tree, root, "div[lang|=\"fr\"]"));
+        assert!(matches(&tree, root, "div[data-ci=\"abc\" i]"));
+        assert!(!matches(&tree, root, "div[data-ci=\"abc\"]"));
+        assert!(matches(&tree, root, "div[data-ci!=\"x\"]"));
+        assert!(matches(&tree, first, "li[data-tags^=\"alpha\"]"));
+        assert!(matches(&tree, first, "li[data-tags$=\"beta\"]"));
+        assert!(matches(&tree, first, "li[data-tags*=\"ha b\"]"));
+        assert!(matches(&tree, first, "li[data-x]"));
+        assert!(!matches(&tree, second, "li[data-x]"));
+        assert!(matches(&tree, root, "div[missing!=\"x\"]"));
+        assert!(matches(&tree, list, "*"));
+        assert!(matches(&tree, list, "ul, p"));
+        assert!(!matches(&tree, list, "p"));
+    }
+
+    #[test]
+    fn combinators_and_structural_pseudo_classes_match() {
+        let (tree, root) = sample();
+        let list = tree.nodes[root].children[0];
+        let first = tree.nodes[list].children[0];
+        let second = tree.nodes[list].children[1];
+        let para = tree.nodes[root].children[1];
+        let span = tree.nodes[para].children[0];
+        let br = tree.nodes[root].children[2];
+        let heading = tree.nodes[root].children[3];
+        assert!(matches(&tree, span, "div > p > span"));
+        assert!(matches(&tree, span, "div span"));
+        assert!(!matches(&tree, list, "ul + p"));
+        assert!(matches(&tree, para, "ul + p"));
+        assert!(matches(&tree, heading, "p ~ h1"));
+        assert!(!matches(&tree, para, "p ~ h1"));
+        assert!(matches(&tree, root, ":root"));
+        assert!(!matches(&tree, para, ":root"));
+        assert!(matches(&tree, first, "li:first-child"));
+        assert!(matches(&tree, second, "li:last-child"));
+        assert!(matches(&tree, first, "li:nth-child(1)"));
+        assert!(matches(&tree, second, "li:nth-child(2)"));
+        assert!(matches(&tree, second, "li:nth-last-child(1)"));
+        assert!(!matches(&tree, first, "li:only-of-type"));
+        assert!(matches(&tree, para, "p:only-of-type"));
+        assert!(!matches(&tree, list, "ul:only-child"));
+        assert!(matches(&tree, span, "span:only-child"));
+        assert!(matches(&tree, br, "br:empty"));
+        assert!(!matches(&tree, para, "p:empty"));
+        assert!(matches(&tree, first, "li:nth-child(odd)"));
+        assert!(matches(&tree, second, "li:nth-child(even)"));
+        assert!(matches(&tree, second, "li:nth-child(2n)"));
+        assert!(matches(&tree, first, "li:nth-child(2n+1)"));
+        assert!(matches(&tree, first, "li:nth-of-type(1)"));
+        assert!(matches(&tree, second, "li:nth-last-of-type(1)"));
+        assert!(matches(&tree, first, "li:first-of-type"));
+        assert!(matches(&tree, second, "li:last-of-type"));
+        assert!(matches(&tree, root, ":is(span, div)"));
+        assert!(matches(&tree, span, ":where(span)"));
+        assert!(matches(&tree, span, ":not(p)"));
+    }
+
+    #[test]
+    fn contains_has_and_attribute_escape_match() {
+        let (tree, root) = sample();
+        let para = tree.nodes[root].children[1];
+        let span = tree.nodes[para].children[0];
+        let br = tree.nodes[root].children[2];
+        let heading = tree.nodes[root].children[3];
+        assert!(matches(&tree, span, "span:contains(\"Inner\")"));
+        assert!(matches(&tree, para, "p:contains(\"Inner\")"));
+        assert!(!matches(&tree, span, "span:contains(\"inner\")"));
+        assert!(matches(&tree, para, "p:not(:contains(\"Nope\"))"));
+        assert!(matches(&tree, root, "div:has(span.x)"));
+        assert!(matches(&tree, root, "div:has(> p)"));
+        assert!(matches(&tree, br, "br:has(+ h1)"));
+        assert!(matches(&tree, heading, "h1:has(~ em)"));
+        assert!(matches(&tree, para, "p:has(+ br)"));
+        assert!(matches(&tree, root, "div:not(:has(td))"));
+        assert!(matches(&tree, span, "span:contains(Inner)"));
+        let escaped = CssSelector::parse("span:contains(\\49 nner)", false).expect("escape");
+        assert!(escaped.matcher(None).matches(E {
+            tree: &tree,
+            id: span
+        }));
+    }
+
+    #[test]
+    fn invalid_selectors_are_rejected_with_reasons() {
+        for source in [
+            "",
+            "  ",
+            "div[",
+            "div[attr=]",
+            "div:unknown",
+            "div:has(",
+            "div:nth-child(x)",
+            "div >",
+            "div..",
+            "> div",
+            "div::before",
+            "div:not(",
+            "div[a=\"x]",
+            "div:contains(",
+        ] {
+            let error = CssSelector::parse(source, false).expect_err(source);
+            assert!(!error.reason.is_empty(), "{source}");
+            assert!(error.reason.contains("selector"), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn html_name_parsing_is_case_insensitive() {
+        let mut tree = Tree::new();
+        let root = tree.add(0, "div", &[("data-value", "x")], "");
+        let selector =
+            CssSelector::parse("DIV[data-value=\"x\"]:contains(\"\")", true).expect("selector");
+        assert!(selector.matcher(None).matches(E {
+            tree: &tree,
+            id: root
+        }));
+    }
+}

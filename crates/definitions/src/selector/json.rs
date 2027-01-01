@@ -418,3 +418,166 @@ pub(crate) fn json_field_value(value: &Value) -> Option<String> {
         other => Some(json_token_text(other)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn paths_select_dot_bracket_wildcard_and_recursive_values() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "data": {"items": [{"name": "first", "meta": {"year": 2026}}, {"name": "second"}]},
+                "quoted": {"a.b": "value"},
+                "negative": [1, 2, 3],
+                "nested": {"a": {"x": {"b": "deep"}}}
+            }"#,
+        )
+        .expect("json");
+        let select = |path: &str| {
+            let steps = parse_json_path(path).expect("path");
+            select_json_path(&json, &steps).cloned()
+        };
+        assert_eq!(select("data.items[0].name"), Some(Value::from("first")));
+        assert_eq!(select("$.data.items[1].name"), Some(Value::from("second")));
+        assert_eq!(select("quoted['a.b']"), Some(Value::from("value")));
+        assert_eq!(select("data.items[*].name"), Some(Value::from("first")));
+        assert_eq!(select("negative[-1]"), Some(Value::from(3)));
+        assert_eq!(select("data.items[9].name"), None);
+        assert_eq!(select("nested..b"), Some(Value::from("deep")));
+        assert_eq!(select("$"), Some(json.clone()));
+        assert_eq!(select("missing.path"), None);
+        assert_eq!(select("data.*"), Some(json["data"]["items"].clone()));
+    }
+
+    #[test]
+    fn selectors_apply_contains_has_and_not_filters() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "name": "Alpha VOSE",
+                "ref": "tt12345",
+                "meta": {"poster": "https://img.test/p.jpg", "tags": ["a", "b"]},
+                "promotion": {"down": 0.5},
+                "username": "bob"
+            }"#,
+        )
+        .expect("json");
+        let evaluate = |source: &str| {
+            JsonSelector::parse(source)
+                .expect("selector")
+                .evaluate(&json)
+                .cloned()
+        };
+        assert_eq!(evaluate("name"), Some(Value::from("Alpha VOSE")));
+        assert_eq!(
+            evaluate("name:contains(VOSE)"),
+            Some(Value::from("Alpha VOSE"))
+        );
+        assert!(evaluate("name:contains(VOSE)").is_some());
+        assert_eq!(
+            evaluate("name:contains(\"VOSE\")"),
+            Some(Value::from("Alpha VOSE"))
+        );
+        assert_eq!(evaluate("name:contains(missing)"), None);
+        assert_eq!(evaluate("ref:contains(tt)"), Some(Value::from("tt12345")));
+        assert_eq!(
+            evaluate("meta.poster:has(:contains(https))"),
+            Some(Value::from("https://img.test/p.jpg"))
+        );
+        assert_eq!(evaluate("meta.poster:has(:contains(ftp))"), None);
+        assert_eq!(
+            evaluate("username:not(:contains(alice))"),
+            Some(Value::from("bob"))
+        );
+        assert_eq!(evaluate("username:not(:contains(bob))"), None);
+        assert_eq!(evaluate(":has(username:contains(bob))"), Some(json.clone()));
+        assert_eq!(
+            evaluate("promotion.down:contains(0.5)"),
+            Some(Value::from(0.5))
+        );
+        assert_eq!(evaluate("promotion.down:contains(1)"), None);
+        assert_eq!(
+            evaluate("meta.tags:contains(b)"),
+            Some(Value::from(vec!["a", "b"]))
+        );
+        assert_eq!(
+            evaluate("$:not(username:contains(alice))"),
+            Some(json.clone())
+        );
+        assert_eq!(evaluate("$:has(username:contains(alice))"), None);
+    }
+
+    #[test]
+    fn rows_selector_selects_arrays_and_items() {
+        let json: Value = serde_json::from_str(
+            r#"{"results": [{"name": "a", "username": "alice"}, {"name": "b", "username": "bob"}]}"#,
+        )
+        .expect("json");
+        let selector =
+            JsonSelector::parse("results:has(username:contains(bob))").expect("selector");
+        let rows = selector.select_rows(&json).expect("array");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| selector.filters_match(row)));
+        assert!(!selector.filters_match(&rows[0]));
+        assert_eq!(selector.select(&json), Some(&json["results"]));
+        let missing = JsonSelector::parse("missing").expect("selector");
+        assert!(missing.select_rows(&json).is_none());
+        assert_eq!(missing.select(&json), None);
+        let invalid = json!({"not":"array"});
+        assert!(
+            JsonSelector::parse("not")
+                .expect("selector")
+                .select_rows(&invalid)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_json_paths_and_selectors_are_rejected() {
+        for source in [
+            "data[",
+            "data[0",
+            "..",
+            "data:",
+            "data:unknown(x)",
+            "data:contains(",
+            "data:not",
+            "data[?(@.x)]",
+            "data[0:2]",
+            "data[0,1]",
+            "",
+        ] {
+            let result = JsonSelector::parse(source);
+            if source.is_empty() {
+                assert!(result.is_ok());
+            } else {
+                let error = result.expect_err(source);
+                assert!(!error.reason.is_empty(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn token_text_and_field_values_follow_prowlarr() {
+        assert_eq!(json_token_text(&Value::Null), "");
+        assert_eq!(json_token_text(&Value::Bool(true)), "True");
+        assert_eq!(json_token_text(&Value::Bool(false)), "False");
+        assert_eq!(json_token_text(&Value::from(42)), "42");
+        assert_eq!(json_token_text(&Value::from("text")), "text");
+        assert_eq!(json_token_text(&serde_json::json!(["a", 1])), r#"["a",1]"#);
+        assert_eq!(json_field_value(&Value::Null), None);
+        assert_eq!(
+            json_field_value(&serde_json::json!(["a", 1, true])),
+            Some("a,1,True".to_owned())
+        );
+        assert_eq!(
+            json_field_value(&Value::from("text")),
+            Some("text".to_owned())
+        );
+        assert_eq!(parse_json_path("$").expect("root").len(), 0);
+        assert!(parse_bracket_step("?", "$").is_err());
+        assert!(parse_bracket_step("", "$").is_err());
+    }
+}

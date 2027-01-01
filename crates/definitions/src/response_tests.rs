@@ -1594,3 +1594,266 @@ caps:
         .expect_err("more than 128 fields");
     assert!(error.to_string().contains("128"), "{error}");
 }
+
+fn xml_base_definition(rows: &str, fields: &str) -> Definition {
+    let yaml = format!(
+        r#"id: xmlbranchfixture
+name: XML Branch Fixture
+description: XML branches fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '2000': Movies
+  modes:
+    search: [q]
+search:
+  path: api
+  rows:
+{rows}
+  fields:
+{fields}"#
+    );
+    parse_definition(&yaml)
+}
+
+#[test]
+fn xml_rows_after_remove_case_default_and_dateheaders_work() {
+    let page = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss><channel>
+  <header>Added 2026-01-02</header>
+  <item class="main">
+    <title>XML Release One</title>
+    <description>Hello <b>World</b> mark</description>
+    <category value="2040">Movies</category>
+  </item>
+  <item class="detail">
+    <size>1500</size>
+    <seeders>9</seeders>
+  </item>
+  <header>Added 2026-01-03</header>
+  <item class="main">
+    <title>XML Release Two</title>
+    <description>Plain</description>
+    <category value="2000">Movies</category>
+  </item>
+  <item class="detail">
+    <size>700</size>
+    <seeders>5</seeders>
+  </item>
+</channel></rss>"#;
+    let definition = xml_base_definition(
+        r#"    selector: "item.main, item.detail"
+    after: 1
+    dateheaders:
+      selector: header
+      filters:
+        - name: replace
+          args: ["Added ", ""]"#,
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+      filters:
+        - name: append
+          args: " MB"
+    seeders:
+      selector: seeders
+    download:
+      text: "d"
+    description:
+      selector: description
+      remove: b
+    _kind:
+      case:
+        "category[value=\"2040\"]": "movie"
+        "*": "tv"
+    genre:
+      selector: missing
+      optional: true
+      default: "Unknown""#,
+    );
+    let response = read_xml(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 2);
+    assert_eq!(response.rows[0].get("title"), Some("XML Release One"));
+    assert_eq!(response.rows[0].get("size"), Some("1500 MB"));
+    assert_eq!(response.rows[0].get("seeders"), Some("9"));
+    assert_eq!(response.rows[0].get("description"), Some("Hello  mark"));
+    assert_eq!(response.rows[0].get("_kind"), Some("movie"));
+    assert_eq!(response.rows[0].get("genre"), Some("Unknown"));
+    assert_eq!(response.rows[0].get("date"), Some("2026-01-02"));
+    assert_eq!(response.rows[1].get("title"), Some("XML Release Two"));
+    assert_eq!(response.rows[1].get("size"), Some("700 MB"));
+    assert_eq!(response.rows[1].get("_kind"), Some("tv"));
+    assert_eq!(response.rows[1].get("date"), Some("2026-01-03"));
+}
+
+#[test]
+fn xml_missing_required_field_and_invalid_xml_are_reported() {
+    let page = r#"<?xml version="1.0"?>
+<rss><channel>
+  <item><title>Good</title><size>1</size><seeders>2</seeders></item>
+  <item><size>2</size><seeders>3</seeders></item>
+</channel></rss>"#;
+    let definition = xml_base_definition(
+        "    selector: item",
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let response = read_xml(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Good"));
+    assert_eq!(response.skipped_count(), 1);
+    assert_eq!(response.skipped_rows[0].field.as_deref(), Some("title"));
+
+    let error = ResponseReader::new(&definition, &context())
+        .read(PageFormat::Xml, b"<rss><channel>")
+        .expect_err("invalid XML");
+    assert!(error.reason.contains("invalid XML"), "{}", error.reason);
+}
+
+#[test]
+fn xml_missing_optional_dateheaders_keeps_the_row_and_optional_false_skips() {
+    let page = r#"<rss><channel>
+  <item><title>Release</title><size>1</size><seeders>2</seeders></item>
+</channel></rss>"#;
+    let optional = xml_base_definition(
+        r#"    selector: item
+    dateheaders:
+      selector: header
+      optional: true"#,
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let response = read_xml(&optional, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert!(!response.rows[0].fields.contains_key("date"));
+
+    let required = xml_base_definition(
+        r#"    selector: item
+    dateheaders:
+      selector: header"#,
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let response = read_xml(&required, page.as_bytes());
+    assert!(response.rows.is_empty());
+    assert_eq!(response.skipped_count(), 1);
+    assert_eq!(response.skipped_rows[0].field.as_deref(), Some("date"));
+}
+
+#[test]
+fn json_invalid_response_and_row_attribute_without_flag_are_errors() {
+    let definition = parse_definition(
+        r#"id: jsonerrorfixture
+name: JSON Error Fixture
+description: JSON error fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: results
+    attribute: torrents
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: name
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: url
+"#,
+    );
+    let error = ResponseReader::new(&definition, &context())
+        .read(PageFormat::Json, b"{not json")
+        .expect_err("invalid JSON");
+    assert!(error.reason.contains("invalid JSON"), "{}", error.reason);
+    let page = r#"{"results":[{"name":"Alpha","size":1,"seeders":1,"url":"u"}]}"#;
+    let error = ResponseReader::new(&definition, &context())
+        .read(PageFormat::Json, page.as_bytes())
+        .expect_err("missing row attribute");
+    assert_eq!(error.field.as_deref(), Some("search.rows.attribute"));
+}
+
+#[test]
+fn template_errors_name_the_field() {
+    let definition = parse_definition(
+        r#"id: templateerrorfixture
+name: Template Error Fixture
+description: Template error fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      text: "1"
+    title:
+      text: "{{ unclosed"
+    size:
+      text: "1"
+    seeders:
+      text: "1"
+    download:
+      text: "d"
+"#,
+    );
+    let page =
+        r#"<html><body><table><tbody><tr class="row"><td></td></tr></tbody></table></body></html>"#;
+    let error = ResponseReader::new(&definition, &context())
+        .read(PageFormat::Html, page.as_bytes())
+        .expect_err("template error");
+    assert_eq!(error.field.as_deref(), Some("title"));
+    assert!(error.reason.contains("template"), "{}", error.reason);
+}
