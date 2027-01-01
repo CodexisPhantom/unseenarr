@@ -367,6 +367,94 @@ impl<'a> ElementNode for XmlElement<'a> {
     }
 }
 
+pub(super) fn error(
+    state: &mut ParseState<'_>,
+    text: &str,
+    block: &crate::model::ErrorBlock,
+) -> Result<Option<String>, ResponseError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    check_xml_bounds(text).map_err(|reason| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some("search.error".to_owned()),
+        filter: None,
+        reason,
+    })?;
+    let document = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            nodes_limit: (MAX_DOCUMENT_NODES + 1) as u32,
+            ..ParsingOptions::default()
+        },
+    )
+    .map_err(|error| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some("search.error".to_owned()),
+        filter: None,
+        reason: match error {
+            roxmltree::Error::NodesLimitReached => {
+                format!("XML document holds more than {MAX_DOCUMENT_NODES} nodes")
+            }
+            other => format!("invalid XML response: {other}"),
+        },
+    })?;
+    let doc = XmlDoc::from_document(&document).map_err(|reason| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some("search.error".to_owned()),
+        filter: None,
+        reason,
+    })?;
+    let mut engine = XmlEngine::new(doc);
+    let base = state.base.clone();
+    let selector = state.render(&block.selector, &base, Some("search.error"))?;
+    if selector.trim().is_empty() {
+        return Err(state.selector_error("search.error", "selector is empty"));
+    }
+    state.check_deadline(Some("search.error"))?;
+    let compiled = engine
+        .compile(&selector)
+        .map_err(|error| state.selector_error("search.error", error.reason))?;
+    let selection = query_first(
+        &engine.doc,
+        &compiled,
+        Some(state.deadline),
+        XmlVisible::none(),
+    )
+    .map_err(|error| state.selector_error("search.error", error.reason))?;
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    let Some(root_id) = engine.doc.root else {
+        return Ok(None);
+    };
+    if let Some(message_block) = &block.message {
+        let value = eval_xml_block(
+            &mut engine,
+            state,
+            root_id,
+            message_block,
+            &base,
+            "search.error.message",
+            None,
+        )?;
+        if let Some(value) = value {
+            let trimmed = value.trim().to_owned();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed));
+            }
+        }
+    }
+    let mut message = String::new();
+    let element = XmlElement {
+        doc: &engine.doc,
+        id: selection,
+        visible: XmlVisible::none(),
+    };
+    element.append_text(&mut message);
+    Ok(Some(message.trim().to_owned()))
+}
+
 pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadResponse, ResponseError> {
     check_xml_bounds(text).map_err(|reason| ResponseError {
         definition: state.definition.id.clone(),

@@ -228,6 +228,67 @@ impl<'a> ElementNode for HtmlElement<'a> {
     }
 }
 
+pub(super) fn error(
+    state: &mut ParseState<'_>,
+    text: &str,
+    block: &crate::model::ErrorBlock,
+) -> Result<Option<String>, ResponseError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    check_html_bounds(text).map_err(|reason| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some("search.error".to_owned()),
+        filter: None,
+        reason,
+    })?;
+    let document = Html::parse_document(text);
+    check_parsed_document(&document).map_err(|reason| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some("search.error".to_owned()),
+        filter: None,
+        reason,
+    })?;
+    let mut engine = HtmlEngine::new(document);
+    let base = state.base.clone();
+    let selector = state.render(&block.selector, &base, Some("search.error"))?;
+    if selector.trim().is_empty() {
+        return Err(state.selector_error("search.error", "selector is empty"));
+    }
+    state.check_deadline(Some("search.error"))?;
+    let selection = engine
+        .query_all(&selector, Some(state.deadline), HtmlVisible::none())
+        .map_err(|error| state.selector_error("search.error", error.reason))?
+        .into_iter()
+        .next();
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    let root_node = engine.doc.tree.root().id();
+    if let Some(message_block) = &block.message {
+        let value = eval_html_block(
+            &mut engine,
+            state,
+            root_node,
+            message_block,
+            &base,
+            "search.error.message",
+            None,
+        )?;
+        if let Some(value) = value {
+            let trimmed = value.trim().to_owned();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed));
+            }
+        }
+    }
+    let mut message = String::new();
+    if let Some(element) = engine.doc.tree.get(selection).and_then(ElementRef::wrap) {
+        append_visible_text(element, HtmlVisible::none(), &mut message);
+    }
+    Ok(Some(message.trim().to_owned()))
+}
+
 pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadResponse, ResponseError> {
     check_html_bounds(text).map_err(|reason| ResponseError {
         definition: state.definition.id.clone(),

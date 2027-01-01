@@ -1,0 +1,1159 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use unseenarr_core::http::{OutboundClient, RequestPacer};
+use unseenarr_core::indexer::{Indexer, IndexerError, MovieQuery, TvQuery};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::indexer::DefinitionIndexer;
+use crate::model::Definition;
+use crate::parse::parse_definition;
+use crate::schema::SchemaVersion;
+
+fn parse(yaml: &str) -> Definition {
+    parse_definition("test.yml", SchemaVersion::V11, yaml).expect("definition parses")
+}
+
+fn engine_with(
+    server: &MockServer,
+    yaml: &str,
+    settings: &HashMap<String, String>,
+    min_delay: Duration,
+) -> Result<DefinitionIndexer, IndexerError> {
+    let http = OutboundClient::new().expect("http client");
+    DefinitionIndexer::new(
+        parse(yaml),
+        &server.uri(),
+        settings,
+        http,
+        min_delay,
+        RequestPacer::default(),
+    )
+}
+
+fn make_engine(server: &MockServer, yaml: &str) -> DefinitionIndexer {
+    engine_with(server, yaml, &HashMap::new(), Duration::ZERO).expect("engine builds")
+}
+
+fn html_row(title: &str) -> String {
+    format!(
+        r#"<table>
+<tr>
+  <td><a class="title">{title}</a></td>
+  <td class="cat">1</td>
+  <td class="size">1.5 GB</td>
+  <td class="seeders">12</td>
+  <td class="leechers">3</td>
+  <td class="date">2024-01-10T12:00:00Z</td>
+  <td class="desc">Internal Group</td>
+  <td class="hash">aaaabbbbccccddddeeeeffff0000111122223333</td>
+  <td class="ratio">1.5</td>
+  <td class="seedtime">86400</td>
+  <td class="dlvol">0</td>
+  <td class="upvol">2</td>
+  <td><a class="download" href="/torrent/1.torrent">Download</a></td>
+</tr>
+</table>"#
+    )
+}
+
+const SHAPE_DEFINITION: &str = r#"id: shape
+name: Shape
+description: Shape fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categorymappings:
+    - {id: "1", cat: Movies, desc: Movies}
+  modes:
+    search: [q]
+    movie-search: [q, imdbid, tmdbid, year]
+    tv-search: [q, season, ep, tvdbid, imdbid, tmdbid]
+settings: []
+search:
+  paths:
+    - path: "search/{{ .Keywords }}"
+      queryseparator: "|"
+  inputs:
+    q: "{{ .Keywords }}"
+    $raw: "cat={{ range .Categories }}{{ . }}&{{ end }}x={{ .Query.IMDBID }}"
+    flag: "{{ if .Config.missing }}{{ else }}yes{{ end }}"
+  headers:
+    X-Test:
+      - "{{ .Query.Type }}"
+    User-Agent:
+      - "MyAgent/1"
+  keywordsfilters:
+    - name: re_replace
+      args: [" ", "_"]
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    leechers:
+      selector: td.leechers
+    date:
+      selector: td.date
+    description:
+      selector: td.desc
+    infohash:
+      selector: td.hash
+    minimumratio:
+      selector: td.ratio
+    minimumseedtime:
+      selector: td.seedtime
+    downloadvolumefactor:
+      selector: td.dlvol
+    uploadvolumefactor:
+      selector: td.upvol
+    download:
+      selector: a.download
+      attribute: href
+"#;
+
+#[tokio::test]
+async fn movie_search_builds_prowlarr_request_and_maps_release() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search/The_Matrix_1999"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("The.Matrix.1999.1080p")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let engine = make_engine(&server, SHAPE_DEFINITION);
+    let query = MovieQuery {
+        tmdb_id: Some(603),
+        imdb_id: Some("tt0133093".to_owned()),
+        title: "The Matrix".to_owned(),
+        year: Some(1999),
+        categories: vec![2000],
+    };
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_movie(&caps, &query)
+        .await
+        .expect("movie search");
+    assert_eq!(releases.len(), 1);
+    let release = &releases[0];
+    assert_eq!(release.title, "The.Matrix.1999.1080p");
+    assert_eq!(release.guid, format!("{}/torrent/1.torrent", server.uri()));
+    assert!(release.categories.contains(&2000));
+    assert!(
+        release
+            .categories
+            .contains(&crate::categories::custom_category_id("1"))
+    );
+    assert_eq!(release.size, Some(1_610_612_736));
+    assert_eq!(release.seeders, Some(12));
+    assert_eq!(release.peers, Some(15));
+    assert_eq!(release.imdb_id, None);
+    assert_eq!(release.minimum_ratio, Some(1.5));
+    assert_eq!(release.minimum_seed_time_seconds, Some(86400));
+    assert!(release.indexer_flags.contains(&1));
+    assert!(release.indexer_flags.contains(&4));
+    assert!(release.indexer_flags.contains(&32));
+    assert!(release.published.is_some());
+    assert!(
+        release.magnet_url.is_some(),
+        "public infohash builds a magnet"
+    );
+    assert_eq!(
+        release.info_hash.as_deref(),
+        Some("aaaabbbbccccddddeeeeffff0000111122223333")
+    );
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.url.path(), "/search/The_Matrix_1999");
+    assert_eq!(
+        request.url.query(),
+        Some("q=The_Matrix_1999|cat=1|x=tt0133093|flag=yes")
+    );
+    assert_eq!(
+        request.headers.get("x-test").and_then(|v| v.to_str().ok()),
+        Some("movie")
+    );
+    assert_eq!(
+        request
+            .headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok()),
+        Some("MyAgent/1")
+    );
+}
+
+#[tokio::test]
+async fn tv_text_and_latest_queries_send_expected_variables_and_post_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Movie Release")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Show S01E02")))
+        .mount(&server)
+        .await;
+    let yaml = r#"id: paths
+name: Paths
+description: Path selection
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categorymappings:
+    - {id: "1", cat: Movies, desc: Movies}
+    - {id: "2", cat: TV, desc: TV}
+  modes:
+    search: [q]
+    tv-search: [q, season, ep, tvdbid, imdbid]
+settings: []
+search:
+  paths:
+    - path: movies
+      method: post
+      categories: ["1"]
+      inputs:
+        q: "{{ .Query.Q }}"
+        mode: "{{ .Query.Type }}"
+    - path: "tv/{{ .Query.Type }}"
+      categories: ["2"]
+      inputs:
+        q: "{{ .Query.Q }}"
+        season: "{{ .Query.Season }}"
+        ep: "{{ .Query.Ep }}"
+        episode: "{{ .Query.Episode }}"
+        imdb: "{{ .Query.IMDBID }}"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    let tv = TvQuery {
+        tvdb_id: Some(12345),
+        tmdb_id: Some(45678),
+        imdb_id: Some("9999999".to_owned()),
+        title: "The Show".to_owned(),
+        season: Some(1),
+        episode: Some(2),
+        categories: vec![5000],
+    };
+    let releases = engine.search_tv(&caps, &tv).await.expect("tv search");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].title, "Show S01E02");
+
+    let text = engine
+        .search_text(&caps, "hello world", &[2000])
+        .await
+        .expect("text search");
+    assert_eq!(text.len(), 1);
+    let page = engine
+        .latest(&caps, &[2000], 0)
+        .await
+        .expect("latest releases");
+    assert_eq!(page.releases.len(), 1);
+    assert!(page.item_count >= 1);
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 3);
+    let tv_request = &requests[0];
+    assert_eq!(tv_request.url.path(), "/tv/tvsearch");
+    let tv_pairs: Vec<(String, String)> = tv_request
+        .url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    assert_eq!(
+        tv_pairs,
+        vec![
+            ("q".to_owned(), "The Show".to_owned()),
+            ("season".to_owned(), "1".to_owned()),
+            ("ep".to_owned(), "2".to_owned()),
+            ("episode".to_owned(), "S01E02".to_owned()),
+            ("imdb".to_owned(), "tt9999999".to_owned()),
+        ]
+    );
+    let text_request = &requests[1];
+    assert_eq!(text_request.url.path(), "/movies");
+    assert_eq!(
+        text_request
+            .headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(
+        std::str::from_utf8(text_request.body.as_ref()).unwrap(),
+        "q=hello+world&mode=search"
+    );
+    let latest_request = &requests[2];
+    assert_eq!(latest_request.url.path(), "/movies");
+    assert_eq!(
+        std::str::from_utf8(latest_request.body.as_ref()).unwrap(),
+        "mode=search"
+    );
+}
+
+#[tokio::test]
+async fn follow_redirect_and_error_blocks_do_not_count_as_empty_results() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redirect"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/final", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/final"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<table><tr><td><a class="title">Final Row</a></td><td class="cat">1</td><td class="size">1 GB</td><td class="seeders">5</td><td><a class="download" href="/one.torrent">d</a></td></tr></table>"#,
+        ))
+        .mount(&server)
+        .await;
+    let redirect_yaml = r#"id: redirect
+name: Redirect
+description: Redirect fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categorymappings:
+    - {id: "1", cat: Movies, desc: Movies}
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: redirect
+      followredirect: true
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, redirect_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect("redirect followed");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].title, "Final Row");
+
+    let no_follow = redirect_yaml.replace("\n      followredirect: true", "");
+    let no_follow = make_engine(&server, &no_follow);
+    let error = no_follow
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("redirect refused without followredirect");
+    assert!(matches!(
+        error,
+        IndexerError::HttpStatus { status: 302, .. }
+    ));
+
+    let error_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<div class="error"><span class="message">Tracker rejects this query</span></div>"#,
+        ))
+        .mount(&error_server)
+        .await;
+    let error_yaml = r#"id: errors
+name: Errors
+description: Error block fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categorymappings:
+    - {id: "1", cat: Movies, desc: Movies}
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  error:
+    - selector: div.error
+      message:
+        selector: span.message
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&error_server, error_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("error block fails the search");
+    let message = error.to_string();
+    assert!(message.contains("Tracker rejects this query"), "{message}");
+    assert!(!matches!(error, IndexerError::Unavailable(_)));
+
+    let server_500 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(
+            r#"<div class="error"><span class="message">Tracker is down</span></div>"#,
+        ))
+        .mount(&server_500)
+        .await;
+    let engine = make_engine(&server_500, error_yaml);
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("500 fails");
+    assert!(
+        matches!(error, IndexerError::HttpStatus { status: 500, ref description, .. } if description.contains("Tracker is down")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn allowlist_blocks_host_escapes_redirects_and_private_definition_hosts() {
+    let server = MockServer::start().await;
+    let escape_yaml = r#"id: escape
+name: Escape
+description: Host escape fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: "{{ if .Query.Q }}http://{{ .Query.Q }}/search{{ else }}search{{ end }}"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, escape_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "evil.test", &[2000])
+        .await
+        .expect_err("escaped host is refused");
+    let message = error.to_string();
+    assert!(message.contains("Escape"), "{message}");
+    assert!(message.contains("not allowed"), "{message}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let redirect_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+        )
+        .mount(&redirect_server)
+        .await;
+    let redirect_yaml = r#"id: jump
+name: Jump
+description: Redirect escape fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+      followredirect: true
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&redirect_server, redirect_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("redirect escape is refused");
+    let message = error.to_string();
+    assert!(message.contains("Jump"), "{message}");
+    assert!(message.contains("not allowed"), "{message}");
+
+    let private_yaml = r#"id: private
+name: Private
+description: Private literal fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: "http://10.0.0.1:1234/search"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, private_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("private literal definition host is refused");
+    assert!(error.to_string().contains("not allowed"), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let allowed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Allowed Row")))
+        .expect(1)
+        .mount(&allowed_server)
+        .await;
+    let port = allowed_server
+        .uri()
+        .rsplit(':')
+        .next()
+        .expect("port")
+        .to_owned();
+    let setting_yaml = format!(
+        r#"id: setting
+name: Setting
+description: User setting URL fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings:
+  - name: apiurl
+    type: text
+    default: default.example
+search:
+  path: "http://{{{{ .Config.apiurl }}}}:{port}/search"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#
+    );
+    let mut settings = HashMap::new();
+    settings.insert("apiurl".to_owned(), "localhost".to_owned());
+    let engine = engine_with(&server, &setting_yaml, &settings, Duration::ZERO).expect("engine");
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect("user setting hostname is allowed");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(allowed_server.received_requests().await.unwrap().len(), 1);
+
+    // A user-entered setting that names an absolute URL adds that origin.
+    let mut full_url_settings = HashMap::new();
+    full_url_settings.insert("apiurl".to_owned(), allowed_server.uri());
+    let engine =
+        engine_with(&server, &setting_yaml, &full_url_settings, Duration::ZERO).expect("engine");
+    let allowed_url = url::Url::parse(&allowed_server.uri()).expect("URL");
+    assert!(
+        engine.allowlist().allows(&allowed_url),
+        "allowlist {:?} misses user setting URL",
+        engine.allowlist().allowed_origins()
+    );
+}
+
+#[tokio::test]
+async fn forbidden_headers_fail_and_prowlarr_user_agent_is_replaced() {
+    let server = MockServer::start().await;
+    let forbidden_yaml = r#"id: headers
+name: Headers
+description: Forbidden header fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  headers:
+    Host:
+      - evil.test
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, forbidden_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("forbidden header");
+    assert!(error.to_string().contains("Host"), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Agent Row")))
+        .mount(&server)
+        .await;
+    let agent_yaml = forbidden_yaml.replace(
+        "    Host:\n      - evil.test",
+        "    User-Agent:\n      - Prowlarr/2.0",
+    );
+    let engine = make_engine(&server, &agent_yaml);
+    let caps = engine.caps().await.expect("caps");
+    engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect("search succeeds");
+    let requests = server.received_requests().await.unwrap();
+    let agent = requests[0]
+        .headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(agent.starts_with("Unseenarr/"), "{agent}");
+    assert!(!agent.to_ascii_lowercase().contains("prowlarr"));
+}
+
+#[tokio::test]
+async fn tracker_error_messages_scrub_secret_settings() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<div class="error"><span class="message">bad key supersecret</span></div>"#,
+        ))
+        .mount(&server)
+        .await;
+    let yaml = r#"id: secrets
+name: Secrets
+description: Secret fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings:
+  - name: apikey
+    type: password
+search:
+  path: search
+  inputs:
+    key: "{{ .Config.apikey }}"
+  error:
+    - selector: div.error
+      message:
+        selector: span.message
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let mut settings = HashMap::new();
+    settings.insert("apikey".to_owned(), "supersecret".to_owned());
+    let engine = engine_with(&server, yaml, &settings, Duration::ZERO).expect("engine");
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("error block");
+    let message = error.to_string();
+    assert!(message.contains("[redacted]"), "{message}");
+    assert!(!message.contains("supersecret"), "{message}");
+}
+
+#[tokio::test]
+async fn request_delay_is_the_lower_bound_of_request_spacing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Spaced Row")))
+        .mount(&server)
+        .await;
+    let yaml = r#"id: spaced
+name: Spaced
+description: Spacing fixture
+language: en-US
+type: public
+encoding: UTF-8
+requestDelay: 0.2
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+    - path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    let started = Instant::now();
+    let page = engine
+        .latest(&caps, &[2000], 0)
+        .await
+        .expect("two requests");
+    assert_eq!(page.releases.len(), 1, "duplicate GUIDs are merged");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "requestDelay did not space requests: {elapsed:?}"
+    );
+
+    let started = Instant::now();
+    let engine_fast = engine_with(
+        &server,
+        &yaml.replace("0.2", "0.05"),
+        &HashMap::new(),
+        Duration::from_millis(300),
+    )
+    .expect("engine");
+    engine_fast
+        .latest(&caps, &[2000], 0)
+        .await
+        .expect("delayed requests");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "minimum delay must win over requestDelay: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn json_rows_map_categories_download_and_public_magnet() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "movies": [
+                    {
+                        "title": "Json Movie",
+                        "quality": "1080p",
+                        "size_bytes": 2_000_000,
+                        "seeds": 7,
+                        "peers": 2,
+                        "hash": "1111222233334444555566667777888899990000",
+                        "url": "/download/1"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+    let yaml = r#"id: json
+name: Json
+description: Json fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categorymappings:
+    - {id: "45", cat: Movies/HD, desc: "Movies/HD"}
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: api/list
+      response:
+        type: json
+  rows:
+    selector: data.movies
+  fields:
+    title:
+      selector: title
+    category:
+      selector: quality
+      case:
+        "1080p": 45
+        "*": 45
+    size:
+      selector: size_bytes
+    seeders:
+      selector: seeds
+    leechers:
+      selector: peers
+    infohash:
+      selector: hash
+    download:
+      selector: url
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_text(&caps, "json", &[2000])
+        .await
+        .expect("json search");
+    assert_eq!(releases.len(), 1);
+    let release = &releases[0];
+    assert_eq!(release.title, "Json Movie");
+    assert!(release.categories.contains(&2040));
+    assert!(
+        release
+            .categories
+            .contains(&crate::categories::custom_category_id("45"))
+    );
+    assert_eq!(release.size, Some(2_000_000));
+    assert_eq!(release.seeders, Some(7));
+    assert_eq!(release.peers, Some(9));
+    assert!(release.indexer_flags.is_empty());
+    assert_eq!(
+        release.download_url.as_deref(),
+        Some(format!("{}/download/1", server.uri()).as_str())
+    );
+    let magnet = release.magnet_url.as_deref().expect("magnet generated");
+    assert!(magnet.starts_with("magnet:?xt=urn:btih:1111222233334444555566667777888899990000"));
+    assert_eq!(
+        release.info_hash.as_deref(),
+        Some("1111222233334444555566667777888899990000")
+    );
+
+    let request = &server.received_requests().await.unwrap()[0];
+    assert_eq!(request.url.path(), "/api/list");
+    let page = engine.latest(&caps, &[2000], 0).await.expect("latest json");
+    assert_eq!(page.releases.len(), 1);
+}
+
+#[tokio::test]
+async fn download_checks_the_allowlist() {
+    let server = MockServer::start().await;
+    let yaml = r#"id: dl
+name: Download
+description: Download fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let release = unseenarr_core::indexer::IndexerRelease {
+        protocol: unseenarr_core::scoring::Protocol::Torrent,
+        title: "Release".to_owned(),
+        guid: "guid".to_owned(),
+        size: None,
+        download_url: Some("http://localhost:9/other.torrent".to_owned()),
+        magnet_url: None,
+        info_hash: None,
+        seeders: None,
+        peers: None,
+        published: None,
+        usenet_date: None,
+        categories: Vec::new(),
+        grabs: None,
+        imdb_id: None,
+        tmdb_id: None,
+        files: None,
+        poster: None,
+        group: None,
+        password_protected: None,
+        indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
+    };
+    let error = engine
+        .download(&release)
+        .await
+        .expect_err("other host is not on the allowlist");
+    assert!(error.to_string().contains("not allowed"), "{error}");
+}
+
+#[tokio::test]
+async fn json_and_xml_error_blocks_fail_the_search() {
+    let json_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({ "error": { "message": "Json says no" } })),
+        )
+        .mount(&json_server)
+        .await;
+    let json_yaml = r#"id: jsonerror
+name: Json Error
+description: Json error fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+      response:
+        type: json
+  error:
+    - selector: error
+      message:
+        selector: message
+  rows:
+    selector: data
+  fields:
+    title:
+      selector: title
+    category:
+      selector: category
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: download
+"#;
+    let engine = make_engine(&json_server, json_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("JSON error block");
+    assert!(error.to_string().contains("Json says no"), "{error}");
+
+    let xml_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                "<response><error><message>Xml says no</message></error></response>",
+            ),
+        )
+        .mount(&xml_server)
+        .await;
+    let xml_yaml = r#"id: xmlerror
+name: Xml Error
+description: Xml error fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+      response:
+        type: xml
+  error:
+    - selector: error
+      message:
+        selector: message
+  rows:
+    selector: item
+  fields:
+    title:
+      selector: title
+    category:
+      selector: category
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: download
+"#;
+    let engine = make_engine(&xml_server, xml_yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("XML error block");
+    assert!(error.to_string().contains("Xml says no"), "{error}");
+}
