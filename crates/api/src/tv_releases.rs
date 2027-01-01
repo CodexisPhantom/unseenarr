@@ -664,13 +664,11 @@ pub(crate) async fn search_tv(
         .into_iter()
         .filter(|indexer| search_kind.allowed(&indexer.model))
         .collect();
-    let proxy_ids: Vec<_> = enabled_indexers.iter().map(|i| i.model.proxy_id).collect();
-    let mut factory = IndexerFactory::new(&state, proxy_ids).await;
     let models: Vec<_> = enabled_indexers
         .iter()
         .map(|indexer| &indexer.model)
         .collect();
-    factory.prepare_definitions(&state, &models).await;
+    let factory = IndexerFactory::new(&state, &models).await;
     let source = db::indexer_history::Source::from(search_kind);
     let ranking = matches!(search_kind, db::indexers::SearchKind::Automatic)
         && crate::indexer_ranking::enabled(&state).await;

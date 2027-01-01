@@ -87,54 +87,38 @@ pub(crate) struct IndexerFactory {
 }
 
 impl IndexerFactory {
-    /// Builds only the clients the run needs.
-    pub(crate) async fn new(
-        state: &AppState,
-        proxy_ids: impl IntoIterator<Item = Option<i32>>,
-    ) -> Self {
+    /// Builds only the clients and definitions the run needs.
+    pub(crate) async fn new(state: &AppState, models: &[&db::entities::indexers::Model]) -> Self {
         let mut clients = HashMap::new();
-        for proxy_id in proxy_ids.into_iter().flatten() {
-            if clients.contains_key(&proxy_id) {
-                continue;
+        let mut definitions = HashMap::new();
+        for &model in models {
+            if let Some(proxy_id) = model.proxy_id
+                && !clients.contains_key(&proxy_id)
+            {
+                let client = match db::proxies::find(&state.db, proxy_id).await {
+                    Ok(Some(proxy)) => client_for(state, &proxy),
+                    Ok(None) => Err(Problem::conflict(
+                        "proxy_not_found",
+                        "The proxy assigned to this indexer no longer exists",
+                    )),
+                    Err(error) => {
+                        tracing::error!(%error, "indexer proxy lookup");
+                        Err(Problem::internal())
+                    }
+                };
+                clients.insert(proxy_id, client);
             }
-            let client = match db::proxies::find(&state.db, proxy_id).await {
-                Ok(Some(proxy)) => client_for(state, &proxy),
-                Ok(None) => Err(Problem::conflict(
-                    "proxy_not_found",
-                    "The proxy assigned to this indexer no longer exists",
-                )),
-                Err(error) => {
-                    tracing::error!(%error, "indexer proxy lookup");
-                    Err(Problem::internal())
-                }
-            };
-            clients.insert(proxy_id, client);
+            if model.kind == indexer::CARDIGANN
+                && let Some(definition_id) = model.definition_id.as_deref()
+                && !definitions.contains_key(definition_id)
+            {
+                let loaded = load_definition(state, definition_id).await;
+                definitions.insert(definition_id.to_owned(), loaded);
+            }
         }
         Self {
             clients,
-            definitions: HashMap::new(),
-        }
-    }
-
-    /// Loads and parses the stored definitions the run's cardigann indexers
-    /// need, once per definition id.
-    pub(crate) async fn prepare_definitions(
-        &mut self,
-        state: &AppState,
-        models: &[&db::entities::indexers::Model],
-    ) {
-        for model in models {
-            if model.kind != indexer::CARDIGANN {
-                continue;
-            }
-            let Some(definition_id) = model.definition_id.as_deref() else {
-                continue;
-            };
-            if self.definitions.contains_key(definition_id) {
-                continue;
-            }
-            let loaded = load_definition(state, definition_id).await;
-            self.definitions.insert(definition_id.to_owned(), loaded);
+            definitions,
         }
     }
 
@@ -191,7 +175,7 @@ impl IndexerFactory {
                         )));
                     }
                 };
-                let settings = std::collections::HashMap::new();
+                let settings = HashMap::new();
                 let client = definitions::DefinitionIndexer::new(
                     definition, &model.url, &settings, http, min_delay, pacer,
                 )

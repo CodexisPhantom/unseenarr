@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, FixedOffset, Utc};
+use encoding_rs::Encoding;
 use indexmap::IndexMap;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Method, Response, StatusCode};
@@ -30,7 +31,7 @@ use unseenarr_core::scoring::Protocol;
 use unseenarr_core::seed_obligation::{parse_minimum_ratio, parse_seed_time_seconds};
 
 use crate::categories::{CategoryMap, build_caps};
-use crate::filters::{FilterEngine, TemplateExpander};
+use crate::filters::{FilterEngine, TemplateExpander, url_encode_encoded};
 use crate::model::{Definition, Filter, IndexerType, SearchPath, SettingField, SettingType};
 use crate::response::{PageFormat, ParsedRow, ReadResponse, ResponseError, ResponseReader};
 use crate::template::{Escape, Template, TemplateContext, Today, Value, url_encode};
@@ -281,12 +282,11 @@ fn build_context(
 
 fn resolve_site_link(definition: &Definition, base_url: &str) -> Result<Url, String> {
     let chosen = base_url.trim();
-    let selected = if chosen.is_empty() {
-        definition.links.first().map(String::as_str)
-    } else if definition
-        .legacy_links
-        .iter()
-        .any(|link| link.trim().trim_end_matches('/') == chosen.trim_end_matches('/'))
+    let selected = if chosen.is_empty()
+        || definition
+            .legacy_links
+            .iter()
+            .any(|link| link.trim().trim_end_matches('/') == chosen.trim_end_matches('/'))
     {
         definition.links.first().map(String::as_str)
     } else {
@@ -532,28 +532,21 @@ fn tv_episode_string(season: Option<u16>, episode: Option<u16>) -> Option<String
     })
 }
 
-/// One query pair of a search request.
-#[derive(Debug, Clone)]
-enum QueryPair {
-    Encoded(String, String),
-    Raw(String, String),
-}
-
-impl QueryPair {
-    fn encoded(&self) -> String {
-        match self {
-            Self::Encoded(key, value) => format!("{}={}", url_encode(key), url_encode(value)),
-            Self::Raw(key, value) => format!("{key}={value}"),
+fn encode_pairs(
+    pairs: &[(String, String)],
+    separator: &str,
+    encoding: &'static Encoding,
+) -> String {
+    let mut encoded = String::new();
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            encoded.push_str(separator);
         }
+        encoded.push_str(&url_encode_encoded(key, encoding));
+        encoded.push('=');
+        encoded.push_str(&url_encode_encoded(value, encoding));
     }
-}
-
-fn encode_pairs(pairs: &[QueryPair], separator: &str) -> String {
-    pairs
-        .iter()
-        .map(QueryPair::encoded)
-        .collect::<Vec<_>>()
-        .join(separator)
+    encoded
 }
 
 /// State shared by the requests of one operation.
@@ -623,7 +616,7 @@ fn select_path_categories(path: &SearchPath, mapped: &[String]) -> Option<Vec<St
     }
     let has_intersect = mapped
         .iter()
-        .any(|category| path.categories.iter().any(|wanted| wanted == category));
+        .any(|category| path.categories.contains(category));
     let negated = path.categories.first().is_some_and(|first| first == "!");
     let include = if negated {
         !has_intersect
@@ -792,6 +785,7 @@ pub struct DefinitionIndexer {
     pacer: RequestPacer,
     timeout: Option<Duration>,
     category_map: CategoryMap,
+    encoding: &'static Encoding,
     now: DateTime<FixedOffset>,
 }
 
@@ -808,6 +802,13 @@ impl DefinitionIndexer {
         pacer: RequestPacer,
     ) -> Result<Self, IndexerError> {
         let name = definition_name(&definition);
+        let encoding =
+            Encoding::for_label(definition.encoding.trim().as_bytes()).ok_or_else(|| {
+                IndexerError::Definition(format!(
+                    "{name}: unknown encoding `{}`",
+                    definition.encoding.trim()
+                ))
+            })?;
         let user_base = !base_url.trim().is_empty();
         let site_link = resolve_site_link(&definition, base_url)
             .map_err(|reason| IndexerError::Definition(format!("{name}: {reason}")))?;
@@ -834,6 +835,7 @@ impl DefinitionIndexer {
             pacer,
             timeout: None,
             category_map,
+            encoding,
             now,
         })
     }
@@ -1161,7 +1163,7 @@ impl DefinitionIndexer {
                         if key.is_empty() {
                             continue;
                         }
-                        pairs.push(QueryPair::Raw(key.to_owned(), value.to_owned()));
+                        pairs.push((key.to_owned(), value.to_owned()));
                     }
                 } else {
                     let rendered =
@@ -1172,7 +1174,7 @@ impl DefinitionIndexer {
                             ))
                         })?;
                     if !rendered.trim().is_empty() || self.definition.search.allow_empty_inputs {
-                        pairs.push(QueryPair::Encoded(key.clone(), rendered));
+                        pairs.push((key.clone(), rendered));
                     }
                 }
             }
@@ -1181,7 +1183,7 @@ impl DefinitionIndexer {
         match method {
             Method::GET => {
                 if !pairs.is_empty() {
-                    let encoded = encode_pairs(&pairs, &path.query_separator);
+                    let encoded = encode_pairs(&pairs, &path.query_separator, self.encoding);
                     let existing = url.query().unwrap_or("").to_owned();
                     let query = if existing.is_empty() {
                         encoded
@@ -1194,7 +1196,7 @@ impl DefinitionIndexer {
                 }
             }
             Method::POST => {
-                body = Some(encode_pairs(&pairs, "&"));
+                body = Some(encode_pairs(&pairs, "&", self.encoding));
             }
             _ => {}
         }
@@ -1639,6 +1641,7 @@ impl DefinitionIndexer {
         let mut operation = Operation::default();
         let mut releases = Vec::new();
         let mut seen = HashSet::new();
+        let mut sent_get_urls = HashSet::new();
         let mut item_count = 0_u32;
         let mut selected_paths = 0_usize;
         for path in &self.definition.search.paths {
@@ -1649,6 +1652,11 @@ impl DefinitionIndexer {
             let mut path_context = context.clone();
             path_context.categories = selected_categories;
             let prepared = self.build_request(path, &path_context)?;
+            if prepared.method == Method::GET
+                && !sent_get_urls.insert(prepared.url.as_str().to_owned())
+            {
+                continue;
+            }
             let fetched = self
                 .fetch_url(&prepared, path.follow_redirect, false, &mut operation)
                 .await?;

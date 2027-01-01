@@ -157,7 +157,7 @@ async fn movie_search_builds_prowlarr_request_and_maps_release() {
     assert_eq!(release.size, Some(1_610_612_736));
     assert_eq!(release.seeders, Some(12));
     assert_eq!(release.peers, Some(15));
-    assert_eq!(release.imdb_id, None);
+    assert!(release.imdb_id.is_none());
     assert_eq!(release.minimum_ratio, Some(1.5));
     assert_eq!(release.minimum_seed_time_seconds, Some(86400));
     assert!(release.indexer_flags.contains(&1));
@@ -831,8 +831,8 @@ caps:
 settings: []
 search:
   paths:
-    - path: search
-    - path: search
+    - path: "search?page=1"
+    - path: "search?page=2"
   rows:
     selector: "table tr"
   fields:
@@ -962,9 +962,10 @@ search:
     assert_eq!(release.seeders, Some(7));
     assert_eq!(release.peers, Some(9));
     assert!(release.indexer_flags.is_empty());
+    let expected_download = format!("{}/download/1", server.uri());
     assert_eq!(
         release.download_url.as_deref(),
-        Some(format!("{}/download/1", server.uri()).as_str())
+        Some(expected_download.as_str())
     );
     let magnet = release.magnet_url.as_deref().expect("magnet generated");
     assert!(magnet.starts_with("magnet:?xt=urn:btih:1111222233334444555566667777888899990000"));
@@ -1156,4 +1157,242 @@ search:
         .await
         .expect_err("XML error block");
     assert!(error.to_string().contains("Xml says no"), "{error}");
+}
+
+#[tokio::test]
+async fn duplicate_get_urls_are_sent_once_per_search() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Once")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: duplicate
+name: Duplicate
+description: Duplicate GET fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+    - path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect("search");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn windows_1251_definition_encodes_get_and_post_queries_in_its_encoding() {
+    let get_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Get Row")))
+        .expect(1)
+        .mount(&get_server)
+        .await;
+    let get_yaml = r#"id: cp1251
+name: Cp1251
+description: Windows-1251 fixture
+language: en-US
+type: public
+encoding: windows-1251
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: "search/{{ .Keywords }}"
+  inputs:
+    q: "{{ .Keywords }}"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&get_server, get_yaml);
+    let caps = engine.caps().await.expect("caps");
+    engine
+        .search_text(&caps, "тест", &[2000])
+        .await
+        .expect("GET search");
+    let requests = get_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url.path(),
+        "/search/%D1%82%D0%B5%D1%81%D1%82",
+        "path templates use UTF-8 URL encoding"
+    );
+    assert_eq!(
+        requests[0].url.query(),
+        Some("q=%F2%E5%F1%F2"),
+        "query values use the definition encoding"
+    );
+
+    let post_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Post Row")))
+        .expect(1)
+        .mount(&post_server)
+        .await;
+    let post_yaml = r#"id: cp1251
+name: Cp1251
+description: Windows-1251 fixture
+language: en-US
+type: public
+encoding: windows-1251
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: "post/{{ .Keywords }}"
+      method: post
+      inputs:
+        q: "{{ .Keywords }}"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&post_server, post_yaml);
+    let caps = engine.caps().await.expect("caps");
+    engine
+        .search_text(&caps, "тест", &[2000])
+        .await
+        .expect("POST search");
+    let requests = post_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/post/%D1%82%D0%B5%D1%81%D1%82");
+    assert_eq!(
+        std::str::from_utf8(requests[0].body.as_slice()).unwrap(),
+        "q=%F2%E5%F1%F2"
+    );
+
+    let invalid = get_yaml.replace("windows-1251", "not-an-encoding");
+    let error = match engine_with(&get_server, &invalid, &HashMap::new(), Duration::ZERO) {
+        Ok(_) => panic!("unknown encoding is refused"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("unknown encoding"), "{error}");
+}
+
+#[tokio::test]
+async fn raw_input_is_encoded_like_prowlarr() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Raw Row")))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: raw
+name: Raw
+description: Raw input fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  inputs:
+    $raw: "q={{ .Keywords }}"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    engine
+        .search_text(&caps, "a b", &[2000])
+        .await
+        .expect("space query");
+    engine
+        .search_text(&caps, "тест", &[2000])
+        .await
+        .expect("unicode query");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url.query(), Some("q=a%2Bb"));
+    assert_eq!(
+        requests[1].url.query(),
+        Some("q=%25D1%2582%25D0%25B5%25D1%2581%25D1%2582")
+    );
+    server.verify().await;
 }

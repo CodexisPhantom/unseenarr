@@ -404,9 +404,15 @@ latest-release queries build one request per selected `search.paths` entry:
 
 - `keywordsfilters` clean the keywords before templates run. `search.inputs`
   and path `inputs` are rendered in order; a path that does not inherit top
-  level inputs uses only its own. A `$raw` input is rendered with URL escaping,
-  split on `&` and added as query pairs. An empty input is skipped unless
-  `allowEmptyInputs` is set. `queryseparator` joins GET query pairs.
+  level inputs uses only its own. A `$raw` input is rendered with URL
+  escaping, split on `&` and added to the same query collection, so Prowlarr's
+  second encoding step applies to it too. An empty input is skipped unless
+  `allowEmptyInputs` is set. `queryseparator` joins GET query pairs, and a GET
+  URL already sent in the same search is skipped.
+- Query names and values, and POST form fields, are URL-encoded in the
+  definition's `encoding`; path templates keep UTF-8 URL encoding as in
+  Prowlarr. Characters the encoding cannot represent become `?` before the
+  percent encoding. An unknown encoding fails as a `Definition` error.
 - Paths are chosen by mapping the query's Newznab categories to tracker
   categories, falling back to the definition's default categories. A path's
   `categories` filter selects or excludes it the way Prowlarr does.

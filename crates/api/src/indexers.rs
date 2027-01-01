@@ -1185,8 +1185,7 @@ async fn run_test(state: &AppState, id: i32) -> Result<IndexerTestResult, Proble
         )
     })?;
     let indexer_id = model.id;
-    let mut factory = IndexerFactory::new(state, [model.proxy_id]).await;
-    factory.prepare_definitions(state, &[&model]).await;
+    let factory = IndexerFactory::new(state, &[&model]).await;
     let client = match factory.build(state, &model, key.expose()) {
         Ok(client) => client,
         Err(BuildError::Proxy(problem)) => return Err(problem),

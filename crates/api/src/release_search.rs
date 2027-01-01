@@ -465,13 +465,8 @@ pub async fn search_releases(
     let candidates = library_candidates(&state, &caller).await?;
     let configured_minimum_seeders = crate::releases::minimum_seeders(&state).await;
 
-    let proxy_ids: Vec<_> = selected
-        .iter()
-        .map(|indexer| indexer.model.proxy_id)
-        .collect();
-    let mut factory = IndexerFactory::new(&state, proxy_ids).await;
     let models: Vec<_> = selected.iter().map(|indexer| &indexer.model).collect();
-    factory.prepare_definitions(&state, &models).await;
+    let factory = IndexerFactory::new(&state, &models).await;
     let backoff_now = Utc::now();
     let total = selected.len();
     let (sender, receiver) = mpsc::unbounded_channel::<StreamEvent>();

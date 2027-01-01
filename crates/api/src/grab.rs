@@ -1729,8 +1729,7 @@ async fn fetch_delivery(
     let api_key = decrypt(&state.secrets, &indexer.model.api_key).map_err(|_| {
         release_download_problem("the stored API key cannot be read; enter it again")
     })?;
-    let mut factory = IndexerFactory::new(state, [indexer.model.proxy_id]).await;
-    factory.prepare_definitions(state, &[&indexer.model]).await;
+    let factory = IndexerFactory::new(state, &[&indexer.model]).await;
     let client = factory
         .build(state, &indexer.model, api_key.expose())
         .map_err(|error| release_download_problem(&error.message()))?;
