@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "definition-support"
+path = "src/bin/main.rs"
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true

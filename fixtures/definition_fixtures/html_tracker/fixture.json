@@ -1,0 +1,66 @@
+{
+  "context": {
+    "config": {
+      "passkey": "<redacted>",
+      "sitelink": "https://tracker.test/"
+    },
+    "keywords": "example",
+    "now": "2026-01-02T03:04:05+00:00",
+    "query": {
+      "Keywords": "example"
+    }
+  },
+  "description": "HTML tracker search response with selectors, filters, a skip and optional fields.",
+  "expected": {
+    "droppedRows": 0,
+    "rows": [
+      {
+        "_id": "101",
+        "_note": "movie",
+        "category": "14",
+        "date": "Fri, 02 Jan 2026 03:04:05 +00:00",
+        "description": "Movies (14)",
+        "details": "details.php?id=101",
+        "download": "download.php?id=101",
+        "leechers": "3",
+        "seeders": "12",
+        "size": "1.5",
+        "title": "Example Release 1080p",
+        "title_optional": "Example Release 1080p (default)",
+        "uploadvolumefactor": "0"
+      },
+      {
+        "_id": "202",
+        "_note": "tv",
+        "category": "20",
+        "date": "Sat, 03 Jan 2026 04:05:06 +00:00",
+        "description": "TV (20)",
+        "details": "details.php?id=202",
+        "download": "download.php?id=202",
+        "leechers": "1",
+        "seeders": "5",
+        "size": "700",
+        "title": "Another Show 720p",
+        "title_optional": "Another Show 720p (default)",
+        "uploadvolumefactor": "1"
+      }
+    ],
+    "skippedRows": [],
+    "totalCount": null
+  },
+  "path": 0,
+  "request": {
+    "body": null,
+    "headers": {
+      "Accept": "text/html"
+    },
+    "method": "GET",
+    "url": "https://tracker.test/search?q=example&cat=14&passkey=%3Credacted%3E"
+  },
+  "response": {
+    "contentType": "text/html; charset=UTF-8",
+    "file": "response.html",
+    "status": 200
+  },
+  "schemaVersion": 11
+}

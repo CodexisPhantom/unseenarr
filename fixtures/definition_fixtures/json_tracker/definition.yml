@@ -1,0 +1,76 @@
+id: jsonfixture
+name: JSON Fixture
+description: JSON tracker fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '44': Movies/HD
+  modes:
+    search: [q]
+search:
+  paths:
+    - path: search
+      response:
+        type: json
+  rows:
+    selector: data.movies
+    attribute: torrents
+    multiple: true
+    missingAttributeEqualsNoResults: true
+    count:
+      selector: movie_count
+  fields:
+    category:
+      selector: quality
+      case:
+        "1080p": "44"
+        "720p": "45"
+        "*": "45"
+    year:
+      selector: ..year
+    title_default:
+      selector: ..title
+      filters:
+        - name: append
+          args: " ({{ .Result.year }})"
+    title:
+      selector: ..title_long
+      optional: true
+      default: "{{ .Result.title_default }}"
+      filters:
+        - name: replace
+          args: [":", ""]
+    files:
+      selector: files[0].name
+      optional: true
+    _genres:
+      selector: meta.genres
+    _poster:
+      selector: meta.poster:has(:contains(https))
+      optional: true
+    _ref:
+      selector: ref_id:contains(tt)
+      optional: true
+    _free:
+      selector: is_free
+      case:
+        "True": free
+        "*": normal
+    details:
+      selector: ..url
+    download:
+      selector: url
+    infohash:
+      selector: hash
+    date:
+      selector: date_uploaded_unix
+    size:
+      selector: size_bytes
+    seeders:
+      selector: seeds
+    leechers:
+      selector: peers

@@ -1,0 +1,78 @@
+id: htmlfixture
+name: HTML Fixture
+description: HTML tracker fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: >-
+      table.results > tbody > tr.row:has(a[href^="details.php?id="]):not(.ad)
+  fields:
+    _id:
+      selector: a[href^="details.php?id="]
+      attribute: href
+      filters:
+        - name: querystring
+          args: id
+    category:
+      selector: td.cat a[href^="browse.php?cat="]
+      attribute: href
+      filters:
+        - name: querystring
+          args: cat
+    title:
+      selector: td:nth-child(2) a[href^="details.php?id="]
+      remove: span.tag
+    title_optional:
+      selector: a.missing
+      optional: true
+      default: "{{ .Result.title }} (default)"
+    _note:
+      text: "{{ if eq .Result.category \"14\" }}movie{{ else }}tv{{ end }}"
+    size:
+      selector: td:nth-child(3):nth-last-child(5)
+      filters:
+        - name: split
+          args: [" ", 0]
+    seeders:
+      selector: td.seeders a
+      filters:
+        - name: regexp
+          args: "(\\d+)"
+    leechers:
+      selector: td.leechers
+    download:
+      text: "download.php?id={{ .Result._id }}"
+    details:
+      selector: td.name a[href^="details.php?id="]
+      attribute: href
+    date:
+      selector: span.time
+      attribute: data-time
+      filters:
+        - name: append
+          args: " +00:00"
+        - name: dateparse
+          args: "yyyy-MM-dd HH:mm:ss zzz"
+    uploadvolumefactor:
+      case:
+        a.free: "0"
+        "*": "1"
+    description:
+      selector: td.cat
+      filters:
+        - name: append
+          args: " ({{ .Result.category }})"
+    imdbid:
+      selector: a.imdb
+    genre:
+      selector: a.genre
