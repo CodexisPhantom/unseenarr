@@ -1,0 +1,54 @@
+{
+  "movie_count": 2,
+  "data": {
+    "movies": [
+      {
+        "title": "Movie One",
+        "year": 2026,
+        "url": "https://tracker.test/movie/1",
+        "torrents": [
+          {
+            "quality": "1080p",
+            "url": "https://tracker.test/dl/1",
+            "hash": "ABC123",
+            "size_bytes": 1500000000,
+            "seeds": 10,
+            "peers": 2,
+            "date_uploaded_unix": 1767323045,
+            "files": [{"name": "movie.one.1080p.mkv"}],
+            "meta": {
+              "genres": ["Action", "Sci-Fi"],
+              "poster": "https://img.test/1.jpg"
+            },
+            "ref_id": "tt1234567",
+            "is_free": true
+          }
+        ]
+      },
+      {
+        "title": "Movie Two",
+        "title_long": "Movie Two: Extended",
+        "year": 2025,
+        "url": "https://tracker.test/movie/2",
+        "torrents": [
+          {
+            "quality": "720p",
+            "url": "https://tracker.test/dl/2",
+            "hash": "DEF456",
+            "size_bytes": 700000000,
+            "seeds": 5,
+            "peers": 1,
+            "date_uploaded_unix": 1767236645,
+            "files": [{"name": "movie.two.720p.mkv"}],
+            "meta": {
+              "genres": ["Comedy"],
+              "poster": "http://img.test/2.jpg"
+            },
+            "ref_id": "nm7654321",
+            "is_free": false
+          }
+        ]
+      }
+    ]
+  }
+}
