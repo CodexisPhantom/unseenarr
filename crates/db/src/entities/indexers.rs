@@ -71,6 +71,9 @@ pub struct Model {
     /// Seeding time goal in minutes for season packs, falling back to
     /// `seed_time_minutes` when null (issue #725).
     pub season_pack_seed_time_minutes: Option<i32>,
+    /// How minimum ratio and seed time combine in a seeding obligation
+    /// (issue #738): `either` or `both`. Defaults to `both`.
+    pub seed_rule: String,
     /// Add a release's magnet link instead of fetching its torrent file when
     /// the release has both (issue #725).
     pub prefer_magnet: bool,
@@ -112,6 +115,7 @@ impl fmt::Debug for Model {
                 "season_pack_seed_time_minutes",
                 &self.season_pack_seed_time_minutes,
             )
+            .field("seed_rule", &self.seed_rule)
             .field("prefer_magnet", &self.prefer_magnet)
             .finish()
     }

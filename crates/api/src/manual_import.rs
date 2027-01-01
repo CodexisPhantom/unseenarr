@@ -1054,6 +1054,7 @@ fn synthetic_download(
         client_download_id: String::new(),
         release_title: release_title.to_owned(),
         indexer_flags: None,
+        seed_obligation: None,
         quality_id,
         custom_format_score: 0,
         size,

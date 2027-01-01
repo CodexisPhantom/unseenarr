@@ -1054,6 +1054,7 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             enabled: true,
             enable_rss: true,

@@ -143,12 +143,12 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `seed_rule` text default `both`, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
-| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
+| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `seed_obligation` json null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
 | `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
@@ -195,7 +195,8 @@ values. A grab stores the flags the indexer reported on its download row and
 the import copies them to the file row. Null means the flags are unknown:
 rows written before the migration, files adopted from disk, and files from a
 source that reported no usable flags. An empty array is known to have no
-flags.
+flags. `downloads.seed_obligation` is written by the grab from the tracker
+minimums and the indexer rules.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
 stored without a show profile before imports and adoption assigned one. An
@@ -247,6 +248,13 @@ Migration `m0068_indexer_seed_goals` (issue #725) adds the per-indexer
 goal keeps the download client's global rule, and existing indexers keep
 `prefer_magnet` on.
 
+Migration `m0070_seed_obligations` (issue #738) adds `indexers.seed_rule` and
+`downloads.seed_obligation`. `seed_rule` is `both` or `either` and defaults to
+`both`. `downloads.seed_obligation` stores the seeding obligation of a grabbed
+torrent as JSON with `minimumRatio`, `minimumSeedTimeSeconds` and `rule`. Null
+means no obligation: Usenet downloads and torrents whose feed, definition and
+indexer state no minimum.
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -267,7 +275,7 @@ set or both are null.
 ## Indexer history
 
 Created by migration `m0065_indexer_history` (issue #723); the source list
-was extended by `m0070_indexer_history_app_sources` (issue #731).
+was extended by `m0072_indexer_history_app_sources` (issue #731).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|

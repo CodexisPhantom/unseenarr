@@ -10,6 +10,7 @@ use db::entities::{quality_profiles, root_folders};
 use db::movies::{Metadata, NewMovie};
 use serde_json::json;
 use tempfile::TempDir;
+use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -177,6 +178,37 @@ impl App {
         .id
     }
 
+    async fn download_with_obligation(
+        &self,
+        movie_id: i32,
+        client_id: Option<i32>,
+        key: &str,
+        state: &str,
+        obligation: Option<&SeedObligation>,
+    ) -> i32 {
+        db::downloads::create_with_client_item_added_flags_and_obligation(
+            &self.state.db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: client_id,
+                client_download_id: key.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: state.into(),
+            },
+            false,
+            &[],
+            obligation,
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
     /// The setup quality profile stops at Bluray-1080p (quality 7) and
     /// allows upgrades.
     async fn set_bluray_cutoff(&self) {
@@ -252,6 +284,7 @@ impl App {
                 seed_ratio: None,
                 seed_time_minutes: None,
                 season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
                 prefer_magnet: true,
                 enabled: true,
                 enable_rss: true,
@@ -1113,6 +1146,85 @@ async fn imported_torrent_with_time_limit_in_minutes_not_reached_is_not_removed(
     let client_id = app.qb_client_remove_completed(&server.uri()).await;
     app.download(movie_id, Some(client_id), TORRENT_HASH, "imported")
         .await;
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn remove_completed_keeps_a_torrent_with_an_open_obligation() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, completed_torrent("stoppedUP", 1.5, 1.0)).await;
+    mount_qb_delete(&server, 0).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    let id = app
+        .download_with_obligation(
+            movie_id,
+            Some(client_id),
+            TORRENT_HASH,
+            "imported",
+            Some(&obligation),
+        )
+        .await;
+
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "imported");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn remove_completed_deletes_when_the_either_rule_is_met_by_ratio() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, completed_torrent("stoppedUP", 1.5, 1.0)).await;
+    mount_qb_delete(&server, 1).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(86_400), SeedRule::Either).expect("obligation");
+    app.download_with_obligation(
+        movie_id,
+        Some(client_id),
+        TORRENT_HASH,
+        "imported",
+        Some(&obligation),
+    )
+    .await;
+
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn remove_completed_deletes_when_both_minimums_are_met() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut torrent = completed_torrent("stoppedUP", 1.5, 1.0);
+    torrent[0]["seeding_time"] = json!(7_200);
+    mount_qb_torrents(&server, torrent).await;
+    mount_qb_delete(&server, 1).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    app.download_with_obligation(
+        movie_id,
+        Some(client_id),
+        TORRENT_HASH,
+        "imported",
+        Some(&obligation),
+    )
+    .await;
+
     Poller::new().poll(&app.state, 1000, 2).await.unwrap();
     server.verify().await;
 }

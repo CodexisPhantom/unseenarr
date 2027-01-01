@@ -15,9 +15,11 @@
 		draftProblem,
 		INDEXER_KINDS,
 		INDEXER_LIMIT_PERIODS,
+		SEED_RULES,
 		indexerKindLabel,
 		indexerUrlPlaceholder,
 		isIndexerKind,
+		isSeedRule,
 		limitPeriodLabel,
 		requestBody,
 		type Draft,
@@ -109,6 +111,7 @@
 					'seedRatio',
 					'seedTimeMinutes',
 					'seasonPackSeedTimeMinutes',
+					'seedRule',
 					'preferMagnet',
 					'enableRss',
 					'enableAutomaticSearch',
@@ -405,6 +408,32 @@
 					<FieldError message={fieldErrors.seasonPackSeedTimeMinutes} />
 					<p class="text-xs text-muted-foreground">
 						Use this seed time for season packs. Empty uses the seed time above.
+					</p>
+				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-seed-rule">Seed obligation rule</Label>
+					<Select.Root
+						type="single"
+						value={draft.seedRule}
+						onValueChange={(value) => {
+							if (isSeedRule(value)) draft.seedRule = value;
+						}}
+					>
+						<Select.Trigger id="indexer-seed-rule" class="w-full">
+							{SEED_RULES.find((option) => option.value === draft.seedRule)?.label ??
+								'Both ratio and time'}
+						</Select.Trigger>
+						<Select.Content>
+							{#each SEED_RULES as option (option.value)}
+								<Select.Item value={option.value} label={option.label}>
+									{option.label}
+								</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<FieldError message={fieldErrors.seedRule} />
+					<p class="text-xs text-muted-foreground">
+						Require both the seed ratio and the time, or either one alone.
 					</p>
 				</div>
 			</fieldset>

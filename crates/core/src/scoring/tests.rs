@@ -31,6 +31,8 @@ fn release(title: &str, size_mb: u64, seeders: Option<u32>) -> Release {
         published: None,
         categories: Vec::new(),
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
     }
 }
 

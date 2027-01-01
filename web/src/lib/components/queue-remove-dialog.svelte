@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import * as Alert from '#lib/components/ui/alert/index.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
@@ -29,6 +30,16 @@
 		void item;
 		return '';
 	});
+	let obligationWarning = $derived.by(() => {
+		void open;
+		void item;
+		return '';
+	});
+	let confirmRequired = $derived.by(() => {
+		void open;
+		void item;
+		return false;
+	});
 
 	const queryClient = useQueryClient();
 	const remove = createMutation(() => ({
@@ -36,12 +47,25 @@
 			const { error } = await api.DELETE('/api/v1/queue/{id}', {
 				params: {
 					path: { id: target.id },
-					query: { removeFromClient, blocklist }
+					query: {
+						removeFromClient,
+						blocklist,
+						...(confirmRequired ? { confirm: true } : {})
+					}
 				}
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) {
+				if (error.code === 'seeding_obligation' && !confirmRequired) {
+					obligationWarning = error.detail ?? error.title;
+					confirmRequired = true;
+					return false;
+				}
+				throw new Error(error.detail ?? error.title);
+			}
+			return true;
 		},
-		onSuccess: async () => {
+		onSuccess: async (removed) => {
+			if (!removed) return;
 			open = false;
 			await Promise.all([
 				queryClient.invalidateQueries({ queryKey: ['queue'] }),
@@ -73,6 +97,12 @@
 				Add release to blocklist
 			</Label>
 		</div>
+		{#if obligationWarning}
+			<Alert.Root>
+				<Alert.Title>Open seeding obligation</Alert.Title>
+				<Alert.Description>{obligationWarning}</Alert.Description>
+			</Alert.Root>
+		{/if}
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
 		{/if}
@@ -85,7 +115,7 @@
 					if (item) remove.mutate(item);
 				}}
 			>
-				Remove
+				{confirmRequired ? 'Remove anyway' : 'Remove'}
 			</AlertDialog.Action>
 		</AlertDialog.Footer>
 	</AlertDialog.Content>

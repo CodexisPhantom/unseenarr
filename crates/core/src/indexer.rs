@@ -243,7 +243,7 @@ pub struct TvQuery {
 }
 
 /// One release from a torrent or Usenet indexer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexerRelease {
     pub protocol: Protocol,
     pub title: String,
@@ -270,6 +270,10 @@ pub struct IndexerRelease {
     pub password_protected: Option<bool>,
     /// Radarr indexer flags (`G_Freeleech` is 1, `Internal` is 32, and so on).
     pub indexer_flags: Vec<i32>,
+    /// Tracker minimum ratio the release carries, when known.
+    pub minimum_ratio: Option<f64>,
+    /// Tracker minimum seed time in seconds the release carries, when known.
+    pub minimum_seed_time_seconds: Option<i64>,
 }
 
 impl IndexerRelease {
@@ -317,6 +321,8 @@ impl From<crate::torznab::Release> for IndexerRelease {
             group: None,
             password_protected: None,
             indexer_flags: release.indexer_flags,
+            minimum_ratio: release.minimum_ratio,
+            minimum_seed_time_seconds: release.minimum_seed_time_seconds,
         }
     }
 }
@@ -344,6 +350,8 @@ impl From<crate::newznab::NzbRelease> for IndexerRelease {
             group: release.group,
             password_protected: release.password_protected,
             indexer_flags: release.indexer_flags,
+            minimum_ratio: None,
+            minimum_seed_time_seconds: None,
         }
     }
 }

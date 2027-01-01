@@ -69,6 +69,9 @@ pub struct Values {
     pub seed_time_minutes: Option<i32>,
     /// Seeding time goal in minutes for season packs (issue #725).
     pub season_pack_seed_time_minutes: Option<i32>,
+    /// Whether the ratio or the seed time alone satisfies a seeding
+    /// obligation, or both are required (issue #738). `either` or `both`.
+    pub seed_rule: String,
     /// Add a magnet link when the release has both a magnet and a torrent
     /// file (issue #725).
     pub prefer_magnet: bool,
@@ -104,6 +107,7 @@ impl fmt::Debug for Values {
                 "season_pack_seed_time_minutes",
                 &self.season_pack_seed_time_minutes,
             )
+            .field("seed_rule", &self.seed_rule)
             .field("prefer_magnet", &self.prefer_magnet)
             .field("tags", &self.tags)
             .finish()
@@ -259,6 +263,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         seed_ratio: Set(values.seed_ratio),
         seed_time_minutes: Set(values.seed_time_minutes),
         season_pack_seed_time_minutes: Set(values.season_pack_seed_time_minutes),
+        seed_rule: Set(checked_seed_rule(&values.seed_rule)),
         prefer_magnet: Set(values.prefer_magnet),
         created_at: Set(crate::now()),
         ..Default::default()
@@ -322,6 +327,7 @@ pub async fn update_in(
     indexer.seed_ratio = Set(values.seed_ratio);
     indexer.seed_time_minutes = Set(values.seed_time_minutes);
     indexer.season_pack_seed_time_minutes = Set(values.season_pack_seed_time_minutes);
+    indexer.seed_rule = Set(checked_seed_rule(&values.seed_rule));
     indexer.prefer_magnet = Set(values.prefer_magnet);
     if identity_changed {
         indexer.consecutive_failures = Set(0);
@@ -402,6 +408,13 @@ fn checked_period(period: &str) -> String {
 
 fn checked_request_timeout(seconds: i32) -> i32 {
     seconds.clamp(1, MAX_REQUEST_TIMEOUT_SECONDS)
+}
+
+fn checked_seed_rule(rule: &str) -> String {
+    unseenarr_core::seed_obligation::SeedRule::parse(rule)
+        .unwrap_or(unseenarr_core::seed_obligation::SeedRule::Both)
+        .as_str()
+        .to_owned()
 }
 
 /// How long to wait before using an indexer again after a retryable
@@ -575,6 +588,7 @@ mod tests {
             seed_ratio: None,
             seed_time_minutes: None,
             season_pack_seed_time_minutes: None,
+            seed_rule: "both".into(),
             prefer_magnet: true,
             tags: vec![],
         }
@@ -751,6 +765,7 @@ mod tests {
             seed_ratio: values.seed_ratio,
             seed_time_minutes: values.seed_time_minutes,
             season_pack_seed_time_minutes: values.season_pack_seed_time_minutes,
+            seed_rule: values.seed_rule,
             prefer_magnet: values.prefer_magnet,
         }
     }

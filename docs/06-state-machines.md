@@ -179,16 +179,34 @@ Each download client has the option "remove completed downloads", default
 off, as in Radarr.
 
 - Off: Unseenarr never removes a torrent. Seeding rules stay with the client.
-- On: after the import succeeded and the client reports that seeding is
-  finished (its ratio or time limit is reached and the torrent is stopped),
-  Unseenarr removes the torrent and its data from the client. The library file
-  is a hardlink or a copy and is not affected. The download poller runs this
-  check on every poll, including the startup reconcile, so an imported
+- On: after the import succeeded, the client reports that seeding is finished
+  (its ratio or time limit is reached and the torrent is stopped) and every
+  stored seeding obligation of the rows for that client item is met,
+  Unseenarr removes the torrent and its data from the client. The library
+  file is a hardlink or a copy and is not affected. The download poller runs
+  this check on every poll, including the startup reconcile, so an imported
   torrent is removed on a later poll once its seeding limit is reached;
   nothing runs at the moment of import itself. When a grab holds the client
   lock for its listing and add, the sweep skips that client instead of
   waiting and retries on the next poll. SABnzbd clients have no seeding, so
   the option is always stored off for them.
+- A torrent grab stores its seeding obligation on the download row. The
+  tracker's `minimumratio` and `minimumseedtime` come from the Torznab feed,
+  else from the literal text of the indexer's linked definition. The
+  indexer's `seed_ratio`, `seed_time_minutes` (or
+  `season_pack_seed_time_minutes` for a season pack) and `seed_rule` override
+  them. `seed_rule` is `both` by default: when the obligation has a ratio and
+  a time, both are required. `seed_rule` `either` makes meeting one enough.
+  The seed time is the client-reported `seeding_time` and counts only while
+  the client reports the torrent in a seeding state.
+- Upgrading or deleting a library file never removes a torrent. Finished
+  download rows keep the torrent in the client, and the library delete and
+  upgrade paths do not call the download client.
+- A manual removal from the queue of a download with an open seeding
+  obligation needs `confirm=true`. Without it the request answers 409
+  `seeding_obligation`, names the obligation in the detail and changes
+  nothing. The confirmed removal records the obligation and `confirmed` in
+  the `queue.removed` audit event.
 - A failed download is removed from the client when it is blocklisted,
   whatever the option says. The cleanup waits for the client lock because a
   skipped cleanup would not run again on a later poll.

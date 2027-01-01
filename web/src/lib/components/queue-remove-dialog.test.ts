@@ -96,4 +96,34 @@ describe('QueueRemoveDialog', () => {
 		expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history'] });
 		expect(invalidate).toHaveBeenCalledWith({ queryKey: ['blocklist'] });
 	});
+
+	it('warns about an open seeding obligation and sends confirm=true on the second click', async () => {
+		del.mockResolvedValueOnce({
+			error: {
+				code: 'seeding_obligation',
+				title: 'The torrent still has an open seeding obligation',
+				detail: 'The torrent must meet its seeding obligation before removal: minimum ratio 1.5.'
+			}
+		} as never);
+		await renderDialog(queueItem());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+		expect(await screen.findByText('Open seeding obligation')).toBeTruthy();
+		expect(
+			screen.getByText(/minimum ratio 1.5/)
+		).toBeTruthy();
+		expect(del).toHaveBeenCalledWith('/api/v1/queue/{id}', {
+			params: { path: { id: 1 }, query: { removeFromClient: true, blocklist: false } }
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove anyway' }));
+		await vi.waitFor(() =>
+			expect(del).toHaveBeenLastCalledWith('/api/v1/queue/{id}', {
+				params: {
+					path: { id: 1 },
+					query: { removeFromClient: true, blocklist: false, confirm: true }
+				}
+			})
+		);
+	});
 });

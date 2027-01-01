@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use unseenarr_core::http::check_url_text;
 use unseenarr_core::indexer::{self, IndexerError as CoreIndexerError};
+use unseenarr_core::seed_obligation::SeedRule;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -68,6 +69,9 @@ pub struct Indexer {
     /// Seeding time goal in minutes for season packs (issue #725). Null
     /// falls back to `seedTimeMinutes`.
     season_pack_seed_time_minutes: Option<i32>,
+    /// How a seeding obligation from this indexer combines its ratio and
+    /// seed time minimums (issue #738): `both` (default) or `either`.
+    seed_rule: String,
     /// Add a magnet link when a release has both a magnet and a torrent file
     /// (issue #725).
     prefer_magnet: bool,
@@ -108,6 +112,10 @@ fn default_period() -> String {
 
 fn default_request_timeout() -> i32 {
     db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS
+}
+
+fn default_seed_rule() -> String {
+    SeedRule::Both.as_str().to_owned()
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -164,6 +172,10 @@ pub struct NewIndexer {
     /// `seedTimeMinutes` when null.
     #[serde(default)]
     season_pack_seed_time_minutes: Option<i32>,
+    /// How a seeding obligation combines ratio and seed time (issue #738):
+    /// `both` (default) or `either`.
+    #[serde(default = "default_seed_rule")]
+    seed_rule: String,
     /// Add a magnet link when a release has both a magnet and a torrent file.
     /// Defaults to true.
     #[serde(default = "default_true")]
@@ -216,6 +228,8 @@ pub struct IndexerPatch {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i32>, nullable = true)]
     season_pack_seed_time_minutes: Option<Option<i32>>,
+    /// `both` or `either` (issue #738). Absent keeps the stored rule.
+    seed_rule: Option<String>,
     prefer_magnet: Option<bool>,
     enabled: Option<bool>,
     enable_rss: Option<bool>,
@@ -270,6 +284,8 @@ pub struct IndexerBulkPatch {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i32>, nullable = true)]
     season_pack_seed_time_minutes: Option<Option<i32>>,
+    /// `both` or `either` (issue #738). Absent keeps the stored rule.
+    seed_rule: Option<String>,
     prefer_magnet: Option<bool>,
     /// Replaces the whole tag set. Cannot be combined with `addTags` or
     /// `removeTags`.
@@ -345,6 +361,7 @@ fn indexer_changes(before: &Indexer, after: &Indexer) -> Changes {
             before.season_pack_seed_time_minutes,
             after.season_pack_seed_time_minutes,
         )
+        .field("seedRule", &before.seed_rule, &after.seed_rule)
         .field("preferMagnet", before.prefer_magnet, after.prefer_magnet)
         .field("enabled", before.enabled, after.enabled)
         .field("enableRss", before.enable_rss, after.enable_rss)
@@ -404,6 +421,7 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         seed_ratio: model.seed_ratio,
         seed_time_minutes: model.seed_time_minutes,
         season_pack_seed_time_minutes: model.season_pack_seed_time_minutes,
+        seed_rule: model.seed_rule,
         prefer_magnet: model.prefer_magnet,
         consecutive_failures: model.consecutive_failures,
         backoff_until: model.backoff_until,
@@ -527,6 +545,9 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
             "must not be negative",
         ));
     }
+    if SeedRule::parse(&new.seed_rule).is_none() {
+        return Err(Problem::validation("seedRule", "must be either or both"));
+    }
     Ok(Values {
         name,
         kind: new.kind,
@@ -546,6 +567,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         seed_ratio,
         seed_time_minutes: new.seed_time_minutes,
         season_pack_seed_time_minutes: new.season_pack_seed_time_minutes,
+        seed_rule: new.seed_rule,
         prefer_magnet: new.prefer_magnet,
         enabled: new.enabled,
         enable_rss: new.enable_rss,
@@ -710,6 +732,9 @@ pub async fn update_indexer(
             season_pack_seed_time_minutes: body
                 .season_pack_seed_time_minutes
                 .unwrap_or(current.model.season_pack_seed_time_minutes),
+            seed_rule: body
+                .seed_rule
+                .unwrap_or_else(|| current.model.seed_rule.clone()),
             prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),
             enabled: body.enabled.unwrap_or(current.model.enabled),
             enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
@@ -915,6 +940,10 @@ pub async fn bulk_update_indexers(
                 season_pack_seed_time_minutes: body
                     .season_pack_seed_time_minutes
                     .unwrap_or(current.model.season_pack_seed_time_minutes),
+                seed_rule: body
+                    .seed_rule
+                    .clone()
+                    .unwrap_or_else(|| current.model.seed_rule.clone()),
                 prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),
                 enabled: body.enabled.unwrap_or(current.model.enabled),
                 enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),

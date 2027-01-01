@@ -1442,3 +1442,26 @@ pub struct Definition {
     /// Download link resolution.
     pub download: Option<Download>,
 }
+
+impl Definition {
+    /// The literal value of the search field `name`, when the definition
+    /// states one without reading a page. The `text` block wins over a `case`
+    /// fallback branch `*`; a field with only a selector has no static value.
+    #[must_use]
+    pub fn static_field(&self, name: &str) -> Option<&str> {
+        let field = self.search.fields.iter().find(|field| {
+            let key = field.name.as_str().split('|').next().unwrap_or_default();
+            key == name
+                || key
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('_'))
+        })?;
+        let value = field
+            .selector
+            .text
+            .as_deref()
+            .or_else(|| field.selector.case.get("*").map(String::as_str))?;
+        let value = value.trim();
+        (!value.is_empty()).then_some(value)
+    }
+}

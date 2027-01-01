@@ -3699,15 +3699,78 @@ mod tests {
             .try_get("", "value")
             .unwrap();
         assert_eq!(prefer_magnet, 1);
-        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
-        assert_eq!(model.minimum_seeders, None);
-        assert_eq!(model.seed_ratio, None);
-        assert_eq!(model.seed_time_minutes, None);
-        assert_eq!(model.season_pack_seed_time_minutes, None);
+        // Read the columns directly: the current entity also has columns
+        // from later migrations that this schema does not have yet.
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT minimum_seeders, seed_ratio, seed_time_minutes, season_pack_seed_time_minutes \
+                 FROM indexers WHERE id = 1"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "minimum_seeders").unwrap(),
+            None
+        );
+        assert_eq!(row.try_get::<Option<f64>>("", "seed_ratio").unwrap(), None);
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "seed_time_minutes").unwrap(),
+            None
+        );
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "season_pack_seed_time_minutes")
+                .unwrap(),
+            None
+        );
 
         migration::Migrator::down(&db, Some(1)).await.unwrap();
         let columns = table_columns(&db, "indexers").await;
         assert!(!columns.contains(&"prefer_magnet".to_owned()));
         assert!(!columns.contains(&"minimum_seeders".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn m0070_seed_obligations_adds_rule_and_obligation_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0070_seed_obligations")
+            .expect("the seed obligations migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES (1, 'Seed', 'torznab', 'http://seed.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"seed_rule".to_owned()));
+        assert!(
+            table_columns(&db, "downloads")
+                .await
+                .contains(&"seed_obligation".to_owned())
+        );
+        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
+        assert_eq!(model.seed_rule, "both");
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "indexers")
+                .await
+                .contains(&"seed_rule".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "downloads")
+                .await
+                .contains(&"seed_obligation".to_owned())
+        );
     }
 }

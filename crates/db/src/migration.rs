@@ -81,7 +81,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0067IndexerLimits),
             Box::new(M0068IndexerSeedGoals),
             Box::new(M0069DefinitionRollbackHash),
-            Box::new(M0070IndexerHistoryAppSources),
+            Box::new(M0070SeedObligations),
+            Box::new(M0072IndexerHistoryAppSources),
         ]
     }
 }
@@ -4777,18 +4778,59 @@ impl MigrationTrait for M0069DefinitionRollbackHash {
     }
 }
 
-struct M0070IndexerHistoryAppSources;
+struct M0070SeedObligations;
 
-impl MigrationName for M0070IndexerHistoryAppSources {
+impl MigrationName for M0070SeedObligations {
     fn name(&self) -> &str {
-        "m0070_indexer_history_app_sources"
+        "m0070_seed_obligations"
+    }
+}
+
+/// Per-indexer seed obligation rules and the seeding obligation stored with
+/// each torrent download (issue #738, docs/04-database.md). An indexer
+/// without a rule keeps both minima required, and existing download rows
+/// have no obligation.
+#[async_trait::async_trait]
+impl MigrationTrait for M0070SeedObligations {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "seed_rule",
+            "ALTER TABLE indexers ADD COLUMN seed_rule text NOT NULL DEFAULT 'both' CHECK (seed_rule IN ('either', 'both'))",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seed_obligation",
+            "ALTER TABLE downloads ADD COLUMN seed_obligation json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "seed_obligation").await?;
+        drop_column_if_exists(manager, "indexers", "seed_rule").await
+    }
+}
+
+struct M0072IndexerHistoryAppSources;
+
+impl MigrationName for M0072IndexerHistoryAppSources {
+    fn name(&self) -> &str {
+        "m0072_indexer_history_app_sources"
     }
 }
 
 /// The source of a feed request is the companion app that asked for it
 /// (issue #731, docs/04-database.md, "Indexer history"). SQLite cannot widen
 /// a CHECK in place, so the table is rebuilt and its rows are copied.
-const M0070_UP: &str = r#"
+const M0072_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
@@ -4822,7 +4864,7 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 "#;
 
-const M0070_DOWN: &str = r#"
+const M0072_DOWN: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
@@ -4859,16 +4901,16 @@ PRAGMA foreign_keys = ON;
 "#;
 
 #[async_trait::async_trait]
-impl MigrationTrait for M0070IndexerHistoryAppSources {
+impl MigrationTrait for M0072IndexerHistoryAppSources {
     fn use_transaction(&self) -> Option<bool> {
         Some(false)
     }
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        run_rebuild(manager, M0070_UP, "m0070_indexer_history_app_sources").await
+        run_rebuild(manager, M0072_UP, "m0072_indexer_history_app_sources").await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        run_rebuild(manager, M0070_DOWN, "m0070_indexer_history_app_sources").await
+        run_rebuild(manager, M0072_DOWN, "m0072_indexer_history_app_sources").await
     }
 }

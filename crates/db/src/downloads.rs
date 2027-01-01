@@ -12,6 +12,7 @@ use sea_orm::{
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
 use unseenarr_core::download::{DownloadState, Tracking, transition};
+use unseenarr_core::seed_obligation::SeedObligation;
 
 /// Terminal download states that no longer belong in the active queue.
 pub const FINAL_STATES: &[&str] = &["imported", "failed", "removed"];
@@ -182,9 +183,21 @@ fn flags_json(indexer_flags: &[i32]) -> serde_json::Value {
     serde_json::json!(indexer_flags)
 }
 
+fn obligation_json(obligation: &SeedObligation) -> Option<serde_json::Value> {
+    serde_json::to_value(obligation).ok()
+}
+
+/// The seeding obligation stored with a download row, when it has one.
+#[must_use]
+pub fn seed_obligation_of(row: &downloads::Model) -> Option<SeedObligation> {
+    row.seed_obligation
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
 /// Inserts a new download row and returns it. Its indexer flags are unknown.
 pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, false, None).await
+    create_with_flags(db, new, false, None, None).await
 }
 
 /// Inserts a new download row with the indexer flags of its release.
@@ -193,7 +206,7 @@ pub async fn create_with_indexer_flags(
     new: NewDownload,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, false, Some(indexer_flags)).await
+    create_with_flags(db, new, false, Some(indexer_flags), None).await
 }
 
 /// Inserts a new download row that records whether its grab added the client
@@ -203,7 +216,7 @@ pub async fn create_with_client_item_added(
     new: NewDownload,
     client_item_added: bool,
 ) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, client_item_added, None).await
+    create_with_flags(db, new, client_item_added, None, None).await
 }
 
 /// [`create_with_client_item_added`] with the indexer flags of the release.
@@ -213,7 +226,25 @@ pub async fn create_with_client_item_added_and_flags(
     client_item_added: bool,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_with_flags(db, new, client_item_added, Some(indexer_flags)).await
+    create_with_flags(db, new, client_item_added, Some(indexer_flags), None).await
+}
+
+/// Inserts a download row with the seed obligation stored by its grab.
+pub async fn create_with_client_item_added_flags_and_obligation(
+    db: &DatabaseConnection,
+    new: NewDownload,
+    client_item_added: bool,
+    indexer_flags: &[i32],
+    seed_obligation: Option<&SeedObligation>,
+) -> Result<downloads::Model, DbErr> {
+    create_with_flags(
+        db,
+        new,
+        client_item_added,
+        Some(indexer_flags),
+        seed_obligation,
+    )
+    .await
 }
 
 async fn create_with_flags(
@@ -221,6 +252,7 @@ async fn create_with_flags(
     new: NewDownload,
     client_item_added: bool,
     indexer_flags: Option<&[i32]>,
+    seed_obligation: Option<&SeedObligation>,
 ) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
@@ -234,6 +266,7 @@ async fn create_with_flags(
         client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
         indexer_flags: Set(indexer_flags.map(flags_json)),
+        seed_obligation: Set(seed_obligation.and_then(obligation_json)),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
         size: Set(new.size),
@@ -310,7 +343,7 @@ pub async fn create_for_show(
     db: &DatabaseConnection,
     new: NewShowDownload,
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, false, None).await
+    create_for_show_with_flags(db, new, false, None, None).await
 }
 
 /// Inserts a show download with the indexer flags of its release.
@@ -319,7 +352,7 @@ pub async fn create_for_show_with_indexer_flags(
     new: NewShowDownload,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, false, Some(indexer_flags)).await
+    create_for_show_with_flags(db, new, false, Some(indexer_flags), None).await
 }
 
 /// Inserts a show download and its episode links, recording whether its grab
@@ -329,7 +362,7 @@ pub async fn create_for_show_with_client_item_added(
     new: NewShowDownload,
     client_item_added: bool,
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, client_item_added, None).await
+    create_for_show_with_flags(db, new, client_item_added, None, None).await
 }
 
 /// [`create_for_show_with_client_item_added`] with the indexer flags of the
@@ -340,7 +373,25 @@ pub async fn create_for_show_with_client_item_added_and_flags(
     client_item_added: bool,
     indexer_flags: &[i32],
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_flags(db, new, client_item_added, Some(indexer_flags)).await
+    create_for_show_with_flags(db, new, client_item_added, Some(indexer_flags), None).await
+}
+
+/// Inserts a show download with the seed obligation stored by its grab.
+pub async fn create_for_show_with_client_item_added_flags_and_obligation(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+    client_item_added: bool,
+    indexer_flags: &[i32],
+    seed_obligation: Option<&SeedObligation>,
+) -> Result<downloads::Model, DbErr> {
+    create_for_show_with_flags(
+        db,
+        new,
+        client_item_added,
+        Some(indexer_flags),
+        seed_obligation,
+    )
+    .await
 }
 
 async fn create_for_show_with_flags(
@@ -348,6 +399,7 @@ async fn create_for_show_with_flags(
     new: NewShowDownload,
     client_item_added: bool,
     indexer_flags: Option<&[i32]>,
+    seed_obligation: Option<&SeedObligation>,
 ) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
@@ -362,6 +414,7 @@ async fn create_for_show_with_flags(
         client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
         indexer_flags: Set(indexer_flags.map(flags_json)),
+        seed_obligation: Set(seed_obligation.and_then(obligation_json)),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
         size: Set(new.size),
