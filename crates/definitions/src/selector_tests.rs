@@ -83,3 +83,13 @@ fn pinned_json_selectors_compile() {
         json_compiles(selector).unwrap_or_else(|error| panic!("{selector}: {error}"));
     }
 }
+
+#[test]
+fn deeply_nested_selectors_fail_compilation_without_overflow() {
+    let not = format!("{}a{}", ":not(".repeat(5000), ")".repeat(5000));
+    assert!(css_compiles(&not).is_err());
+    let has = format!("{}a{}", ":has(".repeat(2000), ")".repeat(2000));
+    assert!(xml_css_compiles(&has).is_err());
+    let json = format!("{}a{}", ":has(".repeat(2000), ")".repeat(2000));
+    assert!(json_compiles(&json).is_err());
+}

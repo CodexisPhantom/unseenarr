@@ -6,11 +6,13 @@
 //! family. Standard HTML selectors are matched through `scraper`; this
 //! matcher handles the forms `scraper` does not, and XML responses.
 
-use std::fmt;
 use std::time::Instant;
 
+use thiserror::Error;
+
 /// A selector that could not be parsed or matched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{reason}")]
 pub(crate) struct CssError {
     pub(crate) reason: String,
 }
@@ -27,13 +29,7 @@ impl CssError {
     }
 }
 
-impl fmt::Display for CssError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-impl std::error::Error for CssError {}
+const MAX_SELECTOR_NESTING: usize = 32;
 
 /// One node in either DOM backend.
 ///
@@ -341,30 +337,47 @@ impl CssMatcher<'_> {
             Combinator::Descendant | Combinator::Child => {
                 let mut found = false;
                 visit_descendants_until(anchor, &mut |candidate| {
+                    if self.context.timed_out {
+                        return true;
+                    }
                     if self.matches_relative_candidate(candidate, anchor, relative) {
                         found = true;
                         return true;
                     }
-                    false
+                    self.context.timed_out
                 });
                 found
             }
             Combinator::NextSibling | Combinator::LaterSibling => {
+                let single_compound = relative.complex.compounds.len() == 1;
+                let next_only = relative.leading == Combinator::NextSibling;
                 let mut sibling = anchor.next_element_sibling();
                 let mut found = false;
                 while let Some(current) = sibling {
+                    if self.context.timed_out {
+                        return false;
+                    }
                     if self.matches_relative_candidate(current, anchor, relative) {
                         return true;
                     }
-                    visit_descendants_until(current, &mut |candidate| {
-                        if self.matches_relative_candidate(candidate, anchor, relative) {
-                            found = true;
-                            return true;
+                    if single_compound {
+                        if next_only {
+                            return false;
                         }
-                        false
-                    });
-                    if found || self.context.timed_out {
-                        return found;
+                    } else {
+                        visit_descendants_until(current, &mut |candidate| {
+                            if self.context.timed_out {
+                                return true;
+                            }
+                            if self.matches_relative_candidate(candidate, anchor, relative) {
+                                found = true;
+                                return true;
+                            }
+                            self.context.timed_out
+                        });
+                        if found || self.context.timed_out {
+                            return found;
+                        }
                     }
                     sibling = current.next_element_sibling();
                 }
@@ -564,7 +577,8 @@ fn nth_matches(index: i64, a: i64, b: i64) -> bool {
     if a == 0 {
         index == b
     } else {
-        let diff = index - b;
+        let diff = i128::from(index) - i128::from(b);
+        let a = i128::from(a);
         diff % a == 0 && diff / a >= 0
     }
 }
@@ -598,11 +612,7 @@ fn visit_descendants_until<E: ElementNode>(root: E, f: &mut dyn FnMut(E) -> bool
         if f(element) {
             return true;
         }
-        let mut children = Vec::new();
-        element.each_child_element(&mut |child| children.push(child));
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
+        element.each_child_element(&mut |child| stack.push(child));
     }
     false
 }
@@ -611,15 +621,31 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     html_names: bool,
+    depth: usize,
 }
 
 impl Parser {
     fn new(source: &str, html_names: bool) -> Self {
+        Self::new_at_depth(source, html_names, 0)
+    }
+
+    fn new_at_depth(source: &str, html_names: bool, depth: usize) -> Self {
         Self {
             chars: source.chars().collect(),
             pos: 0,
             html_names,
+            depth,
         }
+    }
+
+    fn enter_nested(&self, kind: &str) -> Result<usize, String> {
+        let depth = self.depth + 1;
+        if depth > MAX_SELECTOR_NESTING {
+            return Err(format!(
+                "selector nesting in `:{kind}` exceeds {MAX_SELECTOR_NESTING} levels"
+            ));
+        }
+        Ok(depth)
     }
 
     fn eof(&self) -> bool {
@@ -1015,18 +1041,30 @@ impl Parser {
             let content = self.read_balanced_parens()?;
             match name.as_str() {
                 "contains" => Ok(PseudoClass::Contains(parse_contains_argument(&content)?)),
-                "has" => Ok(PseudoClass::Has(parse_relative_list(
-                    &content,
-                    self.html_names,
-                )?)),
-                "not" => Ok(PseudoClass::Not(parse_selector_list_str(
-                    &content,
-                    self.html_names,
-                )?)),
-                "is" | "where" => Ok(PseudoClass::Is(parse_selector_list_str(
-                    &content,
-                    self.html_names,
-                )?)),
+                "has" => {
+                    let depth = self.enter_nested("has")?;
+                    Ok(PseudoClass::Has(parse_relative_list(
+                        &content,
+                        self.html_names,
+                        depth,
+                    )?))
+                }
+                "not" => {
+                    let depth = self.enter_nested("not")?;
+                    Ok(PseudoClass::Not(parse_selector_list_str(
+                        &content,
+                        self.html_names,
+                        depth,
+                    )?))
+                }
+                "is" | "where" => {
+                    let depth = self.enter_nested(&name)?;
+                    Ok(PseudoClass::Is(parse_selector_list_str(
+                        &content,
+                        self.html_names,
+                        depth,
+                    )?))
+                }
                 "nth-child" => {
                     let (a, b) = parse_nth(&content)?;
                     Ok(PseudoClass::Nth {
@@ -1144,8 +1182,9 @@ fn is_ident_start(character: char) -> bool {
 fn parse_selector_list_str(
     content: &str,
     html_names: bool,
+    depth: usize,
 ) -> Result<Vec<ComplexSelector>, String> {
-    let mut parser = Parser::new(content, html_names);
+    let mut parser = Parser::new_at_depth(content, html_names, depth);
     let selectors = parser.parse_list()?;
     if selectors.is_empty() {
         return Err("empty selector list".to_owned());
@@ -1153,7 +1192,11 @@ fn parse_selector_list_str(
     Ok(selectors)
 }
 
-fn parse_relative_list(content: &str, html_names: bool) -> Result<Vec<RelativeSelector>, String> {
+fn parse_relative_list(
+    content: &str,
+    html_names: bool,
+    depth: usize,
+) -> Result<Vec<RelativeSelector>, String> {
     let mut relatives = Vec::new();
     for part in split_top_level_commas(content)? {
         let part = part.trim();
@@ -1172,7 +1215,7 @@ fn parse_relative_list(content: &str, html_names: bool) -> Result<Vec<RelativeSe
         if rest.is_empty() {
             return Err("selector ends with a combinator in `:has`".to_owned());
         }
-        let selectors = parse_selector_list_str(rest, html_names)?;
+        let selectors = parse_selector_list_str(rest, html_names, depth)?;
         for complex in selectors {
             relatives.push(RelativeSelector { leading, complex });
         }
@@ -1598,5 +1641,52 @@ mod tests {
             tree: &tree,
             id: root
         }));
+    }
+
+    #[test]
+    fn nth_child_extreme_arguments_do_not_overflow() {
+        let (tree, root) = sample();
+        assert!(matches(
+            &tree,
+            root,
+            "div:nth-child(1n-9223372036854775808)"
+        ));
+        assert!(!matches(
+            &tree,
+            root,
+            "div:nth-child(1n+9223372036854775807)"
+        ));
+        assert!(!matches(&tree, root, "div:nth-child(-9223372036854775808)"));
+    }
+
+    #[test]
+    fn nested_pseudo_selectors_beyond_the_limit_are_rejected() {
+        let not = format!("{}a{}", ":not(".repeat(5000), ")".repeat(5000));
+        let error = CssSelector::parse(&not, false).expect_err("deep :not");
+        assert!(error.reason.contains("nesting"), "{}", error.reason);
+        let has = format!("{}a{}", ":has(".repeat(2000), ")".repeat(2000));
+        let error = CssSelector::parse(&has, false).expect_err("deep :has");
+        assert!(error.reason.contains("nesting"), "{}", error.reason);
+    }
+
+    #[test]
+    fn has_stops_traversing_when_the_deadline_expires() {
+        let mut tree = Tree::new();
+        let root = tree.add(0, "div", &[], "");
+        for _ in 0..200 {
+            tree.add(root, "em", &[], "");
+        }
+        let deadline = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("past deadline");
+        let selector = CssSelector::parse("div:has(span)", false).expect("selector");
+        let mut matcher = selector.matcher(Some(deadline));
+        let matched = matcher.matches(E {
+            tree: &tree,
+            id: root,
+        });
+        assert!(!matched);
+        assert!(matcher.timed_out());
+        assert!(matcher.finish().is_err());
     }
 }

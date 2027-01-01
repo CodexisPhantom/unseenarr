@@ -1538,6 +1538,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "tempfile",
+ "thiserror 2.0.21",
  "unicode-general-category",
  "unicode-normalization",
  "url",

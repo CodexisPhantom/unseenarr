@@ -8,25 +8,18 @@
 mod css;
 mod json;
 
-use std::fmt;
+use thiserror::Error;
 
 pub(crate) use css::{CssError, CssSelector, ElementNode};
 pub(crate) use json::{JsonSelector, json_field_value, parse_json_path, select_json_path};
 
 /// A selector that cannot be compiled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{reason}")]
 pub struct SelectorError {
     /// Why compilation failed.
     pub reason: String,
 }
-
-impl fmt::Display for SelectorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-impl std::error::Error for SelectorError {}
 
 impl From<CssError> for SelectorError {
     fn from(error: CssError) -> Self {

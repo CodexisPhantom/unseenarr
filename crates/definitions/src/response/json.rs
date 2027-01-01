@@ -1,9 +1,11 @@
 //! JSON response rows and fields.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::rc::Rc;
 
-use serde_json::Value;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Number, Value};
 
 use super::{
     MAX_DOCUMENT_DEPTH, MAX_DOCUMENT_NODES, MAX_ROWS, ParseState, ParsedRow, ReadResponse,
@@ -37,18 +39,28 @@ fn compile_json(cache: &mut JsonCache, source: &str) -> Result<Rc<JsonSelector>,
 }
 
 pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadResponse, ResponseError> {
-    let root: Value = serde_json::from_str(text).map_err(|error| ResponseError {
-        definition: state.definition.id.clone(),
-        field: None,
-        filter: None,
-        reason: format!("invalid JSON response: {error}"),
-    })?;
-    check_json_limits(&root, &state.definition.id)?;
+    let mut limit_state = JsonLimitState { nodes: 0 };
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let root = LimitedJson {
+        state: &mut limit_state,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|error| json_parse_error(&state.definition.id, error))?;
+    deserializer
+        .end()
+        .map_err(|error| json_parse_error(&state.definition.id, error))?;
     let definition = state.definition;
     let rows = &definition.search.rows;
     let base_context = state.base.clone();
     let mut cache = JsonCache::new();
     let mut response = ReadResponse::default();
+    if rows.remove.is_some() {
+        return Err(state.selector_error(
+            "search.rows.remove",
+            "rows.remove is not supported for JSON responses",
+        ));
+    }
     if let Some(count_block) = &rows.count {
         state.check_deadline(Some("search.rows.count"))?;
         let value = eval_json_block(
@@ -68,10 +80,13 @@ pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadRespons
             }
         }
     }
-    let rows_selector_raw = rows
-        .selector
-        .as_deref()
-        .ok_or_else(|| state.selector_error("search.rows.selector", "rows selector is missing"))?;
+    let rows_selector_raw = match rows.selector.as_deref() {
+        Some(selector) => selector,
+        None if rows.optional => return Ok(response),
+        None => {
+            return Err(state.selector_error("search.rows.selector", "rows selector is missing"));
+        }
+    };
     let rows_selector_text = state.render(
         rows_selector_raw,
         &base_context,
@@ -84,7 +99,7 @@ pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadRespons
     let rows_selector = compile_json(&mut cache, &rows_selector_text)
         .map_err(|error| state.selector_error("search.rows.selector", error.reason))?;
     let Some(items) = rows_selector.select_rows(&root) else {
-        if rows.missing_attribute_equals_no_results {
+        if rows.missing_attribute_equals_no_results || rows.optional {
             return Ok(response);
         }
         return Err(state.selector_error(
@@ -206,7 +221,6 @@ fn eval_json_block(
     state.check_deadline(Some(label))?;
     let mut value: Option<String> = None;
     if let Some(raw_selector) = block.selector.as_deref() {
-        let raw_selector = raw_selector.trim_start_matches('.');
         let rendered = state.render(raw_selector, context, Some(label))?;
         if rendered.trim().is_empty() {
             return Ok(None);
@@ -243,40 +257,149 @@ fn eval_json_block(
     Ok(Some(filtered))
 }
 
-fn check_json_limits(value: &Value, definition: &str) -> Result<(), ResponseError> {
-    let mut stack = vec![(value, 0_usize)];
-    let mut nodes = 0_usize;
-    while let Some((value, depth)) = stack.pop() {
-        nodes += 1;
-        if nodes > MAX_DOCUMENT_NODES {
-            return Err(ResponseError {
-                definition: definition.to_owned(),
-                field: None,
-                filter: None,
-                reason: format!("JSON document holds more than {MAX_DOCUMENT_NODES} nodes"),
-            });
+struct JsonLimitState {
+    nodes: usize,
+}
+
+struct LimitedJson<'a> {
+    state: &'a mut JsonLimitState,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for LimitedJson<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.state.nodes += 1;
+        if self.state.nodes > MAX_DOCUMENT_NODES {
+            return Err(de::Error::custom(format!(
+                "JSON document holds more than {MAX_DOCUMENT_NODES} nodes"
+            )));
         }
-        if depth > MAX_DOCUMENT_DEPTH {
-            return Err(ResponseError {
-                definition: definition.to_owned(),
-                field: None,
-                filter: None,
-                reason: format!("JSON document nesting depth exceeds {MAX_DOCUMENT_DEPTH}"),
-            });
+        if self.depth > MAX_DOCUMENT_DEPTH {
+            return Err(de::Error::custom(format!(
+                "JSON document nesting depth exceeds {MAX_DOCUMENT_DEPTH}"
+            )));
         }
-        match value {
-            Value::Array(items) => {
-                for item in items {
-                    stack.push((item, depth + 1));
-                }
-            }
-            Value::Object(map) => {
-                for item in map.values() {
-                    stack.push((item, depth + 1));
-                }
-            }
-            _ => {}
-        }
+        deserializer.deserialize_any(LimitedJsonVisitor {
+            state: self.state,
+            depth: self.depth,
+        })
     }
-    Ok(())
+}
+
+struct LimitedJsonVisitor<'a> {
+    state: &'a mut JsonLimitState,
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for LimitedJsonVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        LimitedJson {
+            state: self.state,
+            depth: self.depth,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(value) = seq.next_element_seed(LimitedJson {
+            state: &mut *self.state,
+            depth: self.depth + 1,
+        })? {
+            items.push(value);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(LimitedJson {
+                state: &mut *self.state,
+                depth: self.depth + 1,
+            })?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+fn json_parse_error(definition: &str, error: serde_json::Error) -> ResponseError {
+    let message = error.to_string();
+    let reason = if message.contains("JSON document holds more than")
+        || message.contains("JSON document nesting depth")
+    {
+        message
+            .split(" at line ")
+            .next()
+            .unwrap_or(message.as_str())
+            .to_owned()
+    } else if message.contains("recursion limit exceeded") {
+        format!("JSON document nesting depth exceeds {MAX_DOCUMENT_DEPTH}")
+    } else {
+        format!("invalid JSON response: {message}")
+    };
+    ResponseError {
+        definition: definition.to_owned(),
+        field: None,
+        filter: None,
+        reason,
+    }
 }

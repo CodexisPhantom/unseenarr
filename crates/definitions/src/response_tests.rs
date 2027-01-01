@@ -1857,3 +1857,598 @@ search:
     assert_eq!(error.field.as_deref(), Some("title"));
     assert!(error.reason.contains("template"), "{}", error.reason);
 }
+
+#[test]
+fn html_remove_does_not_hide_nodes_from_later_fields() {
+    let definition = parse_definition(
+        r#"id: htmlremoveisolation
+name: HTML Remove Isolation
+description: HTML remove isolation fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      text: "14"
+    title:
+      selector: td.name a
+      remove: span.badge
+    _quality:
+      selector: td.name span.badge
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: td.name a
+      attribute: href
+"#,
+    );
+    let page = r#"<html><body><table><tbody><tr class="row">
+      <td class="name"><a href="d">Title <span class="badge">HD</span></a></td>
+      <td class="size">1 GB</td><td class="seeders">2</td>
+    </tr></tbody></table></body></html>"#;
+    let response = read_html(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Title"));
+    assert_eq!(response.rows[0].get("_quality"), Some("HD"));
+}
+
+#[test]
+fn xml_remove_does_not_hide_nodes_from_later_fields() {
+    let definition = xml_base_definition(
+        "    selector: item",
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+      remove: b
+    _quality:
+      selector: title b
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let page = r#"<rss><channel><item>
+      <title>Title <b>HD</b></title>
+      <size>1</size><seeders>2</seeders>
+    </item></channel></rss>"#;
+    let response = read_xml(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Title"));
+    assert_eq!(response.rows[0].get("_quality"), Some("HD"));
+}
+
+#[test]
+fn rows_remove_hides_matching_nodes_for_every_field() {
+    let definition = parse_definition(
+        r#"id: rowsremovefixture
+name: Rows Remove Fixture
+description: Rows remove fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+    remove: span.badge
+  fields:
+    category:
+      text: "14"
+    title:
+      selector: td.name a
+    _quality:
+      selector: td.name span.badge
+      optional: true
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: td.name a
+      attribute: href
+"#,
+    );
+    let page = r#"<html><body><table><tbody><tr class="row">
+      <td class="name"><a href="d">Title <span class="badge">HD</span></a></td>
+      <td class="size">1 GB</td><td class="seeders">2</td>
+    </tr></tbody></table></body></html>"#;
+    let response = read_html(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Title"));
+    assert!(!response.rows[0].fields.contains_key("quality"));
+
+    let xml_definition = xml_base_definition(
+        "    selector: item\n    remove: b",
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let xml_page = r#"<rss><channel><item>
+      <title>Title <b>HD</b></title>
+      <size>1</size><seeders>2</seeders>
+    </item></channel></rss>"#;
+    let response = read_xml(&xml_definition, xml_page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Title"));
+}
+
+#[test]
+fn optional_modifier_fields_use_the_base_field_name() {
+    let definition = parse_definition(
+        r#"id: fieldmodifierfixture
+name: Field Modifier Fixture
+description: Field modifier fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      text: "14"
+    title:
+      selector: td.name a
+    description|append:
+      selector: span.missing
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      text: "d"
+"#,
+    );
+    let page = r#"<html><body><table><tbody><tr class="row">
+      <td class="name"><a href="d">Title</a></td><td class="size">1</td>
+      <td class="seeders">2</td>
+    </tr></tbody></table></body></html>"#;
+    let response = read_html(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.skipped_count(), 0);
+    assert!(!response.rows[0].fields.contains_key("description|append"));
+
+    let base = context();
+    let mut row = crate::response::RowState::new(&base, 0);
+    assert!(row.date_missing());
+    row.fields
+        .insert("date|append".to_owned(), "2026-01-02".to_owned());
+    assert!(!row.date_missing());
+}
+
+#[test]
+fn json_recursive_descent_finds_nested_parent_field() {
+    let definition = parse_definition(
+        r#"id: jsonnesteddotdot
+name: JSON Nested DotDot
+description: JSON nested parent selector fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: results
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: name
+    year:
+      selector: ..year
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: url
+"#,
+    );
+    let page =
+        r#"{"results":[{"meta":{"year":2026},"name":"Film","size":1,"seeders":2,"url":"u"}]}"#;
+    let response = read_json(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("year"), Some("2026"));
+}
+
+#[test]
+fn html_and_xml_rows_count_set_total_and_short_circuit() {
+    let html = parse_definition(
+        r#"id: htmlcountfixture
+name: HTML Count Fixture
+description: HTML count fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+    count:
+      selector: span.total
+  fields:
+    category:
+      text: "14"
+    title:
+      selector: td.name
+    size:
+      text: "1"
+    seeders:
+      text: "1"
+    download:
+      text: "d"
+"#,
+    );
+    let zero = r#"<html><body><span class="total">0</span><table><tbody>
+      <tr class="row"><td class="name">Release</td></tr>
+    </tbody></table></body></html>"#;
+    let response = read_html(&html, zero.as_bytes());
+    assert!(response.rows.is_empty());
+    assert_eq!(response.total_count, Some(0));
+    let nonzero = r#"<html><body><span class="total">5</span><table><tbody>
+      <tr class="row"><td class="name">Release</td></tr>
+    </tbody></table></body></html>"#;
+    let response = read_html(&html, nonzero.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.total_count, Some(5));
+
+    let xml = xml_base_definition(
+        r#"    selector: item
+    count:
+      selector: total"#,
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let xml_page = r#"<rss><channel><total>0</total><item>
+      <title>Release</title><size>1</size><seeders>2</seeders>
+    </item></channel></rss>"#;
+    let response = read_xml(&xml, xml_page.as_bytes());
+    assert!(response.rows.is_empty());
+    assert_eq!(response.total_count, Some(0));
+}
+
+#[test]
+fn json_rows_optional_means_no_results_and_rows_remove_is_rejected() {
+    let optional = parse_definition(
+        r#"id: jsonoptionalfixture
+name: JSON Optional Fixture
+description: JSON optional rows fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: data.movies
+    optional: true
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: name
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: url
+"#,
+    );
+    let response = read_json(&optional, b"{}");
+    assert!(response.rows.is_empty());
+
+    let remove = parse_definition(
+        r#"id: jsonremovefixture
+name: JSON Remove Fixture
+description: JSON rows remove fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: results
+    remove: ".ad"
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: name
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: url
+"#,
+    );
+    let error = ResponseReader::new(&remove, &context())
+        .read(PageFormat::Json, br#"{"results":[]}"#)
+        .expect_err("rows.remove is rejected for JSON");
+    assert_eq!(error.field.as_deref(), Some("search.rows.remove"));
+}
+
+#[test]
+fn root_selector_is_found_in_any_comma_branch() {
+    let definition = parse_definition(
+        r#"id: rootbranchfixture
+name: Root Branch Fixture
+description: Root branch fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      text: "14"
+    title:
+      selector: td.name
+    _global:
+      selector: "div.local, :root a.global"
+      attribute: href
+    size:
+      text: "1"
+    seeders:
+      text: "1"
+    download:
+      text: "d"
+"#,
+    );
+    let page = r#"<html><body><a class="global" href="global.php">Global</a>
+      <table><tbody><tr class="row"><td class="name">Release</td></tr></tbody></table>
+    </body></html>"#;
+    let response = read_html(&definition, page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("_global"), Some("global.php"));
+
+    let xml = xml_base_definition(
+        "    selector: item",
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    _global:
+      selector: "foo, :root bar"
+      attribute: href
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let xml_page = r#"<rss><channel><bar href="global.xml"/><item>
+      <title>Release</title><size>1</size><seeders>2</seeders>
+    </item></channel></rss>"#;
+    let response = read_xml(&xml, xml_page.as_bytes());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("_global"), Some("global.xml"));
+}
+
+#[test]
+fn windows_1251_xml_and_iso_8859_2_json_decode_before_selectors() {
+    let xml_page = r#"<rss><channel><item>
+      <title>Привет Мир 1080p</title><size>1</size><seeders>2</seeders>
+    </item></channel></rss>"#;
+    let (encoded_xml, _, _) = encoding_rs::WINDOWS_1251.encode(xml_page);
+    let xml_definition = xml_base_definition(
+        "    selector: item",
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let mut xml_definition = xml_definition;
+    xml_definition.encoding = "windows-1251".to_owned();
+    let response = read_xml(&xml_definition, encoded_xml.as_ref());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Привет Мир 1080p"));
+
+    let json_page = r#"{"results":[{"name":"Könyvek és Filmek","size":1,"seeders":2,"url":"u"}]}"#;
+    let (encoded_json, _, _) = encoding_rs::ISO_8859_2.encode(json_page);
+    let json_definition = parse_definition(
+        r#"id: latin2jsonfixture
+name: Latin2 JSON Fixture
+description: ISO-8859-2 JSON fixture
+language: hu-HU
+type: public
+encoding: ISO-8859-2
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: results
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: name
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: url
+"#,
+    );
+    let response = read_json(&json_definition, encoded_json.as_ref());
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.rows[0].get("title"), Some("Könyvek és Filmek"));
+}
+
+#[test]
+fn document_node_limits_abort_during_parsing() {
+    let json_definition = parse_definition(
+        r#"id: jsonlimitfixture
+name: JSON Limit Fixture
+description: JSON limit fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: results
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: name
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      selector: url
+"#,
+    );
+    let many_values = format!("[{}0]", "0,".repeat(MAX_DOCUMENT_NODES + 10));
+    let error = ResponseReader::new(&json_definition, &context())
+        .read(PageFormat::Json, many_values.as_bytes())
+        .expect_err("JSON node limit");
+    assert!(error.reason.contains("more than"), "{}", error.reason);
+    let deep = format!(
+        "{}0{}",
+        "[".repeat(MAX_DOCUMENT_DEPTH + 10),
+        "]".repeat(MAX_DOCUMENT_DEPTH + 10)
+    );
+    let error = ResponseReader::new(&json_definition, &context())
+        .read(PageFormat::Json, deep.as_bytes())
+        .expect_err("JSON depth limit");
+    assert!(error.reason.contains("depth"), "{}", error.reason);
+
+    let xml_definition = xml_base_definition(
+        "    selector: item",
+        r#"    category:
+      text: "2000"
+    title:
+      selector: title
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    download:
+      text: "d""#,
+    );
+    let many_elements = format!(
+        "<rss><channel>{}</channel></rss>",
+        "<a/>".repeat(MAX_DOCUMENT_NODES + 10)
+    );
+    let error = ResponseReader::new(&xml_definition, &context())
+        .read(PageFormat::Xml, many_elements.as_bytes())
+        .expect_err("XML node limit");
+    assert!(error.reason.contains("more than"), "{}", error.reason);
+
+    let html_definition = html_definition();
+    let many_nodes = format!(
+        "<html><body>{}</body></html>",
+        "<div>x</div>".repeat(MAX_DOCUMENT_NODES + 10)
+    );
+    let error = ResponseReader::new(&html_definition, &context())
+        .read(PageFormat::Html, many_nodes.as_bytes())
+        .expect_err("HTML node limit");
+    assert!(error.reason.contains("more than"), "{}", error.reason);
+}

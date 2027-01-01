@@ -51,6 +51,7 @@ serde_yaml = "0.9"
 sha1 = "0.11"
 sha2 = "0.11"
 tempfile = "3"
+thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
