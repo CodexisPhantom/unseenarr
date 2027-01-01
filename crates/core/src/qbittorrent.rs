@@ -862,7 +862,9 @@ impl QbClient {
             return Ok(None);
         };
         let deadline = Instant::now() + poll.deadline;
-        if !listed.is_checking() {
+        // A new recheck would restart a running one from zero. Reading resume
+        // data, as right after an add, is not a check of the files.
+        if !matches!(listed.state.as_str(), "checkingUP" | "checkingDL") {
             self.recheck(&wanted).await?;
         }
         let checked = self
@@ -3720,13 +3722,17 @@ Found",
 
     #[tokio::test]
     async fn settle_existing_waits_for_a_running_recheck_without_posting_again() {
-        for state in ["checkingUP", "checkingDL", "checkingResumeData"] {
+        for (state, rechecks) in [
+            ("checkingUP", 0),
+            ("checkingDL", 0),
+            ("checkingResumeData", 1),
+        ] {
             let server = MockServer::start().await;
             let client = logged_in(&server).await;
             Mock::given(method("POST"))
                 .and(path("/api/v2/torrents/recheck"))
                 .respond_with(ResponseTemplate::new(200))
-                .expect(0)
+                .expect(rechecks)
                 .mount(&server)
                 .await;
             let checking = torrent_json(state);

@@ -273,8 +273,9 @@ Rules:
   client lock covers only the stopped upload and the category listing. The
   client then rechecks the torrent without that lock, and only a complete
   torrent (100%, `pausedUP` or `stoppedUP`) is started. Every other state
-  stays stopped. When the torrent is already in a checking state, the existing
-  check is waited for without sending another recheck.
+  stays stopped. When the client is already checking the files, that check
+  is waited for without sending another recheck. Reading resume data does not
+  count as a check.
 - A restart or a temporary client failure between the stopped add and the
   recheck leaves the row `adding`. An unavailable client or a recheck timeout
   keeps it `adding`, so a later run settles it. Recovery rechecks the torrent

@@ -666,8 +666,9 @@ paths from the client keep the client's separator style through
 The client lock covers only the stopped upload and the listing. qBittorrent
 then rechecks the torrent without that lock, through `settle_existing`, and
 only a complete torrent in `pausedUP` or `stoppedUP` is started; a torrent
-under 100% stays stopped. When the torrent is already checking, the running
-check is waited for without sending another recheck. A restart or temporary
+under 100% stays stopped. When the client is already checking the files
+(`checkingUP` or `checkingDL`), that check is waited for without sending
+another recheck. A restart or temporary
 client failure between the stopped add and the recheck leaves the row `adding`
 and is settled by a later run; an unavailable client or recheck timeout keeps
 it `adding`, a missing torrent deletes the row so a later scan or RSS run can
