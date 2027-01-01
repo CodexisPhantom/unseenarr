@@ -738,6 +738,35 @@ impl QbClient {
         .await
     }
 
+    /// Uploads a `.torrent` file stopped on top of existing files and waits
+    /// until the category lists it, without rechecking or starting it. The
+    /// caller can release any client lock before calling
+    /// [`Self::settle_existing`], which rechecks and starts only a complete
+    /// torrent. Returns the hash from the category listing.
+    ///
+    /// # Errors
+    /// Returns an error when the category or save path is empty, the hash is
+    /// malformed, the torrent is already in the category, the client is
+    /// unavailable or the added torrent does not appear.
+    pub async fn add_existing_stopped(
+        &self,
+        filename: &str,
+        torrent: &[u8],
+        info_hash: &str,
+        existing: &ExistingTorrent<'_>,
+    ) -> Result<String, QbError> {
+        let (listed, _, _) = self
+            .add_stopped_with(
+                filename,
+                torrent,
+                info_hash,
+                existing,
+                RecheckPoll::default(),
+            )
+            .await?;
+        Ok(listed.hash)
+    }
+
     async fn add_existing_with(
         &self,
         filename: &str,
@@ -746,6 +775,25 @@ impl QbClient {
         existing: &ExistingTorrent<'_>,
         poll: RecheckPoll,
     ) -> Result<RecheckResult, QbError> {
+        let (listed, major, deadline) = self
+            .add_stopped_with(filename, torrent, info_hash, existing, poll)
+            .await?;
+        self.recheck(&listed.hash).await?;
+        let checked = self
+            .wait_for_recheck(existing.category, &listed.hash, poll, deadline)
+            .await?;
+        self.result_after_recheck(major, &checked, existing.start)
+            .await
+    }
+
+    async fn add_stopped_with(
+        &self,
+        filename: &str,
+        torrent: &[u8],
+        info_hash: &str,
+        existing: &ExistingTorrent<'_>,
+        poll: RecheckPoll,
+    ) -> Result<(Torrent, u32, Instant), QbError> {
         check_category(existing.category)?;
         check_save_path(existing.save_path)?;
         let wanted = check_info_hash(info_hash)?;
@@ -775,12 +823,7 @@ impl QbClient {
                 |_| true,
             )
             .await?;
-        self.recheck(&listed.hash).await?;
-        let checked = self
-            .wait_for_recheck(existing.category, &listed.hash, poll, deadline)
-            .await?;
-        self.result_after_recheck(major, &checked, existing.start)
-            .await
+        Ok((listed, major, deadline))
     }
 
     /// Rechecks a torrent that is already in the category after a restart
@@ -1034,6 +1077,20 @@ impl QbClient {
         }
     }
 
+    /// Every torrent of the client, in every category. Used only to check
+    /// whether a torrent outside our category shares files with one we are
+    /// about to delete. The delete calls themselves still take only hashes
+    /// from [`Self::torrents`] of our category.
+    pub async fn all_torrents(&self) -> Result<Vec<Torrent>, QbError> {
+        let mut torrents: Vec<Torrent> = self
+            .json("the torrent list", "/api/v2/torrents/info", |r| r)
+            .await?;
+        for torrent in &mut torrents {
+            torrent.hash.make_ascii_lowercase();
+        }
+        Ok(torrents)
+    }
+
     /// The torrents of `category`, and no others.
     pub async fn torrents(&self, category: &str) -> Result<Vec<Torrent>, QbError> {
         check_category(category)?;
@@ -1134,7 +1191,11 @@ impl QbClient {
             .iter()
             .map(|torrent| torrent.hash.as_str())
             .collect();
-        let remaining: Vec<String> = listed
+        // A torrent in another category, including one the user added by
+        // hand, can use the same files. List every torrent of the client
+        // before deleting any files; a failed listing deletes nothing.
+        let all = self.all_torrents().await?;
+        let remaining: Vec<String> = all
             .iter()
             .filter(|torrent| !target_hashes.contains(torrent.hash.as_str()))
             .map(torrent_content_path)
@@ -1334,7 +1395,9 @@ fn base32_to_hex(text: &str) -> Option<String> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use wiremock::matchers::{body_string_contains, header, method, path, query_param};
+    use wiremock::matchers::{
+        body_string_contains, header, method, path, query_param, query_param_is_missing,
+    };
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -3528,11 +3591,26 @@ Found",
     }
 
     #[tokio::test]
-    async fn deleting_keeps_files_that_another_torrent_still_uses() {
+    async fn deleting_keeps_files_that_another_torrent_in_another_category_uses() {
         let server = MockServer::start().await;
         let client = logged_in(&server).await;
-        let other = "cccccccccccccccccccccccccccccccccccccccc";
-        let info = serde_json::json!([
+        let alone = "cccccccccccccccccccccccccccccccccccccccc";
+        let ours = serde_json::json!([
+            {
+                "hash": OURS,
+                "name": "Shared",
+                "category": "unseenarr",
+                "content_path": "/downloads/Shared/Shared.mkv",
+            },
+            {
+                "hash": alone,
+                "name": "Alone",
+                "category": "unseenarr",
+                "content_path": "/downloads/Alone/Alone.mkv",
+            }
+        ])
+        .to_string();
+        let all = serde_json::json!([
             {
                 "hash": OURS,
                 "name": "Shared",
@@ -3541,12 +3619,12 @@ Found",
             },
             {
                 "hash": OURS_TOO,
-                "name": "Other",
-                "category": "unseenarr",
+                "name": "HandAdded",
+                "category": "manual-cross-seed",
                 "content_path": "/downloads/Shared/Shared.mkv",
             },
             {
-                "hash": other,
+                "hash": alone,
                 "name": "Alone",
                 "category": "unseenarr",
                 "content_path": "/downloads/Alone/Alone.mkv",
@@ -3557,7 +3635,14 @@ Found",
             .and(path("/api/v2/torrents/info"))
             .and(query_param("category", "unseenarr"))
             .and(header("cookie", "SID=abc123"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(info))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ours))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param_is_missing("category"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(all))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -3567,7 +3652,7 @@ Found",
             .mount(&server)
             .await;
         let deleted = client
-            .delete_keeping_shared_files("unseenarr", &[OURS.to_owned(), other.to_owned()], |_| {
+            .delete_keeping_shared_files("unseenarr", &[OURS.to_owned(), alone.to_owned()], |_| {
                 true
             })
             .await
@@ -3577,7 +3662,7 @@ Found",
         assert!(
             bodies
                 .iter()
-                .any(|body| body.contains(&format!("hashes={other}&deleteFiles=true"))),
+                .any(|body| body.contains(&format!("hashes={alone}&deleteFiles=true"))),
             "{bodies:?}"
         );
         assert!(
@@ -3586,6 +3671,89 @@ Found",
                 .any(|body| body.contains(&format!("hashes={OURS}&deleteFiles=false"))),
             "{bodies:?}"
         );
+        assert!(
+            bodies.iter().all(|body| !body.contains("deleteFiles=true")
+                || !body.contains(&format!("hashes={OURS}"))),
+            "{bodies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_deletes_no_files_when_the_full_listing_fails() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        let ours = serde_json::json!([{
+            "hash": OURS,
+            "name": "Alone",
+            "category": "unseenarr",
+            "content_path": "/downloads/Alone/Alone.mkv",
+        }])
+        .to_string();
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "unseenarr"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ours))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param_is_missing("category"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let result = client
+            .delete_keeping_shared_files("unseenarr", &[OURS.to_owned()], |_| true)
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn add_existing_stopped_uploads_without_recheck_or_start() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        version_answer(&server, VERSION_V5).await;
+        categories_answer(&server, CATEGORIES).await;
+        add_answer(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/recheck"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/start"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        info_responses(&server, &[EMPTY, RECHECK_V5]).await;
+        let tags = vec!["cross-seed".to_owned()];
+        let hash = client
+            .add_existing_stopped(
+                "Movie.torrent",
+                b"d4:infod4:name4:testee",
+                OURS,
+                &existing(
+                    "unseenarr",
+                    "/downloads/Movie",
+                    &tags,
+                    ContentLayout::NoSubfolder,
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hash, OURS);
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -3609,7 +3777,6 @@ Found",
         .to_string();
         Mock::given(method("GET"))
             .and(path("/api/v2/torrents/info"))
-            .and(query_param("category", "unseenarr"))
             .and(header("cookie", "SID=abc123"))
             .respond_with(ResponseTemplate::new(200).set_body_string(info))
             .mount(&server)

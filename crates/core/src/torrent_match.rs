@@ -599,9 +599,13 @@ fn hardlink_renamed_with(
         .collect();
     if canonical_sources.len() == matched.matched.len()
         && let Some(source_root) = common_ancestor(&canonical_sources)
-        && is_inside(&path_through_existing_ancestor(target), &source_root)
     {
-        return Err(LinkError::TargetInsideSource(target.to_path_buf()));
+        let resolved_target = path_through_existing_ancestor(target);
+        if is_inside(&resolved_target, &source_root)
+            && !is_under_cross_seed_folder(&resolved_target, &source_root)
+        {
+            return Err(LinkError::TargetInsideSource(target.to_path_buf()));
+        }
     }
     let target_device = device_of_nearest(target);
     for file in &matched.matched {
@@ -702,10 +706,19 @@ fn relative_path(path: &str) -> Result<PathBuf, LinkError> {
 
 fn path_through_existing_ancestor(path: &Path) -> PathBuf {
     let mut probe = path.to_path_buf();
+    let mut missing = Vec::new();
     loop {
         if let Ok(canonical) = fs::canonicalize(&probe) {
-            return canonical;
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
         }
+        let Some(name) = probe.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
         if !probe.pop() {
             return path.to_path_buf();
         }
@@ -729,6 +742,17 @@ fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
 
 fn is_inside(path: &Path, ancestor: &Path) -> bool {
     path.starts_with(ancestor)
+}
+
+/// A `.cross-seed` folder below a source folder holds cross-seed links for a
+/// single-file source and is allowed there; other subfolders of the source
+/// are refused.
+fn is_under_cross_seed_folder(target: &Path, source_root: &Path) -> bool {
+    target
+        .strip_prefix(source_root)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .is_some_and(|component| component.as_os_str() == ".cross-seed")
 }
 
 fn create_dir_all_tracked(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -1353,6 +1377,18 @@ mod tests {
             Err(LinkError::TargetInsideSource(_))
         ));
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_cross_seed_folder_below_a_single_file_source_is_allowed() {
+        let root = TempDir::new();
+        let source = root.path().join("downloads");
+        write_file(&source, "old.mkv", &[1u8; 100]);
+        let found =
+            match_torrent(&meta(vec![file("Movie.mkv", 100)]), &source.join("old.mkv")).unwrap();
+        let target = source.join(".cross-seed").join("hash");
+        assert!(hardlink_renamed(&found, &target).is_ok());
+        assert!(target.join("Movie.mkv").is_file());
     }
 
     #[test]
