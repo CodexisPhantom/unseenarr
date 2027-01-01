@@ -787,6 +787,22 @@ async fn a_download_error_element_is_classified_and_a_large_500_stays_http_500()
     }
 }
 
+#[test]
+fn scrub_removes_base_url_host_origin_and_query_values() {
+    let http = IndexerHttp::new(
+        OutboundClient::new().unwrap(),
+        "https://indexer.example:8443/api?passkey=base-secret",
+        "api-key",
+    );
+    let scrubbed = http.scrub(
+        "failed at https://indexer.example:8443/api?passkey=base-secret and indexer.example"
+            .to_owned(),
+    );
+    assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
+    assert!(!scrubbed.contains("indexer.example"), "{scrubbed}");
+    assert!(!scrubbed.contains("base-secret"), "{scrubbed}");
+}
+
 #[tokio::test]
 async fn a_download_error_scrubs_the_url_query_and_encoded_api_key() {
     let server = MockServer::start().await;

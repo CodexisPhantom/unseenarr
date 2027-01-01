@@ -215,6 +215,19 @@ impl Caps {
     }
 }
 
+/// The mode a latest-releases feed request asks upstream for. `Auto` keeps
+/// the RSS preference: movie when advertised, else plain search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeedMode {
+    #[default]
+    Auto,
+    Movie,
+    Tv,
+    Music,
+    Book,
+    Search,
+}
+
 /// What to look for in a movie search.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MovieQuery {
@@ -365,6 +378,14 @@ pub struct FeedPage<T> {
     pub item_count: u32,
 }
 
+/// A requested page of a feed query. `limit` is clamped to the indexer's
+/// advertised maximum; `None` uses the caps page size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageRequest {
+    pub limit: Option<u32>,
+    pub offset: u32,
+}
+
 /// One indexer implementation. Callers use this trait only, never a stored
 /// kind.
 #[async_trait]
@@ -390,6 +411,38 @@ pub trait Indexer: Send + Sync {
         query: &str,
         category_ids: &[i32],
     ) -> Result<Vec<IndexerRelease>, IndexerError>;
+    /// Movie search with an explicit page. Implementations that cannot page
+    /// ignore it.
+    async fn search_movie_page(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let _ = page;
+        self.search_movie(caps, query).await
+    }
+    /// TV search with an explicit page.
+    async fn search_tv_page(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let _ = page;
+        self.search_tv(caps, query).await
+    }
+    /// Text search with an explicit page.
+    async fn search_text_page(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        let _ = page;
+        self.search_text(caps, query, category_ids).await
+    }
     /// The newest releases, for RSS sync, starting `offset` results into the
     /// feed when the caps describe a page size. Without limits `offset` is
     /// ignored and the first page is returned.
@@ -399,6 +452,17 @@ pub trait Indexer: Send + Sync {
         category_ids: &[i32],
         offset: u32,
     ) -> Result<FeedPage<IndexerRelease>, IndexerError>;
+    /// The newest releases with an explicit upstream mode and page.
+    async fn latest_page(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        page: PageRequest,
+        mode: FeedMode,
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
+        let _ = (page.limit, mode);
+        self.latest(caps, category_ids, page.offset).await
+    }
     /// Downloads the release file, or the release's HTTP download address.
     async fn download(&self, release: &IndexerRelease) -> Result<Vec<u8>, IndexerError>;
     /// Downloads the release file and also reports a redirect to a magnet
@@ -415,15 +479,26 @@ pub trait Indexer: Send + Sync {
     async fn test(&self) -> Result<Caps, IndexerError>;
 }
 
-/// Adds `limit` and `offset` to a query when `caps` describe a page size. The
-/// first page sends no `offset`.
-pub(crate) fn append_page(params: &mut Vec<(&'static str, String)>, caps: &Caps, offset: u32) {
-    let Some(limit) = caps.page_size() else {
+/// Adds `limit` and `offset` to a query. A requested limit is clamped to the
+/// caps maximum; without one the caps page size is used. The first page sends
+/// no `offset`, and caps without limits send neither.
+pub(crate) fn append_page(
+    params: &mut Vec<(&'static str, String)>,
+    caps: &Caps,
+    page: PageRequest,
+) {
+    let max = caps.limits_max.filter(|limit| *limit > 0);
+    let limit = match page.limit {
+        Some(requested) if requested > 0 => Some(max.map_or(requested, |max| requested.min(max))),
+        Some(_) => return,
+        None => caps.page_size(),
+    };
+    let Some(limit) = limit else {
         return;
     };
     params.push(("limit", limit.to_string()));
-    if offset > 0 {
-        params.push(("offset", offset.to_string()));
+    if page.offset > 0 {
+        params.push(("offset", page.offset.to_string()));
     }
 }
 
@@ -563,6 +638,43 @@ impl Indexer for TorznabIndexer {
             .map(releases_from_torznab)
     }
 
+    async fn search_movie_page(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.client
+            .search_movie_page(caps, query, page)
+            .await
+            .map(releases_from_torznab)
+    }
+
+    async fn search_tv_page(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.client
+            .search_tv_page(caps, query, page)
+            .await
+            .map(releases_from_torznab)
+    }
+
+    async fn search_text_page(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.client
+            .search_text_page(caps, query, category_ids, page)
+            .await
+            .map(releases_from_torznab)
+    }
+
     async fn latest(
         &self,
         caps: &Caps,
@@ -571,6 +683,22 @@ impl Indexer for TorznabIndexer {
     ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         self.client
             .latest(caps, category_ids, offset)
+            .await
+            .map(|page| FeedPage {
+                releases: releases_from_torznab(page.releases),
+                item_count: page.item_count,
+            })
+    }
+
+    async fn latest_page(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        page: PageRequest,
+        mode: FeedMode,
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
+        self.client
+            .latest_page(caps, category_ids, page, mode)
             .await
             .map(|page| FeedPage {
                 releases: releases_from_torznab(page.releases),
@@ -665,6 +793,43 @@ impl Indexer for NewznabIndexer {
             .map(releases_from_newznab)
     }
 
+    async fn search_movie_page(
+        &self,
+        caps: &Caps,
+        query: &MovieQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.client
+            .search_movie_page(caps, query, page)
+            .await
+            .map(releases_from_newznab)
+    }
+
+    async fn search_tv_page(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.client
+            .search_tv_page(caps, query, page)
+            .await
+            .map(releases_from_newznab)
+    }
+
+    async fn search_text_page(
+        &self,
+        caps: &Caps,
+        query: &str,
+        category_ids: &[i32],
+        page: PageRequest,
+    ) -> Result<Vec<IndexerRelease>, IndexerError> {
+        self.client
+            .search_text_page(caps, query, category_ids, page)
+            .await
+            .map(releases_from_newznab)
+    }
+
     async fn latest(
         &self,
         caps: &Caps,
@@ -673,6 +838,22 @@ impl Indexer for NewznabIndexer {
     ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
         self.client
             .rss(caps, category_ids, offset)
+            .await
+            .map(|page| FeedPage {
+                releases: releases_from_newznab(page.releases),
+                item_count: page.item_count,
+            })
+    }
+
+    async fn latest_page(
+        &self,
+        caps: &Caps,
+        category_ids: &[i32],
+        page: PageRequest,
+        mode: FeedMode,
+    ) -> Result<FeedPage<IndexerRelease>, IndexerError> {
+        self.client
+            .rss_page(caps, category_ids, page, mode)
             .await
             .map(|page| FeedPage {
                 releases: releases_from_newznab(page.releases),
@@ -763,7 +944,7 @@ impl IndexerHttp {
     }
 
     fn scrub(&self, text: String) -> String {
-        scrub_download_text(&text, "", &self.api_key)
+        scrub_download_text(&text, &self.base_url, &self.api_key)
     }
 
     fn scrub_download(&self, text: String, url: &str) -> String {
@@ -969,10 +1150,10 @@ impl IndexerHttp {
 /// The bytes of a non-2xx download body inspected for an error element.
 const ERROR_PREFIX_BYTES: usize = 8 * 1024;
 
-/// Replaces the API key, its form-encoded form and every query value of
-/// `url` with `[redacted]`. Error bodies and descriptions can echo any of
-/// them, and a tracker passkey in the download address must not reach logs or
-/// a 502 detail.
+/// Replaces the API key, its form-encoded form, `url`'s origin, host,
+/// credentials and every query value with `[redacted]`. Error bodies and
+/// descriptions can echo any of them, and a tracker passkey in the download
+/// address must not reach logs or a 502 detail.
 pub fn scrub_download_text(text: &str, url: &str, api_key: &str) -> String {
     let mut secrets: Vec<String> = Vec::new();
     let mut add = |secret: &str| {
@@ -994,6 +1175,23 @@ pub fn scrub_download_text(text: &str, url: &str, api_key: &str) -> String {
         add(&percent_encode(api_key, false));
     }
     if let Ok(parsed) = Url::parse(url) {
+        add(parsed.as_str());
+        let origin = parsed.origin().ascii_serialization();
+        if origin != "null" {
+            add(&origin);
+        }
+        if let Some(host) = parsed.host_str() {
+            add(host);
+            if let Some(port) = parsed.port() {
+                add(&format!("{host}:{port}"));
+            }
+        }
+        if !parsed.username().is_empty() {
+            add(parsed.username());
+        }
+        if let Some(password) = parsed.password() {
+            add(password);
+        }
         if let Some(query) = parsed.query() {
             for pair in query.split('&') {
                 let value = pair.split_once('=').map_or(pair, |(_, value)| value);

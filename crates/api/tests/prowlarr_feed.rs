@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 use unseenarr_core::{newznab, torznab};
 use url::form_urlencoded;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -25,6 +25,8 @@ const TRACKER_KEY: &str = "tracker-passkey-secret";
 const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
 const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
 const NZBGEEK_CAPS: &str = include_str!("../../../fixtures/newznab/nzbgeek_caps.xml");
+const PROWLARR_CAPS: &str = include_str!("../../../fixtures/torznab/prowlarr_caps_no_imdb.xml");
+const PROWLARR_MOVIE: &str = include_str!("../../../fixtures/torznab/prowlarr_movie.xml");
 
 struct App {
     router: Router,
@@ -120,6 +122,10 @@ impl App {
     }
 
     async fn create_key(&self, permissions: &[&str]) -> String {
+        self.create_key_with_id(permissions).await.0
+    }
+
+    async fn create_key_with_id(&self, permissions: &[&str]) -> (String, i32) {
         let (status, reply) = self
             .owner(
                 Method::POST,
@@ -128,7 +134,10 @@ impl App {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
-        reply["key"].as_str().unwrap().to_owned()
+        (
+            reply["key"].as_str().unwrap().to_owned(),
+            i32::try_from(reply["apiKey"]["id"].as_i64().unwrap()).unwrap(),
+        )
     }
 
     async fn add_indexer(&self, name: &str, kind: &str, url: &str, categories: Value) -> i32 {
@@ -231,7 +240,6 @@ fn escape_attr(value: &str) -> String {
         .replace('<', "&lt;")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn torrent_feed(
     download_url: &str,
     magnet: &str,
@@ -333,6 +341,52 @@ fn replace_query(uri: &str, name: &str, replacement: &str) -> String {
         }
     }
     format!("{path}?{}", serializer.finish())
+}
+
+fn start_tag_names(xml: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..end];
+        if !tag.starts_with('/') && !tag.starts_with('?') && !tag.starts_with('!') {
+            let name = tag
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .next()
+                .unwrap_or_default();
+            if !name.is_empty() {
+                names.push(name.to_owned());
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    names
+}
+
+fn open_tags(xml: &str, wanted: &[&str]) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..end];
+        if !tag.starts_with('/') && !tag.starts_with('?') && !tag.starts_with('!') {
+            let name = tag
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .next()
+                .unwrap_or_default();
+            if wanted.contains(&name) {
+                tags.push(format!("<{tag}>"));
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    tags
 }
 
 #[tokio::test]
@@ -763,6 +817,19 @@ async fn errors_auth_permissions_limits_and_backoff_are_standard() {
         "{}",
         bad_t.text()
     );
+    let bad_t_with_imdb = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=nope&imdbid=abc&apikey={both}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(bad_t_with_imdb.status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_t_with_imdb.text().contains("<error code=\"202\""),
+        "{}",
+        bad_t_with_imdb.text()
+    );
 
     let bad_imdb = app
         .get(
@@ -1091,6 +1158,741 @@ async fn access_logs_never_contain_the_api_key() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let download = app
+        .get(
+            &format!("/prowlarr/1/download?apikey={key}&link=x&file=y"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::NOT_FOUND);
+    let text = std::fs::read_to_string(&path).expect("request log file was written");
+    assert!(text.contains("/prowlarr/1/api"), "{text}");
+    assert!(text.contains("/prowlarr/1/download"), "{text}");
     assert!(!text.contains(&key), "{text}");
+}
+
+#[tokio::test]
+async fn prowlarr_fixtures_match_the_feed_structure() {
+    let upstream = MockServer::start().await;
+    mount_upstream(&upstream, PROWLARR_CAPS, PROWLARR_MOVIE).await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+
+    let caps_reply = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=caps&apikey={key}"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(caps_reply.status, StatusCode::OK, "{}", caps_reply.text());
+    let caps_xml = caps_reply.text();
+    assert_eq!(start_tag_names(&caps_xml), start_tag_names(PROWLARR_CAPS));
+    for tag in [
+        "limits",
+        "retention",
+        "registration",
+        "search",
+        "tv-search",
+        "movie-search",
+        "music-search",
+        "audio-search",
+        "book-search",
+        "category",
+        "subcat",
+    ] {
+        assert_eq!(
+            open_tags(&caps_xml, &[tag]),
+            open_tags(PROWLARR_CAPS, &[tag]),
+            "{tag}"
+        );
+    }
+
+    let search_reply = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=movie&q=Inception&apikey={key}"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(
+        search_reply.status,
+        StatusCode::OK,
+        "{}",
+        search_reply.text()
+    );
+    let feed_xml = search_reply.text();
+    let namespaces = r#"xmlns:atom="http://www.w3.org/2005/Atom" xmlns:torznab="http://torznab.com/schemas/2015/feed""#;
+    assert!(PROWLARR_MOVIE.contains(namespaces));
+    assert!(feed_xml.contains(namespaces));
+    let fixture_names = start_tag_names(PROWLARR_MOVIE);
+    let feed_names = start_tag_names(&feed_xml);
+    let fixture_item = fixture_names
+        .iter()
+        .position(|name| name == "item")
+        .unwrap();
+    assert_eq!(
+        &feed_names[..=fixture_item],
+        &fixture_names[..=fixture_item]
+    );
+    for name in &fixture_names[fixture_item + 1..] {
+        if name != "comments" {
+            assert!(feed_names.contains(name), "missing {name}: {feed_xml}");
+        }
+    }
+    assert!(!feed_names.contains(&"comments".to_owned()));
+    let atom_link = open_tags(&feed_xml, &["atom:link"]);
+    assert_eq!(atom_link.len(), 1);
+    assert!(atom_link[0].contains("rel=\"self\""), "{}", atom_link[0]);
+    assert!(
+        atom_link[0].contains("type=\"application/rss+xml\""),
+        "{}",
+        atom_link[0]
+    );
+    assert!(feed_xml.contains(&format!(
+        "<prowlarrindexer id=\"{indexer_id}\">Tracker</prowlarrindexer>"
+    )));
+    assert!(feed_xml.contains("<torznab:attr name=\"infohash\""));
+    assert!(feed_xml.contains("<torznab:attr name=\"seeders\""));
+    let releases = torznab::parse_feed(&feed_xml).expect("feed parses");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(
+        releases[0].title,
+        "Inception 2010 1080p BluRay DTS x264-GRP"
+    );
+    assert_eq!(releases[0].size, Some(12_884_901_888));
+    assert_eq!(releases[0].seeders, Some(120));
+    assert_eq!(releases[0].peers, Some(150));
+    assert_eq!(releases[0].categories, [2000, 2040]);
+    assert_eq!(
+        releases[0].info_hash.as_deref(),
+        Some("aabbccddeeff00112233445566778899aabbccdd")
+    );
+}
+
+#[tokio::test]
+async fn download_ticket_is_bound_to_the_key_that_minted_it() {
+    let upstream = MockServer::start().await;
+    let download_url = format!("{}/dl/file.torrent?passkey={TRACKER_KEY}", upstream.uri());
+    let feed = torrent_feed(
+        &download_url,
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-1",
+        "Release",
+        2000,
+    );
+    mount_upstream(&upstream, JACKETT_CAPS, &feed).await;
+    Mock::given(method("GET"))
+        .and(path("/dl/file.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"torrent-bytes".to_vec()))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    let (key_a, key_a_id) = app
+        .create_key_with_id(&["search:run", "release:grab"])
+        .await;
+    let key_b = app.create_key(&["search:run", "release:grab"]).await;
+    let reply = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=movie&q=Release&apikey={key_a}"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let link = download_link(&reply.text());
+
+    let other_key_link = link.replace(&format!("apikey={key_a}"), &format!("apikey={key_b}"));
+    let refused = app.get(&other_key_link, None, None).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert!(
+        refused.text().contains("<error code=\"201\""),
+        "{}",
+        refused.text()
+    );
+
+    let ok = app.get(&link, None, None).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(ok.body, b"torrent-bytes");
+
+    // Revoking the minting key refuses the link even for another valid key.
+    let revoked = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/me/api-keys/{key_a_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(revoked.0, StatusCode::NO_CONTENT, "{}", revoked.1);
+    let after_revoke = app.get(&other_key_link, None, None).await;
+    assert_eq!(
+        after_revoke.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        after_revoke.text()
+    );
+    assert!(
+        after_revoke.text().contains("<error code=\"201\""),
+        "{}",
+        after_revoke.text()
+    );
+    let original_after_revoke = app.get(&link, None, None).await;
+    assert_eq!(original_after_revoke.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn empty_mode_requests_forward_their_own_upstream_function() {
+    let upstream = MockServer::start().await;
+    let download_url = format!("{}/nzb/file?apikey={UPSTREAM_KEY}", upstream.uri());
+    let feed = newznab_feed(&download_url, "Artist.Album.2024.FLAC-GRP", 3040);
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(NZBGEEK_CAPS))
+        .mount(&upstream)
+        .await;
+    for t in ["tvsearch", "music", "book", "search"] {
+        Mock::given(method("GET"))
+            .and(query_param("apikey", UPSTREAM_KEY))
+            .and(query_param("t", t))
+            .respond_with(xml(&feed))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+    }
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer(
+            "Usenet",
+            "newznab",
+            &upstream.uri(),
+            json!([3000, 5000, 7000]),
+        )
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    for t in [
+        "tvsearch&cat=5000",
+        "music&cat=3000",
+        "book&cat=7000",
+        "search&cat=5000",
+    ] {
+        let reply = app
+            .get(
+                &format!("/prowlarr/{indexer_id}/api?t={t}&apikey={key}"),
+                None,
+                Some("Lidarr/2.0"),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{t}: {}", reply.text());
+    }
+    upstream.verify().await;
+}
+
+#[tokio::test]
+async fn an_empty_request_for_a_disabled_mode_falls_back_to_search() {
+    let upstream = MockServer::start().await;
+    let feed = torrent_feed(
+        "https://tracker.example/dl",
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-1",
+        "Release",
+        2000,
+    );
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&feed))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([3000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    let reply = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=music&cat=3000&apikey={key}"),
+            None,
+            Some("Lidarr/2.0"),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    upstream.verify().await;
+}
+
+#[tokio::test]
+async fn upstream_error_descriptions_are_scrubbed_and_retryable_ones_are_generic() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&upstream)
+        .await;
+    let secret_body = format!(
+        "Failed contacting https://tracker.example/api?passkey={TRACKER_KEY} and {}",
+        upstream.uri()
+    );
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(&secret_body))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    let reply = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=movie&q=Release&apikey={key}"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        reply.text()
+    );
+    let text = reply.text();
+    assert!(text.contains("<error code=\"429\""), "{text}");
+    assert!(text.contains("Indexer is unavailable"), "{text}");
+    assert!(!text.contains("tracker.example"), "{text}");
+    assert!(!text.contains(TRACKER_KEY), "{text}");
+    assert!(!text.contains(&upstream.uri()), "{text}");
+
+    let error_upstream = MockServer::start().await;
+    let description = format!(
+        "Failed contacting https://tracker.example/api?passkey={TRACKER_KEY} at {}",
+        error_upstream.uri()
+    );
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&error_upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<?xml version="1.0"?><error code="201" description="{}" />"#,
+            escape_attr(&description)
+        )))
+        .expect(1)
+        .mount(&error_upstream)
+        .await;
+    let error_indexer = app
+        .add_indexer(
+            "Error Tracker",
+            "torznab",
+            &error_upstream.uri(),
+            json!([2000]),
+        )
+        .await;
+    let error_reply = app
+        .get(
+            &format!("/prowlarr/{error_indexer}/api?t=movie&q=Release&apikey={key}"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(
+        error_reply.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        error_reply.text()
+    );
+    let error_text = error_reply.text();
+    assert!(error_text.contains("<error code=\"201\""), "{error_text}");
+    assert!(!error_text.contains("tracker.example"), "{error_text}");
+    assert!(!error_text.contains(TRACKER_KEY), "{error_text}");
+    assert!(!error_text.contains(&error_upstream.uri()), "{error_text}");
+}
+
+#[tokio::test]
+async fn pages_forward_limit_and_offset_and_zero_limit_is_empty() {
+    let upstream = MockServer::start().await;
+    let caps = r#"<?xml version="1.0"?>
+<caps><limits max="50" default="100" /><searching><search available="yes" supportedParams="q" /></searching></caps>"#;
+    let download_url = format!("{}/nzbs/file?apikey={UPSTREAM_KEY}", upstream.uri());
+    let feed = newznab_feed(&download_url, "Release.One", 2000);
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(caps))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Matrix"))
+        .and(query_param("limit", "50"))
+        .and(query_param("offset", "50"))
+        .respond_with(xml(&feed))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .and(query_param_is_missing("q"))
+        .and(query_param("limit", "50"))
+        .and(query_param("offset", "50"))
+        .respond_with(xml(&feed))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Usenet", "newznab", &upstream.uri(), json!([2000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    for path in [
+        format!("/prowlarr/{indexer_id}/api?t=search&q=Matrix&limit=100&offset=50&apikey={key}"),
+        format!("/prowlarr/{indexer_id}/api?t=search&limit=100&offset=50&apikey={key}"),
+    ] {
+        let reply = app.get(&path, None, Some("Radarr/5.0")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert!(newznab::parse_feed(&reply.text()).unwrap().len() == 1);
+    }
+    let empty = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=search&q=Matrix&limit=0&apikey={key}"),
+            None,
+            Some("Radarr/5.0"),
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert!(newznab::parse_feed(&empty.text()).unwrap().is_empty());
+    upstream.verify().await;
+}
+
+#[tokio::test]
+async fn music_book_and_tvsearch_parameters_are_combined_or_rejected() {
+    let upstream = MockServer::start().await;
+    let download_url = format!("{}/nzbs/file?apikey={UPSTREAM_KEY}", upstream.uri());
+    let feed = newznab_feed(&download_url, "Release.One", 3000);
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(NZBGEEK_CAPS))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&feed))
+        .mount(&upstream)
+        .await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Usenet", "newznab", &upstream.uri(), json!([3000, 7000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    let cases = [
+        ("t=music&artist=A&track=T", "A T"),
+        (
+            "t=music&label=Warp&year=2024&genre=electronic",
+            "Warp 2024 electronic",
+        ),
+        (
+            "t=book&title=Dune&author=Frank+Herbert",
+            "Dune Frank Herbert",
+        ),
+        ("t=book&year=1965&genre=scifi", "1965 scifi"),
+    ];
+    for (query, expected) in cases {
+        let reply = app
+            .get(
+                &format!("/prowlarr/{indexer_id}/api?{query}&apikey={key}"),
+                None,
+                Some("Lidarr/2.0"),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.text());
+        let requests = upstream.received_requests().await.unwrap();
+        let requested = requests.iter().any(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(name, value)| name == "q" && value == expected)
+        });
+        assert!(requested, "{query}: {expected}");
+    }
+
+    let disabled = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&disabled)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&feed))
+        .expect(0)
+        .mount(&disabled)
+        .await;
+    let disabled_id = app
+        .add_indexer("No Music", "torznab", &disabled.uri(), json!([3000, 7000]))
+        .await;
+    for query in ["t=music&q=foo", "t=book&q=foo"] {
+        let reply = app
+            .get(
+                &format!("/prowlarr/{disabled_id}/api?{query}&apikey={key}"),
+                None,
+                Some("Lidarr/2.0"),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            reply.text()
+        );
+        assert!(
+            reply.text().contains("<error code=\"203\""),
+            "{query}: {}",
+            reply.text()
+        );
+    }
+    disabled.verify().await;
+
+    let tv_upstream = MockServer::start().await;
+    let tv_id = app
+        .add_indexer("TV", "torznab", &tv_upstream.uri(), json!([5000]))
+        .await;
+    for query in [
+        "t=tvsearch&tvmazeid=123&season=1&ep=1",
+        "t=tvsearch&rid=123&season=1&ep=1",
+        "t=tvsearch&traktid=123&season=1&ep=1",
+        "t=tvsearch&vid=123&season=1&ep=1",
+        "t=tvsearch&season=1",
+    ] {
+        let reply = app
+            .get(
+                &format!("/prowlarr/{tv_id}/api?{query}&apikey={key}"),
+                None,
+                Some("Sonarr/4.0"),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            reply.text()
+        );
+        assert!(
+            reply.text().contains("<error code=\"201\""),
+            "{query}: {}",
+            reply.text()
+        );
+    }
+    assert!(tv_upstream.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cached_caps_and_unsupported_modes_do_not_spend_quota_or_clear_backoff() {
+    let upstream = MockServer::start().await;
+    let feed = torrent_feed(
+        "https://tracker.example/dl",
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-1",
+        "Release",
+        2000,
+    );
+    mount_upstream(&upstream, JACKETT_CAPS, &feed).await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    let caps_path = format!("/prowlarr/{indexer_id}/api?t=caps&apikey={key}");
+    let first = app.get(&caps_path, None, Some("Radarr/5.0")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let stats = app
+        .owner(Method::GET, "/api/v1/indexers/statistics", None)
+        .await;
+    assert_eq!(
+        stats.1["indexers"][0]["currentDay"]["queries"], 1,
+        "{}",
+        stats.1
+    );
+
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    let mut active: db::entities::indexers::ActiveModel = stored.into();
+    active.consecutive_failures = Set(2);
+    active.update(&app.state.db).await.unwrap();
+
+    let cached = app.get(&caps_path, None, Some("Radarr/5.0")).await;
+    assert_eq!(cached.status, StatusCode::OK, "{}", cached.text());
+    let stats = app
+        .owner(Method::GET, "/api/v1/indexers/statistics", None)
+        .await;
+    assert_eq!(
+        stats.1["indexers"][0]["currentDay"]["queries"], 1,
+        "{}",
+        stats.1
+    );
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.consecutive_failures, 2);
+
+    let unsupported = app
+        .get(
+            &format!("/prowlarr/{indexer_id}/api?t=music&q=foo&apikey={key}"),
+            None,
+            Some("Lidarr/2.0"),
+        )
+        .await;
+    assert_eq!(
+        unsupported.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        unsupported.text()
+    );
+    assert!(
+        unsupported.text().contains("<error code=\"203\""),
+        "{}",
+        unsupported.text()
+    );
+    let stats = app
+        .owner(Method::GET, "/api/v1/indexers/statistics", None)
+        .await;
+    assert_eq!(
+        stats.1["indexers"][0]["currentDay"]["queries"], 1,
+        "{}",
+        stats.1
+    );
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.consecutive_failures, 2);
+}
+
+#[tokio::test]
+async fn local_download_failures_refund_the_grab_and_x_forwarded_proto_is_ignored() {
+    let upstream = MockServer::start().await;
+    let feed = torrent_feed(
+        "http://169.254.169.254/blocked.torrent",
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-1",
+        "Release",
+        2000,
+    );
+    mount_upstream(&upstream, JACKETT_CAPS, &feed).await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    app.patch_indexer(
+        indexer_id,
+        json!({ "grabLimit": 1, "grabLimitPeriod": "day" }),
+    )
+    .await;
+    let key = app.create_key(&["search:run", "release:grab"]).await;
+    let reply = app
+        .get_extra(
+            &format!("/prowlarr/{indexer_id}/api?t=movie&q=Release&apikey={key}"),
+            None,
+            Some("Radarr/5.0"),
+            &[("x-forwarded-proto", "https")],
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let link = download_link(&reply.text());
+    assert!(
+        link.starts_with(&format!("http://{HOST}/prowlarr/{indexer_id}/download?")),
+        "{link}"
+    );
+    assert!(!link.starts_with("https://"), "{link}");
+    let first = app.get(&link, None, Some("Radarr/5.0")).await;
+    assert_eq!(first.status, StatusCode::BAD_GATEWAY, "{}", first.text());
+    let second = app.get(&link, None, Some("Radarr/5.0")).await;
+    assert_eq!(second.status, StatusCode::BAD_GATEWAY, "{}", second.text());
+    let stats = app
+        .owner(Method::GET, "/api/v1/indexers/statistics", None)
+        .await;
+    assert_eq!(
+        stats.1["indexers"][0]["currentDay"]["grabs"], 0,
+        "{}",
+        stats.1
+    );
+}
+
+#[tokio::test]
+async fn x_prowlarr_client_header_value_names_the_source() {
+    let upstream = MockServer::start().await;
+    let feed = torrent_feed(
+        "https://tracker.example/dl",
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-1",
+        "Release",
+        2000,
+    );
+    mount_upstream(&upstream, JACKETT_CAPS, &feed).await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+    for (ua, client) in [
+        (Some("Lidarr/2.0"), Some("Sonarr")),
+        (Some("Radarr/5.0"), Some("0")),
+        (Some("Lidarr/2.0"), Some("Readarr")),
+        (Some("Radarr/5.0"), Some("1")),
+    ] {
+        let mut extra = Vec::new();
+        if let Some(client) = client {
+            extra.push(("x-prowlarr-client", client));
+        }
+        let reply = app
+            .get_extra(
+                &format!("/prowlarr/{indexer_id}/api?t=movie&q=Release&apikey={key}"),
+                None,
+                ua,
+                &extra,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    let rows = app.wait_for_rows(5).await;
+    let sources: Vec<&str> = rows.iter().map(|row| row.source.as_str()).collect();
+    assert!(sources.contains(&"sonarr"), "{sources:?}");
+    assert!(sources.contains(&"radarr"), "{sources:?}");
+    assert!(sources.contains(&"readarr"), "{sources:?}");
+    assert_eq!(rows.len(), 5);
 }

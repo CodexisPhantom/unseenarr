@@ -391,6 +391,14 @@ pub(crate) fn reserve_grab(
     reserve(state, model, Kind::Grab, keep_for_manual)
 }
 
+/// Returns one query reservation when no upstream request was sent.
+pub(crate) fn refund_query(state: &AppState, model: &db::entities::indexers::Model) {
+    let (limit, period) = config(model, Kind::Query);
+    state
+        .indexer_limits
+        .refund(model.id, Kind::Query, period, limit, Utc::now());
+}
+
 /// Returns one grab reservation taken by [`reserve_grab`] when the grab was
 /// refused before any request reached the indexer.
 pub(crate) fn refund_grab(state: &AppState, model: &db::entities::indexers::Model) {

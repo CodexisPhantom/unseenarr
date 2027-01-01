@@ -88,6 +88,15 @@ fn is_trusted(ip: IpAddr, trusted: &[IpNet]) -> bool {
     trusted.iter().any(|net| net.contains(&ip))
 }
 
+/// Whether the peer of `parts` is an address in `trusted`. Requests without
+/// socket information (router tests) are never trusted.
+pub(crate) fn peer_is_trusted(parts: &Parts, trusted: &[IpNet]) -> bool {
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(address)| is_trusted(normalize_ip(address.ip()), trusted))
+}
+
 /// The client address: the peer, unless the peer is a trusted proxy, in
 /// which case the rightmost untrusted `X-Forwarded-For` entry. Entries left
 /// of that one are not read: anyone before the first untrusted hop could

@@ -21,7 +21,8 @@ use db::secret::{Secret, decrypt, encrypt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unseenarr_core::indexer::{
-    Caps, Category, DownloadedRelease, IndexerError, IndexerRelease, MovieQuery, TvQuery,
+    Caps, Category, DownloadedRelease, FeedMode, Indexer, IndexerError, IndexerRelease, MovieQuery,
+    PageRequest, TvQuery,
 };
 use unseenarr_core::permission::Permission;
 use unseenarr_core::scoring::Protocol;
@@ -150,8 +151,15 @@ enum FeedRequest {
     Caps,
     Movie(MovieQuery),
     Tv(TvQuery),
-    Text { query: String, categories: Vec<i32> },
-    Latest { categories: Vec<i32> },
+    Text {
+        query: String,
+        categories: Vec<i32>,
+        required_mode: Option<FeedMode>,
+    },
+    Latest {
+        categories: Vec<i32>,
+        mode: FeedMode,
+    },
 }
 
 fn parse_id(raw: &str) -> Result<i32, FeedError> {
@@ -162,11 +170,16 @@ fn parse_id(raw: &str) -> Result<i32, FeedError> {
         .ok_or_else(FeedError::not_found)
 }
 
+struct Auth {
+    key: String,
+    key_id: i32,
+}
+
 async fn authenticate(
     state: &AppState,
     parts: &Parts,
     permission: Permission,
-) -> Result<String, FeedError> {
+) -> Result<Auth, FeedError> {
     let Some(key) = presented_api_key(parts) else {
         return Err(FeedError::unauthorized());
     };
@@ -182,7 +195,8 @@ async fn authenticate(
     if !caller.has(permission) {
         return Err(FeedError::forbidden(permission));
     }
-    Ok(key)
+    let key_id = caller.api_key().ok_or_else(FeedError::unauthorized)?;
+    Ok(Auth { key, key_id })
 }
 
 async fn load_indexer(state: &AppState, id: i32) -> Result<db::indexers::Indexer, FeedError> {
@@ -200,47 +214,95 @@ async fn load_indexer(state: &AppState, id: i32) -> Result<db::indexers::Indexer
 }
 
 fn app_source(headers: &HeaderMap) -> Source {
-    if headers.contains_key("x-prowlarr-client") {
-        return Source::Prowlarr;
-    }
-    let user_agent = headers
-        .get(header::USER_AGENT)
+    let from_user_agent = || {
+        let user_agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .unwrap_or_default();
+        if user_agent.is_empty() || user_agent.starts_with("Mozilla/5.0") {
+            return Source::Other;
+        }
+        let name: String = user_agent
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric())
+            .collect();
+        if name.is_empty() {
+            Source::Other
+        } else {
+            Source::for_app(Some(&name))
+        }
+    };
+    let Some(value) = headers
+        .get("x-prowlarr-client")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
-        .unwrap_or_default();
-    if user_agent.is_empty() || user_agent.starts_with("Mozilla/5.0") {
-        return Source::Other;
+        .filter(|value| !value.is_empty())
+    else {
+        return from_user_agent();
+    };
+    match value {
+        "0" => from_user_agent(),
+        "1" => {
+            let source = from_user_agent();
+            if source == Source::Other {
+                Source::Prowlarr
+            } else {
+                source
+            }
+        }
+        _ => Source::for_app(Some(value)),
     }
-    let name: String = user_agent
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    if name.is_empty() {
-        Source::Other
-    } else {
-        Source::for_app(Some(&name))
+}
+
+fn valid_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.bytes().any(|byte| {
+            byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\' | b'@' | b'?' | b'#')
+        })
+    {
+        return false;
     }
+    let Ok(url) = url::Url::parse(&format!("http://{host}")) else {
+        return false;
+    };
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.host_str().is_some()
 }
 
 fn base_url(state: &AppState, parts: &Parts) -> String {
     let origin = match &state.base_origin {
         Some(origin) => origin.clone(),
         None => {
-            let scheme = parts
-                .headers
-                .get("x-forwarded-proto")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(',').next())
-                .map(str::trim)
-                .filter(|value| matches!(*value, "http" | "https"))
-                .unwrap_or("http");
+            let scheme = if crate::audit::peer_is_trusted(parts, &state.trusted_proxies) {
+                parts
+                    .headers
+                    .get("x-forwarded-proto")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(',').next())
+                    .map(str::trim)
+                    .filter(|value| matches!(*value, "http" | "https"))
+                    .unwrap_or("http")
+            } else {
+                "http"
+            };
             let host = parts
                 .headers
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .or_else(|| parts.uri.authority().map(|authority| authority.as_str()))
+                .filter(|value| valid_host(value))
+                .or_else(|| {
+                    parts
+                        .uri
+                        .authority()
+                        .map(|authority| authority.as_str())
+                        .filter(|value| valid_host(value))
+                })
                 .unwrap_or("localhost");
             format!("{scheme}://{host}")
         }
@@ -252,7 +314,10 @@ fn parse_imdb_id(query: &QueryParams) -> Result<Option<String>, FeedError> {
     let Some(raw) = query.non_empty("imdbid") else {
         return Ok(None);
     };
-    let digits = raw.trim_start_matches(['t', 'T']);
+    let digits = raw
+        .strip_prefix("tt")
+        .or_else(|| raw.strip_prefix("TT"))
+        .unwrap_or(raw);
     let number = digits
         .parse::<u32>()
         .ok()
@@ -325,7 +390,12 @@ fn stored_categories(
     model: &db::entities::indexers::Model,
     tv: bool,
 ) -> Result<Vec<i32>, FeedError> {
-    let value = if tv && model.tv_categories != serde_json::json!([]) {
+    let value = if tv
+        && model
+            .tv_categories
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    {
         &model.tv_categories
     } else {
         &model.categories
@@ -366,16 +436,19 @@ fn parse_request(
     model: &db::entities::indexers::Model,
 ) -> Result<FeedRequest, FeedError> {
     let t = t_raw.to_ascii_lowercase();
-    let imdb_id = parse_imdb_id(query)?;
     match t.as_str() {
         "caps" => Ok(FeedRequest::Caps),
         "movie" => {
+            let imdb_id = parse_imdb_id(query)?;
             let tmdb_id = parse_i32_param(query, "tmdbid", true)?;
             let year = parse_i32_param(query, "year", false)?;
             let title = query.non_empty("q").unwrap_or_default().to_owned();
             let categories = categories_for(query, model, false)?;
             if imdb_id.is_none() && tmdb_id.is_none() && title.is_empty() {
-                Ok(FeedRequest::Latest { categories })
+                Ok(FeedRequest::Latest {
+                    categories,
+                    mode: FeedMode::Movie,
+                })
             } else {
                 Ok(FeedRequest::Movie(MovieQuery {
                     tmdb_id,
@@ -387,20 +460,31 @@ fn parse_request(
             }
         }
         "tvsearch" => {
+            for name in ["tvmazeid", "rid", "traktid", "vid"] {
+                if query.non_empty(name).is_some() {
+                    return Err(FeedError::bad_request(
+                        201,
+                        format!("Incorrect parameter ({name})"),
+                    ));
+                }
+            }
+            let imdb_id = parse_imdb_id(query)?;
             let tvdb_id = parse_i32_param(query, "tvdbid", true)?;
             let tmdb_id = parse_i32_param(query, "tmdbid", true)?;
             let season = parse_u16_param(query, "season")?;
             let episode = parse_u16_param(query, "ep")?;
             let title = query.non_empty("q").unwrap_or_default().to_owned();
             let categories = categories_for(query, model, true)?;
-            if imdb_id.is_none()
-                && tvdb_id.is_none()
-                && tmdb_id.is_none()
-                && title.is_empty()
-                && season.is_none()
-                && episode.is_none()
-            {
-                Ok(FeedRequest::Latest { categories })
+            let has_search =
+                imdb_id.is_some() || tvdb_id.is_some() || tmdb_id.is_some() || !title.is_empty();
+            if !has_search && (season.is_some() || episode.is_some()) {
+                return Err(FeedError::bad_request(201, "Incorrect parameter (q or id)"));
+            }
+            if !has_search {
+                Ok(FeedRequest::Latest {
+                    categories,
+                    mode: FeedMode::Tv,
+                })
             } else {
                 Ok(FeedRequest::Tv(TvQuery {
                     tvdb_id,
@@ -419,35 +503,48 @@ fn parse_request(
                 Some(query) => Ok(FeedRequest::Text {
                     query: query.to_owned(),
                     categories,
+                    required_mode: None,
                 }),
-                None => Ok(FeedRequest::Latest { categories }),
+                None => Ok(FeedRequest::Latest {
+                    categories,
+                    mode: FeedMode::Search,
+                }),
             }
         }
         "music" => {
             let categories = categories_for(query, model, false)?;
-            let query = query
-                .non_empty("q")
-                .map(str::to_owned)
-                .or_else(|| non_empty_joined(query, &["artist", "album"]))
-                .or_else(|| query.non_empty("track").map(str::to_owned))
-                .or_else(|| query.non_empty("artist").map(str::to_owned))
-                .or_else(|| query.non_empty("album").map(str::to_owned));
+            let query = non_empty_joined(
+                query,
+                &["q", "artist", "album", "track", "label", "year", "genre"],
+            );
             match query {
-                Some(query) => Ok(FeedRequest::Text { query, categories }),
-                None => Ok(FeedRequest::Latest { categories }),
+                Some(query) => Ok(FeedRequest::Text {
+                    query,
+                    categories,
+                    required_mode: Some(FeedMode::Music),
+                }),
+                None => Ok(FeedRequest::Latest {
+                    categories,
+                    mode: FeedMode::Music,
+                }),
             }
         }
         "book" => {
             let categories = categories_for(query, model, false)?;
-            let query = query
-                .non_empty("q")
-                .map(str::to_owned)
-                .or_else(|| query.non_empty("title").map(str::to_owned))
-                .or_else(|| query.non_empty("author").map(str::to_owned))
-                .or_else(|| query.non_empty("publisher").map(str::to_owned));
+            let query = non_empty_joined(
+                query,
+                &["q", "title", "author", "publisher", "year", "genre"],
+            );
             match query {
-                Some(query) => Ok(FeedRequest::Text { query, categories }),
-                None => Ok(FeedRequest::Latest { categories }),
+                Some(query) => Ok(FeedRequest::Text {
+                    query,
+                    categories,
+                    required_mode: Some(FeedMode::Book),
+                }),
+                None => Ok(FeedRequest::Latest {
+                    categories,
+                    mode: FeedMode::Book,
+                }),
             }
         }
         _ => Err(FeedError::bad_request(
@@ -489,6 +586,7 @@ fn duration_seconds(value: Duration) -> u64 {
 #[derive(Debug, Serialize, Deserialize)]
 struct Ticket {
     indexer_id: i32,
+    key_id: i32,
     target: String,
     file: String,
     expires_at_ms: u64,
@@ -513,7 +611,11 @@ fn open_ticket(state: &AppState, token: &str, now: u64) -> Result<Ticket, Ticket
     let encrypted = std::str::from_utf8(&bytes).map_err(|_| TicketError::Invalid)?;
     let secret = decrypt(&state.secrets, encrypted).map_err(|_| TicketError::Invalid)?;
     let ticket: Ticket = serde_json::from_str(secret.expose()).map_err(|_| TicketError::Invalid)?;
-    if ticket.indexer_id <= 0 || ticket.target.trim().is_empty() || ticket.file.trim().is_empty() {
+    if ticket.indexer_id <= 0
+        || ticket.key_id <= 0
+        || ticket.target.trim().is_empty()
+        || ticket.file.trim().is_empty()
+    {
         return Err(TicketError::Invalid);
     }
     if ticket.expires_at_ms <= now {
@@ -654,7 +756,8 @@ fn render_caps(caps: &Caps) -> String {
     let default = caps
         .limits_default
         .filter(|limit| *limit > 0)
-        .unwrap_or(max.min(100));
+        .map(|limit| limit.min(max))
+        .unwrap_or_else(|| max.min(100));
     let retention = caps.retention_days.unwrap_or(0);
     let mut body = format!(
         "{XML_DECLARATION}\n<caps>\n  <server version=\"1.1\" title=\"Unseenarr\" strapline=\"Unseenarr indexer feed\" email=\"\" url=\"\" image=\"\" />\n  <limits max=\"{max}\" default=\"{default}\" />\n  <retention days=\"{retention}\" />\n  <registration available=\"no\" open=\"no\" />\n  <searching>\n"
@@ -728,14 +831,19 @@ fn feed_guid(indexer_id: i32, release: &IndexerRelease) -> String {
     crate::auth::hex(&hasher.finalize())
 }
 
+struct LinkContext<'a> {
+    base: &'a str,
+    api_key: &'a str,
+    key_id: i32,
+    expires_at_ms: u64,
+}
+
 fn render_feed(
     state: &AppState,
     model: &db::entities::indexers::Model,
     protocol: Protocol,
     releases: &[IndexerRelease],
-    base: &str,
-    api_key: &str,
-    expires_at_ms: u64,
+    links: &LinkContext<'_>,
 ) -> Result<String, FeedError> {
     let (torrent, attr_prefix) = match protocol {
         Protocol::Torrent => (true, "torznab"),
@@ -746,7 +854,7 @@ fn render_feed(
     } else {
         r#"xmlns:atom="http://www.w3.org/2005/Atom" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/""#
     };
-    let self_link = format!("{base}/prowlarr/{}/api", model.id);
+    let self_link = format!("{}/prowlarr/{}/api", links.base, model.id);
     let mut xml = format!(
         "{XML_DECLARATION}\n<rss version=\"1.0\" {namespace}>\n  <channel>\n    <atom:link href=\"{}\" rel=\"self\" type=\"application/rss+xml\" />\n    <title>{}</title>\n    <description>{}</description>\n    <language>en-US</language>\n    <category>search</category>\n",
         xml_escape(&self_link),
@@ -774,11 +882,12 @@ fn render_feed(
         };
         let ticket = Ticket {
             indexer_id: model.id,
+            key_id: links.key_id,
             target: target.to_owned(),
             file: file.clone(),
-            expires_at_ms,
+            expires_at_ms: links.expires_at_ms,
         };
-        let link = signed_download_url(state, base, api_key, &ticket)?;
+        let link = signed_download_url(state, links.base, links.api_key, &ticket)?;
         let guid = feed_guid(model.id, release);
         let published = release
             .posted_at()
@@ -867,16 +976,66 @@ fn render_feed(
     Ok(xml)
 }
 
+fn scrub_upstream_text(model: &db::entities::indexers::Model, api_key: &str, text: &str) -> String {
+    let scrubbed = unseenarr_core::indexer::scrub_download_text(text, &model.url, api_key);
+    redact_urls(&scrubbed)
+}
+
+fn find_url_start(text: &str) -> Option<usize> {
+    match (text.find("http://"), text.find("https://")) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(index), None) | (None, Some(index)) => Some(index),
+        (None, None) => None,
+    }
+}
+
+fn redact_urls(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = find_url_start(rest) {
+        output.push_str(&rest[..start]);
+        let candidate = &rest[start..];
+        let end = candidate
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
+            })
+            .unwrap_or(candidate.len());
+        output.push_str("[redacted]");
+        rest = &candidate[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn is_local_indexer_error(error: &IndexerError) -> bool {
+    matches!(error, IndexerError::Url(_) | IndexerError::Unsupported(_))
+}
+
+fn mode_available(caps: &Caps, mode: FeedMode) -> bool {
+    match mode {
+        FeedMode::Auto => true,
+        FeedMode::Movie => caps.movie_search.is_some(),
+        FeedMode::Tv => caps.tv_search.is_some(),
+        FeedMode::Music => caps.music_search.is_some(),
+        FeedMode::Book => caps.book_search.is_some(),
+        FeedMode::Search => caps.search.is_some(),
+    }
+}
+
 async fn feed_indexer_error(
     state: &AppState,
     model: &db::entities::indexers::Model,
     error: IndexerError,
 ) -> FeedError {
     let failure = IndexerFailure::from_indexer(&error);
+    let api_key = decrypt(&state.secrets, &model.api_key)
+        .map(|secret| secret.expose().to_owned())
+        .unwrap_or_default();
+    let safe_message = scrub_upstream_text(model, &api_key, &failure.message);
     tracing::warn!(
         indexer_id = model.id,
         indexer = %model.name,
-        error = %failure.message,
+        error = %safe_message,
         "prowlarr feed indexer request failed"
     );
     if failure.retryable {
@@ -888,10 +1047,7 @@ async fn feed_indexer_error(
             .or_else(|| failure.retry_after.map(duration_seconds))
             .unwrap_or(60)
             .max(1);
-        return FeedError::too_many(
-            format!("Indexer is unavailable: {}", failure.message),
-            retry,
-        );
+        return FeedError::too_many("Indexer is unavailable", retry);
     }
     match error {
         IndexerError::Unsupported(reason) => {
@@ -899,7 +1055,9 @@ async fn feed_indexer_error(
         }
         IndexerError::Indexer {
             code, description, ..
-        } if (200..300).contains(&code) => FeedError::bad_request(code, description),
+        } if (200..300).contains(&code) => {
+            FeedError::bad_request(code, scrub_upstream_text(model, &api_key, &description))
+        }
         IndexerError::ApiKey => FeedError::new(
             StatusCode::BAD_GATEWAY,
             500,
@@ -909,8 +1067,51 @@ async fn feed_indexer_error(
             status: 404 | 410,
             description,
             ..
-        } => FeedError::new(StatusCode::GONE, 410, description),
-        other => FeedError::new(StatusCode::BAD_GATEWAY, 500, other.to_string()),
+        } => FeedError::new(
+            StatusCode::GONE,
+            410,
+            scrub_upstream_text(model, &api_key, &description),
+        ),
+        other => FeedError::new(
+            StatusCode::BAD_GATEWAY,
+            500,
+            scrub_upstream_text(model, &api_key, &other.to_string()),
+        ),
+    }
+}
+
+async fn ready_client(
+    state: &AppState,
+    model: &db::entities::indexers::Model,
+) -> Result<Box<dyn Indexer>, FeedError> {
+    let now = Utc::now();
+    if let Some(until) = db::indexers::backed_off_until(model, now) {
+        let message =
+            skipped_message(model, now).unwrap_or_else(|| "Temporarily backed off".to_owned());
+        return Err(FeedError::too_many(message, seconds_until(until, now)));
+    }
+    let api_key_secret = decrypt(&state.secrets, &model.api_key)
+        .map_err(|_| FeedError::conflict("The stored API key cannot be read; enter it again"))?;
+    if let Err(error) = IndexerFactory::check_kind(&model.kind) {
+        return Err(FeedError::new(
+            StatusCode::BAD_GATEWAY,
+            500,
+            error.message(),
+        ));
+    }
+    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    match factory.build(state, model, api_key_secret.expose()) {
+        Ok(client) => Ok(client),
+        Err(BuildError::Proxy(problem)) => Err(FeedError::new(
+            StatusCode::BAD_GATEWAY,
+            500,
+            problem.detail.unwrap_or(problem.title),
+        )),
+        Err(error) => Err(FeedError::new(
+            StatusCode::BAD_GATEWAY,
+            500,
+            error.message(),
+        )),
     }
 }
 
@@ -928,7 +1129,7 @@ async fn feed_inner(
 ) -> Result<Response, FeedError> {
     let (parts, _) = request.into_parts();
     let query = QueryParams::parse(&parts.uri);
-    let api_key = authenticate(state, &parts, Permission::SearchRun).await?;
+    let auth = authenticate(state, &parts, Permission::SearchRun).await?;
     let t_raw = query
         .non_empty("t")
         .ok_or_else(|| FeedError::bad_request(200, "Missing parameter (t)"))?;
@@ -940,44 +1141,24 @@ async fn feed_inner(
     let offset = parse_u32_param(&query, "offset")?.unwrap_or(0);
     let source = app_source(&parts.headers);
     let base = base_url(state, &parts);
-
-    let now = Utc::now();
-    if let Some(until) = db::indexers::backed_off_until(&model, now) {
-        let message =
-            skipped_message(&model, now).unwrap_or_else(|| "Temporarily backed off".to_owned());
-        return Err(FeedError::too_many(message, seconds_until(until, now)));
-    }
-    let api_key_secret = decrypt(&state.secrets, &model.api_key)
-        .map_err(|_| FeedError::conflict("The stored API key cannot be read; enter it again"))?;
-    if let Err(error) = IndexerFactory::check_kind(&model.kind) {
-        return Err(FeedError::new(
-            StatusCode::BAD_GATEWAY,
-            500,
-            error.message(),
-        ));
-    }
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
-    let client = match factory.build(state, &model, api_key_secret.expose()) {
-        Ok(client) => client,
-        Err(BuildError::Proxy(problem)) => {
-            return Err(FeedError::new(
-                StatusCode::BAD_GATEWAY,
-                500,
-                problem.detail.unwrap_or(problem.title),
-            ));
-        }
-        Err(error) => {
-            return Err(FeedError::new(
-                StatusCode::BAD_GATEWAY,
-                500,
-                error.message(),
-            ));
-        }
+    let expires_at_ms =
+        now_ms().saturating_add(u64::try_from(LINK_TTL.as_millis()).unwrap_or(u64::MAX));
+    let links = LinkContext {
+        base: &base,
+        api_key: &auth.key,
+        key_id: auth.key_id,
+        expires_at_ms,
     };
+
+    let client = ready_client(state, &model).await?;
     let protocol = client.protocol();
-    if let Some(limit) = indexer_limits::reserve_query(state, &model) {
-        let retry = seconds_until_text(&limit.available_again).unwrap_or(60);
-        return Err(FeedError::too_many(limit.message, retry));
+    if !matches!(request_spec, FeedRequest::Caps) && limit == Some(0) {
+        let xml = render_feed(state, &model, protocol, &[], &links)?;
+        return Ok(xml_response(
+            StatusCode::OK,
+            "application/rss+xml; charset=utf-8",
+            xml,
+        ));
     }
     let client = recorded_client(
         state.indexer_history.clone(),
@@ -986,64 +1167,110 @@ async fn feed_inner(
         model.name.clone(),
         source,
     );
-    let caps = match state
+    let cached_caps = state
         .indexer_caps
-        .caps(
-            model.id,
-            &model.url,
-            &model.kind,
-            &model.api_key,
-            client.as_ref(),
-        )
-        .await
-    {
-        Ok(caps) => caps,
-        Err(error) => return Err(feed_indexer_error(state, &model, error).await),
+        .cached(model.id, &model.url, &model.kind, &model.api_key);
+    let mut reserved = false;
+    let (caps, caps_fetched) = match cached_caps {
+        Some(caps) => (caps, false),
+        None => {
+            if let Some(limit) = indexer_limits::reserve_query(state, &model) {
+                let retry = seconds_until_text(&limit.available_again).unwrap_or(60);
+                return Err(FeedError::too_many(limit.message, retry));
+            }
+            reserved = true;
+            match state
+                .indexer_caps
+                .caps_with_cache(
+                    model.id,
+                    &model.url,
+                    &model.kind,
+                    &model.api_key,
+                    client.as_ref(),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    if is_local_indexer_error(&error) {
+                        indexer_limits::refund_query(state, &model);
+                    }
+                    return Err(feed_indexer_error(state, &model, error).await);
+                }
+            }
+        }
     };
     if matches!(request_spec, FeedRequest::Caps) {
-        record_success(state, model.id).await;
+        if reserved {
+            if caps_fetched {
+                record_success(state, model.id).await;
+            } else {
+                indexer_limits::refund_query(state, &model);
+            }
+        }
         return Ok(xml_response(
             StatusCode::OK,
             "application/xml; charset=utf-8",
             render_caps(&caps),
         ));
     }
+    if let FeedRequest::Text {
+        required_mode: Some(mode),
+        ..
+    } = &request_spec
+        && !mode_available(&caps, *mode)
+    {
+        if reserved {
+            indexer_limits::refund_query(state, &model);
+        }
+        let name = match mode {
+            FeedMode::Music => "music",
+            FeedMode::Book => "book",
+            _ => "search",
+        };
+        return Err(FeedError::bad_request(
+            203,
+            format!("Function Not Available: the indexer does not support {name} search"),
+        ));
+    }
+    if !reserved && let Some(limit) = indexer_limits::reserve_query(state, &model) {
+        let retry = seconds_until_text(&limit.available_again).unwrap_or(60);
+        return Err(FeedError::too_many(limit.message, retry));
+    }
+    let page = PageRequest { limit, offset };
     let found = match &request_spec {
         FeedRequest::Caps => unreachable!("caps is handled before searching"),
-        FeedRequest::Movie(query) => client.search_movie(&caps, query).await,
-        FeedRequest::Tv(query) => client.search_tv(&caps, query).await,
-        FeedRequest::Text { query, categories } => {
-            client.search_text(&caps, query, categories).await
+        FeedRequest::Movie(query) => client.search_movie_page(&caps, query, page).await,
+        FeedRequest::Tv(query) => client.search_tv_page(&caps, query, page).await,
+        FeedRequest::Text {
+            query, categories, ..
+        } => {
+            client
+                .search_text_page(&caps, query, categories, page)
+                .await
         }
-        FeedRequest::Latest { categories } => client
-            .latest(&caps, categories, 0)
+        FeedRequest::Latest { categories, mode } => client
+            .latest_page(&caps, categories, page, *mode)
             .await
             .map(|page| page.releases),
     };
     let mut releases = match found {
         Ok(releases) => releases,
-        Err(error) => return Err(feed_indexer_error(state, &model, error).await),
+        Err(error) => {
+            if is_local_indexer_error(&error) {
+                indexer_limits::refund_query(state, &model);
+            }
+            return Err(feed_indexer_error(state, &model, error).await);
+        }
     };
     record_success(state, model.id).await;
-    if offset > 0 {
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        releases = releases.into_iter().skip(skip).collect();
-    }
     if let Some(limit) = limit.filter(|limit| *limit > 0) {
-        let take = usize::try_from(limit).unwrap_or(usize::MAX);
+        let max = caps.limits_max.filter(|limit| *limit > 0);
+        let effective = max.map_or(limit, |max| limit.min(max));
+        let take = usize::try_from(effective).unwrap_or(usize::MAX);
         releases.truncate(take);
     }
-    let expires_at_ms =
-        now_ms().saturating_add(u64::try_from(LINK_TTL.as_millis()).unwrap_or(u64::MAX));
-    let xml = render_feed(
-        state,
-        &model,
-        protocol,
-        &releases,
-        &base,
-        &api_key,
-        expires_at_ms,
-    )?;
+    let xml = render_feed(state, &model, protocol, &releases, &links)?;
     Ok(xml_response(
         StatusCode::OK,
         "application/rss+xml; charset=utf-8",
@@ -1115,7 +1342,7 @@ async fn download_inner(
 ) -> Result<Response, FeedError> {
     let (parts, _) = request.into_parts();
     let query = QueryParams::parse(&parts.uri);
-    authenticate(state, &parts, Permission::ReleaseGrab).await?;
+    let auth = authenticate(state, &parts, Permission::ReleaseGrab).await?;
     let id = parse_id(raw_id)?;
     let indexer = load_indexer(state, id).await?;
     let model = indexer.model;
@@ -1140,54 +1367,21 @@ async fn download_inner(
             ));
         }
     };
-    if ticket.indexer_id != id || ticket.file != file {
+    if ticket.indexer_id != id || ticket.key_id != auth.key_id || ticket.file != file {
         return Err(FeedError::bad_request(201, "Invalid download link"));
     }
 
-    let now = Utc::now();
-    if let Some(until) = db::indexers::backed_off_until(&model, now) {
-        let message =
-            skipped_message(&model, now).unwrap_or_else(|| "Temporarily backed off".to_owned());
-        return Err(FeedError::too_many(message, seconds_until(until, now)));
-    }
-    let api_key_secret = decrypt(&state.secrets, &model.api_key)
-        .map_err(|_| FeedError::conflict("The stored API key cannot be read; enter it again"))?;
-    if let Err(error) = IndexerFactory::check_kind(&model.kind) {
-        return Err(FeedError::new(
-            StatusCode::BAD_GATEWAY,
-            500,
-            error.message(),
-        ));
-    }
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
-    let client = match factory.build(state, &model, api_key_secret.expose()) {
-        Ok(client) => client,
-        Err(BuildError::Proxy(problem)) => {
-            return Err(FeedError::new(
-                StatusCode::BAD_GATEWAY,
-                500,
-                problem.detail.unwrap_or(problem.title),
-            ));
-        }
-        Err(error) => {
-            return Err(FeedError::new(
-                StatusCode::BAD_GATEWAY,
-                500,
-                error.message(),
-            ));
-        }
-    };
+    let client = ready_client(state, &model).await?;
     if let Some(limit) = indexer_limits::reserve_grab(state, &model, false) {
         let retry = seconds_until_text(&limit.available_again).unwrap_or(60);
         return Err(FeedError::too_many(limit.message, retry));
     }
 
     let target = ticket.target.trim();
-    if target.to_ascii_lowercase().starts_with("magnet:") {
+    if is_magnet_link(target) {
         let started = Instant::now();
-        match redirect_response(target) {
+        return match redirect_response(target) {
             Ok(response) => {
-                record_success(state, model.id).await;
                 record_grab(
                     &state.indexer_history,
                     Some(model.id),
@@ -1196,10 +1390,13 @@ async fn download_inner(
                     started,
                     true,
                 );
-                return Ok(response);
+                Ok(response)
             }
-            Err(error) => return Err(error),
-        }
+            Err(error) => {
+                indexer_limits::refund_grab(state, &model);
+                Err(error)
+            }
+        };
     }
 
     let protocol = client.protocol();
@@ -1241,32 +1438,56 @@ async fn download_inner(
             );
             Ok(file_response(bytes, &ticket.file, protocol))
         }
-        Ok(DownloadedRelease::Magnet(link)) => {
-            let response = redirect_response(&link)?;
-            record_success(state, model.id).await;
-            record_grab(
-                &state.indexer_history,
-                Some(model.id),
-                &model.name,
-                source,
-                started,
-                true,
-            );
-            Ok(response)
-        }
+        Ok(DownloadedRelease::Magnet(link)) => match redirect_response(&link) {
+            Ok(response) => {
+                record_success(state, model.id).await;
+                record_grab(
+                    &state.indexer_history,
+                    Some(model.id),
+                    &model.name,
+                    source,
+                    started,
+                    true,
+                );
+                Ok(response)
+            }
+            Err(error) => {
+                record_grab(
+                    &state.indexer_history,
+                    Some(model.id),
+                    &model.name,
+                    source,
+                    started,
+                    false,
+                );
+                Err(error)
+            }
+        },
         Err(error) => {
+            let local = is_local_indexer_error(&error);
+            if local {
+                indexer_limits::refund_grab(state, &model);
+            }
             let failure = feed_indexer_error(state, &model, error).await;
-            record_grab(
-                &state.indexer_history,
-                Some(model.id),
-                &model.name,
-                source,
-                started,
-                false,
-            );
+            if !local {
+                record_grab(
+                    &state.indexer_history,
+                    Some(model.id),
+                    &model.name,
+                    source,
+                    started,
+                    false,
+                );
+            }
             Err(failure)
         }
     }
+}
+
+fn is_magnet_link(target: &str) -> bool {
+    url::Url::parse(target)
+        .ok()
+        .is_some_and(|url| url.scheme() == "magnet")
 }
 
 #[cfg(test)]
@@ -1276,6 +1497,7 @@ mod tests {
     fn ticket() -> Ticket {
         Ticket {
             indexer_id: 7,
+            key_id: 3,
             target: "http://tracker.example/dl?passkey=secret".to_owned(),
             file: "The Matrix".to_owned(),
             expires_at_ms: 1_000,
@@ -1306,8 +1528,161 @@ mod tests {
         assert_eq!(app_source(&headers), Source::Other);
         headers.insert("x-prowlarr-client", "1".parse().unwrap());
         assert_eq!(app_source(&headers), Source::Prowlarr);
+        headers.insert(header::USER_AGENT, "Sonarr/4.0".parse().unwrap());
+        assert_eq!(app_source(&headers), Source::Sonarr);
+        headers.insert("x-prowlarr-client", "Lidarr".parse().unwrap());
+        assert_eq!(app_source(&headers), Source::Lidarr);
+        headers.insert("x-prowlarr-client", "0".parse().unwrap());
+        assert_eq!(app_source(&headers), Source::Sonarr);
+        headers.remove(header::USER_AGENT);
+        headers.insert("x-prowlarr-client", "0".parse().unwrap());
+        assert_eq!(app_source(&headers), Source::Other);
+        headers.insert("x-prowlarr-client", "Prowlarr".parse().unwrap());
+        assert_eq!(app_source(&headers), Source::Prowlarr);
         assert_eq!(Source::for_app(Some("whisparr")), Source::Whisparr);
         assert_eq!(Source::for_app(Some("unknown")), Source::Other);
+    }
+
+    #[tokio::test]
+    async fn base_url_trusts_forwarded_proto_only_from_a_trusted_proxy() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let request = Request::builder()
+            .uri("/prowlarr/1/api")
+            .header(header::HOST, "feed.example")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _) = request.into_parts();
+        assert_eq!(base_url(&state, &parts), "http://feed.example");
+
+        let bad_host = Request::builder()
+            .uri("/prowlarr/1/api")
+            .header(header::HOST, "evil.example/path")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        let (bad_parts, _) = bad_host.into_parts();
+        assert_eq!(base_url(&state, &bad_parts), "http://localhost");
+
+        let proxies = crate::audit::parse_trusted_proxies(Some("127.0.0.1/32")).unwrap();
+        let state = state.with_trusted_proxies(proxies);
+        let mut trusted = Request::builder()
+            .uri("/prowlarr/1/api")
+            .header(header::HOST, "feed.example")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        trusted
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        let (trusted_parts, _) = trusted.into_parts();
+        assert_eq!(base_url(&state, &trusted_parts), "https://feed.example");
+    }
+
+    #[test]
+    fn caps_clamps_a_default_limit_above_the_maximum() {
+        let caps = Caps {
+            limits_max: Some(30),
+            limits_default: Some(100),
+            ..Caps::default()
+        };
+        let xml = render_caps(&caps);
+        assert!(xml.contains(r#"<limits max="30" default="30" />"#), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn an_expired_download_link_is_refused_with_410() {
+        use axum::body::to_bytes;
+        use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        db::testing::insert_user(&state.db, "u1").await;
+        for permission in ["search:run", "release:grab"] {
+            db::entities::user_permissions::ActiveModel {
+                user_id: Set("u1".to_owned()),
+                permission: Set(permission.to_owned()),
+                all_libraries: Set(true),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+        }
+        let key = "download-key";
+        let permissions =
+            std::collections::BTreeSet::from(["search:run".to_owned(), "release:grab".to_owned()]);
+        let stored_key = db::api_keys::create(
+            &state.db,
+            "u1",
+            "Feed",
+            &crate::api_keys::hash(key),
+            key,
+            &permissions,
+        )
+        .await
+        .unwrap();
+        let encrypted = db::secret::encrypt(&state.secrets, &db::secret::Secret::new("upstream"));
+        let indexer = db::entities::indexers::ActiveModel {
+            name: Set("Tracker".to_owned()),
+            kind: Set("torznab".to_owned()),
+            url: Set("http://127.0.0.1:9/api".to_owned()),
+            api_key: Set(encrypted),
+            categories: Set(serde_json::json!([2000])),
+            tv_categories: Set(serde_json::json!([])),
+            priority: Set(25),
+            enabled: Set(true),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let ticket = Ticket {
+            indexer_id: indexer.id,
+            key_id: stored_key.id,
+            target: "http://tracker.example/file.torrent".to_owned(),
+            file: "Release".to_owned(),
+            expires_at_ms: now_ms().saturating_sub(1_000),
+        };
+        let token = seal_ticket(&state, &ticket).unwrap();
+        let request = Request::builder()
+            .uri(format!(
+                "/prowlarr/{}/download?apikey={key}&link={token}&file=Release",
+                indexer.id
+            ))
+            .header(header::HOST, "unseenarr.test")
+            .body(Body::empty())
+            .unwrap();
+        let response = download(State(state.clone()), Path(indexer.id.to_string()), request).await;
+        assert_eq!(response.status(), StatusCode::GONE);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("<error code=\"410\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn recording_indexer_keeps_the_wrapped_protocol() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let inner: Box<dyn Indexer> = Box::new(unseenarr_core::indexer::NewznabIndexer::new(
+            state.http.clone(),
+            "http://indexer.test/api",
+            "key",
+            Duration::ZERO,
+            Default::default(),
+        ));
+        let recorded = recorded_client(
+            state.indexer_history.clone(),
+            inner,
+            1,
+            "Usenet".to_owned(),
+            Source::Other,
+        );
+        assert_eq!(recorded.protocol(), Protocol::Usenet);
     }
 
     #[tokio::test]
@@ -1316,9 +1691,10 @@ mod tests {
         let state = AppState::new(db, "test secret", None).await.unwrap();
         let sealed = seal_ticket(&state, &ticket()).unwrap();
         assert!(!sealed.contains("tracker.example"));
-        assert_eq!(sealed, sealed);
+        assert_ne!(sealed, seal_ticket(&state, &ticket()).unwrap());
         let opened = open_ticket(&state, &sealed, 999).unwrap();
         assert_eq!(opened.indexer_id, 7);
+        assert_eq!(opened.key_id, 3);
         assert_eq!(opened.target, ticket().target);
         assert_eq!(
             open_ticket(&state, &sealed, 1_000).unwrap_err(),
