@@ -191,6 +191,8 @@ pub struct AppState {
     pub definitions_source: Option<definitions::UpdateSource>,
     /// Serializes definition updates from the scheduled task and the endpoint.
     pub(crate) definitions_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes indexer sync and takeover runs across the task and endpoints.
+    pub(crate) indexer_sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
     /// Parsed indexer capabilities cached between searches (issue #702).
@@ -491,6 +493,7 @@ impl AppState {
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             definitions_source: None,
             definitions_sync: Arc::new(tokio::sync::Mutex::new(())),
+            indexer_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             indexer_history,

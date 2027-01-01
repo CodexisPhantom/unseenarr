@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use arr_compat::sync::{AppKind, IndexerSyncClient, RemoteIndexer, category_value};
+use arr_compat::sync::{AppKind, IndexerSyncClient, RemoteIndexer, SyncError, category_value};
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::header::HOST;
@@ -198,6 +198,32 @@ fn validate_kind(kind: &str) -> Result<AppKind, Problem> {
             "must be `radarr`, `sonarr`, `lidarr`, `readarr` or `whisparr`",
         )
     })
+}
+
+fn same_instance(left: &str, right: &str) -> bool {
+    let normalize = |value: &str| -> Option<(String, String, Option<u16>, String)> {
+        let url = url::Url::parse(value.trim()).ok()?;
+        let path = url.path().trim_end_matches('/');
+        let lower = path.to_ascii_lowercase();
+        let prefix = lower
+            .strip_suffix("/api/v3")
+            .or_else(|| lower.strip_suffix("/api/v1"))
+            .or_else(|| lower.strip_suffix("/api"));
+        let path = match prefix {
+            Some(stripped) => path[..stripped.len()].to_owned(),
+            None => path.to_owned(),
+        };
+        Some((
+            url.scheme().to_ascii_lowercase(),
+            url.host_str()?.to_ascii_lowercase(),
+            url.port_or_known_default(),
+            path,
+        ))
+    };
+    match (normalize(left), normalize(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/'),
+    }
 }
 
 fn validate_url(url: &str) -> Result<(), Problem> {
@@ -467,6 +493,7 @@ pub async fn update_app(
     let url = url.unwrap_or_else(|| current.model.url.clone());
     validate_url(&url)?;
     let url_changed = url.trim() != current.model.url.trim();
+    let instance_changed = !same_instance(&current.model.url, &url);
     if url_changed && api_key.is_none() {
         return Err(Problem::validation(
             "apiKey",
@@ -500,6 +527,9 @@ pub async fn update_app(
     let updated = store::update(&state.db, id, values)
         .await
         .map_err(store_error)?;
+    if instance_changed {
+        store::clear_links(&state.db, id).await.map_err(failed)?;
+    }
     let before = response(&state, current)?;
     let after = response(&state, updated)?;
     let mut changes = Changes::new()
@@ -675,15 +705,18 @@ pub async fn update_settings(
     ip: ClientIp,
     Json(body): Json<IndexerSyncSettingsPatch>,
 ) -> Result<Json<IndexerSyncSettings>, Problem> {
-    let sent = body.enable_rss.is_some()
-        || body.enable_automatic_search.is_some()
-        || body.enable_interactive_search.is_some()
-        || body.minimum_seeders.is_some();
-    if sent {
-        for (_, key) in FIELDS {
-            if state.settings_overrides.contains(key) {
-                return Err(Problem::setting_overridden(key));
-            }
+    let sent = [
+        (body.enable_rss.is_some(), ENABLE_RSS_KEY),
+        (body.enable_automatic_search.is_some(), ENABLE_AUTOMATIC_KEY),
+        (
+            body.enable_interactive_search.is_some(),
+            ENABLE_INTERACTIVE_KEY,
+        ),
+        (body.minimum_seeders.is_some(), MINIMUM_SEEDERS_KEY),
+    ];
+    for (is_sent, key) in sent {
+        if is_sent && state.settings_overrides.contains(key) {
+            return Err(Problem::setting_overridden(key));
         }
     }
     if let Some(Some(value)) = body.minimum_seeders
@@ -819,13 +852,15 @@ pub struct TakeoverReport {
     taken_over: u32,
     names: Vec<String>,
     notes: Vec<String>,
+    /// Feeds that could not be taken over.
+    errors: Vec<String>,
 }
 
 /// The local indexer fields that become a feed in an app.
 struct DesiredFeed<'a> {
     local: &'a LocalIndexer,
     categories: Vec<i32>,
-    tv_categories: Vec<i32>,
+    anime_categories: Vec<i32>,
 }
 
 /// The local indexer is enabled, matches the app's tags and has at least one
@@ -859,30 +894,29 @@ fn desired_feed<'a>(
     if relevant.is_empty() {
         return None;
     }
-    let (tv_relevant, other): (Vec<i32>, Vec<i32>) = relevant
-        .iter()
-        .copied()
-        .partition(|id| (5000..6000).contains(id));
-    let (categories, tv_categories) = match AppKind::parse(&app.model.kind) {
+    let (categories, anime_categories) = match AppKind::parse(&app.model.kind) {
         Some(AppKind::Sonarr) => {
-            let main = if other.is_empty() {
-                relevant.clone()
+            let tv: Vec<i32> = relevant
+                .into_iter()
+                .filter(|id| (5000..6000).contains(id))
+                .collect();
+            if tv.is_empty() {
+                return None;
+            }
+            let anime = if tv.contains(&5070) {
+                vec![5070]
             } else {
-                other
+                Vec::new()
             };
-            let tv_side = if tv_relevant.is_empty() {
-                relevant
-            } else {
-                tv_relevant
-            };
-            (main, tv_side)
+            let categories = tv.into_iter().filter(|id| *id != 5070).collect();
+            (categories, anime)
         }
         _ => (relevant, Vec::new()),
     };
     Some(DesiredFeed {
         local,
         categories,
-        tv_categories,
+        anime_categories,
     })
 }
 
@@ -922,18 +956,23 @@ fn apply_managed(
         "baseUrl",
         Value::from(format!("{feed_base}/prowlarr/{}/", feed.local.model.id)),
     );
-    if kind != AppKind::Sonarr || resource.field("apiPath").is_some() {
-        resource.set_field("apiPath", Value::from("/api"));
-    }
+    resource.fields.retain(|field| field.name != "tvCategories");
+    resource.set_field("apiPath", Value::from("/api"));
     resource.set_field("apiKey", Value::from(feed_api_key));
     resource.set_field("categories", category_value(&feed.categories));
     if kind == AppKind::Sonarr {
-        resource.set_field("tvCategories", category_value(&feed.tv_categories));
+        resource.set_field("animeCategories", category_value(&feed.anime_categories));
     }
-    match (profile.minimum_seeders, is_new) {
-        (Some(value), _) => resource.set_field("minimumSeeders", Value::from(value)),
-        (None, true) => resource.set_field("minimumSeeders", Value::from(0)),
-        (None, false) => {}
+    if implementation == "Torznab" {
+        match (profile.minimum_seeders, is_new) {
+            (Some(value), _) => resource.set_field("minimumSeeders", Value::from(value)),
+            (None, true) => resource.set_field("minimumSeeders", Value::from(0)),
+            (None, false) => {}
+        }
+    } else {
+        resource
+            .fields
+            .retain(|field| field.name != "minimumSeeders");
     }
 }
 
@@ -1038,6 +1077,8 @@ async fn sync_app_inner(
         }
     }
     let full = app.model.sync_level == store::SYNC_FULL;
+    let mut errors: Vec<String> = Vec::new();
+    let mut skipped_links = 0u32;
 
     // Remove feeds this app entry owns that are no longer selected, or whose
     // local indexer was deleted. Nothing unlinked is ever removed.
@@ -1048,12 +1089,34 @@ async fn sync_app_inner(
         if still_wanted {
             continue;
         }
-        if remote_by_id.contains_key(&link.app_indexer_id) {
-            client
-                .delete_indexer(link.app_indexer_id)
-                .await
-                .map_err(app_error)?;
-            report.removed += 1;
+        if let Some(current) = remote_by_id.get(&link.app_indexer_id) {
+            if !has_our_feed_path(current, link.local_indexer_id) {
+                store::link_delete(&state.db, app.model.id, link.app_indexer_id)
+                    .await
+                    .map_err(failed)?;
+                report.notes.push(format!(
+                    "Dropped the link for {}: the app indexer is no longer this server's feed.",
+                    link.local_name
+                ));
+                skipped_links += 1;
+                continue;
+            }
+            match client.delete_indexer(link.app_indexer_id).await {
+                Ok(()) => report.removed += 1,
+                Err(SyncError::NotFound(_)) => {
+                    report.notes.push(format!(
+                        "Feed {} was already gone from the app.",
+                        link.local_name
+                    ));
+                }
+                Err(error) if error.stops_sync() => return Err(app_error(error)),
+                Err(error) => {
+                    let message = format!("Could not remove {}: {error}", link.local_name);
+                    report.notes.push(message.clone());
+                    errors.push(message);
+                    continue;
+                }
+            }
         } else {
             report.unchanged += 1;
         }
@@ -1068,6 +1131,17 @@ async fn sync_app_inner(
         if let Some(link) = existing_link
             && let Some(current) = remote_by_id.get(&link.app_indexer_id)
         {
+            if !has_our_feed_path(current, link.local_indexer_id) {
+                store::link_delete(&state.db, app.model.id, link.app_indexer_id)
+                    .await
+                    .map_err(failed)?;
+                report.notes.push(format!(
+                    "Dropped the link for {}: the app indexer is no longer this server's feed.",
+                    feed.local.model.name
+                ));
+                skipped_links += 1;
+                continue;
+            }
             if !full {
                 report.unchanged += 1;
                 if link.local_name != feed.local.model.name {
@@ -1076,6 +1150,7 @@ async fn sync_app_inner(
                         app.model.id,
                         link.app_indexer_id,
                         Some(local_id),
+                        local_id,
                         &feed.local.model.name,
                         &link.source,
                     )
@@ -1094,14 +1169,25 @@ async fn sync_app_inner(
                 &profile,
                 false,
             );
-            if wanted == *current {
+            if same_resource(&wanted, current) {
                 report.unchanged += 1;
             } else {
-                client.update_indexer(&wanted).await.map_err(app_error)?;
-                report.updated += 1;
-                report
-                    .notes
-                    .push(format!("Updated {}.", feed.local.model.name));
+                match client.update_indexer(&wanted).await {
+                    Ok(_) => {
+                        report.updated += 1;
+                        report
+                            .notes
+                            .push(format!("Updated {}.", feed.local.model.name));
+                    }
+                    Err(error) if error.stops_sync() => return Err(app_error(error)),
+                    Err(error) => {
+                        let message =
+                            format!("Could not update {}: {error}", feed.local.model.name);
+                        report.notes.push(message.clone());
+                        errors.push(message);
+                        continue;
+                    }
+                }
             }
             if link.local_name != feed.local.model.name {
                 store::link_put(
@@ -1109,6 +1195,7 @@ async fn sync_app_inner(
                     app.model.id,
                     link.app_indexer_id,
                     Some(local_id),
+                    local_id,
                     &feed.local.model.name,
                     &link.source,
                 )
@@ -1127,25 +1214,71 @@ async fn sync_app_inner(
             &profile,
             true,
         );
-        let saved = client.create_indexer(&created).await.map_err(app_error)?;
-        let source = existing_link.map_or(store::LINK_CREATED, |link| link.source.as_str());
-        store::link_put(
-            &state.db,
-            app.model.id,
-            saved.id,
-            Some(local_id),
-            &feed.local.model.name,
-            source,
-        )
-        .await
-        .map_err(failed)?;
-        report.created += 1;
-        report
-            .notes
-            .push(format!("Added {}.", feed.local.model.name));
+        match client.create_indexer(&created).await {
+            Ok(saved) => {
+                let source = existing_link.map_or(store::LINK_CREATED, |link| link.source.as_str());
+                store::link_put(
+                    &state.db,
+                    app.model.id,
+                    saved.id,
+                    Some(local_id),
+                    local_id,
+                    &feed.local.model.name,
+                    source,
+                )
+                .await
+                .map_err(failed)?;
+                report.created += 1;
+                report
+                    .notes
+                    .push(format!("Added {}.", feed.local.model.name));
+            }
+            Err(error) if error.stops_sync() => return Err(app_error(error)),
+            Err(error) => {
+                let message = format!("Could not add {}: {error}", feed.local.model.name);
+                report.notes.push(message.clone());
+                errors.push(message);
+            }
+        }
     }
-    report.skipped = (local.len() as u32).saturating_sub(desired.len() as u32);
-    Ok(())
+    report.skipped = (local.len() as u32).saturating_sub(desired.len() as u32) + skipped_links;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        let mut problem = Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "indexer_app_failed",
+            "Some feeds failed",
+        );
+        problem.detail = Some(errors.join("; "));
+        Err(problem)
+    }
+}
+
+fn same_resource(wanted: &RemoteIndexer, current: &RemoteIndexer) -> bool {
+    let mut current = current.clone();
+    if let Some(field) = current
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "apiKey")
+        && field.value == Value::from("********")
+        && let Some(desired) = wanted.field_value("apiKey")
+    {
+        field.value = desired.clone();
+    }
+    wanted == &current
+}
+
+fn has_our_feed_path(remote: &RemoteIndexer, local_indexer_id: i32) -> bool {
+    let Some(base) = remote.field_text("baseUrl") else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(base.trim()) else {
+        return false;
+    };
+    url.path()
+        .trim_end_matches('/')
+        .ends_with(&format!("/prowlarr/{local_indexer_id}"))
 }
 
 fn new_resource(kind: AppKind, feed: &DesiredFeed<'_>) -> RemoteIndexer {
@@ -1215,6 +1348,7 @@ pub async fn sync_one(
     UrlPath(id): UrlPath<i32>,
 ) -> Result<Json<SyncReport>, Problem> {
     let app = load(&state, id).await?;
+    let _guard = state.indexer_sync_lock.lock().await;
     let base = base_from_request(&state, &headers, &uri);
     remember_base(&state, &base).await?;
     let report = match sync_app(&state, &app, Some(&base)).await {
@@ -1258,6 +1392,7 @@ pub async fn sync_all(
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Json<BulkSyncReport>, Problem> {
+    let _guard = state.indexer_sync_lock.lock().await;
     let base = base_from_request(&state, &headers, &uri);
     remember_base(&state, &base).await?;
     let report = sync_many(&state, Some(&base)).await?;
@@ -1285,7 +1420,7 @@ fn prowlarr_remote_id(prowlarr_url: &str, remote_base: &str) -> Option<i32> {
     let source = url::Url::parse(prowlarr_url.trim()).ok()?;
     let remote = url::Url::parse(remote_base.trim()).ok()?;
     if source.scheme() != remote.scheme()
-        || source.host_str()?.to_ascii_lowercase() != remote.host_str()?.to_ascii_lowercase()
+        || !source.host_str()?.eq_ignore_ascii_case(remote.host_str()?)
         || source.port_or_known_default() != remote.port_or_known_default()
     {
         return None;
@@ -1471,6 +1606,7 @@ pub async fn takeover(
         ));
     }
     let app = load(&state, id).await?;
+    let _guard = state.indexer_sync_lock.lock().await;
     let kind = AppKind::parse(&app.model.kind).ok_or_else(|| {
         Problem::conflict(
             "indexer_app_invalid_kind",
@@ -1503,7 +1639,7 @@ pub async fn takeover(
                 "must name feeds with a matching local indexer",
             ));
         };
-        if links.iter().any(|link| link.indexer_id == Some(local_id)) {
+        if links.iter().any(|link| link.local_indexer_id == local_id) {
             return Err(Problem::validation(
                 "appIndexerIds",
                 "must not name a feed whose local indexer is already synced to this app",
@@ -1519,6 +1655,7 @@ pub async fn takeover(
     let profile = load_profile(&state).await?;
     let mut names = Vec::new();
     let mut notes = Vec::new();
+    let mut errors = Vec::new();
     // Validate every selection before changing the app.
     let mut updates = Vec::new();
     for (item, local_id) in chosen {
@@ -1548,41 +1685,85 @@ pub async fn takeover(
         updates.push((local_indexer.model.id, wanted));
     }
     for (local_id, wanted) in updates {
-        let saved = client.update_indexer(&wanted).await.map_err(app_error)?;
         let local_name = local_by_id
             .get(&local_id)
             .map(|row| row.model.name.clone())
             .unwrap_or_default();
-        store::link_put(
-            &state.db,
-            app.model.id,
-            saved.id,
-            Some(local_id),
-            &local_name,
-            store::LINK_TAKEN_OVER,
-        )
-        .await
-        .map_err(failed)?;
-        names.push(local_name);
+        match client.update_indexer(&wanted).await {
+            Ok(saved) => {
+                store::link_put(
+                    &state.db,
+                    app.model.id,
+                    saved.id,
+                    Some(local_id),
+                    local_id,
+                    &local_name,
+                    store::LINK_TAKEN_OVER,
+                )
+                .await
+                .map_err(failed)?;
+                names.push(local_name);
+            }
+            Err(error) if error.stops_sync() => {
+                if names.is_empty() {
+                    return Err(app_error(error));
+                }
+                let message = format!("Could not take over {local_name}: {error}");
+                notes.push(message.clone());
+                errors.push(message);
+                break;
+            }
+            Err(error) => {
+                let message = format!("Could not take over {local_name}: {error}");
+                notes.push(message.clone());
+                errors.push(message);
+            }
+        }
     }
     let taken_over = names.len() as u32;
-    let event = Event::new("indexer_app.takeover")
-        .target("indexer_app", id)
-        .data(json!({
-            "name": &app.model.name,
-            "takenOver": taken_over,
-            "names": &names,
-        }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    if !names.is_empty() {
+        record_takeover_event(&state, &caller, &ip, id, &app.model.name, &names, &errors).await;
+    }
+    if taken_over == 0 && !errors.is_empty() {
+        let mut problem = Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "indexer_app_failed",
+            "The takeover failed",
+        );
+        problem.detail = Some(errors.join("; "));
+        return Err(problem);
+    }
     Ok(Json(TakeoverReport {
         taken_over,
         names,
         notes,
+        errors,
     }))
+}
+
+async fn record_takeover_event(
+    state: &AppState,
+    caller: &Caller,
+    ip: &ClientIp,
+    app_id: i32,
+    app_name: &str,
+    names: &[String],
+    errors: &[String],
+) {
+    let event = Event::new("indexer_app.takeover")
+        .target("indexer_app", app_id)
+        .data(json!({
+            "name": app_name,
+            "takenOver": names.len(),
+            "names": names,
+            "errors": errors,
+        }));
+    record(state, &Actor::of(state, caller).await, ip, event).await;
 }
 
 /// The scheduled sync task: every app runs even when one is offline.
 pub(crate) async fn run_scheduled(state: &AppState) -> Result<(), String> {
+    let _guard = state.indexer_sync_lock.lock().await;
     let base = scheduled_base(state).await?;
     let report = sync_many(state, Some(&base)).await.map_err(|problem| {
         problem

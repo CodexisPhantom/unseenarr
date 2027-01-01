@@ -1,5 +1,6 @@
 //! Indexer sync to Sonarr, Radarr, Lidarr, Readarr and Whisparr (issue #733).
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use api::{AppState, router};
@@ -31,24 +32,125 @@ fn fixture(kind: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
-/// A fake companion app backed by its recorded indexer list. Mutations echo
-/// the request back with a stable id, as the real indexer endpoints do.
+/// A fake companion app backed by its recorded indexer list. It masks API
+/// keys and drops fields the app kind does not know, as the real apps do.
 struct FakeApp {
     kind: String,
     items: Vec<Value>,
     next_id: i32,
     requests: Vec<(String, String, Option<Value>)>,
+    urls: Vec<String>,
     offline: Option<u16>,
+    name_taken: HashSet<String>,
+    fail_test_once: HashSet<String>,
+    delete_404: HashSet<i32>,
+}
+
+fn allowed_fields(kind: &str, implementation: &str) -> &'static [&'static str] {
+    let newznab = implementation.eq_ignore_ascii_case("Newznab");
+    match (kind, newznab) {
+        ("sonarr", false) => &[
+            "baseUrl",
+            "apiPath",
+            "apiKey",
+            "categories",
+            "animeCategories",
+            "minimumSeeders",
+        ],
+        ("sonarr", true) => &[
+            "baseUrl",
+            "apiPath",
+            "apiKey",
+            "categories",
+            "animeCategories",
+        ],
+        (_, false) => &[
+            "baseUrl",
+            "apiPath",
+            "apiKey",
+            "categories",
+            "minimumSeeders",
+        ],
+        (_, true) => &["baseUrl", "apiPath", "apiKey", "categories"],
+    }
+}
+
+fn sanitize_resource(kind: &str, mut resource: Value) -> Value {
+    let implementation = resource["implementation"]
+        .as_str()
+        .unwrap_or("Torznab")
+        .to_owned();
+    let allowed = allowed_fields(kind, &implementation);
+    if let Some(fields) = resource["fields"].as_array_mut() {
+        fields.retain(|field| {
+            field["name"]
+                .as_str()
+                .is_some_and(|name| allowed.contains(&name))
+        });
+        for field in fields.iter_mut() {
+            if field["name"] == json!("apiKey")
+                && field["value"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            {
+                field["value"] = json!("********");
+            }
+        }
+    }
+    const TOP_LEVEL: &[&str] = &[
+        "id",
+        "name",
+        "fields",
+        "implementationName",
+        "implementation",
+        "configContract",
+        "infoLink",
+        "message",
+        "tags",
+        "presets",
+        "enableRss",
+        "enableAutomaticSearch",
+        "enableInteractiveSearch",
+        "supportsRss",
+        "supportsSearch",
+        "protocol",
+        "priority",
+        "seasonSearchMaximumSingleEpisodeAge",
+        "downloadClientId",
+    ];
+    if let Some(object) = resource.as_object_mut() {
+        object.retain(|key, _| TOP_LEVEL.contains(&key.as_str()));
+    }
+    resource
+}
+
+fn validation_400(field: &str, message: &str, code: &str) -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!([{
+        "propertyName": field,
+        "errorMessage": message,
+        "attemptedValue": "x",
+        "severity": "error",
+        "errorCode": code,
+    }]))
 }
 
 impl FakeApp {
     fn new(kind: &str, items: Vec<Value>) -> Arc<Mutex<Self>> {
+        let kind = kind.to_owned();
+        let items = items
+            .into_iter()
+            .map(|item| sanitize_resource(&kind, item))
+            .collect();
         Arc::new(Mutex::new(Self {
-            kind: kind.to_owned(),
+            kind,
             next_id: 100,
             items,
             requests: Vec::new(),
+            urls: Vec::new(),
             offline: None,
+            name_taken: HashSet::new(),
+            fail_test_once: HashSet::new(),
+            delete_404: HashSet::new(),
         }))
     }
 
@@ -56,12 +158,30 @@ impl FakeApp {
         self.offline = Some(status);
     }
 
+    fn name_taken(&mut self, name: &str) {
+        self.name_taken.insert(name.to_owned());
+    }
+
+    fn fail_test_once(&mut self, name: &str) {
+        self.fail_test_once.insert(name.to_owned());
+    }
+
+    fn delete_404(&mut self, id: i32) {
+        self.delete_404.insert(id);
+    }
+
     fn respond(&mut self, request: &WireRequest) -> ResponseTemplate {
         let method = request.method.as_str().to_owned();
         let path = request.url.path().to_owned();
+        let query = request.url.query().unwrap_or_default().to_owned();
         let body = serde_json::from_slice::<Value>(&request.body).ok();
         self.requests
             .push((method.clone(), path.clone(), body.clone()));
+        self.urls.push(if query.is_empty() {
+            path.clone()
+        } else {
+            format!("{path}?{query}")
+        });
         if let Some(status) = self.offline {
             return ResponseTemplate::new(status).set_body_string("offline");
         }
@@ -78,12 +198,28 @@ impl FakeApp {
                 ResponseTemplate::new(200).set_body_json(Value::Array(self.items.clone()))
             }
             "POST" if path == base => {
-                let mut resource = body.unwrap_or_else(|| json!({}));
+                let resource = body.unwrap_or_else(|| json!({}));
+                let name = resource["name"].as_str().unwrap_or("").to_owned();
+                if self.name_taken.contains(&name) {
+                    return validation_400("name", "Must be unique.", "UniqueValidator");
+                }
+                let force = request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == "forceSave" && value == "true");
+                if self.fail_test_once.contains(&name) && !force {
+                    return validation_400(
+                        "fields",
+                        "Unable to connect to indexer",
+                        "ProviderValidation",
+                    );
+                }
+                let mut stored = sanitize_resource(&self.kind, resource);
                 let id = self.next_id;
                 self.next_id += 1;
-                resource["id"] = json!(id);
-                self.items.push(resource.clone());
-                ResponseTemplate::new(201).set_body_json(resource)
+                stored["id"] = json!(id);
+                self.items.push(stored.clone());
+                ResponseTemplate::new(201).set_body_json(stored)
             }
             "PUT" | "DELETE" => {
                 let id: i32 = path
@@ -96,12 +232,31 @@ impl FakeApp {
                 };
                 if method == "DELETE" {
                     self.items.remove(position);
+                    if self.delete_404.contains(&id) {
+                        return ResponseTemplate::new(404).set_body_string("not found");
+                    }
                     return ResponseTemplate::new(200).set_body_json(json!({}));
                 }
-                let mut resource = body.unwrap_or_else(|| json!({}));
-                resource["id"] = json!(id);
-                self.items[position] = resource.clone();
-                ResponseTemplate::new(202).set_body_json(resource)
+                let resource = body.unwrap_or_else(|| json!({}));
+                let name = resource["name"].as_str().unwrap_or("").to_owned();
+                if self.name_taken.contains(&name) {
+                    return validation_400("name", "Must be unique.", "UniqueValidator");
+                }
+                let force = request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == "forceSave" && value == "true");
+                if self.fail_test_once.contains(&name) && !force {
+                    return validation_400(
+                        "fields",
+                        "Unable to connect to indexer",
+                        "ProviderValidation",
+                    );
+                }
+                let mut stored = sanitize_resource(&self.kind, resource);
+                stored["id"] = json!(id);
+                self.items[position] = stored.clone();
+                ResponseTemplate::new(202).set_body_json(stored)
             }
             _ => ResponseTemplate::new(404).set_body_string("not found"),
         }
@@ -134,6 +289,27 @@ impl App {
     async fn new() -> Self {
         let (db, dir) = db::testing::temp_db().await;
         let state = AppState::new(db, "test secret", None).await.unwrap();
+        let mut app = Self {
+            router: router(state.clone()),
+            owner: String::new(),
+            _dir: dir,
+        };
+        let body = json!({ "name": "Owner", "email": "owner@example.com", "password": PASSWORD });
+        let (status, cookie, reply) = app
+            .send_session(Method::POST, "/api/v1/setup", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        app.owner = cookie.unwrap();
+        app
+    }
+
+    async fn with_overrides(vars: &[(&str, &str)]) -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.settings_overrides = db::settings::Overrides::from_vars(
+            vars.iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
         let mut app = Self {
             router: router(state.clone()),
             owner: String::new(),
@@ -319,11 +495,13 @@ fn app_body(kind: &str, name: &str, url: &str, sync_level: &str) -> Value {
 
 fn kind_categories(kind: &str) -> Value {
     match kind {
-        "sonarr" => json!([5000, 5040]),
-        "radarr" => json!([2000, 2040]),
-        "lidarr" => json!([3000, 3040]),
-        "readarr" => json!([7000, 7040]),
-        "whisparr" => json!([6000, 6040]),
+        "sonarr" => json!([5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070, 5090]),
+        "radarr" => json!([
+            2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090
+        ]),
+        "lidarr" => json!([3000, 3010, 3030, 3040, 3050, 3060]),
+        "readarr" => json!([3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060]),
+        "whisparr" => json!([6000, 6010, 6020, 6030, 6040, 6045, 6050, 6070, 6080, 6090]),
         _ => panic!("unknown kind"),
     }
 }
@@ -624,22 +802,17 @@ async fn sync_adds_an_idempotent_feed_preserves_unmanaged_settings_and_removes_i
         item["priority"] = json!(45);
         item["downloadClientId"] = json!(3);
         item["tags"] = json!([9]);
-        item["userNote"] = json!("keep me");
         for field in item["fields"].as_array_mut().unwrap() {
-            if field["name"] == json!("additionalParameters") {
-                field["value"] = json!("keep=this");
+            if field["name"] == json!("minimumSeeders") {
+                field["value"] = json!(99);
             }
         }
-        item["fields"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({ "order": 20, "name": "additionalParameters", "label": "Extra", "value": "keep=this", "type": "textbox", "advanced": true, "privacy": "normal", "isFloat": false }));
     }
     let (status, reply) = app
         .owner(
             Method::PUT,
             "/api/v1/settings/indexer-sync",
-            Some(json!({ "enableInteractiveSearch": false, "minimumSeeders": 12 })),
+            Some(json!({ "enableInteractiveSearch": false })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -661,7 +834,6 @@ async fn sync_adds_an_idempotent_feed_preserves_unmanaged_settings_and_removes_i
     assert_eq!(body["priority"], 45);
     assert_eq!(body["downloadClientId"], 3);
     assert_eq!(body["tags"], json!([9]));
-    assert_eq!(body["userNote"], "keep me");
     assert_eq!(body["enableInteractiveSearch"], false);
     assert_eq!(body["enableRss"], true);
     let fields = body["fields"].as_array().unwrap();
@@ -671,8 +843,37 @@ async fn sync_adds_an_idempotent_feed_preserves_unmanaged_settings_and_removes_i
             .find(|field| field["name"] == json!(name))
             .unwrap_or_else(|| panic!("missing field {name}: {fields:?}"))
     };
+    // A blank profile value leaves the user's minimumSeeders alone.
+    assert_eq!(field("minimumSeeders")["value"], json!(99));
+    assert_ne!(field("apiKey")["value"], json!("********"));
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/indexer-sync",
+            Some(json!({ "minimumSeeders": 12 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["updated"], 1, "{report}");
+    let writes = fake.lock().unwrap().writes();
+    let body = writes.last().unwrap().2.clone().unwrap();
+    let fields = body["fields"].as_array().unwrap();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing field {name}: {fields:?}"))
+    };
     assert_eq!(field("minimumSeeders")["value"], json!(12));
-    assert_eq!(field("additionalParameters")["value"], json!("keep=this"));
 
     // A second run with the updated answer changes nothing.
     let writes_before = fake.lock().unwrap().writes().len();
@@ -1096,9 +1297,685 @@ async fn newznab_indexer_becomes_a_newznab_feed_and_tags_filter_indexers() {
         json!(format!("http://{HOST}/prowlarr/{matched}/"))
     );
     assert_eq!(field("categories")["value"], json!([5000]));
-    assert_eq!(field("tvCategories")["value"], json!([5000]));
-    // Sonarr's Torznab/Newznab settings do not take apiPath.
-    assert!(fields.iter().all(|field| field["name"] != json!("apiPath")));
+    assert_eq!(field("animeCategories")["value"], json!([]));
+    assert_eq!(field("apiPath")["value"], json!("/api"));
+    assert!(
+        fields
+            .iter()
+            .all(|field| field["name"] != json!("tvCategories"))
+    );
+    // minimumSeeders exists only on Torznab, not on this Newznab feed.
+    assert!(
+        fields
+            .iter()
+            .all(|field| field["name"] != json!("minimumSeeders"))
+    );
+}
+
+#[tokio::test]
+async fn second_sync_sends_no_write_for_all_kinds_and_newznab() {
+    let app = App::new().await;
+    for kind in ["radarr", "sonarr", "lidarr", "readarr", "whisparr"] {
+        for local_kind in ["torznab", "newznab"] {
+            let server = MockServer::start().await;
+            let fake = FakeApp::new(kind, fixture(kind).as_array().unwrap().clone());
+            mount_fake(&server, fake.clone()).await;
+            let category = kind_categories(kind).as_array().unwrap()[0]
+                .as_i64()
+                .unwrap() as i32;
+            let name = format!("{kind}-{local_kind}");
+            let local_id = app
+                .add_indexer(
+                    &format!("{name} local"),
+                    local_kind,
+                    "http://tracker.example/api",
+                    json!([category]),
+                )
+                .await;
+            let entry = app
+                .create_app(app_body(kind, &name, &server.uri(), "full"))
+                .await;
+            let app_id = entry["id"].as_i64().unwrap();
+            let (status, first) = app
+                .owner(
+                    Method::POST,
+                    &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{name}: {first}");
+            assert_eq!(first["created"], 1, "{name}: {first}");
+            let writes_after_first = fake.lock().unwrap().writes().len();
+            assert_eq!(writes_after_first, 1, "{name}: {writes_after_first}");
+            let (status, second) = app
+                .owner(
+                    Method::POST,
+                    &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{name}: {second}");
+            assert_eq!(second["created"], 0, "{name}: {second}");
+            assert_eq!(second["updated"], 0, "{name}: {second}");
+            assert_eq!(second["unchanged"], 1, "{name}: {second}");
+            let writes_after_second = fake.lock().unwrap().writes().len();
+            assert_eq!(
+                writes_after_second,
+                writes_after_first,
+                "{name}: {}",
+                fake.lock().unwrap().urls.join(", ")
+            );
+            app.owner(
+                Method::POST,
+                "/api/v1/indexers/bulk-delete",
+                Some(json!({ "ids": [local_id] })),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn sonarr_sends_tv_and_anime_categories_and_api_path() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("sonarr", vec![]);
+    mount_fake(&server, fake.clone()).await;
+    let local_id = app
+        .add_indexer_with(
+            "TV Tracker",
+            "torznab",
+            "http://tracker.example/api",
+            json!([2000]),
+            json!([5000, 5070]),
+            json!([]),
+        )
+        .await;
+    let entry = app
+        .create_app(app_body("sonarr", "Sonarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let body = fake.lock().unwrap().writes()[0].2.clone().unwrap();
+    let fields = body["fields"].as_array().unwrap();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing field {name}: {fields:?}"))
+    };
+    assert_eq!(
+        field("baseUrl")["value"],
+        json!(format!("http://{HOST}/prowlarr/{local_id}/"))
+    );
+    assert_eq!(field("apiPath")["value"], json!("/api"));
+    assert_eq!(field("categories")["value"], json!([5000]));
+    assert_eq!(field("animeCategories")["value"], json!([5070]));
+    assert!(
+        !field("categories")["value"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(2000))
+    );
+    assert!(
+        fields
+            .iter()
+            .all(|field| field["name"] != json!("tvCategories"))
+    );
+
+    let writes_before = fake.lock().unwrap().writes().len();
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["unchanged"], 1, "{report}");
+    assert_eq!(fake.lock().unwrap().writes().len(), writes_before);
+}
+
+#[tokio::test]
+async fn a_changed_app_url_drops_links_before_syncing_the_new_instance() {
+    let app = App::new().await;
+    let first = MockServer::start().await;
+    let fake_first = FakeApp::new("radarr", vec![]);
+    mount_fake(&first, fake_first.clone()).await;
+    let second = MockServer::start().await;
+    let mut user_item = fixture("radarr").as_array().unwrap()[0].clone();
+    user_item["id"] = json!(100);
+    user_item["name"] = json!("User Indexer");
+    user_item["fields"][0]["value"] = json!("https://user.example/api");
+    let fake_second = FakeApp::new("radarr", vec![user_item]);
+    fake_second.lock().unwrap().next_id = 101;
+    mount_fake(&second, fake_second.clone()).await;
+
+    let local_id = app
+        .add_indexer(
+            "Tracker",
+            "torznab",
+            "http://tracker.example/api",
+            json!([2000]),
+        )
+        .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &first.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["created"], 1, "{report}");
+    assert_eq!(
+        fake_first.lock().unwrap().writes()[0].2.clone().unwrap()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["name"] == json!("baseUrl"))
+            .unwrap()["value"],
+        json!(format!("http://{HOST}/prowlarr/{local_id}/"))
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexer-apps/{app_id}"),
+            Some(json!({
+                "url": second.uri(),
+                "apiKey": "second-app-key",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["created"], 1, "{report}");
+    let writes = fake_second.lock().unwrap().writes();
+    assert!(
+        writes
+            .iter()
+            .all(|(_, path, _)| path != "/api/v3/indexer/100"),
+        "{writes:?}"
+    );
+    assert!(writes.iter().any(|(method, _, _)| method == "POST"));
+    let items = fake_second.lock().unwrap().items.clone();
+    let user = items.iter().find(|item| item["id"] == json!(100)).unwrap();
+    assert_eq!(user["name"], "User Indexer");
+    assert_eq!(
+        user["fields"][0]["value"],
+        json!("https://user.example/api")
+    );
+}
+
+#[tokio::test]
+async fn a_link_pointing_at_a_user_indexer_is_dropped_before_update() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("radarr", vec![]);
+    mount_fake(&server, fake.clone()).await;
+    let local_id = app
+        .add_indexer(
+            "Tracker",
+            "torznab",
+            "http://tracker.example/api",
+            json!([2000]),
+        )
+        .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    app.owner(
+        Method::POST,
+        &format!("/api/v1/indexer-apps/{app_id}/sync"),
+        None,
+    )
+    .await;
+
+    {
+        let mut fake_app = fake.lock().unwrap();
+        let item = &mut fake_app.items[0];
+        item["name"] = json!("User Indexer");
+        for field in item["fields"].as_array_mut().unwrap() {
+            if field["name"] == json!("baseUrl") {
+                field["value"] = json!("https://user.example/api");
+            }
+        }
+    }
+    app.owner(
+        Method::PATCH,
+        &format!("/api/v1/indexers/{local_id}"),
+        Some(json!({ "name": "Renamed Tracker" })),
+    )
+    .await;
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let notes = report["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("no longer this server's feed")),
+        "{report}"
+    );
+    let writes = fake.lock().unwrap().writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let items = fake.lock().unwrap().items.clone();
+    assert_eq!(items[0]["name"], "User Indexer");
+}
+
+#[tokio::test]
+async fn a_link_pointing_at_a_user_indexer_is_dropped_before_delete() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("radarr", vec![]);
+    mount_fake(&server, fake.clone()).await;
+    let local_id = app
+        .add_indexer(
+            "Tracker",
+            "torznab",
+            "http://tracker.example/api",
+            json!([2000]),
+        )
+        .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    app.owner(
+        Method::POST,
+        &format!("/api/v1/indexer-apps/{app_id}/sync"),
+        None,
+    )
+    .await;
+
+    app.owner(
+        Method::POST,
+        "/api/v1/indexers/bulk-delete",
+        Some(json!({ "ids": [local_id] })),
+    )
+    .await;
+    {
+        let mut fake_app = fake.lock().unwrap();
+        let item = &mut fake_app.items[0];
+        item["name"] = json!("User Indexer");
+        for field in item["fields"].as_array_mut().unwrap() {
+            if field["name"] == json!("baseUrl") {
+                field["value"] = json!("https://user.example/api");
+            }
+        }
+    }
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let notes = report["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("no longer this server's feed")),
+        "{report}"
+    );
+    let writes = fake.lock().unwrap().writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(
+        fake.lock()
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| item["name"] == json!("User Indexer"))
+    );
+    let (status, _) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fake.lock().unwrap().writes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_feed_does_not_stop_the_other_feeds() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("radarr", vec![]);
+    fake.lock().unwrap().name_taken("Bad");
+    mount_fake(&server, fake.clone()).await;
+    app.add_indexer("Bad", "torznab", "http://bad.example/api", json!([2000]))
+        .await;
+    app.add_indexer("Good", "torznab", "http://good.example/api", json!([2000]))
+        .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("Bad"), "{reply}");
+    assert!(
+        detail.contains("already has an indexer with this name"),
+        "{reply}"
+    );
+    let writes = fake.lock().unwrap().writes();
+    let bad_writes = writes
+        .iter()
+        .filter(|(_, _, body)| {
+            body.as_ref()
+                .is_some_and(|body| body["name"] == json!("Bad"))
+        })
+        .count();
+    assert_eq!(
+        bad_writes, 1,
+        "a name validation is not retried: {writes:?}"
+    );
+    assert!(writes.iter().any(|(_, _, body)| {
+        body.as_ref()
+            .is_some_and(|body| body["name"] == json!("Good"))
+    }));
+    let items = fake.lock().unwrap().items.clone();
+    assert!(items.iter().any(|item| item["name"] == json!("Good")));
+    let (status, listed) = app.owner(Method::GET, "/api/v1/indexer-apps", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let failed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(app_id))
+        .unwrap();
+    assert_eq!(failed["lastSyncStatus"], "failed");
+    assert!(failed["lastSyncError"].as_str().unwrap().contains("Bad"));
+}
+
+#[tokio::test]
+async fn a_failed_app_test_retries_once_with_force_save() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("radarr", vec![]);
+    fake.lock().unwrap().fail_test_once("Flaky");
+    mount_fake(&server, fake.clone()).await;
+    app.add_indexer(
+        "Flaky",
+        "torznab",
+        "http://flaky.example/api",
+        json!([2000]),
+    )
+    .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["created"], 1, "{report}");
+    let fake_app = fake.lock().unwrap();
+    let writes = fake_app.writes();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert!(
+        fake_app
+            .urls
+            .iter()
+            .any(|url| url.contains("forceSave=true")),
+        "{:?}",
+        fake_app.urls
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_feed_already_gone_is_not_an_error() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("radarr", vec![]);
+    mount_fake(&server, fake.clone()).await;
+    let local_id = app
+        .add_indexer(
+            "Tracker",
+            "torznab",
+            "http://tracker.example/api",
+            json!([2000]),
+        )
+        .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    app.owner(
+        Method::POST,
+        &format!("/api/v1/indexer-apps/{app_id}/sync"),
+        None,
+    )
+    .await;
+    fake.lock().unwrap().delete_404(100);
+    app.owner(
+        Method::POST,
+        "/api/v1/indexers/bulk-delete",
+        Some(json!({ "ids": [local_id] })),
+    )
+    .await;
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(
+        report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("already gone"))
+    );
+    let writes_before = fake.lock().unwrap().writes().len();
+    let (status, _) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fake.lock().unwrap().writes().len(), writes_before);
+}
+
+#[tokio::test]
+async fn overridden_profile_field_is_only_refused_when_sent() {
+    let app = App::with_overrides(&[("UNSEENARR_SETTING_INDEXER_SYNC_ENABLE_RSS", "false")]).await;
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/indexer-sync", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["enableRss"], false);
+    assert_eq!(reply["overridden"], json!(["enableRss"]));
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/indexer-sync",
+            Some(json!({ "enableAutomaticSearch": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["enableAutomaticSearch"], false);
+    assert_eq!(reply["enableRss"], false);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/indexer-sync",
+            Some(json!({ "enableRss": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+}
+
+#[tokio::test]
+async fn takeover_reports_partial_results_and_audits_them() {
+    let app = App::new().await;
+    let prowlarr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(PROWLARR_INDEXERS.as_bytes(), "application/json"),
+        )
+        .mount(&prowlarr)
+        .await;
+    let (status, source) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import-sources",
+            Some(json!({
+                "kind": "prowlarr",
+                "name": "Prowlarr",
+                "url": prowlarr.uri(),
+                "apiKey": "prowlarr-key",
+                "resources": ["indexers"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let source_id = source["id"].as_i64().unwrap();
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/import-sources/{source_id}/run"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+
+    let raw_base_1 = format!("{}/1/", prowlarr.uri());
+    let raw_base_3 = format!("{}/3/", prowlarr.uri());
+    let feed = |id: i32, name: &str, base: &str, categories: Value| {
+        json!({
+            "id": id,
+            "name": name,
+            "fields": [
+                { "order": 0, "name": "baseUrl", "label": "URL", "value": base, "type": "textbox", "advanced": false, "privacy": "normal", "isFloat": false },
+                { "order": 1, "name": "apiPath", "label": "API Path", "value": "/api", "type": "textbox", "advanced": true, "privacy": "normal", "isFloat": false },
+                { "order": 2, "name": "apiKey", "label": "API Key", "value": "********", "type": "textbox", "advanced": false, "privacy": "apiKey", "isFloat": false },
+                { "order": 3, "name": "categories", "label": "Categories", "value": categories, "type": "select", "advanced": false, "privacy": "normal", "isFloat": false },
+                { "order": 4, "name": "minimumSeeders", "label": "Minimum Seeders", "value": 5, "type": "number", "advanced": true, "privacy": "normal", "isFloat": false }
+            ],
+            "implementationName": "Torznab",
+            "implementation": "Torznab",
+            "configContract": "TorznabSettings",
+            "infoLink": "https://wiki.servarr.com/radarr/supported#torznab",
+            "tags": [],
+            "enableRss": true,
+            "enableAutomaticSearch": true,
+            "enableInteractiveSearch": true,
+            "supportsRss": true,
+            "supportsSearch": true,
+            "protocol": "torrent",
+            "priority": 25,
+            "downloadClientId": 0
+        })
+    };
+    let server = MockServer::start().await;
+    let fake = FakeApp::new(
+        "radarr",
+        vec![
+            feed(7, "Example Tracker", &raw_base_1, json!([2000, 5000])),
+            feed(8, "Torrent RSS", &raw_base_3, json!([2000, 2040])),
+        ],
+    );
+    fake.lock().unwrap().name_taken("Torrent RSS");
+    mount_fake(&server, fake.clone()).await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    let (status, taken) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/takeover"),
+            Some(json!({ "appIndexerIds": [7, 8] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{taken}");
+    assert_eq!(taken["takenOver"], 1, "{taken}");
+    assert_eq!(taken["names"], json!(["Example Tracker"]));
+    assert!(
+        taken["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error.as_str().unwrap().contains("Torrent RSS")),
+        "{taken}"
+    );
+    let items = fake.lock().unwrap().items.clone();
+    let first = items.iter().find(|item| item["id"] == json!(7)).unwrap();
+    assert!(
+        first["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field["name"] == json!("baseUrl")
+                && field["value"].as_str().unwrap().contains("/prowlarr/"))
+    );
+    let second = items.iter().find(|item| item["id"] == json!(8)).unwrap();
+    assert_eq!(second["fields"][0]["value"], json!(raw_base_3));
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=indexer_app.takeover",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let items = audit["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "{audit}");
+    let text = audit.to_string();
+    assert!(text.contains("Example Tracker"), "{audit}");
 }
 
 #[tokio::test]

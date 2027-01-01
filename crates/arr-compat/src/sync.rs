@@ -76,14 +76,16 @@ impl AppKind {
         }
     }
 
-    /// The default sync categories of the app. Users can change them.
+    /// Prowlarr's default sync categories for the app. Users can change them.
     pub const fn default_categories(self) -> &'static [i32] {
         match self {
-            Self::Radarr => &[2000, 2040],
-            Self::Sonarr => &[5000, 5040],
-            Self::Lidarr => &[3000, 3040],
-            Self::Readarr => &[7000, 7040],
-            Self::Whisparr => &[6000, 6040],
+            Self::Radarr => &[
+                2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090,
+            ],
+            Self::Sonarr => &[5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070, 5090],
+            Self::Lidarr => &[3000, 3010, 3030, 3040, 3050, 3060],
+            Self::Readarr => &[3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060],
+            Self::Whisparr => &[6000, 6010, 6020, 6030, 6040, 6045, 6050, 6070, 6080, 6090],
         }
     }
 }
@@ -94,9 +96,24 @@ pub enum SyncError {
     Url(UrlError),
     Unauthorized,
     NotFound(String),
-    Status { status: u16, detail: String },
+    /// The app answered 400 with a name validation error.
+    NameTaken,
+    Status {
+        status: u16,
+        detail: String,
+    },
     InvalidResponse(String),
     Unavailable(String),
+}
+
+impl SyncError {
+    /// Whether the failure concerns the whole app rather than one feed.
+    pub fn stops_sync(&self) -> bool {
+        matches!(
+            self,
+            Self::Url(_) | Self::Unauthorized | Self::Unavailable(_)
+        )
+    }
 }
 
 impl fmt::Display for SyncError {
@@ -104,6 +121,7 @@ impl fmt::Display for SyncError {
         match self {
             Self::Url(error) => write!(f, "{error}"),
             Self::Unauthorized => f.write_str("The app refused the API key"),
+            Self::NameTaken => f.write_str("The app already has an indexer with this name"),
             Self::NotFound(endpoint) => {
                 write!(f, "App endpoint `{endpoint}` was not found (HTTP 404)")
             }
@@ -238,8 +256,8 @@ fn field_spec(name: &str) -> FieldSpec {
             privacy: "normal",
             is_float: false,
         },
-        "tvCategories" => FieldSpec {
-            label: "TV Categories".to_owned(),
+        "animeCategories" => FieldSpec {
+            label: "Anime Categories".to_owned(),
             help_text: None,
             kind: "select",
             advanced: false,
@@ -411,6 +429,25 @@ fn endpoint_url(base_url: &str, kind: AppKind, endpoint: &str) -> Result<String,
     Ok(url.into())
 }
 
+fn is_name_validation(body: &str) -> bool {
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(body) {
+        return items.iter().any(|item| {
+            let field = item
+                .get("propertyName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let code = item.get("errorCode").and_then(Value::as_str).unwrap_or("");
+            field.eq_ignore_ascii_case("name") || code.eq_ignore_ascii_case("NameValidator")
+        });
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("namevalidator")
+        || (lower.contains("name")
+            && (lower.contains("must be unique")
+                || lower.contains("already exists")
+                || lower.contains("already in use")))
+}
+
 fn snippet(body: &str) -> String {
     body.split_whitespace()
         .collect::<Vec<_>>()
@@ -472,9 +509,21 @@ impl IndexerSyncClient {
         &self,
         method: reqwest::Method,
         endpoint: &str,
+        query: &[(&str, &str)],
         body: Option<&RemoteIndexer>,
     ) -> Result<reqwest::Response, SyncError> {
-        let url = endpoint_url(&self.base_url, self.kind, endpoint)?;
+        let mut url = endpoint_url(&self.base_url, self.kind, endpoint)?;
+        if !query.is_empty() {
+            let mut parsed = Url::parse(&url).map_err(|_| UrlError::Invalid)?;
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                pairs.clear();
+                for (name, value) in query {
+                    pairs.append_pair(name, value);
+                }
+            }
+            url = parsed.to_string();
+        }
         let mut request = self
             .http
             .request(method, &url)?
@@ -496,6 +545,9 @@ impl IndexerSyncClient {
             StatusCode::NOT_FOUND => Err(SyncError::NotFound(endpoint.to_owned())),
             status => {
                 let body = response.text().await.unwrap_or_default();
+                if status == StatusCode::BAD_REQUEST && is_name_validation(&body) {
+                    return Err(SyncError::NameTaken);
+                }
                 Err(SyncError::Status {
                     status: status.as_u16(),
                     detail: self.scrub(snippet(&body)),
@@ -522,10 +574,33 @@ impl IndexerSyncClient {
 
     /// `GET /api/<version>/indexer`
     pub async fn indexers(&self) -> Result<Vec<RemoteIndexer>, SyncError> {
-        let response = self.send(reqwest::Method::GET, "indexer", None).await?;
+        let response = self
+            .send(reqwest::Method::GET, "indexer", &[], None)
+            .await?;
         let bytes = response.bytes().await.map_err(unavailable)?;
         serde_json::from_slice(&bytes)
             .map_err(|error| SyncError::InvalidResponse(format!("indexer: {error}")))
+    }
+
+    /// Sends a create or update, retrying once with `forceSave=true` when
+    /// the app refused a 400 validation error. A name validation error is
+    /// not retried.
+    async fn write_resource(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+        resource: &RemoteIndexer,
+    ) -> Result<reqwest::Response, SyncError> {
+        match self
+            .send(method.clone(), endpoint, &[], Some(resource))
+            .await
+        {
+            Err(SyncError::Status { status: 400, .. }) => {
+                self.send(method, endpoint, &[("forceSave", "true")], Some(resource))
+                    .await
+            }
+            other => other,
+        }
     }
 
     /// `POST /api/<version>/indexer`
@@ -534,7 +609,7 @@ impl IndexerSyncClient {
         resource: &RemoteIndexer,
     ) -> Result<RemoteIndexer, SyncError> {
         let response = self
-            .send(reqwest::Method::POST, "indexer", Some(resource))
+            .write_resource(reqwest::Method::POST, "indexer", resource)
             .await?;
         self.read_resource(response, None, "indexer").await
     }
@@ -546,7 +621,7 @@ impl IndexerSyncClient {
     ) -> Result<RemoteIndexer, SyncError> {
         let endpoint = format!("indexer/{}", resource.id);
         let response = self
-            .send(reqwest::Method::PUT, &endpoint, Some(resource))
+            .write_resource(reqwest::Method::PUT, &endpoint, resource)
             .await?;
         self.read_resource(response, Some(resource), &endpoint)
             .await
@@ -555,7 +630,8 @@ impl IndexerSyncClient {
     /// `DELETE /api/<version>/indexer/{id}`
     pub async fn delete_indexer(&self, id: i32) -> Result<(), SyncError> {
         let endpoint = format!("indexer/{id}");
-        self.send(reqwest::Method::DELETE, &endpoint, None).await?;
+        self.send(reqwest::Method::DELETE, &endpoint, &[], None)
+            .await?;
         Ok(())
     }
 }
