@@ -1042,6 +1042,9 @@ pub struct Field {
 }
 
 fn validate_fields(fields: &[Field]) -> Result<(), String> {
+    if fields.len() > 128 {
+        return Err("fields must contain at most 128 entries".to_owned());
+    }
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for field in fields {
         *counts.entry(field.name.as_str()).or_default() += 1;

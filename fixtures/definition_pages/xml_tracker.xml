@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Test XML Tracker</title>
+    <item>
+      <title>XML Release One</title>
+      <link>https://tracker.test/details/1</link>
+      <comments>https://tracker.test/comments/1</comments>
+      <pubDate>Fri, 02 Jan 2026 03:04:05 +0000</pubDate>
+      <enclosure url="https://tracker.test/download/1.torrent" length="123" type="application/x-bittorrent"/>
+      <free_button>Only Upload</free_button>
+      <torznab:attr name="category" value="2000"/>
+      <torznab:attr name="category" value="2040"/>
+      <torznab:attr name="size" value="1500000000"/>
+      <torznab:attr name="seeders" value="25"/>
+      <torznab:attr name="peers" value="7"/>
+      <torznab:attr name="infohash" value="ABC123"/>
+    </item>
+    <item>
+      <title>XML Release Two</title>
+      <link>https://tracker.test/details/2</link>
+      <comments>https://tracker.test/comments/2</comments>
+      <pubDate>Sat, 03 Jan 2026 04:05:06 +0000</pubDate>
+      <enclosure url="https://tracker.test/download/2.torrent" length="456" type="application/x-bittorrent"/>
+      <free_button>Normal</free_button>
+      <torznab:attr name="category" value="2000"/>
+      <torznab:attr name="category" value="5070"/>
+      <torznab:attr name="size" value="700000000"/>
+      <torznab:attr name="seeders" value="5"/>
+      <torznab:attr name="peers" value="1"/>
+      <torznab:attr name="infohash" value="DEF456"/>
+    </item>
+  </channel>
+</rss>
