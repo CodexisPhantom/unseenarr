@@ -887,6 +887,86 @@ attempt that reaches the indexer, with its outcome; a local refusal before
 the request writes none. The API key stays out of access logs: the request
 log records the path only.
 
+## F. Indexer sync
+
+Each saved Torznab or Newznab indexer is served at `/prowlarr/{id}/api`.
+Issue #733 adds its feed to Sonarr, Radarr, Lidarr, Readarr and Whisparr
+through the indexer endpoints of each app, and only those endpoints:
+Sonarr, Radarr and Whisparr use `GET/POST /api/v3/indexer` and
+`PUT/DELETE /api/v3/indexer/{id}`; Lidarr and Readarr use `GET/POST
+/api/v1/indexer` and `PUT/DELETE /api/v1/indexer/{id}`. Every request carries
+`X-Api-Key` and `Unseenarr/<version>`. No other setting, quality profile,
+library item, file or command in the app is written.
+
+An app entry has `kind` (`radarr`, `sonarr`, `lidarr`, `readarr` or
+`whisparr`), `name`, `url`, the app's API key, categories, local indexer tag
+ids and a sync level: `off`, `add_remove` or `full`. The app key is stored
+encrypted and never returned. Creating an app entry also creates a dedicated
+Unseenarr API key owned by an enabled Owner with `search:run` and
+`release:grab`, stores it encrypted, and uses it as the `apiKey` of every feed
+it adds to that app. Deleting the app entry revokes that key. Responses never
+carry either key; `hasApiKey`, `apiKeyMustBeReentered` and
+`feedKeyMustBeReentered` report whether the stored keys can be decrypted.
+
+The feed URL of local indexer `{id}` is `<base>/prowlarr/{id}/`, with
+`apiPath` `/api` except on Sonarr, whose provider settings do not take
+`apiPath` and append the path itself. `<base>` comes from `UNSEENARR_BASE_URL`
+including its sub-path; without it, a manual sync or takeover takes the
+request origin and stores it so the scheduled task can use the same base.
+The `indexer_sync.sync` task runs every hour.
+
+The sync profile holds the three search switches and an optional minimum
+seeders value. Every synced feed gets `enableRss`, `enableAutomaticSearch`
+and `enableInteractiveSearch` from the profile. When the profile sets
+`minimumSeeders`, the feed gets that value; when it is blank, an existing
+feed keeps its own value and a new feed gets 0.
+
+A local indexer is selected for an app when it is enabled, shares one of the
+app entry's tags unless that list is empty, and has at least one category
+the app entry lists unless that list is empty. The categories sent to the app
+are the selected indexer's categories filtered by the app categories. Sonarr
+also receives `tvCategories`, split from the 5000 to 5999 category range.
+
+Ownership is stored per app in `indexer_app_links`: each row records the app
+indexer id and the local indexer. A feed is linked only after Unseenarr
+created it or after the user took it over, so the app never changes an
+indexer it did not create or take over. An app sync:
+
+- `off` makes no request and changes nothing.
+- `add_remove` adds missing linked feeds and removes feeds whose local
+  indexer was deleted, disabled or no longer matches the app. It never
+  updates an existing feed.
+- `full` also updates a linked feed when a field Unseenarr manages changed.
+  An update sends the existing resource back with only the managed fields
+  changed, keeping the priority, tags, download client, other field values
+  and unknown keys the user changed in the app.
+
+Managed fields are the name, implementation, protocol, config contract, the
+three search switches, `baseUrl`, `apiPath` when present or used by the app,
+`apiKey`, `categories`, Sonarr `tvCategories` and `minimumSeeders` when the
+profile sets it. A second run with the same local indexers and profile sends
+no write. A failed app records its error on the app entry; syncing every app
+continues with the other apps, so an offline app does not stop the sync of
+the others. A single app sync answers `502 indexer_app_failed` on an app
+error, and a stored key that cannot be decrypted answers `409
+indexer_app_key_unreadable`.
+
+Takeover lists feeds in the app that Prowlarr created. A feed is recognized
+when its `baseUrl` belongs to a configured Prowlarr import source and points
+at a positive indexer id path. The local indexer comes from that source's
+`import_map`, with the local indexer name as a fallback. The preview
+(`GET /api/v1/indexer-apps/{id}/takeover-preview`) changes nothing and marks
+feeds without a matching local indexer as not takeable. The
+takeover (`POST /api/v1/indexer-apps/{id}/takeover`) changes only the selected
+feeds, turns each into this server's feed, and links it as taken over. Feeds
+not selected and feeds the user created stay unchanged.
+
+The page is `/settings/indexer-sync`, with the app entries, the sync profile
+and the takeover preview. Its endpoints and the sync profile settings need
+`indexers:manage`. Tests use recorded indexer answers for each of the five
+apps and a fake app that echoes the written resource; no test contacts a real
+app.
+
 ## Known differences
 
 - One Unseenarr serves what used to be several instances. A companion tool that

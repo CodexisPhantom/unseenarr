@@ -884,6 +884,21 @@ The page is `/import/prowlarr`: saved sources with preview and run, the
 `POST /import-sources/test` accepts a `kind` of `prowlarr` for these
 sources.
 
+## Companion app indexer sync (issue #733)
+
+| App | Indexer endpoints |
+|---|---|
+| Radarr, Sonarr, Whisparr | `GET/POST /api/v3/indexer`, `PUT/DELETE /api/v3/indexer/{id}` |
+| Lidarr, Readarr | `GET/POST /api/v1/indexer`, `PUT/DELETE /api/v1/indexer/{id}` |
+
+Auth is the app's `X-Api-Key` header. The sync writes only those endpoints
+and sends `Unseenarr/<version>` as the User-Agent. It adds feeds at
+`<base>/prowlarr/{id}/` with the per-app feed API key and updates only the
+fields it manages; all other fields stay as the app stored them. Tests use
+the recorded answers in `fixtures/indexer_sync/` and a fake app, never a
+real app. [14-compatibility.md](14-compatibility.md) section F describes the
+ownership, takeover preview and idempotence rules.
+
 ## Notifications (M11)
 
 Target kinds are decided (#109): exactly the four below, with Discord as

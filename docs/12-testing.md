@@ -51,6 +51,11 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
   `GET /queue` had no fixture on the same terms until #114 implemented it
   (with the other dashboard reads and the ICS feed, inventoried like
   Radarr's).
+- `fixtures/indexer_sync`: recorded indexer list answers for Radarr, Sonarr,
+  Lidarr, Readarr and Whisparr, shaped from the Radarr and Sonarr recorded
+  fixtures until real recordings replace them. `crates/api/tests/indexer_sync.rs`
+  serves them from a fake app that echoes writes, so no test contacts a real
+  app.
 - `fixtures/prowlarr`: v1 GET /api/v1/indexer and GET /api/v1/system/status
   answers, shaped from the API schema.
 - `fixtures/ai/hostile_media.json`: hostile release names and file names that

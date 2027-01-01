@@ -30,6 +30,7 @@ This document explains the conventions. The compat APIs are in
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history`, `/indexers/statistics` | M3, #729 |
 | Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
+| Indexer sync apps | `/indexer-apps`, `/indexer-apps/{id}`, `/indexer-apps/{id}/sync`, `/indexer-apps/sync`, `/indexer-apps/{id}/takeover-preview`, `/indexer-apps/{id}/takeover` | #733 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
 | Download clients | `/download-clients` | M4 |
@@ -40,7 +41,7 @@ This document explains the conventions. The compat APIs are in
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions`, `/settings/indexer-sync` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -487,6 +488,43 @@ the user enters the key again with `PATCH`. Both answer `502
 import_source_failed` when the source fails, and a failed run keeps the writes
 already made. `DELETE /api/v1/import-sources/{id}` removes the source and its
 `import_map` rows; imported library rows stay.
+
+## Indexer sync apps (#733)
+
+`GET /api/v1/indexer-apps` (`indexers:manage`) lists the companion app
+entries. Each carries `id`, `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`
+or `whisparr`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
+`feedKeyMustBeReentered`, `categories`, `tags`, `syncLevel` (`off`,
+`add_remove` or `full`), `lastSyncAt`, `lastSyncStatus`, `lastSyncError` and
+`createdAt`. Neither key is ever returned.
+
+`POST /api/v1/indexer-apps` accepts `kind`, `name`, `url`, `apiKey` and
+optional `categories`, `tags` and `syncLevel` (default `off`). A new entry
+starts with the kind's standard categories when `categories` is absent, and
+creates the dedicated feed API key it will use. `PATCH
+/api/v1/indexer-apps/{id}` changes `name`, `url`, `apiKey`, `categories`,
+`tags` or `syncLevel`; an absent field keeps its stored value, a different
+URL needs `apiKey`, and the kind stays. A duplicate name answers `409
+indexer_app_name_taken`. `DELETE /api/v1/indexer-apps/{id}` removes the entry,
+its links and revokes its feed key; feeds already in the app stay.
+
+`POST /api/v1/indexer-apps/{id}/sync` syncs one app and answers a report with
+`created`, `updated`, `removed`, `unchanged`, `skipped` and `notes`; an app
+error answers `502 indexer_app_failed` and a key that cannot be read answers
+`409 indexer_app_key_unreadable`. `POST /api/v1/indexer-apps/sync` syncs every
+app and answers `{ apps }` with one outcome per app; a failed app carries
+`error` and does not stop the others. Syncing an `off` app contacts no app.
+`GET /api/v1/indexer-apps/{id}/takeover-preview` lists Prowlarr-created feeds
+matched to local indexers without writing. `POST
+/api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` from that preview,
+turns those feeds into this server's feeds and links them.
+
+`GET /api/v1/settings/indexer-sync` (`indexers:manage`) returns
+`enableRss`, `enableAutomaticSearch`, `enableInteractiveSearch`,
+`minimumSeeders` and `overridden`. `PUT /api/v1/settings/indexer-sync`
+changes any of the four; `minimumSeeders` accepts a whole number from 0 to
+1000000 or `null` to clear it, and an absent field keeps the stored value.
+An overridden field answers `409 setting_overridden`.
 
 ## Bulk editing
 
