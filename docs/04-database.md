@@ -253,7 +253,9 @@ Migration `m0070_seed_obligations` (issue #738) adds `indexers.seed_rule` and
 `both`. `downloads.seed_obligation` stores the seeding obligation of a grabbed
 torrent as JSON with `minimumRatio`, `minimumSeedTimeSeconds` and `rule`. Null
 means no obligation: Usenet downloads and torrents whose feed, definition and
-indexer state no minimum.
+indexer state no minimum. A non-null value that cannot be decoded is treated
+as an open obligation, so automatic cleanup keeps the torrent and manual
+removal asks for confirmation.
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least

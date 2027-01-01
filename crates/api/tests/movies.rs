@@ -1237,6 +1237,31 @@ async fn upgrading_a_library_file_does_not_remove_the_torrent() {
         .expect(0)
         .mount(&qb)
         .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc123; HttpOnly; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&qb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", "radarr"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": "b".repeat(40),
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": "radarr",
+            "state": "stoppedUP",
+            "progress": 1.0,
+            "ratio": 1.5,
+            "seeding_time": 3_600,
+            "ratio_limit": 1.0,
+            "seeding_time_limit": -1,
+        }])))
+        .mount(&qb)
+        .await;
     let client_id = add_qb_client(&lib, &qb).await;
     let imported = db::downloads::create_with_client_item_added_flags_and_obligation(
         &lib.app.state.db,
@@ -1293,6 +1318,62 @@ async fn upgrading_a_library_file_does_not_remove_the_torrent() {
             .state,
         "imported"
     );
+    api::downloads::Poller::new()
+        .poll(&lib.app.state, 1_000, 2)
+        .await
+        .unwrap();
+    qb.verify().await;
+}
+
+#[tokio::test]
+async fn deleting_a_movie_does_not_remove_the_torrent() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let profile_id = movie["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let (_, folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    let qb = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&qb)
+        .await;
+    let client_id = add_qb_client(&lib, &qb).await;
+    db::downloads::create_with_client_item_added_flags_and_obligation(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: "c".repeat(40),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "imported".into(),
+        },
+        false,
+        &[],
+        Some(&open_obligation()),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.exists());
+    assert!(qb.received_requests().await.unwrap_or_default().is_empty());
     qb.verify().await;
 }
 

@@ -4,13 +4,40 @@
 //! An obligation stores the minimum ratio and seed time a tracker requires.
 //! The indexer's own seed rules override the values the indexer reported for
 //! the release or definition. Time only counts while the client reports the
-//! torrent as seeding.
+//! torrent complete and seeding or stopped after seeding.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::qbittorrent::Torrent;
+
+/// Parses a minimum ratio from feed or definition text. Non-finite and
+/// negative values are rejected.
+#[must_use]
+pub fn parse_minimum_ratio(text: &str) -> Option<f64> {
+    let ratio = text.trim().parse::<f64>().ok()?;
+    (ratio.is_finite() && ratio >= 0.0).then_some(ratio)
+}
+
+/// Parses a minimum seed time in seconds from feed or definition text.
+/// Fractional seconds round up so the minimum is never shortened, and values
+/// beyond `i64::MAX` are rejected.
+#[must_use]
+pub fn parse_seed_time_seconds(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if let Ok(seconds) = text.parse::<i64>() {
+        return (seconds >= 0).then_some(seconds);
+    }
+    let seconds = text.parse::<f64>().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let rounded = seconds.ceil();
+    // `i64::MAX as f64` rounds up to 2^63, so compare against that limit.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    (rounded < LIMIT).then_some(rounded as i64)
+}
 
 /// How a ratio and a seed time minimum combine when both are present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -105,17 +132,21 @@ impl SeedObligation {
         Self::new(ratio, time, rule)
     }
 
-    /// Whether `torrent` meets the obligation. The seed time is the
-    /// client-reported seeding time and counts only while the client reports
-    /// the torrent as seeding.
+    /// Whether `torrent` meets the obligation. An incomplete torrent never
+    /// meets it. The seed time is the client-reported seeding time and counts
+    /// only while the client reports the torrent complete in a seeding or
+    /// completed state.
     #[must_use]
     pub fn is_met_by(&self, torrent: &Torrent) -> bool {
+        if !torrent.progress.is_finite() || torrent.progress < 1.0 {
+            return false;
+        }
         let ratio_met = self
             .minimum_ratio
             .is_none_or(|minimum| torrent.ratio.is_finite() && torrent.ratio >= minimum);
-        let time_met = self
-            .minimum_seed_time_seconds
-            .is_none_or(|minimum| torrent.is_seeding() && torrent.seeding_time >= minimum);
+        let time_met = self.minimum_seed_time_seconds.is_none_or(|minimum| {
+            torrent.is_complete_for_seeding() && torrent.seeding_time >= minimum
+        });
         if self.minimum_ratio.is_some() && self.minimum_seed_time_seconds.is_some() {
             match self.rule {
                 SeedRule::Either => ratio_met || time_met,
@@ -129,19 +160,22 @@ impl SeedObligation {
 
 impl fmt::Display for SeedObligation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts = Vec::new();
-        if let Some(ratio) = self.minimum_ratio {
-            parts.push(format!("minimum ratio {ratio}"));
-        }
-        if let Some(seconds) = self.minimum_seed_time_seconds {
-            parts.push(format!("minimum seed time {seconds} seconds"));
-        }
-        match parts.as_slice() {
-            [ratio, time] if self.rule == SeedRule::Either => write!(f, "{ratio} or {time}"),
-            [ratio, time] => write!(f, "{ratio} and {time}"),
-            [only] => f.write_str(only),
-            [] => f.write_str("no seeding requirement"),
-            _ => unreachable!("at most two obligations exist"),
+        match (self.minimum_ratio, self.minimum_seed_time_seconds) {
+            (Some(ratio), Some(seconds)) if self.rule == SeedRule::Either => {
+                write!(
+                    f,
+                    "minimum ratio {ratio} or minimum seed time {seconds} seconds"
+                )
+            }
+            (Some(ratio), Some(seconds)) => {
+                write!(
+                    f,
+                    "minimum ratio {ratio} and minimum seed time {seconds} seconds"
+                )
+            }
+            (Some(ratio), None) => write!(f, "minimum ratio {ratio}"),
+            (None, Some(seconds)) => write!(f, "minimum seed time {seconds} seconds"),
+            (None, None) => f.write_str("no seeding requirement"),
         }
     }
 }
@@ -174,6 +208,50 @@ mod tests {
         assert!(obligation.is_met_by(&torrent("uploading", 1.0, 1.5, 0)));
         assert!(obligation.is_met_by(&torrent("uploading", 1.0, 0.0, 72 * 3600)));
         assert!(!obligation.is_met_by(&torrent("uploading", 1.0, 1.4, 72 * 3600 - 1)));
+        assert!(
+            !obligation.is_met_by(&torrent("downloading", 0.5, 1.5, 72 * 3600)),
+            "an incomplete torrent does not meet the obligation"
+        );
+    }
+
+    #[test]
+    fn parsing_minimums_ignores_bad_values_and_rounds_time_up() {
+        assert_eq!(parse_minimum_ratio(" 1.5 "), Some(1.5));
+        assert_eq!(parse_minimum_ratio("-1"), None);
+        assert_eq!(parse_minimum_ratio("NaN"), None);
+        assert_eq!(parse_minimum_ratio("soon"), None);
+        assert_eq!(parse_seed_time_seconds("172800"), Some(172_800));
+        assert_eq!(parse_seed_time_seconds("3600.9"), Some(3_601));
+        assert_eq!(parse_seed_time_seconds("0"), Some(0));
+        assert_eq!(parse_seed_time_seconds("-5"), None);
+        assert_eq!(parse_seed_time_seconds("1e20"), None);
+        assert_eq!(parse_seed_time_seconds("inf"), None);
+    }
+
+    #[test]
+    fn display_names_the_requirement() {
+        let both = SeedObligation::new(Some(1.5), Some(3600), SeedRule::Both).unwrap();
+        assert_eq!(
+            both.to_string(),
+            "minimum ratio 1.5 and minimum seed time 3600 seconds"
+        );
+        let either = SeedObligation::new(Some(1.5), Some(3600), SeedRule::Either).unwrap();
+        assert_eq!(
+            either.to_string(),
+            "minimum ratio 1.5 or minimum seed time 3600 seconds"
+        );
+        assert_eq!(
+            SeedObligation::new(Some(1.0), None, SeedRule::Both)
+                .unwrap()
+                .to_string(),
+            "minimum ratio 1"
+        );
+        assert_eq!(
+            SeedObligation::new(None, Some(60), SeedRule::Both)
+                .unwrap()
+                .to_string(),
+            "minimum seed time 60 seconds"
+        );
     }
 
     #[test]

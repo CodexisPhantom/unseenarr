@@ -53,8 +53,9 @@ const showRelease = queueItem({
 });
 
 async function renderDialog(item: QueueItem) {
-	render(QueueRemoveDialog, { props: { open: true, item } }, { wrapper: QueryWrapper });
+	const view = render(QueueRemoveDialog, { props: { open: true, item } }, { wrapper: QueryWrapper });
 	await screen.findByRole('button', { name: 'Remove' });
+	return view;
 }
 
 afterEach(() => {
@@ -125,5 +126,27 @@ describe('QueueRemoveDialog', () => {
 				}
 			})
 		);
+	});
+
+	it('keeps the seeding obligation warning when the item refreshes with the same id', async () => {
+		del.mockResolvedValueOnce({
+			error: {
+				code: 'seeding_obligation',
+				title: 'The torrent still has an open seeding obligation',
+				detail: 'The torrent must meet its seeding obligation before removal: minimum ratio 1.5.'
+			}
+		} as never);
+		const view = await renderDialog(queueItem());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+		expect(await screen.findByText('Open seeding obligation')).toBeTruthy();
+
+		await view.rerender({ open: true, item: queueItem({ progress: 0.6 }) });
+		expect(screen.getByText('Open seeding obligation')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Remove anyway' })).toBeTruthy();
+
+		await view.rerender({ open: true, item: queueItem({ id: 2, progress: 0.6 }) });
+		expect(screen.queryByText('Open seeding obligation')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Remove' })).toBeTruthy();
 	});
 });

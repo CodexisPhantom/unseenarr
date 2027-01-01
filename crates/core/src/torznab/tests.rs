@@ -384,6 +384,57 @@ fn minimum_ratio_and_seed_time_are_read_from_feed_attributes() {
 }
 
 #[test]
+fn a_negative_minimum_before_a_valid_one_keeps_the_valid_value() {
+    let parse = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    let release = parse(
+        &[
+            attr("minimumratio", "-1"),
+            attr("minimumratio", "1.5"),
+            attr("minimumseedtime", "-5"),
+            attr("minimumseedtime", "172800"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_ratio, Some(1.5));
+    assert_eq!(release.minimum_seed_time_seconds, Some(172_800));
+}
+
+#[test]
+fn a_fractional_seed_time_rounds_up_and_a_huge_one_is_ignored() {
+    let parse = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    let release = parse(&attr("minimumseedtime", "3600.9"));
+    assert_eq!(release.minimum_seed_time_seconds, Some(3_601));
+    let release = parse(
+        &[
+            attr("minimumseedtime", "1e20"),
+            attr("minimumseedtime", "7200"),
+        ]
+        .concat(),
+    );
+    assert_eq!(release.minimum_seed_time_seconds, Some(7_200));
+}
+
+#[test]
 fn error_elements_are_named() {
     assert_eq!(parse_feed(ERROR_CREDENTIALS), Err(TorznabError::ApiKey));
     assert_eq!(parse_caps(ERROR_CREDENTIALS), Err(TorznabError::ApiKey));

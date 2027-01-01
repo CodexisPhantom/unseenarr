@@ -229,7 +229,9 @@ pub struct IndexerPatch {
     #[schema(value_type = Option<i32>, nullable = true)]
     season_pack_seed_time_minutes: Option<Option<i32>>,
     /// `both` or `either` (issue #738). Absent keeps the stored rule.
-    seed_rule: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = false)]
+    seed_rule: Option<Option<String>>,
     prefer_magnet: Option<bool>,
     enabled: Option<bool>,
     enable_rss: Option<bool>,
@@ -285,7 +287,9 @@ pub struct IndexerBulkPatch {
     #[schema(value_type = Option<i32>, nullable = true)]
     season_pack_seed_time_minutes: Option<Option<i32>>,
     /// `both` or `either` (issue #738). Absent keeps the stored rule.
-    seed_rule: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = false)]
+    seed_rule: Option<Option<String>>,
     prefer_magnet: Option<bool>,
     /// Replaces the whole tag set. Cannot be combined with `addTags` or
     /// `removeTags`.
@@ -699,6 +703,11 @@ pub async fn update_indexer(
             Some(categories) => categories,
             None => serde_json::from_value(current.model.tv_categories.clone()).map_err(failed)?,
         };
+        let seed_rule = match &body.seed_rule {
+            None => current.model.seed_rule.clone(),
+            Some(Some(rule)) => rule.clone(),
+            Some(None) => return Err(Problem::validation("seedRule", "must not be null")),
+        };
         let merged = NewIndexer {
             name: body.name.unwrap_or_else(|| current.model.name.clone()),
             kind: current.model.kind.clone(),
@@ -732,9 +741,7 @@ pub async fn update_indexer(
             season_pack_seed_time_minutes: body
                 .season_pack_seed_time_minutes
                 .unwrap_or(current.model.season_pack_seed_time_minutes),
-            seed_rule: body
-                .seed_rule
-                .unwrap_or_else(|| current.model.seed_rule.clone()),
+            seed_rule,
             prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),
             enabled: body.enabled.unwrap_or(current.model.enabled),
             enable_rss: body.enable_rss.unwrap_or(current.model.enable_rss),
@@ -882,6 +889,11 @@ pub async fn bulk_update_indexers(
     {
         return Err(Problem::validation("proxyId", "must be an existing proxy"));
     }
+    let seed_rule = match &body.seed_rule {
+        None => None,
+        Some(Some(rule)) => Some(rule.clone()),
+        Some(None) => return Err(Problem::validation("seedRule", "must not be null")),
+    };
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
     let result: Result<Vec<(Stored, Stored)>, Problem> = async {
         let mut pairs = Vec::with_capacity(ids.len());
@@ -940,8 +952,7 @@ pub async fn bulk_update_indexers(
                 season_pack_seed_time_minutes: body
                     .season_pack_seed_time_minutes
                     .unwrap_or(current.model.season_pack_seed_time_minutes),
-                seed_rule: body
-                    .seed_rule
+                seed_rule: seed_rule
                     .clone()
                     .unwrap_or_else(|| current.model.seed_rule.clone()),
                 prefer_magnet: body.prefer_magnet.unwrap_or(current.model.prefer_magnet),

@@ -416,6 +416,32 @@ async fn seed_goals_and_minimum_seeders_round_trip_and_clear() {
 }
 
 #[tokio::test]
+async fn seed_rule_rejects_null_in_patch_and_bulk_edit() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let path = format!("{PATH}/{id}");
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "seedRule": null })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "seedRule");
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{PATH}/bulk-edit"),
+            Some(json!({ "ids": [id], "seedRule": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "seedRule");
+
+    let (status, reply) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["seedRule"], "both");
+}
+
+#[tokio::test]
 async fn a_negative_zero_seed_ratio_is_stored_as_zero() {
     let app = App::new().await;
     let (status, reply) = app

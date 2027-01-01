@@ -187,12 +187,54 @@ fn obligation_json(obligation: &SeedObligation) -> Option<serde_json::Value> {
     serde_json::to_value(obligation).ok()
 }
 
-/// The seeding obligation stored with a download row, when it has one.
+/// The seeding obligation stored with a download row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoredSeedObligation {
+    /// The column is null: the download has no obligation.
+    None,
+    /// The column holds a valid obligation.
+    Present(SeedObligation),
+    /// The column is non-null but cannot be decoded into a usable obligation.
+    Unreadable(String),
+}
+
+impl StoredSeedObligation {
+    /// The obligation when the stored value is valid.
+    #[must_use]
+    pub fn obligation(&self) -> Option<SeedObligation> {
+        match self {
+            Self::Present(obligation) => Some(*obligation),
+            Self::None | Self::Unreadable(_) => None,
+        }
+    }
+}
+
+/// Decodes the seeding obligation stored with a download row. A non-null
+/// value that cannot be decoded is reported as
+/// [`StoredSeedObligation::Unreadable`] so callers fail closed instead of
+/// treating it as no obligation.
 #[must_use]
-pub fn seed_obligation_of(row: &downloads::Model) -> Option<SeedObligation> {
-    row.seed_obligation
-        .as_ref()
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
+pub fn stored_seed_obligation(row: &downloads::Model) -> StoredSeedObligation {
+    let Some(value) = row.seed_obligation.as_ref() else {
+        return StoredSeedObligation::None;
+    };
+    let obligation = match serde_json::from_value::<SeedObligation>(value.clone()) {
+        Ok(obligation) => obligation,
+        Err(error) => return StoredSeedObligation::Unreadable(error.to_string()),
+    };
+    if obligation
+        .minimum_ratio
+        .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
+        || obligation
+            .minimum_seed_time_seconds
+            .is_some_and(|seconds| seconds < 0)
+        || (obligation.minimum_ratio.is_none() && obligation.minimum_seed_time_seconds.is_none())
+    {
+        return StoredSeedObligation::Unreadable(
+            "stored obligation has no valid minimum".to_owned(),
+        );
+    }
+    StoredSeedObligation::Present(obligation)
 }
 
 /// Inserts a new download row and returns it. Its indexer flags are unknown.
@@ -470,6 +512,24 @@ pub async fn list_for_client_item(
         .filter(downloads::Column::DownloadClientId.eq(download_client_id))
         .filter(downloads::Column::ClientDownloadId.eq(key))
         .order_by_desc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Every download row of one client that references any of
+/// `client_download_ids`, final rows included. Used to re-check active rows
+/// and seeding obligations under the per-client lock before deleting items.
+pub async fn list_for_client_items(
+    db: &DatabaseConnection,
+    download_client_id: i32,
+    client_download_ids: &[String],
+) -> Result<Vec<downloads::Model>, DbErr> {
+    if client_download_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    downloads::Entity::find()
+        .filter(downloads::Column::DownloadClientId.eq(download_client_id))
+        .filter(downloads::Column::ClientDownloadId.is_in(client_download_ids.iter().cloned()))
         .all(db)
         .await
 }

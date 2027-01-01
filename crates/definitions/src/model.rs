@@ -1449,13 +1449,20 @@ impl Definition {
     /// fallback branch `*`; a field with only a selector has no static value.
     #[must_use]
     pub fn static_field(&self, name: &str) -> Option<&str> {
-        let field = self.search.fields.iter().find(|field| {
-            let key = field.name.as_str().split('|').next().unwrap_or_default();
-            key == name
-                || key
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('_'))
-        })?;
+        let field = self
+            .search
+            .fields
+            .iter()
+            .find(|field| field.name.base_name() == name)
+            .or_else(|| {
+                self.search.fields.iter().find(|field| {
+                    field
+                        .name
+                        .base_name()
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('_'))
+                })
+            })?;
         let value = field
             .selector
             .text

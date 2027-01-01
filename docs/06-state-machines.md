@@ -106,8 +106,9 @@ release.
 Which failures blocklist a release is the table above, and nothing else:
 `Failed` (stalled, client error, lost) blocklists, `ImportFailed` does not,
 and a manual remove blocklists only when requested. On a failed download the
-release is removed from the download client when it is still there, the movie
-or show is searched again, and scoring rejects the release with reason
+release is removed from the download client when it is still there unless a
+row for that client item has a seeding obligation (open or unreadable), the
+movie or show is searched again, and scoring rejects the release with reason
 `blocklisted` until the entry is deleted. The client item stays in the client
 when another row still owns it: an active row from a later grab, or an
 imported row for the same client item instance. An imported row is history
@@ -182,7 +183,9 @@ off, as in Radarr.
 - On: after the import succeeded, the client reports that seeding is finished
   (its ratio or time limit is reached and the torrent is stopped) and every
   stored seeding obligation of the rows for that client item is met,
-  Unseenarr removes the torrent and its data from the client. The library
+  Unseenarr removes the torrent and its data from the client. A non-null
+  obligation that cannot be decoded is treated as open, so that torrent is
+  kept. The library
   file is a hardlink or a copy and is not affected. The download poller runs
   this check on every poll, including the startup reconcile, so an imported
   torrent is removed on a later poll once its seeding limit is reached;
@@ -198,18 +201,23 @@ off, as in Radarr.
   them. `seed_rule` is `both` by default: when the obligation has a ratio and
   a time, both are required. `seed_rule` `either` makes meeting one enough.
   The seed time is the client-reported `seeding_time` and counts only while
-  the client reports the torrent in a seeding state.
+  the client reports the torrent complete in a seeding state or a completed
+  paused, stopped or queued state (`uploading`, `stalledUP`, `forcedUP`,
+  `queuedUP`, `pausedUP`, `stoppedUP`).
 - Upgrading or deleting a library file never removes a torrent. Finished
   download rows keep the torrent in the client, and the library delete and
   upgrade paths do not call the download client.
 - A manual removal from the queue of a download with an open seeding
-  obligation needs `confirm=true`. Without it the request answers 409
+  obligation needs `confirm=true`. A stored obligation that cannot be decoded
+  counts as open. Without confirmation the request answers 409
   `seeding_obligation`, names the obligation in the detail and changes
   nothing. The confirmed removal records the obligation and `confirmed` in
   the `queue.removed` audit event.
 - A failed download is removed from the client when it is blocklisted,
-  whatever the option says. The cleanup waits for the client lock because a
-  skipped cleanup would not run again on a later poll.
+  whatever the option says, unless a row for that client item carries a
+  seeding obligation (open or unreadable). Then the cleanup logs a warning and
+  leaves the item in the client. The cleanup waits for the client lock because
+  a skipped cleanup would not run again on a later poll.
 - Deleting a movie or show with an active download is refused with 409
   `active_downloads`
   ([05-api.md](05-api.md#deleting-movies-and-shows)). Finished download rows

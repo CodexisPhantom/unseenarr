@@ -3742,14 +3742,23 @@ mod tests {
             .position(|migration| migration.name() == "m0070_seed_obligations")
             .expect("the seed obligations migration") as u32;
         migration::Migrator::up(&db, Some(before)).await.unwrap();
-        db.execute_raw(Statement::from_string(
-            db.get_database_backend(),
+        for sql in [
             "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
-             VALUES (1, 'Seed', 'torznab', 'http://seed.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')"
-                .to_owned(),
-        ))
-        .await
-        .unwrap();
+             VALUES (1, 'Seed', 'torznab', 'http://seed.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO root_folders (id, path, library_id, created_at) \
+             VALUES (1, '/media', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 'existing-hash', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
 
         migration::Migrator::up(&db, Some(1)).await.unwrap();
         let columns = table_columns(&db, "indexers").await;
@@ -3761,6 +3770,12 @@ mod tests {
         );
         let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
         assert_eq!(model.seed_rule, "both");
+        let existing = crate::downloads::find(&db, 1).await.unwrap().unwrap();
+        assert_eq!(
+            crate::downloads::stored_seed_obligation(&existing),
+            crate::downloads::StoredSeedObligation::None,
+            "existing download rows have no seed obligation"
+        );
 
         migration::Migrator::down(&db, Some(1)).await.unwrap();
         assert!(

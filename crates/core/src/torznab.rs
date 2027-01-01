@@ -17,6 +17,7 @@ use crate::http::{OutboundClient, RequestPacer};
 use crate::indexer::{
     DownloadedRelease, FeedPage, INDEXER_FLAG_FREELEECH, IndexerHttp, append_page,
 };
+use crate::seed_obligation::{parse_minimum_ratio, parse_seed_time_seconds};
 
 pub use crate::indexer::{
     Caps, Category, IndexerError as TorznabError, MovieQuery, SearchMode, TvQuery,
@@ -228,22 +229,8 @@ fn release(item: Node) -> Option<Release> {
         return None;
     }
     let number = |name: &str| attrs(item, name).next().and_then(|v| v.parse::<u64>().ok());
-    let ratio = |name: &str| {
-        attrs(item, name)
-            .find_map(|value| value.trim().parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value >= 0.0)
-    };
-    let seconds = |name: &str| {
-        attrs(item, name).find_map(|value| {
-            let text = value.trim();
-            text.parse::<i64>().ok().or_else(|| {
-                text.parse::<f64>()
-                    .ok()
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .map(|value| value as i64)
-            })
-        })
-    };
+    let ratio = |name: &str| attrs(item, name).find_map(parse_minimum_ratio);
+    let seconds = |name: &str| attrs(item, name).find_map(parse_seed_time_seconds);
     let mut categories: Vec<u32> = attrs(item, "category")
         .filter_map(|v| v.parse().ok())
         .collect();
@@ -278,7 +265,7 @@ fn release(item: Node) -> Option<Release> {
         magnet_url,
         indexer_flags: indexer_flags(item),
         minimum_ratio: ratio("minimumratio"),
-        minimum_seed_time_seconds: seconds("minimumseedtime").filter(|seconds| *seconds >= 0),
+        minimum_seed_time_seconds: seconds("minimumseedtime"),
         title,
     })
 }

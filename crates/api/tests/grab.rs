@@ -3342,7 +3342,9 @@ async fn grab_stores_the_feed_obligation_with_the_indexer_rules() {
         .await
         .unwrap()
         .expect("the download row exists");
-    let obligation = db::downloads::seed_obligation_of(&download).expect("stored obligation");
+    let obligation = db::downloads::stored_seed_obligation(&download)
+        .obligation()
+        .expect("stored obligation");
     assert_eq!(obligation.minimum_ratio, Some(2.0));
     assert_eq!(obligation.minimum_seed_time_seconds, Some(5_400));
     assert_eq!(obligation.rule, SeedRule::Either);
@@ -3446,7 +3448,7 @@ search:
         .unwrap()
         .expect("the download row exists");
     assert_eq!(
-        db::downloads::seed_obligation_of(&download),
+        db::downloads::stored_seed_obligation(&download).obligation(),
         Some(SeedObligation {
             minimum_ratio: Some(2.0),
             minimum_seed_time_seconds: Some(172_800),
