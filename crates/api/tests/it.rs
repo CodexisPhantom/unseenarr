@@ -47,6 +47,7 @@ mod notifications;
 mod openapi_document;
 mod permissions;
 mod profiles;
+mod prowlarr_api;
 mod prowlarr_feed;
 mod proxy;
 mod quality_definitions;

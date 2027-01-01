@@ -56,6 +56,7 @@ pub mod notifications;
 mod organize;
 mod owner;
 mod profiles;
+mod prowlarr_api;
 mod prowlarr_feed;
 mod proxy;
 mod quality_definitions;
@@ -1320,6 +1321,8 @@ pub fn router(state: AppState) -> Router {
     let sonarr_feed = sonarr_feed_routes().into_service(&state);
     let sonarr_feed_fallback = sonarr_feed.clone();
     let prowlarr_feeds = prowlarr_feed::routes();
+    let prowlarr_api = prowlarr_api::service(&state);
+    let prowlarr_api_fallback = prowlarr_api.clone();
     let mcp = mcp::router(&state);
     let web_state = state.clone();
     let named_state = state.clone();
@@ -1329,6 +1332,7 @@ pub fn router(state: AppState) -> Router {
         .nest_service(sonarr::API_BASE, sonarr)
         .nest_service(radarr::FEED_BASE, radarr_feed)
         .nest_service(sonarr::FEED_BASE, sonarr_feed)
+        .nest_service(prowlarr_api::API_BASE, prowlarr_api)
         .merge(prowlarr_feeds)
         .merge(mcp)
         .fallback(move |req: axum::extract::Request| {
@@ -1336,8 +1340,17 @@ pub fn router(state: AppState) -> Router {
             let sonarr = sonarr_fallback.clone();
             let radarr_feed = radarr_feed_fallback.clone();
             let sonarr_feed = sonarr_feed_fallback.clone();
+            let prowlarr_api = prowlarr_api_fallback.clone();
             let named_state = named_state.clone();
             async move {
+                let req = match compat::dispatch_prefix(req, prowlarr_api::API_BASE) {
+                    Ok(rewritten) => {
+                        return tower::ServiceExt::oneshot(prowlarr_api, rewritten)
+                            .await
+                            .unwrap_or_else(|never| match never {});
+                    }
+                    Err(req) => req,
+                };
                 let req = match compat::dispatch_prefix(req, radarr::FEED_BASE) {
                     Ok(rewritten) => {
                         return tower::ServiceExt::oneshot(radarr_feed, rewritten)

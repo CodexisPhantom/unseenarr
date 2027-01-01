@@ -121,29 +121,39 @@ impl IntoResponse for FeedError {
     }
 }
 
-struct QueryParams {
+pub(crate) struct QueryParams {
     pairs: Vec<(String, String)>,
 }
 
 impl QueryParams {
-    fn parse(uri: &Uri) -> Self {
+    pub(crate) fn parse(uri: &Uri) -> Self {
         let pairs = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
         Self { pairs }
     }
 
-    fn first(&self, name: &str) -> Option<&str> {
+    pub(crate) fn first(&self, name: &str) -> Option<&str> {
         self.pairs
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 
-    fn non_empty(&self, name: &str) -> Option<&str> {
+    pub(crate) fn non_empty(&self, name: &str) -> Option<&str> {
         self.first(name)
             .map(str::trim)
             .filter(|value| !value.is_empty())
+    }
+
+    /// Every non-empty value of a repeated query parameter, trimmed.
+    pub(crate) fn all_non_empty(&self, name: &str) -> Vec<&str> {
+        self.pairs
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect()
     }
 }
 
@@ -213,7 +223,7 @@ async fn load_indexer(state: &AppState, id: i32) -> Result<db::indexers::Indexer
     Ok(indexer)
 }
 
-fn app_source(headers: &HeaderMap) -> Source {
+pub(crate) fn app_source(headers: &HeaderMap) -> Source {
     let from_user_agent = || {
         let user_agent = headers
             .get(header::USER_AGENT)
@@ -274,7 +284,7 @@ fn valid_host(host: &str) -> bool {
         && url.host_str().is_some()
 }
 
-fn base_url(state: &AppState, parts: &Parts) -> String {
+pub(crate) fn base_url(state: &AppState, parts: &Parts) -> String {
     let origin = match &state.base_origin {
         Some(origin) => origin.clone(),
         None => {
@@ -554,7 +564,7 @@ fn parse_request(
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -640,6 +650,28 @@ fn signed_download_url(
         "{base}/prowlarr/{}/download?{query}",
         ticket.indexer_id
     ))
+}
+
+/// A signed download link for the search API, valid until `expires_at_ms`.
+/// Returns `None` when the ticket cannot be sealed.
+pub(crate) fn proxy_download_link(
+    state: &AppState,
+    base: &str,
+    api_key: &str,
+    key_id: i32,
+    indexer_id: i32,
+    target: &str,
+    file: &str,
+    expires_at_ms: u64,
+) -> Option<String> {
+    let ticket = Ticket {
+        indexer_id,
+        key_id,
+        target: target.to_owned(),
+        file: file.to_owned(),
+        expires_at_ms,
+    };
+    signed_download_url(state, base, api_key, &ticket).ok()
 }
 
 fn xml_escape(value: &str) -> String {
@@ -823,7 +855,7 @@ fn imdb_digits(imdb_id: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-fn feed_guid(indexer_id: i32, release: &IndexerRelease) -> String {
+pub(crate) fn feed_guid(indexer_id: i32, release: &IndexerRelease) -> String {
     let mut hasher = Sha256::new();
     hasher.update(indexer_id.to_le_bytes());
     hasher.update([0]);
@@ -976,7 +1008,11 @@ fn render_feed(
     Ok(xml)
 }
 
-fn scrub_upstream_text(model: &db::entities::indexers::Model, api_key: &str, text: &str) -> String {
+pub(crate) fn scrub_upstream_text(
+    model: &db::entities::indexers::Model,
+    api_key: &str,
+    text: &str,
+) -> String {
     let scrubbed = unseenarr_core::indexer::scrub_download_text(text, &model.url, api_key);
     redact_urls(&scrubbed)
 }
@@ -1011,7 +1047,7 @@ fn is_local_indexer_error(error: &IndexerError) -> bool {
     matches!(error, IndexerError::Url(_) | IndexerError::Unsupported(_))
 }
 
-fn mode_available(caps: &Caps, mode: FeedMode) -> bool {
+pub(crate) fn mode_available(caps: &Caps, mode: FeedMode) -> bool {
     match mode {
         FeedMode::Auto => true,
         FeedMode::Movie => caps.movie_search.is_some(),
