@@ -1,0 +1,240 @@
+import type { components } from './api/schema.js';
+
+export type IndexerApp = components['schemas']['IndexerApp'];
+export type NewIndexerApp = components['schemas']['NewIndexerApp'];
+export type IndexerAppPatch = components['schemas']['IndexerAppPatch'];
+export type IndexerSyncSettings = components['schemas']['IndexerSyncSettings'];
+export type SyncReport = components['schemas']['SyncReport'];
+export type BulkSyncReport = components['schemas']['BulkSyncReport'];
+export type TakeoverPreview = components['schemas']['TakeoverPreview'];
+export type TakeoverCandidate = components['schemas']['TakeoverCandidate'];
+export type TakeoverReport = components['schemas']['TakeoverReport'];
+
+export type AppKind = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
+export type SyncLevel = 'off' | 'add_remove' | 'full';
+
+export const APP_KINDS: readonly { value: AppKind; label: string; defaultCategories: number[] }[] = [
+  { value: 'radarr', label: 'Radarr', defaultCategories: [2000, 2040] },
+  { value: 'sonarr', label: 'Sonarr', defaultCategories: [5000, 5040] },
+  { value: 'lidarr', label: 'Lidarr', defaultCategories: [3000, 3040] },
+  { value: 'readarr', label: 'Readarr', defaultCategories: [7000, 7040] },
+  { value: 'whisparr', label: 'Whisparr', defaultCategories: [6000, 6040] }
+];
+
+export const SYNC_LEVELS: readonly { value: SyncLevel; label: string }[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'add_remove', label: 'Add and remove only' },
+  { value: 'full', label: 'Full' }
+];
+
+export function isAppKind(value: string): value is AppKind {
+  return APP_KINDS.some((kind) => kind.value === value);
+}
+
+export function appKindLabel(kind: string): string {
+  return APP_KINDS.find((candidate) => candidate.value === kind)?.label ?? kind;
+}
+
+export function defaultCategories(kind: AppKind): number[] {
+  return [...(APP_KINDS.find((candidate) => candidate.value === kind)?.defaultCategories ?? [])];
+}
+
+export function isSyncLevel(value: string): value is SyncLevel {
+  return SYNC_LEVELS.some((level) => level.value === value);
+}
+
+export function syncLevelLabel(level: string): string {
+  return SYNC_LEVELS.find((candidate) => candidate.value === level)?.label ?? level;
+}
+
+/** Category ids in a comma or space separated list, or undefined when an entry is not a number. */
+export function parseCategories(text: string): number[] | undefined {
+  const entries = text.split(/[\s,]+/).filter(Boolean);
+  if (!entries.every((entry) => /^\d+$/.test(entry))) return undefined;
+  const ids = entries.map(Number);
+  return [...new Set(ids)];
+}
+
+export function formatCategories(categories: readonly number[]): string {
+  return categories.join(', ');
+}
+
+export interface AppDraft {
+  name: string;
+  kind: AppKind;
+  url: string;
+  apiKey: string;
+  categories: string;
+  tags: number[];
+  syncLevel: SyncLevel;
+}
+
+export function appDraftOf(app: IndexerApp | null): AppDraft {
+  const kind = app && isAppKind(app.kind) ? app.kind : 'radarr';
+  return {
+    name: app?.name ?? '',
+    kind,
+    url: app?.url ?? '',
+    apiKey: '',
+    categories: app ? formatCategories(app.categories) : formatCategories(defaultCategories(kind)),
+    tags: [...(app?.tags ?? [])],
+    syncLevel: app && isSyncLevel(app.syncLevel) ? app.syncLevel : 'off'
+  };
+}
+
+/** Field errors for the app form, keyed by field. */
+export function appErrors(draft: AppDraft, app: IndexerApp | null = null): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (draft.name.trim() === '') errors.name = 'Enter a name.';
+  if (!isAppKind(draft.kind)) errors.kind = 'Choose an app kind.';
+  if (draft.url.trim() === '') {
+    errors.url = 'Enter the URL.';
+  } else if (app && draft.url.trim() !== app.url.trim() && draft.apiKey.trim() === '') {
+    errors.apiKey = 'Enter the API key again to change the URL.';
+  }
+  if (!app && draft.apiKey.trim() === '') errors.apiKey = 'Enter the API key.';
+  if (parseCategories(draft.categories) === undefined) {
+    errors.categories = 'Use whole category ids separated by commas.';
+  }
+  if (!isSyncLevel(draft.syncLevel)) errors.syncLevel = 'Choose a sync level.';
+  return errors;
+}
+
+export function appFormProblem(draft: AppDraft, app: IndexerApp | null = null): string {
+  return Object.values(appErrors(draft, app))[0] ?? '';
+}
+
+/** The body for a new app entry. */
+export function newAppBody(draft: AppDraft): NewIndexerApp {
+  return {
+    kind: draft.kind,
+    name: draft.name.trim(),
+    url: draft.url.trim(),
+    apiKey: draft.apiKey.trim(),
+    categories: parseCategories(draft.categories) ?? defaultCategories(draft.kind),
+    tags: [...draft.tags],
+    syncLevel: draft.syncLevel
+  };
+}
+
+/** The body for an app edit. An empty key keeps the stored key. */
+export function appPatchBody(draft: AppDraft): IndexerAppPatch {
+  const apiKey = draft.apiKey.trim();
+  return {
+    name: draft.name.trim(),
+    url: draft.url.trim(),
+    categories: parseCategories(draft.categories) ?? [],
+    tags: [...draft.tags],
+    syncLevel: draft.syncLevel,
+    ...(apiKey ? { apiKey } : {})
+  };
+}
+
+export interface ProfileDraft {
+  enableRss: boolean;
+  enableAutomaticSearch: boolean;
+  enableInteractiveSearch: boolean;
+  /** Null leaves the field of an existing feed alone. */
+  minimumSeeders: number | null;
+}
+
+export const MAX_MINIMUM_SEEDERS = 1_000_000;
+
+export function profileDraftOf(settings: IndexerSyncSettings): ProfileDraft {
+  return {
+    enableRss: settings.enableRss,
+    enableAutomaticSearch: settings.enableAutomaticSearch,
+    enableInteractiveSearch: settings.enableInteractiveSearch,
+    minimumSeeders: settings.minimumSeeders ?? null
+  };
+}
+
+/** Errors for the sync profile form. */
+export function profileErrors(draft: ProfileDraft): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const value = draft.minimumSeeders;
+  if (
+    value !== null &&
+    (typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > MAX_MINIMUM_SEEDERS)
+  ) {
+    errors.minimumSeeders = `Enter a whole number from 0 to ${MAX_MINIMUM_SEEDERS}, or leave it empty.`;
+  }
+  return errors;
+}
+
+/** Only the changed settings fields, leaving out fields the environment sets. */
+export function profileChanges(
+  draft: ProfileDraft,
+  settings: IndexerSyncSettings
+): components['schemas']['IndexerSyncSettingsPatch'] {
+  const body: components['schemas']['IndexerSyncSettingsPatch'] = {};
+  if (draft.enableRss !== settings.enableRss && !settings.overridden.includes('enableRss')) {
+    body.enableRss = draft.enableRss;
+  }
+  if (
+    draft.enableAutomaticSearch !== settings.enableAutomaticSearch &&
+    !settings.overridden.includes('enableAutomaticSearch')
+  ) {
+    body.enableAutomaticSearch = draft.enableAutomaticSearch;
+  }
+  if (
+    draft.enableInteractiveSearch !== settings.enableInteractiveSearch &&
+    !settings.overridden.includes('enableInteractiveSearch')
+  ) {
+    body.enableInteractiveSearch = draft.enableInteractiveSearch;
+  }
+  const value = draft.minimumSeeders;
+  if (
+    (value === null || Number.isFinite(value)) &&
+    value !== (settings.minimumSeeders ?? null) &&
+    !settings.overridden.includes('minimumSeeders')
+  ) {
+    body.minimumSeeders = value;
+  }
+  return body;
+}
+
+/** One line for a sync report. */
+export function syncReportText(report: SyncReport): string {
+  const parts: string[] = [];
+  const labels: [number, string, string][] = [
+    [report.created, 'added', 'added'],
+    [report.updated, 'updated', 'updated'],
+    [report.removed, 'removed', 'removed'],
+    [report.unchanged, 'unchanged', 'unchanged']
+  ];
+  for (const [count, singular, plural] of labels) {
+    if (count > 0) parts.push(`${count} ${count === 1 ? singular : plural}`);
+  }
+  const summary = parts.length > 0 ? parts.join(', ') : 'No feeds changed';
+  const notes = report.notes.length > 0 ? ` ${report.notes.join(' ')}` : '';
+  return `${summary}.${notes}`;
+}
+
+export interface SyncResultRow {
+  appId: number;
+  ok: boolean;
+  text: string;
+}
+
+/** One result row per app in a bulk sync answer. */
+export function bulkSyncResults(report: BulkSyncReport): SyncResultRow[] {
+  return report.apps.map((app) => ({
+    appId: app.appId,
+    ok: app.ok,
+    text: app.ok && app.report
+      ? syncReportText(app.report)
+      : app.error ?? 'The sync failed.'
+  }));
+}
+
+/** One line after a takeover. */
+export function takeoverText(report: TakeoverReport): string {
+  const count = report.takenOver;
+  const names = report.names.length > 0 ? ` ${report.names.join(', ')}.` : '';
+  const notes = report.notes.length > 0 ? ` ${report.notes.join(' ')}` : '';
+  return `Took over ${count} ${count === 1 ? 'feed' : 'feeds'}.${names}${notes}`;
+}
