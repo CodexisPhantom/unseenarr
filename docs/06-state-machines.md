@@ -215,6 +215,19 @@ off, as in Radarr.
   notification per event, not on every poll. Seeding again or meeting the
   obligation clears the stored alert; an unreachable client changes no alert
   and sends none.
+- When a sweep sees every obligation of a torrent met, it stores that fact on
+  the rows before `remove_completed` can delete the torrent. The page keeps
+  showing it as met while the client still lists it; once it is gone, it
+  leaves the page and never raises a disappeared alert. A torrent Unseenarr
+  removes itself (the completed sweep, a confirmed queue removal or a failed
+  insert rollback) is closed the same way before the delete. If storing met
+  fails, the sweep logs it and skips that torrent's removal, so a missing
+  write cannot become a false alarm on a later poll. A later grab of the same
+  hash inserts a new row with no met or seen flag, so a stricter obligation
+  counts as open again. A disappeared alert needs a sweep that saw the
+  torrent in the client before; rows imported before this feature whose
+  torrent is already gone therefore send no burst of notifications on the
+  first poll after the upgrade.
 - A manual removal from the queue of a download with an open seeding
   obligation needs `confirm=true`. A stored obligation that cannot be decoded
   counts as open. Without confirmation the request answers 409

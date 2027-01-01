@@ -943,6 +943,57 @@ pub async fn set_seeding_alert(
     Ok(())
 }
 
+/// Records that a sweep saw the torrent of these rows in the download client.
+pub async fn mark_seeding_seen(db: &DatabaseConnection, ids: &[i32]) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::SeedingSeen, Expr::value(true))
+        .filter(downloads::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Records that the client reported every obligation of these rows met.
+pub async fn mark_seeding_met(db: &DatabaseConnection, ids: &[i32]) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::SeedingSeen, Expr::value(true))
+        .col_expr(downloads::Column::SeedingMet, Expr::value(true))
+        .filter(downloads::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Closes every seeding row for a client item before Unseenarr removes that
+/// item from the client, so the removal can never raise a seeding alert.
+pub async fn close_seeding_for_client_item(
+    db: &DatabaseConnection,
+    client_id: i32,
+    kind: &str,
+    client_download_id: &str,
+) -> Result<(), DbErr> {
+    let key = client_item_key(kind, client_download_id);
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::SeedingSeen, Expr::value(true))
+        .col_expr(downloads::Column::SeedingMet, Expr::value(true))
+        .col_expr(
+            downloads::Column::SeedingAlert,
+            Expr::value(Option::<String>::None),
+        )
+        .filter(downloads::Column::DownloadClientId.eq(client_id))
+        .filter(downloads::Column::ClientDownloadId.eq(key))
+        .filter(downloads::Column::SeedObligation.is_not_null())
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// Points a download at another movie and one of its profiles. The caller
 /// decides when a download may be reassigned. `show_id` is cleared so the
 /// one-of movie/show constraint still holds.

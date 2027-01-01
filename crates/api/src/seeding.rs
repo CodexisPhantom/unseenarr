@@ -88,11 +88,14 @@ pub struct SeedingItem {
 #[derive(Debug, Clone)]
 pub(crate) struct SeedingGroup {
     pub(crate) representative: SeedingDownload,
+    pub(crate) row_ids: Vec<i32>,
     pub(crate) obligations: Vec<SeedObligation>,
     pub(crate) unreadable: bool,
     pub(crate) minimum_ratio: Option<f64>,
     pub(crate) minimum_seed_time_seconds: Option<i64>,
     pub(crate) rule: SeedRule,
+    pub(crate) seen: bool,
+    pub(crate) met: bool,
 }
 
 impl SeedingGroup {
@@ -126,6 +129,9 @@ pub(crate) fn group_seeding_rows(rows: Vec<SeedingDownload>) -> Vec<SeedingGroup
         .filter_map(|mut rows| {
             rows.sort_by_key(|row| row.download.id);
             let representative = rows.last()?.clone();
+            let row_ids: Vec<i32> = rows.iter().map(|row| row.download.id).collect();
+            let seen = rows.iter().all(|row| row.download.seeding_seen);
+            let met = rows.iter().all(|row| row.download.seeding_met);
             let mut obligations = Vec::new();
             let mut unreadable = false;
             let mut minimum_ratio: Option<f64> = None;
@@ -161,11 +167,14 @@ pub(crate) fn group_seeding_rows(rows: Vec<SeedingDownload>) -> Vec<SeedingGroup
             }
             Some(SeedingGroup {
                 representative,
+                row_ids,
                 obligations,
                 unreadable,
                 minimum_ratio,
                 minimum_seed_time_seconds,
                 rule: rule.unwrap_or(SeedRule::Both),
+                seen,
+                met,
             })
         })
         .collect()
@@ -177,6 +186,9 @@ pub(crate) fn group_seeding_rows(rows: Vec<SeedingDownload>) -> Vec<SeedingGroup
 pub(crate) struct Evaluation {
     pub(crate) status: &'static str,
     pub(crate) reason: Option<&'static str>,
+    /// True when the obligation was already met and the torrent is gone from
+    /// the client, so the item is neither listed nor alerted.
+    pub(crate) closed: bool,
     pub(crate) torrent_state: Option<String>,
     pub(crate) ratio: Option<f64>,
     pub(crate) seeding_time_seconds: Option<i64>,
@@ -214,6 +226,7 @@ pub(crate) fn evaluate(
         return Evaluation {
             status: "unknown",
             reason: Some("unreachable"),
+            closed: false,
             torrent_state: None,
             ratio: None,
             seeding_time_seconds: None,
@@ -227,15 +240,29 @@ pub(crate) fn evaluate(
         &group.representative.download.client_download_id,
     );
     let Some(torrent) = live.get(&key) else {
+        if group.met {
+            return Evaluation {
+                status: "met",
+                reason: None,
+                closed: true,
+                torrent_state: None,
+                ratio: None,
+                seeding_time_seconds: None,
+                remaining_ratio: None,
+                remaining_seed_time_seconds: None,
+                alert_event: None,
+            };
+        }
         return Evaluation {
             status: "atRisk",
             reason: Some("missing"),
+            closed: false,
             torrent_state: None,
             ratio: None,
             seeding_time_seconds: None,
             remaining_ratio: None,
             remaining_seed_time_seconds: None,
-            alert_event: Some(SEEDING_DISAPPEARED),
+            alert_event: group.seen.then_some(SEEDING_DISAPPEARED),
         };
     };
     let ratio = torrent.ratio.is_finite().then_some(torrent.ratio);
@@ -244,10 +271,11 @@ pub(crate) fn evaluate(
     let remaining_seed_time_seconds =
         remaining_seed_time(group.minimum_seed_time_seconds, seeding_time_seconds);
     let torrent_state = Some(torrent.state.clone());
-    if group.is_met_by(torrent) {
+    if group.met || group.is_met_by(torrent) {
         return Evaluation {
             status: "met",
             reason: None,
+            closed: false,
             torrent_state,
             ratio,
             seeding_time_seconds,
@@ -260,6 +288,7 @@ pub(crate) fn evaluate(
         Some(reason) => Evaluation {
             status: "atRisk",
             reason: Some(reason),
+            closed: false,
             torrent_state,
             ratio,
             seeding_time_seconds,
@@ -270,6 +299,7 @@ pub(crate) fn evaluate(
         None => Evaluation {
             status: "open",
             reason: None,
+            closed: false,
             torrent_state,
             ratio,
             seeding_time_seconds,
@@ -393,22 +423,70 @@ fn alert_payload(group: &SeedingGroup, evaluation: &Evaluation) -> Value {
     payload
 }
 
-/// Sends the stopped or disappeared notification for every torrent whose
-/// alert changed, and clears the alert when the torrent seeds again or meets
-/// its obligation. An unreachable client leaves the stored alert unchanged
-/// and sends nothing.
+/// Records what the sweep saw, sends the stopped or disappeared notification
+/// for every torrent whose alert changed, and clears the alert when the
+/// torrent seeds again or meets its obligation. An unreachable client leaves
+/// the stored state unchanged and sends nothing. Returns the client items
+/// whose met write failed, so the sweep does not delete them and turn a missed
+/// write into a false disappeared alert later.
 pub(crate) async fn check_alerts(
     state: &AppState,
     rows: Vec<SeedingDownload>,
     torrents_by_client: &HashMap<i32, Option<HashMap<String, Torrent>>>,
-) {
-    for group in group_seeding_rows(rows) {
+) -> HashSet<(i32, String)> {
+    let mut failed_met = HashSet::new();
+    for mut group in group_seeding_rows(rows) {
         let client_id = group.representative.client.id;
+        let key = db::downloads::client_item_key(
+            &group.representative.client.kind,
+            &group.representative.download.client_download_id,
+        );
         let live = match torrents_by_client.get(&client_id) {
-            Some(Some(live)) => Some(live),
+            Some(Some(live)) => live,
             _ => continue,
         };
-        let evaluation = evaluate(&group, live);
+        if let Some(torrent) = live.get(&key) {
+            if group.met {
+                if !group.seen {
+                    match db::downloads::mark_seeding_seen(&state.db, &group.row_ids).await {
+                        Ok(()) => group.seen = true,
+                        Err(error) => tracing::warn!(
+                            client_id,
+                            torrent = %key,
+                            %error,
+                            "could not record the seeding torrent as seen"
+                        ),
+                    }
+                }
+            } else if group.is_met_by(torrent) {
+                match db::downloads::mark_seeding_met(&state.db, &group.row_ids).await {
+                    Ok(()) => {
+                        group.seen = true;
+                        group.met = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            client_id,
+                            torrent = %key,
+                            %error,
+                            "could not record the seeding obligation as met; skipping its removal"
+                        );
+                        failed_met.insert((client_id, key.clone()));
+                    }
+                }
+            } else if !group.seen {
+                match db::downloads::mark_seeding_seen(&state.db, &group.row_ids).await {
+                    Ok(()) => group.seen = true,
+                    Err(error) => tracing::warn!(
+                        client_id,
+                        torrent = %key,
+                        %error,
+                        "could not record the seeding torrent as seen"
+                    ),
+                }
+            }
+        }
+        let evaluation = evaluate(&group, Some(live));
         let current = group.representative.download.seeding_alert.as_deref();
         let id = group.representative.download.id;
         if let Some(event) = evaluation.alert_event {
@@ -426,6 +504,7 @@ pub(crate) async fn check_alerts(
             tracing::warn!(download_id = id, %error, "could not clear the seeding alert");
         }
     }
+    failed_met
 }
 
 /// Every seeding torrent visible to the caller, filtered by `status` when
@@ -491,11 +570,15 @@ pub async fn list_seeding(
     }
     let items = groups
         .iter()
-        .map(|group| {
+        .filter_map(|group| {
             let live = torrents_by_client
                 .get(&group.representative.client.id)
                 .and_then(Option::as_ref);
-            item_from_group(group, evaluate(group, live))
+            let evaluation = evaluate(group, live);
+            if evaluation.closed {
+                return None;
+            }
+            Some(item_from_group(group, evaluation))
         })
         .filter(|item| {
             params

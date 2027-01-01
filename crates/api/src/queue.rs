@@ -737,6 +737,16 @@ async fn remove_download(
                 }
             }
             removed_from_client = true;
+            // Unseenarr removes this item itself, so any seeding row for it
+            // must never report the removal as a disappeared torrent.
+            db::downloads::close_seeding_for_client_item(
+                &state.db,
+                client_id,
+                &model.kind,
+                &existing.client_download_id,
+            )
+            .await
+            .map_err(failed)?;
         }
     }
     let previous =

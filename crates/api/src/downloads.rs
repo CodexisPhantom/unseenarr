@@ -721,7 +721,7 @@ async fn remove_completed(state: &AppState) {
         let torrents = crate::seeding::fetch_torrents(state, client).await;
         torrents_by_client.insert(client_id, torrents);
     }
-    crate::seeding::check_alerts(state, seeding_rows, &torrents_by_client).await;
+    let failed_met = crate::seeding::check_alerts(state, seeding_rows, &torrents_by_client).await;
     for sweep in by_client.values() {
         let client = &sweep.client;
         let Some(Some(by_hash)) = torrents_by_client.get(&client.id) else {
@@ -743,6 +743,7 @@ async fn remove_completed(state: &AppState) {
             .collect();
         finished.sort();
         finished.dedup();
+        finished.retain(|hash| !failed_met.contains(&(client.id, hash.clone())));
         if finished.is_empty() {
             continue;
         }

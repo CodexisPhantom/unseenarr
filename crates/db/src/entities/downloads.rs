@@ -23,6 +23,12 @@ pub struct Model {
     /// notification event name (`seeding_stopped`, `seeding_disappeared`).
     /// Cleared when the torrent seeds again or meets its obligation.
     pub seeding_alert: Option<String>,
+    /// True after a sweep saw the torrent in the download client, so a
+    /// disappeared alert is only raised for a torrent that was seen before.
+    pub seeding_seen: bool,
+    /// True once the client reported every obligation of the row met, or
+    /// Unseenarr removed the torrent itself.
+    pub seeding_met: bool,
     pub quality_id: i32,
     pub custom_format_score: i32,
     pub size: i64,

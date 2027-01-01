@@ -3802,7 +3802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m0075_seeding_alerts_adds_and_drops_the_column() {
+    async fn m0075_seeding_alerts_adds_and_drops_the_columns() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
         let before = migration::Migrator::migrations()
@@ -3810,25 +3810,22 @@ mod tests {
             .position(|migration| migration.name() == "m0075_seeding_alerts")
             .expect("the seeding alerts migration") as u32;
         migration::Migrator::up(&db, Some(before)).await.unwrap();
-        assert!(
-            !table_columns(&db, "downloads")
-                .await
-                .contains(&"seeding_alert".to_owned())
-        );
+        let columns = table_columns(&db, "downloads").await;
+        for column in ["seeding_alert", "seeding_seen", "seeding_met"] {
+            assert!(!columns.contains(&column.to_owned()), "{column}");
+        }
 
         migration::Migrator::up(&db, Some(1)).await.unwrap();
-        assert!(
-            table_columns(&db, "downloads")
-                .await
-                .contains(&"seeding_alert".to_owned())
-        );
+        let columns = table_columns(&db, "downloads").await;
+        for column in ["seeding_alert", "seeding_seen", "seeding_met"] {
+            assert!(columns.contains(&column.to_owned()), "{column}");
+        }
 
         migration::Migrator::down(&db, Some(1)).await.unwrap();
-        assert!(
-            !table_columns(&db, "downloads")
-                .await
-                .contains(&"seeding_alert".to_owned())
-        );
+        let columns = table_columns(&db, "downloads").await;
+        for column in ["seeding_alert", "seeding_seen", "seeding_met"] {
+            assert!(!columns.contains(&column.to_owned()), "{column}");
+        }
     }
 
     #[tokio::test]

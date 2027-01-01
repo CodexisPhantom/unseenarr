@@ -148,7 +148,7 @@ missing movie.
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
-| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `seed_obligation` json null, `seeding_alert` text null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
+| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `seed_obligation` json null, `seeding_alert` text null, `seeding_seen` bool default false, `seeding_met` bool default false, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
 | `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
@@ -199,7 +199,11 @@ flags. `downloads.seed_obligation` is written by the grab from the tracker
 minimums and the indexer rules. `downloads.seeding_alert` stores the last
 seeding alert sent for the row (`seeding_stopped` or `seeding_disappeared`),
 and is cleared when the torrent seeds again or meets its obligation (issue
-#739).
+#739). `downloads.seeding_seen` records that a sweep saw the torrent in the
+client, so a disappeared alert needs a prior sighting. `downloads.seeding_met`
+records that every obligation of the row was met, or that Unseenarr removed
+the torrent itself, so a later disappearance is not reported as an open
+obligation.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
 stored without a show profile before imports and adoption assigned one. An
@@ -261,7 +265,8 @@ as an open obligation, so automatic cleanup keeps the torrent and manual
 removal asks for confirmation.
 
 Migration `m0075_seeding_alerts` (issue #739) adds `downloads.seeding_alert`,
-the stored alert used to notify once per stopped or disappeared event.
+`downloads.seeding_seen` and `downloads.seeding_met`, the stored alert state
+used for the seeding page and its notifications.
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least

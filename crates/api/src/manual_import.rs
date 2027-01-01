@@ -1056,6 +1056,8 @@ fn synthetic_download(
         indexer_flags: None,
         seed_obligation: None,
         seeding_alert: None,
+        seeding_seen: false,
+        seeding_met: false,
         quality_id,
         custom_format_score: 0,
         size,

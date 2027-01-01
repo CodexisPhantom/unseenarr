@@ -6,7 +6,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{
     notification_deliveries, quality_profiles, role_permissions, roles, root_folders, user_roles,
@@ -225,6 +225,10 @@ impl App {
     }
 
     async fn qb_client(&self, base_url: &str) -> i32 {
+        self.qb_client_with_remove_completed(base_url, false).await
+    }
+
+    async fn qb_client_with_remove_completed(&self, base_url: &str, remove_completed: bool) -> i32 {
         db::download_clients::create(
             &self.state.db,
             db::download_clients::Values {
@@ -241,7 +245,7 @@ impl App {
                 remote_path: None,
                 local_path: None,
                 enabled: true,
-                remove_completed: false,
+                remove_completed,
                 priority: 25,
                 tags: Vec::new(),
             },
@@ -342,6 +346,15 @@ async fn mount_torrents_unreachable(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
         .respond_with(ResponseTemplate::new(500))
+        .mount(server)
+        .await;
+}
+
+async fn mount_qb_delete(server: &MockServer, expect: u64) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(expect)
         .mount(server)
         .await;
 }
@@ -616,11 +629,74 @@ async fn stopped_torrent_notifies_once_until_it_seeds_again() {
 }
 
 #[tokio::test]
-async fn disappeared_torrent_notifies_once_and_shows_as_at_risk() {
+async fn seen_then_disappeared_torrent_notifies_once_and_shows_as_at_risk() {
     let hook = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
         .respond_with(ResponseTemplate::new(204))
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("uploading", 0.5, 600)).await;
+    let (movie_id, indexer_id, client_id) = attach_movie_indexer_and_client(&app, &server).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let id = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.seeding_seen, "the first sweep saw the torrent");
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, json!([])).await;
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["status"], "atRisk");
+    assert_eq!(body[0]["reason"], "missing");
+    assert_eq!(body[0]["torrentState"], Value::Null);
+
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    poller.poll(&app.state, 3000, 2).await.unwrap();
+    let deliveries = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].event, "seeding_disappeared");
+    assert_eq!(deliveries[0].payload["reason"], "missing");
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.seeding_alert.as_deref(), Some("seeding_disappeared"));
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn never_seen_missing_torrent_sends_no_notification() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
         .mount(&hook)
         .await;
     let app = App::new().await;
@@ -635,27 +711,321 @@ async fn disappeared_torrent_notifies_once_and_shows_as_at_risk() {
         .download(movie_id, client_id, indexer_id, &obligation)
         .await;
 
-    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body[0]["status"], "atRisk");
-    assert_eq!(body[0]["reason"], "missing");
-    assert_eq!(body[0]["torrentState"], Value::Null);
-
     let mut poller = Poller::new();
     poller.poll(&app.state, 1000, 2).await.unwrap();
     poller.poll(&app.state, 2000, 2).await.unwrap();
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.seeding_seen);
+    assert_eq!(row.seeding_alert, None);
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn met_then_removed_by_the_sweep_sends_no_alert_and_leaves_the_page() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut finished = torrent("stoppedUP", 1.5, 7200);
+    finished[0]["ratio_limit"] = json!(1.0);
+    mount_torrents(&server, finished).await;
+    mount_qb_delete(&server, 1).await;
+    let movie_id = app.seed_movie().await;
+    let indexer_id = app.create_indexer("Alpha").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let id = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.seeding_met, "the met fact is stored before deletion");
+    assert_eq!(row.seeding_alert, None);
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, json!([])).await;
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]), "the met torrent leaves the page");
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn met_then_removed_by_hand_sends_no_alert_and_leaves_the_page() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("uploading", 1.5, 7200)).await;
+    let (movie_id, indexer_id, client_id) = attach_movie_indexer_and_client(&app, &server).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let id = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.seeding_met);
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["status"], "met", "still in the client shows as met");
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, json!([])).await;
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn new_stricter_obligation_on_the_same_hash_is_open_again() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("uploading", 1.5, 7200)).await;
+    let (movie_id, indexer_id, client_id) = attach_movie_indexer_and_client(&app, &server).await;
+    let older = SeedObligation::new(Some(1.0), Some(3600), SeedRule::Both).expect("obligation");
+    let old_id = app.download(movie_id, client_id, indexer_id, &older).await;
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    let old_row = db::downloads::find(&app.state.db, old_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old_row.seeding_met);
+
+    let stricter = SeedObligation::new(Some(2.0), Some(7200), SeedRule::Both).expect("obligation");
+    let new_id = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: Some(indexer_id),
+            download_client_id: Some(client_id),
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "imported".into(),
+        },
+        false,
+        &[],
+        Some(&stricter),
+    )
+    .await
+    .unwrap()
+    .id;
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "open");
+    assert_eq!(items[0]["minimumRatio"], 2.0);
+    assert_eq!(items[0]["id"], new_id);
+
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    let new_row = db::downloads::find(&app.state.db, new_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!new_row.seeding_met);
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, json!([])).await;
+    poller.poll(&app.state, 3000, 2).await.unwrap();
     let deliveries = notification_deliveries::Entity::find()
         .all(&app.state.db)
         .await
         .unwrap();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].event, "seeding_disappeared");
-    assert_eq!(deliveries[0].payload["reason"], "missing");
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+}
+
+#[tokio::test]
+async fn failed_met_write_keeps_the_torrent_out_of_the_removal_sweep() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut finished = torrent("stoppedUP", 1.5, 7200);
+    finished[0]["ratio_limit"] = json!(1.0);
+    mount_torrents(&server, finished).await;
+    mount_qb_delete(&server, 0).await;
+    let movie_id = app.seed_movie().await;
+    let indexer_id = app.create_indexer("Alpha").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let id = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+    app.state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_seeding_met BEFORE UPDATE OF seeding_met ON downloads \
+             WHEN NEW.seeding_met = 1 BEGIN SELECT RAISE(ABORT, 'met write failed'); END",
+        )
+        .await
+        .unwrap();
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
     let row = db::downloads::find(&app.state.db, id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.seeding_alert.as_deref(), Some("seeding_disappeared"));
-    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    assert!(!row.seeding_met);
+    assert_eq!(row.seeding_alert, None);
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn queue_removal_of_a_shared_item_does_not_alert_the_seeding_page() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("uploading", 0.5, 600)).await;
+    mount_qb_delete(&server, 1).await;
+    let (movie_id, indexer_id, client_id) = attach_movie_indexer_and_client(&app, &server).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let imported_id = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+    let active_id = db::downloads::create_with_client_item_added(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        true,
+    )
+    .await
+    .unwrap()
+    .id;
+    let (status, body) = app
+        .owner(Method::DELETE, &format!("/api/v1/queue/{active_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let imported = db::downloads::find(&app.state.db, imported_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(imported.seeding_met);
+    assert_eq!(imported.seeding_alert, None);
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, json!([])).await;
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
     hook.verify().await;
 }

@@ -339,13 +339,20 @@ reports the torrent complete and seeding or stopped after seeding, as for
 seeding obligations. Torrents that Unseenarr did not add are not listed.
 
 The download poller checks imported torrents with an obligation on every poll.
-A torrent whose open obligation stopped or disappeared queues one notification
-for that event (`seeding_stopped` or `seeding_disappeared`), with the movie or
-show, release, client, indexer, live values and reason in the payload. A
-further poll of the same state queues nothing; seeding again or meeting the
-obligation clears the stored alert, so a later stop or disappearance notifies
-again. An unreachable client leaves the alert unchanged and queues no
-notification.
+When the client reports every obligation of a torrent met, the poller stores
+that fact before any automatic removal can delete the torrent; the page keeps
+showing `met` while the torrent is still in the client, and the torrent leaves
+the page without an alert once it is gone. A torrent that Unseenarr itself
+deletes is closed the same way and never raises an alarm. A torrent whose open
+obligation stopped or disappeared queues one notification for that event
+(`seeding_stopped` or `seeding_disappeared`), with the movie or show, release,
+client, indexer, live values and reason in the payload. A further poll of the
+same state queues nothing; seeding again or meeting the obligation clears the
+stored alert, so a later stop or disappearance notifies again. An unreachable
+client leaves the alert unchanged and queues no notification. A disappeared
+alert needs a sweep that saw the torrent in the client before, so rows
+imported before this feature whose torrent is already gone send no burst of
+notifications on the first poll.
 
 ## Manual import from a server folder
 
