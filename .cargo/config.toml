@@ -1,6 +1,11 @@
 [env]
 # rust_icu (a dependency of better-auth) links the system ICU of this version.
 RUST_ICU_MAJOR_VERSION_NUMBER = "78"
+# The unoptimized `routes()` builder allocates about 1.5 MB of stack slots in
+# debug builds. Test threads need more than the 2 MB default to call it from
+# inside a request chain. Release builds reuse those slots and stay well
+# under it.
+RUST_MIN_STACK = "4194304"
 
 # rust-lld ships with the toolchain and links faster than the default
 # MSVC link.exe: an edit-rebuild of `cargo test -p api --no-run` (when it
