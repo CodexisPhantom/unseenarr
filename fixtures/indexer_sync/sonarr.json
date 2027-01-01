@@ -1,0 +1,80 @@
+[
+  {
+    "id": 4,
+    "name": "Existing Tracker",
+    "fields": [
+      {
+        "order": 0,
+        "name": "baseUrl",
+        "label": "URL",
+        "value": "https://tracker.example/api",
+        "type": "textbox",
+        "advanced": false,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 1,
+        "name": "apiKey",
+        "label": "API Key",
+        "value": "********",
+        "type": "textbox",
+        "advanced": false,
+        "privacy": "apiKey",
+        "isFloat": false
+      },
+      {
+        "order": 2,
+        "name": "categories",
+        "label": "Categories",
+        "value": [
+          2000,
+          2040
+        ],
+        "type": "select",
+        "advanced": false,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 3,
+        "name": "tvCategories",
+        "label": "TV Categories",
+        "value": [
+          5000,
+          5040
+        ],
+        "type": "select",
+        "advanced": false,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 4,
+        "name": "minimumSeeders",
+        "label": "Minimum Seeders",
+        "value": 5,
+        "type": "number",
+        "advanced": true,
+        "privacy": "normal",
+        "isFloat": false
+      }
+    ],
+    "implementationName": "Torznab",
+    "implementation": "Torznab",
+    "configContract": "TorznabSettings",
+    "infoLink": "https://wiki.servarr.com/sonarr/supported#torznab",
+    "tags": [
+      2
+    ],
+    "enableRss": true,
+    "enableAutomaticSearch": true,
+    "enableInteractiveSearch": true,
+    "supportsRss": true,
+    "supportsSearch": true,
+    "protocol": "torrent",
+    "priority": 40,
+    "seasonSearchMaximumSingleEpisodeAge": 0,
+    "downloadClientId": 0
+  }
+]
