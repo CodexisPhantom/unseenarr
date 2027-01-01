@@ -65,7 +65,7 @@ describe('indexer sync kinds and levels', () => {
     expect(isAppKind('bazarr')).toBe(false);
     expect(appKindLabel('lidarr')).toBe('Lidarr');
     expect(appKindLabel('other')).toBe('other');
-    expect(defaultCategories('sonarr')).toEqual([5000, 5040]);
+    expect(defaultCategories('sonarr')).toEqual([5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070, 5090]);
     expect(defaultCategories('sonarr')).not.toBe(defaultCategories('sonarr'));
   });
 
@@ -89,7 +89,7 @@ describe('app form drafts and bodies', () => {
   it('starts a new app with the kind defaults and off sync level', () => {
     const draft = appDraftOf(null);
     expect(draft.kind).toBe('radarr');
-    expect(draft.categories).toBe('2000, 2040');
+    expect(draft.categories).toBe('2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090');
     expect(draft.syncLevel).toBe('off');
     expect(draft.apiKey).toBe('');
     expect(appErrors(draft).name).toBeTruthy();
@@ -148,7 +148,7 @@ describe('app form drafts and bodies', () => {
       name: 'Radarr',
       url: 'http://radarr:7878',
       apiKey: 'key',
-      categories: [2000, 2040],
+      categories: [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090],
       tags: [2],
       syncLevel: 'full'
     });
@@ -245,9 +245,20 @@ describe('sync results', () => {
     const report: TakeoverReport = {
       takenOver: 1,
       names: ['Tracker'],
-      notes: ['Kept priority.']
+      notes: ['Kept priority.'],
+      errors: []
     };
     expect(takeoverText(report)).toBe('Took over 1 feed. Tracker. Kept priority.');
-    expect(takeoverText({ takenOver: 0, names: [], notes: [] })).toBe('Took over 0 feeds.');
+    expect(takeoverText({ takenOver: 0, names: [], notes: [], errors: [] })).toBe('Took over 0 feeds.');
+    expect(
+      takeoverText({
+        takenOver: 1,
+        names: ['Tracker'],
+        notes: [],
+        errors: ['Could not take over Other: The app already has an indexer with this name']
+      })
+    ).toBe(
+      'Took over 1 feed. Tracker. Failed: Could not take over Other: The app already has an indexer with this name'
+    );
   });
 });

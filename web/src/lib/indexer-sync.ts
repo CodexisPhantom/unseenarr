@@ -14,11 +14,31 @@ export type AppKind = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
 export type SyncLevel = 'off' | 'add_remove' | 'full';
 
 export const APP_KINDS: readonly { value: AppKind; label: string; defaultCategories: number[] }[] = [
-  { value: 'radarr', label: 'Radarr', defaultCategories: [2000, 2040] },
-  { value: 'sonarr', label: 'Sonarr', defaultCategories: [5000, 5040] },
-  { value: 'lidarr', label: 'Lidarr', defaultCategories: [3000, 3040] },
-  { value: 'readarr', label: 'Readarr', defaultCategories: [7000, 7040] },
-  { value: 'whisparr', label: 'Whisparr', defaultCategories: [6000, 6040] }
+  {
+    value: 'radarr',
+    label: 'Radarr',
+    defaultCategories: [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090]
+  },
+  {
+    value: 'sonarr',
+    label: 'Sonarr',
+    defaultCategories: [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070, 5090]
+  },
+  {
+    value: 'lidarr',
+    label: 'Lidarr',
+    defaultCategories: [3000, 3010, 3030, 3040, 3050, 3060]
+  },
+  {
+    value: 'readarr',
+    label: 'Readarr',
+    defaultCategories: [3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060]
+  },
+  {
+    value: 'whisparr',
+    label: 'Whisparr',
+    defaultCategories: [6000, 6010, 6020, 6030, 6040, 6045, 6050, 6070, 6080, 6090]
+  }
 ];
 
 export const SYNC_LEVELS: readonly { value: SyncLevel; label: string }[] = [
@@ -235,6 +255,7 @@ export function bulkSyncResults(report: BulkSyncReport): SyncResultRow[] {
 export function takeoverText(report: TakeoverReport): string {
   const count = report.takenOver;
   const names = report.names.length > 0 ? ` ${report.names.join(', ')}.` : '';
+  const failures = report.errors?.length ? ` Failed: ${report.errors.join(' ')}` : '';
   const notes = report.notes.length > 0 ? ` ${report.notes.join(' ')}` : '';
-  return `Took over ${count} ${count === 1 ? 'feed' : 'feeds'}.${names}${notes}`;
+  return `Took over ${count} ${count === 1 ? 'feed' : 'feeds'}.${names}${failures}${notes}`;
 }

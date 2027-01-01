@@ -909,11 +909,12 @@ carry either key; `hasApiKey`, `apiKeyMustBeReentered` and
 `feedKeyMustBeReentered` report whether the stored keys can be decrypted.
 
 The feed URL of local indexer `{id}` is `<base>/prowlarr/{id}/`, with
-`apiPath` `/api` except on Sonarr, whose provider settings do not take
-`apiPath` and append the path itself. `<base>` comes from `UNSEENARR_BASE_URL`
-including its sub-path; without it, a manual sync or takeover takes the
-request origin and stores it so the scheduled task can use the same base.
-The `indexer_sync.sync` task runs every hour.
+`apiPath` `/api` on every app, including Sonarr. `<base>` comes from
+`UNSEENARR_BASE_URL` including its sub-path; without it, a manual sync or
+takeover takes the request origin and stores it so the scheduled task can use
+the same base. The `indexer_sync.sync` task runs every hour. Sync and
+takeover runs are serialized by one lock shared by the task and the
+endpoints, so two runs cannot create the same feed twice.
 
 The sync profile holds the three search switches and an optional minimum
 seeders value. Every synced feed gets `enableRss`, `enableAutomaticSearch`
@@ -925,12 +926,22 @@ A local indexer is selected for an app when it is enabled, shares one of the
 app entry's tags unless that list is empty, and has at least one category
 the app entry lists unless that list is empty. The categories sent to the app
 are the selected indexer's categories filtered by the app categories. Sonarr
-also receives `tvCategories`, split from the 5000 to 5999 category range.
+receives only TV categories in `categories`, and 5070 in `animeCategories`;
+movie categories are never sent to Sonarr. The default category lists are
+Prowlarr's: Radarr 2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070,
+2080 and 2090; Sonarr 5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070 and
+5090; Lidarr 3000, 3010, 3030, 3040, 3050 and 3060; Readarr 3030, 7000, 7010,
+7020, 7030, 7040, 7050 and 7060; Whisparr 6000, 6010, 6020, 6030, 6040, 6045,
+6050, 6070, 6080 and 6090.
 
 Ownership is stored per app in `indexer_app_links`: each row records the app
-indexer id and the local indexer. A feed is linked only after Unseenarr
-created it or after the user took it over, so the app never changes an
-indexer it did not create or take over. An app sync:
+indexer id and the local indexer id, kept after a local indexer is deleted.
+A feed is linked only after Unseenarr created it or after the user took it
+over, so the app never changes an indexer it did not create or take over.
+Changing an app entry's URL to another app instance clears its links, and
+before any update or delete the remote `baseUrl` path must end in
+`/prowlarr/<local indexer id>/`. A linked id that now belongs to a user's own
+indexer drops its link, changes nothing and records a note. An app sync:
 
 - `off` makes no request and changes nothing.
 - `add_remove` adds missing linked feeds and removes feeds whose local
@@ -939,17 +950,25 @@ indexer it did not create or take over. An app sync:
 - `full` also updates a linked feed when a field Unseenarr manages changed.
   An update sends the existing resource back with only the managed fields
   changed, keeping the priority, tags, download client, other field values
-  and unknown keys the user changed in the app.
+  and unknown keys the user changed in the app. A masked `apiKey` of
+  `********` from a GET counts as equal to the stored feed key, so a second
+  run sends no write, while any real update sends the real key.
 
 Managed fields are the name, implementation, protocol, config contract, the
-three search switches, `baseUrl`, `apiPath` when present or used by the app,
-`apiKey`, `categories`, Sonarr `tvCategories` and `minimumSeeders` when the
-profile sets it. A second run with the same local indexers and profile sends
-no write. A failed app records its error on the app entry; syncing every app
-continues with the other apps, so an offline app does not stop the sync of
-the others. A single app sync answers `502 indexer_app_failed` on an app
-error, and a stored key that cannot be decrypted answers `409
-indexer_app_key_unreadable`.
+three search switches, `baseUrl`, `apiPath`, `apiKey`, `categories`, Sonarr
+`animeCategories` and `minimumSeeders` on Torznab feeds when the profile sets
+it. Newznab feeds never get `minimumSeeders`. A field the app kind does not
+know is not sent. A second run with the same local indexers and profile sends
+no write. A refused feed is recorded as an error with the other errors of the
+same run, and the remaining feeds still sync. A 400 validation error on create
+or update is retried once with `forceSave=true`; a name validation error is
+not retried and is recorded with a clear note. A 404 on delete counts as
+already removed, and syncing stops early only on an unavailable app or a
+refused API key. The app is recorded as failed when any feed failed, with
+those messages; syncing every app continues with the other apps, so an
+offline app does not stop the sync of the others. A single app sync answers
+`502 indexer_app_failed` when it fails, and a stored key that cannot be
+decrypted answers `409 indexer_app_key_unreadable`.
 
 Takeover lists feeds in the app that Prowlarr created. A feed is recognized
 when its `baseUrl` belongs to a configured Prowlarr import source and points
@@ -959,13 +978,15 @@ at a positive indexer id path. The local indexer comes from that source's
 feeds without a matching local indexer as not takeable. The
 takeover (`POST /api/v1/indexer-apps/{id}/takeover`) changes only the selected
 feeds, turns each into this server's feed, and links it as taken over. Feeds
-not selected and feeds the user created stay unchanged.
+not selected and feeds the user created stay unchanged. When one feed fails,
+the response reports the feeds taken over and the errors, and the audit event
+records what changed. All feeds failing answer `502 indexer_app_failed`.
 
 The page is `/settings/indexer-sync`, with the app entries, the sync profile
 and the takeover preview. Its endpoints and the sync profile settings need
 `indexers:manage`. Tests use recorded indexer answers for each of the five
-apps and a fake app that echoes the written resource; no test contacts a real
-app.
+apps and a fake app that masks keys and drops unknown fields like the real
+apps; no test contacts a real app.
 
 ## Known differences
 

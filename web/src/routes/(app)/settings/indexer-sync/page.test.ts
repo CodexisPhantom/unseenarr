@@ -163,7 +163,7 @@ describe('IndexerSyncPage', () => {
 					name: 'Radarr 4K',
 					url: 'http://radarr:7878',
 					apiKey: 'secret-key',
-					categories: [2000, 2040],
+					categories: [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090],
 					tags: [],
 					syncLevel: 'off'
 				}
@@ -230,7 +230,7 @@ describe('IndexerSyncPage', () => {
 			],
 			notes: ['Feed "Unknown" has no matching local indexer.']
 		};
-		const taken: TakeoverReport = { takenOver: 1, names: ['Example Tracker'], notes: [] };
+		const taken: TakeoverReport = { takenOver: 1, names: ['Example Tracker'], notes: [], errors: [] };
 		get.mockImplementation((async (path: string) => {
 			if (path === '/api/v1/indexer-apps') return { data: [app], error: undefined };
 			if (path === '/api/v1/tags') return { data: [], error: undefined };

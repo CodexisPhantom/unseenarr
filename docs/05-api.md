@@ -500,31 +500,38 @@ or `whisparr`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
 
 `POST /api/v1/indexer-apps` accepts `kind`, `name`, `url`, `apiKey` and
 optional `categories`, `tags` and `syncLevel` (default `off`). A new entry
-starts with the kind's standard categories when `categories` is absent, and
-creates the dedicated feed API key it will use. `PATCH
+starts with the kind's Prowlarr default category list when `categories` is
+absent, and creates the dedicated feed API key it will use. `PATCH
 /api/v1/indexer-apps/{id}` changes `name`, `url`, `apiKey`, `categories`,
 `tags` or `syncLevel`; an absent field keeps its stored value, a different
-URL needs `apiKey`, and the kind stays. A duplicate name answers `409
+URL needs `apiKey`, and the kind stays. A URL that names another app instance
+drops the entry's feed links. A duplicate name answers `409
 indexer_app_name_taken`. `DELETE /api/v1/indexer-apps/{id}` removes the entry,
 its links and revokes its feed key; feeds already in the app stay.
 
 `POST /api/v1/indexer-apps/{id}/sync` syncs one app and answers a report with
-`created`, `updated`, `removed`, `unchanged`, `skipped` and `notes`; an app
-error answers `502 indexer_app_failed` and a key that cannot be read answers
-`409 indexer_app_key_unreadable`. `POST /api/v1/indexer-apps/sync` syncs every
-app and answers `{ apps }` with one outcome per app; a failed app carries
-`error` and does not stop the others. Syncing an `off` app contacts no app.
+`created`, `updated`, `removed`, `unchanged`, `skipped` and `notes`. A feed
+error does not stop the other feeds; the app is recorded as failed with those
+messages and the request answers `502 indexer_app_failed`. A stored key that
+cannot be read answers `409 indexer_app_key_unreadable`. `POST
+/api/v1/indexer-apps/sync` syncs every app and answers `{ apps }` with one
+outcome per app; a failed app carries `error` and does not stop the others.
+Syncing an `off` app contacts no app. Sync and takeover runs are serialized.
 `GET /api/v1/indexer-apps/{id}/takeover-preview` lists Prowlarr-created feeds
 matched to local indexers without writing. `POST
 /api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` from that preview,
-turns those feeds into this server's feeds and links them.
+turns those feeds into this server's feeds and links them. Its report has
+`takenOver`, `names`, `notes` and `errors`; a partial run returns the feeds
+taken over and the failed ones in `errors`, while all failing answers `502
+indexer_app_failed`. An audit event lists the feeds that changed.
 
 `GET /api/v1/settings/indexer-sync` (`indexers:manage`) returns
 `enableRss`, `enableAutomaticSearch`, `enableInteractiveSearch`,
 `minimumSeeders` and `overridden`. `PUT /api/v1/settings/indexer-sync`
 changes any of the four; `minimumSeeders` accepts a whole number from 0 to
 1000000 or `null` to clear it, and an absent field keeps the stored value.
-An overridden field answers `409 setting_overridden`.
+Only a field that the request sends and the environment overrides answers
+`409 setting_overridden`.
 
 ## Bulk editing
 

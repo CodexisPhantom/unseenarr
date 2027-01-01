@@ -8697,8 +8697,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -27370,9 +27370,17 @@
         "required": [
           "takenOver",
           "names",
-          "notes"
+          "notes",
+          "errors"
         ],
         "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Feeds that could not be taken over."
+          },
           "names": {
             "type": "array",
             "items": {

@@ -54,8 +54,8 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
 - `fixtures/indexer_sync`: recorded indexer list answers for Radarr, Sonarr,
   Lidarr, Readarr and Whisparr, shaped from the Radarr and Sonarr recorded
   fixtures until real recordings replace them. `crates/api/tests/indexer_sync.rs`
-  serves them from a fake app that echoes writes, so no test contacts a real
-  app.
+  serves them from a fake app that masks keys and drops unknown fields like the
+  real apps, so no test contacts a real app.
 - `fixtures/prowlarr`: v1 GET /api/v1/indexer and GET /api/v1/system/status
   answers, shaped from the API schema.
 - `fixtures/ai/hostile_media.json`: hostile release names and file names that

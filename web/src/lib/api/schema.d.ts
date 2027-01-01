@@ -8148,6 +8148,8 @@ export interface components {
         };
         /** @description What a takeover changed. */
         TakeoverReport: {
+            /** @description Feeds that could not be taken over. */
+            errors: string[];
             names: string[];
             notes: string[];
             /** Format: int32 */
