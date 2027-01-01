@@ -86,7 +86,7 @@ Settings. A missing row means the default below.
 | `scoring.retention_days` | `0`; `0` sets no limit. Above zero, Usenet releases older than this many days are rejected in scoring. The smaller positive limit of this setting and the retention an indexer advertises in its Newznab caps applies | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
 | `compat.refresh_interval_seconds` | `5`; minimum seconds between compat-triggered download client polls (`RefreshMonitoredDownloads`) and how long compat `/queue`, `/queue/status` and `/queue/details` reads reuse live client status, from 0 to 86400. `0` turns both bounds off. A value outside that range uses the default | `settings:manage` |
-| `automation.paused` | `false`; while `true`, automatic searches (the missing-search task, RSS sync, search on add, failed-download retry and compat search commands) are skipped. Manual search still runs. Stored in the database, so the pause survives a restart | `settings:manage` |
+| `automation.paused` | `false`; while `true`, automatic searches (the missing-search task, RSS sync, search on add, failed-download retry, cross-seed searches and compat search commands) are skipped. Manual search still runs. Stored in the database, so the pause survives a restart | `settings:manage` |
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
@@ -152,7 +152,9 @@ time, so memory does not grow with the source library size.
 Stored in their own tables, not in `settings`: root folders, quality
 profiles, quality definitions, custom formats, definitions, indexers, proxies, download clients
 (including "remove completed downloads"), import sources, import lists
-(design, ADR 0014), users, roles, API keys. One indexer field belongs here
+(design, ADR 0014), users, roles, API keys. Indexers also carry the switch
+`enable_cross_seed` (issue #746), off by default, which makes the indexer a
+target for cross-seeding. One indexer field belongs here
 in spirit: `minimumDelaySeconds` on the indexer (0 to 86400, default 0)
 is the minimum spacing between requests to that indexer and floors how
 long the indexer is backed off after a failure before it is used again

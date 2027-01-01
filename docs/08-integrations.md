@@ -157,6 +157,12 @@ release lists. The overall `enabled` switch gates all three. A flow skips
 an indexer with its switch off without sending a request, and the skip is
 not an error or a back-off.
 
+The per-indexer `enable_cross_seed` switch (issue #746, off by default) makes
+the indexer a target for cross-seeding completed downloads. Cross-seed
+searches count as automatic queries, and fetching a target release file counts
+as a grab, so both stay inside the same query and grab limits and the manual
+reserve of automatic ranking. The source indexer is never a target.
+
 Request history (issue #723, docs/04-database.md, docs/05-api.md): every
 caps fetch, search request, RSS fetch, client add attempt and indexer test
 writes one row to `indexer_history` with the indexer, kind, source, result
@@ -627,6 +633,38 @@ Rules of the client in `core` (`qbittorrent.rs`):
   `mode=history&name=delete&value=&archive=0&del_files=` (`archive=0` fully
   removes the slot; the default archives). `del_files=1` when files go too.
 - A wrong key is HTTP 401.
+
+## Cross-seeding
+
+Completed torrents added by Unseenarr are matched on the other enabled
+indexers with `enable_cross_seed` on, using their search results when a
+download completes, RSS results for older downloads, and the slow scheduled
+scan `cross_seed.scan` (every six hours, up to five source torrents per run).
+The target release file is fetched through the target indexer's client, proxy,
+pacer and history, then compared with the source files by
+`core::torrent_match`.
+
+Only an `exact` or `renamed` match continues. The torrent is uploaded with
+`add_existing` stopped on top of the existing files with `contentLayout`
+`NoSubfolder` and the `cross-seed` tag. An `exact` match uses the source
+content folder (the parent folder for a single-file torrent); a `renamed`
+match is hardlinked into `.cross-seed/<info hash>` beside the source folder
+and that folder is the save path. qBittorrent rechecks it, and only a
+complete torrent in `pausedUP` or `stoppedUP` is started; a torrent under
+100% stays stopped. `settle_existing` performs the same recheck after a
+restart between the stopped add and the recheck.
+
+The checked release is stored before the add in `cross_seeds` with the target
+indexer, GUID, match kind and seeding obligation. The obligation uses the same
+feed, definition and indexer rules as a normal grab, and the target indexer's
+share limits are sent with `torrents/setShareLimits`. A failed release fetch
+does not store the checked row, so a later run can retry; a fetched release
+that is rejected or added is never fetched again.
+
+Deleting torrents with their files goes through
+`QbClient::delete_keeping_shared_files`. A torrent whose files overlap another
+torrent that stays in the client has only its entry deleted, so removing one
+torrent never deletes files another still uses.
 
 ## Subtitle providers
 

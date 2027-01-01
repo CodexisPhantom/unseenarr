@@ -755,6 +755,15 @@ of a release whose indexer has reached its grab limit answers 429
 to a download client. See [08-integrations.md](08-integrations.md) for the
 limits and [04-database.md](04-database.md) for the stored counters.
 
+## Cross-seeding
+
+There is no cross-seed resource route in this issue. Indexer responses and
+the create, patch and bulk-edit bodies carry `enableCrossSeed`, off by default,
+which turns the indexer into a cross-seed target (issue #746).
+`POST /api/v1/tasks/cross_seed.scan/run` starts the slow scan and requires
+`system:tasks`, like every task run. The task exists in `GET /api/v1/tasks`
+with the name `cross_seed.scan`.
+
 ## Indexer statistics
 
 `GET /api/v1/indexers/statistics` (`indexers:read`) returns

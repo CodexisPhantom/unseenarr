@@ -411,6 +411,15 @@ volume mounted inside a folder is caught by the hardlink call itself and the
 call rolls back. A failure while linking removes only the links and folders
 that the call created, including parent folders it created for the target.
 
+Cross-seeding uses these matches (issue #746). An `exact` match adds the
+torrent stopped on the source content folder with `NoSubfolder`, so
+qBittorrent rechecks the existing files in place. A `renamed` match hardlinks
+the files into `.cross-seed/<info hash>` beside the source folder and uses
+that folder as the save path. Neither path changes the library or creates an
+import. Deleting a torrent with its files checks the other torrents of the
+client first: if another torrent shares an overlapping content path, only the
+torrent entry is removed and the files stay.
+
 ## Case-insensitive and Windows filesystems
 
 Supported, not best effort. The same code must be correct on ext4, on NTFS

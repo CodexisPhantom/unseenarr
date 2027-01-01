@@ -224,6 +224,59 @@ off, as in Radarr.
   do not block the delete. Their torrent stays in the client when the title
   is deleted, so seeding rules stay with the client.
 
+## Cross-seed
+
+Stored in `cross_seeds.state`. A cross-seed is a completed torrent of this
+Unseenarr installation matched to the same files on another enabled indexer
+that has `enable_cross_seed` on and is not the source indexer.
+
+```mermaid
+stateDiagram-v2
+  [*] --> adding: files matched, torrent added stopped
+  adding --> seeding: recheck 100%, started
+  adding --> incomplete: recheck below 100%, stays stopped
+  adding --> rejected: release or files refused
+  adding --> failed: client or add failed
+  [*] --> rejected: file fetched and rejected
+  seeding --> [*]
+  incomplete --> [*]
+  rejected --> [*]
+  failed --> [*]
+```
+
+Rules:
+- The feature is off by default and turned on per target indexer. The source
+  indexer is never a target.
+- A completion search runs when a download poll reports a completed torrent.
+  RSS results also match older completed downloads, and the slow scheduled
+  task `cross_seed.scan` visits up to five existing source torrents every six
+  hours. Starting it by hand uses `POST /api/v1/tasks/cross_seed.scan/run`
+  with `system:tasks`.
+- A target release is fetched once per source, target indexer and GUID,
+  compared by size and relative path, and remembered in `cross_seeds`.
+  Only `exact` and `renamed` matches continue. A `renamed` match is
+  hardlinked into `.cross-seed/<info hash>` next to the source folder before
+  the add.
+- The matched torrent is added stopped on top of the existing files. The
+  client rechecks it, and only a complete torrent (100%, `pausedUP` or
+  `stoppedUP`) is started. Every other state stays stopped.
+- A restart between the stopped add and the recheck leaves the row `adding`.
+  Recovery rechecks the torrent in the client once, starts it only when
+  complete, and marks a missing torrent `failed`.
+- A cross-seed never writes a `downloads` row, creates an import, moves or
+  changes a library file. It is not a queue item.
+- Removing a torrent on any path never deletes files another torrent in the
+  client still uses. A delete that shares a path removes only the torrent
+  entry and keeps the files.
+- Completion searches and the scheduled scan reserve query and release fetch
+  grab slots against the target indexer's limits. Backed-off or limited
+  indexers are skipped without a request and without a failure. A target
+  release that is not fetched because of a grab limit is not remembered, so a
+  later run can check it.
+- The target release's seeding obligation is stored on the cross-seed row and
+  the target indexer's share limits are sent to qBittorrent. The obligation
+  uses the same feed, definition and indexer rules as a normal grab.
+
 ## TV (M7)
 
 The wanted item of a show is one episode with one show profile (a wanted
