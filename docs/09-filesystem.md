@@ -414,11 +414,19 @@ that the call created, including parent folders it created for the target.
 Cross-seeding uses these matches (issue #746). An `exact` match adds the
 torrent stopped on the source content folder with `NoSubfolder`, so
 qBittorrent rechecks the existing files in place. A `renamed` match hardlinks
-the files into `.cross-seed/<info hash>` beside the source folder and uses
-that folder as the save path. Neither path changes the library or creates an
-import. Deleting a torrent with its files checks the other torrents of the
-client first: if another torrent shares an overlapping content path, only the
-torrent entry is removed and the files stay.
+the files into `.cross-seed/<info hash>` and uses that folder as the save
+path. For a folder source the link folder sits beside the source folder; for
+a single-file source it sits in the holder folder of the source file, which
+`hardlink_renamed` allows below the source root only for a `.cross-seed`
+folder. Remote paths from the client keep the client's separator style through
+`import_sources::remote_parent` and `remote_join`, so a Windows client and a
+Linux server produce a correct save path. Neither path changes the library or
+creates an import.
+
+Deleting a torrent with its files lists every torrent of the client,
+including torrents in other categories, before any delete. When another
+torrent shares an overlapping content path, only the torrent entry is removed
+and the files stay. If the full listing fails, no files are deleted.
 
 ## Case-insensitive and Windows filesystems
 

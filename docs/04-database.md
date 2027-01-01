@@ -257,9 +257,10 @@ indexer state no minimum. A non-null value that cannot be decoded is treated
 as an open obligation, so automatic cleanup keeps the torrent and manual
 removal asks for confirmation.
 
-Migration `m0076_cross_seeding` (issue #746) adds `indexers.enable_cross_seed`,
-off by default, and the `cross_seeds` and `cross_seed_sources` tables. See
-"Cross-seed tables" below.
+Migration `m0076_cross_seeding` (issue #746) adds `indexers.enable_cross_seed`
+(off by default), `indexers.cross_seed_enabled_at` (when the switch was last
+turned on, for completion searches) and the `cross_seeds` and
+`cross_seed_sources` tables. See "Cross-seed tables" below.
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
