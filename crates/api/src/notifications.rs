@@ -724,6 +724,12 @@ fn discord_content(event: &str, payload: &Value) -> String {
             Some(message) if !message.is_empty() => format!("Failed {title}: {message}"),
             _ => format!("Failed {title}"),
         },
+        "seeding_stopped" => {
+            format!("Seeding stopped for {title} with an open seeding obligation")
+        }
+        "seeding_disappeared" => {
+            format!("Seeding torrent disappeared for {title} with an open seeding obligation")
+        }
         other => other.to_owned(),
     }
 }

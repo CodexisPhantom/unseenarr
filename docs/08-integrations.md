@@ -894,8 +894,8 @@ log line or audit row shows it.
 
 | Kind | Payload | Selectable events |
 |---|---|---|
-| `webhook` | The Unseenarr payload (`event` plus the movie or show, release or request fields, and message) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled` |
-| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled` |
+| `webhook` | The Unseenarr payload (`event` plus the movie or show, release or request fields, and message) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`, `seeding_stopped`, `seeding_disappeared` |
+| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`, `seeding_stopped`, `seeding_disappeared` |
 | `radarr_webhook` | The Radarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
 | `sonarr_webhook` | The Sonarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
 

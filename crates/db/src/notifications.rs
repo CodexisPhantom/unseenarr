@@ -12,7 +12,7 @@ use sea_orm::{
 use crate::entities::{notification_deliveries, notification_targets};
 
 /// The events a target can select.
-pub const EVENTS: [&str; 7] = [
+pub const EVENTS: [&str; 9] = [
     "grabbed",
     "imported",
     "failed",
@@ -20,6 +20,8 @@ pub const EVENTS: [&str; 7] = [
     "request_approved",
     "request_denied",
     "request_fulfilled",
+    "seeding_stopped",
+    "seeding_disappeared",
 ];
 
 #[derive(Debug)]

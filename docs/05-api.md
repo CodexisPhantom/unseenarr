@@ -34,6 +34,7 @@ This document explains the conventions. The compat APIs are in
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
+| Seeding | `/seeding` | #739 |
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
@@ -314,6 +315,37 @@ show that difference without an API change. The `queue.removed` audit event
 records `removeFromClient` as whether the item was deleted,
 `removeFromClientRequested` as the request value, and `clientItemKept` when a
 requested delete left the item in the client.
+
+## Seeding
+
+`GET /api/v1/seeding` (`queue:read`) lists the torrents Unseenarr added that
+still have a stored seeding obligation, live from their qBittorrent clients.
+Rows are scoped to the caller's libraries. Each item carries the movie or
+show, release title, client and indexer names, the client-reported `ratio` and
+`seedingTimeSeconds`, the obligation minimums (`minimumRatio`,
+`minimumSeedTimeSeconds`, `rule`), what is left (`remainingRatio`,
+`remainingSeedTimeSeconds`), the raw `torrentState` and a `status`:
+
+- `met`: the client reports the obligation met.
+- `open`: the obligation is open and the torrent is seeding.
+- `atRisk`: the obligation is open and the torrent is paused, stopped, or no
+  longer in the client (`reason` is `paused`, `stopped` or `missing`).
+- `unknown`: the client could not be reached (`reason` is `unreachable`); it
+  is never reported as a disappeared torrent.
+
+The optional `status` query filter accepts `open`, `met`, `atRisk` or
+`unknown`; any other value answers 422. Seed time counts only while the client
+reports the torrent complete and seeding or stopped after seeding, as for
+seeding obligations. Torrents that Unseenarr did not add are not listed.
+
+The download poller checks imported torrents with an obligation on every poll.
+A torrent whose open obligation stopped or disappeared queues one notification
+for that event (`seeding_stopped` or `seeding_disappeared`), with the movie or
+show, release, client, indexer, live values and reason in the payload. A
+further poll of the same state queues nothing; seeding again or meeting the
+obligation clears the stored alert, so a later stop or disappearance notifies
+again. An unreachable client leaves the alert unchanged and queues no
+notification.
 
 ## Manual import from a server folder
 

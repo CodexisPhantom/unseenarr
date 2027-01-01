@@ -19,6 +19,10 @@ pub struct Model {
     /// Seeding obligation stored by the grab (issue #738). Null for Usenet
     /// downloads and releases with no tracker or indexer minimums.
     pub seed_obligation: Option<Json>,
+    /// The seeding alert last sent for this row (issue #739): null, or the
+    /// notification event name (`seeding_stopped`, `seeding_disappeared`).
+    /// Cleared when the torrent seeds again or meets its obligation.
+    pub seeding_alert: Option<String>,
     pub quality_id: i32,
     pub custom_format_score: i32,
     pub size: i64,

@@ -64,6 +64,7 @@ mod retention;
 mod roles;
 mod root_folders;
 mod rss;
+mod seeding;
 mod settings_automation;
 mod setup;
 mod shows;

@@ -3770,10 +3770,21 @@ mod tests {
         );
         let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
         assert_eq!(model.seed_rule, "both");
-        let existing = crate::downloads::find(&db, 1).await.unwrap().unwrap();
+        // Read the column directly: the current entity also has columns
+        // from later migrations that this schema does not have yet.
+        let existing = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT seed_obligation FROM downloads WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            crate::downloads::stored_seed_obligation(&existing),
-            crate::downloads::StoredSeedObligation::None,
+            existing
+                .try_get::<Option<serde_json::Value>>("", "seed_obligation")
+                .unwrap(),
+            None,
             "existing download rows have no seed obligation"
         );
 
@@ -3787,6 +3798,36 @@ mod tests {
             !table_columns(&db, "downloads")
                 .await
                 .contains(&"seed_obligation".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn m0075_seeding_alerts_adds_and_drops_the_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0075_seeding_alerts")
+            .expect("the seeding alerts migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        assert!(
+            !table_columns(&db, "downloads")
+                .await
+                .contains(&"seeding_alert".to_owned())
+        );
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "downloads")
+                .await
+                .contains(&"seeding_alert".to_owned())
+        );
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "downloads")
+                .await
+                .contains(&"seeding_alert".to_owned())
         );
     }
 

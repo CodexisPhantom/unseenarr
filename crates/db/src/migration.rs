@@ -84,6 +84,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0070SeedObligations),
             Box::new(M0071IndexerRanking),
             Box::new(M0072IndexerHistoryAppSources),
+            Box::new(M0075SeedingAlerts),
         ]
     }
 }
@@ -4964,5 +4965,36 @@ impl MigrationTrait for M0072IndexerHistoryAppSources {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         run_rebuild(manager, M0072_DOWN, "m0072_indexer_history_app_sources").await
+    }
+}
+
+struct M0075SeedingAlerts;
+
+impl MigrationName for M0075SeedingAlerts {
+    fn name(&self) -> &str {
+        "m0075_seeding_alerts"
+    }
+}
+
+/// The last seeding alert sent for a download row (issue #739), so a stopped
+/// or disappeared torrent notifies once per event instead of on every poll.
+#[async_trait::async_trait]
+impl MigrationTrait for M0075SeedingAlerts {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seeding_alert",
+            "ALTER TABLE downloads ADD COLUMN seeding_alert text",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "seeding_alert").await
     }
 }

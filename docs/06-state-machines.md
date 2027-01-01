@@ -207,6 +207,14 @@ off, as in Radarr.
 - Upgrading or deleting a library file never removes a torrent. Finished
   download rows keep the torrent in the client, and the library delete and
   upgrade paths do not call the download client.
+- The seeding page lists imported torrents with a stored obligation and
+  their live client values. A paused or stopped torrent with an open
+  obligation, or one missing from a reachable client, is at risk; an
+  unreachable client is unknown. The download poller checks these torrents on
+  every poll and sends one `seeding_stopped` or `seeding_disappeared`
+  notification per event, not on every poll. Seeding again or meeting the
+  obligation clears the stored alert; an unreachable client changes no alert
+  and sends none.
 - A manual removal from the queue of a download with an open seeding
   obligation needs `confirm=true`. A stored obligation that cannot be decoded
   counts as open. Without confirmation the request answers 409

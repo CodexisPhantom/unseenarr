@@ -72,7 +72,9 @@ src/routes/
                             runs and approval thread links (ai:manage)
     approvals/              pending AI tool approvals from chats and rules
                             (ai:manage); the thread owner decides with ai:chat
-    activity/               queue
+    activity/               queue, history and blocklist
+    seeding/                seeding torrents with indexer, ratio, seed time,
+                            what is left, and open/met/at-risk/unknown filter
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers (with
                             definitions), clients,

@@ -651,12 +651,11 @@ async fn remove_failed_from_client(
 }
 
 /// Deletes imported torrents whose seeding limits are reached, for clients
-/// with `remove_completed` on: their imported rows are matched against what
-/// the client still holds, so the load stays with the opted-in clients.
-/// Never fails the poll; every client error is logged and skipped.
+/// with `remove_completed` on, and sends the seeding alerts of torrents with
+/// an open obligation that stopped or disappeared (issue #739). Both use one
+/// live listing per client. Never fails the poll; every client error is
+/// logged and skipped.
 async fn remove_completed(state: &AppState) {
-    // Only the imports of clients that opted in are read, instead of every
-    // imported download ever recorded.
     let clients = match db::download_clients::list(&state.db).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -664,10 +663,22 @@ async fn remove_completed(state: &AppState) {
             return;
         }
     };
-    let eligible: Vec<i32> = clients
+    let qb_clients: Vec<download_clients::Model> = clients
+        .into_iter()
+        .map(|client| client.model)
+        .filter(|client| client.enabled && client.kind == "qbittorrent")
+        .collect();
+    let client_ids: Vec<i32> = qb_clients.iter().map(|client| client.id).collect();
+    let seeding_rows = match db::downloads::list_seeding_for_clients(&state.db, &client_ids).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "seeding sweep failed to list downloads");
+            Vec::new()
+        }
+    };
+    let eligible: Vec<i32> = qb_clients
         .iter()
-        .map(|client| &client.model)
-        .filter(|client| client.enabled && client.remove_completed && client.kind == "qbittorrent")
+        .filter(|client| client.remove_completed)
         .map(|client| client.id)
         .collect();
     let imported = match db::downloads::list_imported_for_clients(&state.db, &eligible).await {
@@ -694,38 +705,28 @@ async fn remove_completed(state: &AppState) {
         sweep.keys.insert(key.clone());
         record_obligation(&mut sweep.obligations, &key, &row.download);
     }
-    for sweep in by_client.values() {
-        let client = &sweep.client;
-        let connected = match connect(state, client) {
-            Ok(connected) => connected,
-            Err(problem) => {
-                tracing::warn!(
-                    client_id = client.id,
-                    detail = %problem.title,
-                    "remove completed sweep cannot reach the client"
-                );
-                continue;
-            }
-        };
-        let ConnectedClient::Qbittorrent(qb) = connected else {
+    let mut needed: HashSet<i32> = by_client.keys().copied().collect();
+    for row in &seeding_rows {
+        needed.insert(row.client.id);
+    }
+    let client_models: HashMap<i32, download_clients::Model> = qb_clients
+        .iter()
+        .map(|client| (client.id, client.clone()))
+        .collect();
+    let mut torrents_by_client: HashMap<i32, Option<HashMap<String, Torrent>>> = HashMap::new();
+    for client_id in needed {
+        let Some(client) = client_models.get(&client_id) else {
             continue;
         };
-        let torrents = match qb.torrents(&client.category).await {
-            Ok(torrents) => torrents,
-            Err(error) => {
-                tracing::warn!(client_id = client.id, %error, "remove completed sweep cannot list torrents");
-                continue;
-            }
+        let torrents = crate::seeding::fetch_torrents(state, client).await;
+        torrents_by_client.insert(client_id, torrents);
+    }
+    crate::seeding::check_alerts(state, seeding_rows, &torrents_by_client).await;
+    for sweep in by_client.values() {
+        let client = &sweep.client;
+        let Some(Some(by_hash)) = torrents_by_client.get(&client.id) else {
+            continue;
         };
-        let by_hash: HashMap<String, _> = torrents
-            .into_iter()
-            .map(|torrent| {
-                (
-                    db::downloads::client_item_key(&client.kind, &torrent.hash),
-                    torrent,
-                )
-            })
-            .collect();
         let mut finished: Vec<String> = sweep
             .keys
             .iter()
@@ -789,6 +790,20 @@ async fn remove_completed(state: &AppState) {
                 && obligations
                     .get(&key)
                     .is_none_or(|obligations| obligations.is_met_by(torrent))
+        };
+        let connected = match connect(state, client) {
+            Ok(connected) => connected,
+            Err(problem) => {
+                tracing::warn!(
+                    client_id = client.id,
+                    detail = %problem.title,
+                    "remove completed sweep cannot reach the client"
+                );
+                continue;
+            }
+        };
+        let ConnectedClient::Qbittorrent(qb) = connected else {
+            continue;
         };
         match qb.delete(&client.category, &finished, true, keep).await {
             Ok(deleted) => {

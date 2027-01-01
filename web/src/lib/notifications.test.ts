@@ -31,7 +31,9 @@ const allEvents: NotificationEvent[] = [
   'request_created',
   'request_approved',
   'request_denied',
-  'request_fulfilled'
+  'request_fulfilled',
+  'seeding_stopped',
+  'seeding_disappeared'
 ];
 
 const target: NotificationTarget = {
@@ -99,6 +101,8 @@ describe('notifications', () => {
     expect(eventLabel('request_approved')).toBe('Request approved');
     expect(eventLabel('request_denied')).toBe('Request denied');
     expect(eventLabel('request_fulfilled')).toBe('Request fulfilled');
+    expect(eventLabel('seeding_stopped')).toBe('Seeding stopped');
+    expect(eventLabel('seeding_disappeared')).toBe('Seeding disappeared');
     expect(eventLabel('other')).toBe('other');
   });
 

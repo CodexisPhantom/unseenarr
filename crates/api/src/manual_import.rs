@@ -1055,6 +1055,7 @@ fn synthetic_download(
         release_title: release_title.to_owned(),
         indexer_flags: None,
         seed_obligation: None,
+        seeding_alert: None,
         quality_id,
         custom_format_score: 0,
         size,

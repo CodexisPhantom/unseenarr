@@ -599,8 +599,10 @@ A target has a name, a kind, a URL, and a list of events:
 Events are `grabbed` (a release was sent to a download client),
 `imported` (a completed download was added to the library), `failed`
 (a download or an import failed), and `request_created`, `request_approved`,
-`request_denied` and `request_fulfilled` for native requests. The Radarr and
-Sonarr format kinds send `grabbed` and `imported` only.
+`request_denied` and `request_fulfilled` for native requests. `seeding_stopped`
+and `seeding_disappeared` tell you when a torrent with an open seeding
+obligation stopped or left the download client. The Radarr and Sonarr format
+kinds send `grabbed` and `imported` only.
 
 Save the target, then press Send test. The test queues a delivery.
 Confirm the message arrived at the target before you rely on it. A failed

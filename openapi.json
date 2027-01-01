@@ -10719,6 +10719,62 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/seeding": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Every seeding torrent visible to the caller, filtered by `status` when\ngiven. An unreachable client is reported as `unknown`.",
+        "operationId": "list_seeding",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only items with this status: `open`, `met`, `atRisk` or `unknown`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Seeding torrents and their obligations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SeedingItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:read"
+      }
+    },
     "/api/v1/settings/ai": {
       "get": {
         "tags": [
@@ -22779,7 +22835,9 @@
           "request_created",
           "request_approved",
           "request_denied",
-          "request_fulfilled"
+          "request_fulfilled",
+          "seeding_stopped",
+          "seeding_disappeared"
         ]
       },
       "NotificationTarget": {
@@ -25233,6 +25291,154 @@
         "properties": {
           "monitored": {
             "type": "boolean"
+          }
+        }
+      },
+      "SeedingItem": {
+        "type": "object",
+        "description": "One torrent Unseenarr added that still has a seeding obligation.",
+        "required": [
+          "id",
+          "releaseTitle",
+          "downloadClientId",
+          "downloadClientName",
+          "torrentHash",
+          "status",
+          "rule"
+        ],
+        "properties": {
+          "downloadClientId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "downloadClientName": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minimumRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "minimumSeedTimeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a movie download, `null` for a show download."
+          },
+          "movieTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movieYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Client-reported upload ratio, null when unknown."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the item is at risk or unknown: `paused`, `stopped`, `missing` or\n`unreachable`. Null otherwise."
+          },
+          "releaseTitle": {
+            "type": "string"
+          },
+          "remainingRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Upload ratio still needed, null when unknown or no ratio minimum."
+          },
+          "remainingSeedTimeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seeding seconds still needed, null when unknown or no time minimum."
+          },
+          "rule": {
+            "type": "string",
+            "description": "`either` or `both`."
+          },
+          "seedingTimeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Client-reported seeding time in seconds, null when unknown."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a show download, `null` for a movie download."
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `met`, `atRisk` or `unknown`."
+          },
+          "torrentHash": {
+            "type": "string"
+          },
+          "torrentState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw qBittorrent state, null when the torrent is missing or the client\nis unreachable."
           }
         }
       },
