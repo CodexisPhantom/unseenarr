@@ -563,6 +563,28 @@ fn cutoff_rank(profile: &Profile) -> Option<usize> {
     })
 }
 
+/// Position of `quality` in the profile's ordered items, higher is better.
+#[must_use]
+pub fn quality_rank_in(profile: &Profile, quality: Quality) -> Option<usize> {
+    find_item(profile, quality).map(|(rank, _)| rank)
+}
+
+/// Position of the profile's cutoff item in its ordered list.
+#[must_use]
+pub fn cutoff_rank_in(profile: &Profile) -> Option<usize> {
+    cutoff_rank(profile)
+}
+
+/// Whether a release of the profile's `quality_rank` with `format_score`
+/// meets both the quality cutoff and the format score cutoff.
+#[must_use]
+pub fn meets_cutoff(profile: &Profile, quality_rank: Option<usize>, format_score: i32) -> bool {
+    quality_rank
+        .zip(cutoff_rank(profile))
+        .is_some_and(|(rank, cutoff)| rank >= cutoff)
+        && format_score >= profile.cutoff_format_score
+}
+
 /// The blocklist key for one release title (docs/06-state-machines.md,
 /// "Blocklist"): lower case, every run of non-alphanumeric characters becomes
 /// one space, and leading and trailing separators are dropped. Titles that

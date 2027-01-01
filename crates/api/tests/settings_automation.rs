@@ -172,6 +172,7 @@ async fn new_settings_endpoints_report_the_documented_defaults() {
             "minimumSeeders": 1,
             "missingRunLimit": 10,
             "missingSearchDelayMs": 1000,
+            "rankAutomaticIndexers": true,
             "overridden": []
         })
     );
@@ -383,6 +384,7 @@ async fn out_of_range_values_are_a_422_and_store_nothing() {
             "minimumSeeders": 1,
             "missingRunLimit": 10,
             "missingSearchDelayMs": 1000,
+            "rankAutomaticIndexers": true,
             "overridden": []
         })
     );

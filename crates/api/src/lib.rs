@@ -38,6 +38,7 @@ mod indexer_caps;
 mod indexer_factory;
 mod indexer_history;
 mod indexer_limits;
+mod indexer_ranking;
 mod indexers;
 mod libraries;
 mod library;

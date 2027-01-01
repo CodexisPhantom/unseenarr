@@ -48,6 +48,7 @@ export interface SearchDraft {
 	minimumSeeders: NumberInput;
 	missingRunLimit: NumberInput;
 	missingSearchDelayMs: NumberInput;
+	rankAutomaticIndexers: boolean;
 }
 
 export const SEARCH_NUMBER_FIELDS = [
@@ -60,7 +61,8 @@ export function searchDraftOf(settings: SearchSettings): SearchDraft {
 	return {
 		minimumSeeders: settings.minimumSeeders,
 		missingRunLimit: settings.missingRunLimit,
-		missingSearchDelayMs: settings.missingSearchDelayMs
+		missingSearchDelayMs: settings.missingSearchDelayMs,
+		rankAutomaticIndexers: settings.rankAutomaticIndexers
 	};
 }
 
@@ -70,6 +72,7 @@ export function searchChanges(draft: SearchDraft, settings: SearchSettings) {
 		minimumSeeders?: number;
 		missingRunLimit?: number;
 		missingSearchDelayMs?: number;
+		rankAutomaticIndexers?: boolean;
 	} = {};
 	if (
 		changedNumber(draft.minimumSeeders, settings.minimumSeeders) &&
@@ -88,6 +91,12 @@ export function searchChanges(draft: SearchDraft, settings: SearchSettings) {
 		!settings.overridden.includes('missingSearchDelayMs')
 	) {
 		body.missingSearchDelayMs = draft.missingSearchDelayMs;
+	}
+	if (
+		draft.rankAutomaticIndexers !== settings.rankAutomaticIndexers &&
+		!settings.overridden.includes('rankAutomaticIndexers')
+	) {
+		body.rankAutomaticIndexers = draft.rankAutomaticIndexers;
 	}
 	return body;
 }

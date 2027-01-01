@@ -354,6 +354,22 @@ count starts over on restart. A period change drops the row for that limit so
 its window starts over. Graceful shutdown flushes queued counter writes.
 Deleting an indexer deletes its rows and its in-memory counters.
 
+## Indexer ranking
+
+Created by migration `m0070_indexer_ranking` (issue #740).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_ranking` | `indexer_id` int FK cascade, `media_kind` text (`movie`, `show`), `quality_id` int default 0, `searches` int, `result_searches` int, `accepted_searches` int, `cutoff_searches` int, `last_searched_at` text, `last_result_at` text null | PK(`indexer_id`, `media_kind`, `quality_id`); check `media_kind in ('movie', 'show')`; checks all counts and `quality_id` are at least 0; index(`media_kind`, `indexer_id`) |
+
+One row holds the automatic search outcomes of one indexer for one media kind
+and best accepted quality (0 when no release was accepted). Searches,
+result, accepted and cutoff counts accumulate; `last_searched_at` is the
+latest attempt and `last_result_at` the latest attempt that returned a
+release. Deleting an indexer deletes its rows. Ranking reads this table
+instead of scanning `indexer_history`, so its size stays bounded by indexers,
+media kinds and qualities.
+
 ## Subtitle tables (M10)
 
 Designed in the subtitles design. Created by migration `m0010_subtitles`.

@@ -200,6 +200,13 @@ drops its counters. Changing a limit's period drops its stored count, so the
 new window starts over at the first request; letting a window pass also starts
 over.
 
+Automatic searches also rank and group indexers (`search.rank_automatic_indexers`,
+see [07-release-scoring.md](07-release-scoring.md), "Automatic indexer
+ranking"). While the setting is on, automatic queries and grabs keep part of
+an indexer's limit free for manual searches and grabs: a limit of 2 or more
+keeps a fifth rounded down, at least one slot. The skip message names the
+reserved share. Manual searches and grabs still use the whole limit.
+
 The indexer's `request_timeout_seconds` (1 to 300, default 30) bounds every
 request made through its client: caps, search, RSS, test and the release
 file download. A request that times out fails as unavailable and follows

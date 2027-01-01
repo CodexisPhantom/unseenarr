@@ -33,6 +33,7 @@ const search: SearchSettings = {
 	minimumSeeders: 1,
 	missingRunLimit: 10,
 	missingSearchDelayMs: 1000,
+	rankAutomaticIndexers: true,
 	overridden: []
 };
 
@@ -105,11 +106,29 @@ describe('searchChanges', () => {
 	it('sends only the changed field and ignores overrides', () => {
 		const settings = { ...search, overridden: ['minimumSeeders'] };
 		expect(
-			searchChanges({ minimumSeeders: 3, missingRunLimit: 5, missingSearchDelayMs: 250 }, settings)
+			searchChanges(
+				{
+					minimumSeeders: 3,
+					missingRunLimit: 5,
+					missingSearchDelayMs: 250,
+					rankAutomaticIndexers: true
+				},
+				settings
+			)
 		).toEqual({
 			missingRunLimit: 5,
 			missingSearchDelayMs: 250
 		});
+	});
+
+	it('sends a changed ranking switch and respects its override', () => {
+		expect(
+			searchChanges({ ...searchDraftOf(search), rankAutomaticIndexers: false }, search)
+		).toEqual({ rankAutomaticIndexers: false });
+		const overridden = { ...search, overridden: ['rankAutomaticIndexers'] };
+		expect(
+			searchChanges({ ...searchDraftOf(overridden), rankAutomaticIndexers: false }, overridden)
+		).toEqual({});
 	});
 });
 
@@ -266,7 +285,18 @@ describe('syncDraft', () => {
 
 	it('loads the first settings snapshot', () => {
 		expect(
-			syncDraft({ minimumSeeders: null, missingRunLimit: null, missingSearchDelayMs: null }, null, search, searchDraftOf, searchChanges)
+			syncDraft(
+				{
+					minimumSeeders: null,
+					missingRunLimit: null,
+					missingSearchDelayMs: null,
+					rankAutomaticIndexers: true
+				},
+				null,
+				search,
+				searchDraftOf,
+				searchChanges
+			)
 		).toEqual(searchDraftOf(search));
 	});
 });

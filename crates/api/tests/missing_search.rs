@@ -138,7 +138,7 @@ impl App {
         cookie.unwrap()
     }
 
-    async fn add_indexer(&self, server: &MockServer) {
+    async fn add_indexer(&self, server: &MockServer) -> i32 {
         let (status, reply) = self
             .owner(
                 Method::POST,
@@ -147,6 +147,19 @@ impl App {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
+        i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
+    }
+
+    async fn add_named_indexer(&self, server: &MockServer, name: &str) -> i32 {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                "/api/v1/indexers",
+                Some(json!({ "name": name, "url": server.uri(), "apiKey": KEY })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
     }
 
     async fn add_client(&self, server: &MockServer) {
@@ -2321,4 +2334,292 @@ async fn wanted_show_without_profile_lists_and_searches_with_null_profile_id() {
     assert_eq!(reply["searched"], 1, "{reply}");
     assert_eq!(reply["grabbed"], 1, "{reply}");
     assert_eq!(downloads(&app).await.len(), 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_ranking_history(
+    app: &App,
+    indexer_id: i32,
+    quality_id: i32,
+    results: bool,
+    accepted: bool,
+    cutoff: bool,
+    searched_at: &str,
+    result_at: Option<&str>,
+) {
+    for _ in 0..3 {
+        db::indexer_ranking::record(
+            &app.state.db,
+            &db::indexer_ranking::Outcome {
+                indexer_id,
+                media_kind: db::indexer_ranking::MediaKind::Movie,
+                quality_id,
+                result_searches: results,
+                accepted_searches: accepted,
+                cutoff_searches: cutoff,
+                searched_at: searched_at.to_owned(),
+                result_at: result_at.map(str::to_owned),
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+async fn endpoint_requests(server: &MockServer, endpoint: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "t" && value == endpoint)
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn automatic_search_stops_after_the_best_ranked_group_meets_the_cutoff() {
+    let _serial = SERIAL.lock().await;
+    let good = MockServer::start().await;
+    let bad = MockServer::start().await;
+    mount_indexer(&good, 1).await;
+    mount_indexer(&bad, 0).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    let good_id = app.add_indexer(&good).await;
+    let bad_id = app.add_named_indexer(&bad, "Beta").await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    let recent = db::now();
+    let cutoff_quality = unseenarr_core::quality::Quality::Bluray1080p.id();
+    record_ranking_history(
+        &app,
+        good_id,
+        cutoff_quality,
+        true,
+        true,
+        true,
+        &recent,
+        Some(&recent),
+    )
+    .await;
+    record_ranking_history(&app, bad_id, 0, false, false, false, &recent, None).await;
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(endpoint_requests(&good, "movie").await, 1);
+    assert_eq!(endpoint_requests(&bad, "movie").await, 0);
+    assert!(
+        bad.received_requests().await.unwrap_or_default().is_empty(),
+        "the skipped indexer received no request"
+    );
+}
+
+#[tokio::test]
+async fn automatic_search_tries_a_new_indexer_before_a_proven_one() {
+    let _serial = SERIAL.lock().await;
+    let proven = MockServer::start().await;
+    let new = MockServer::start().await;
+    mount_indexer(&proven, 0).await;
+    mount_indexer(&new, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    let proven_id = app.add_named_indexer(&proven, "Proven").await;
+    app.add_indexer(&new).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    let recent = db::now();
+    let cutoff_quality = unseenarr_core::quality::Quality::Bluray1080p.id();
+    record_ranking_history(
+        &app,
+        proven_id,
+        cutoff_quality,
+        true,
+        true,
+        true,
+        &recent,
+        Some(&recent),
+    )
+    .await;
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(endpoint_requests(&new, "movie").await, 1);
+    assert!(
+        proven
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "the cutoff was met by the new indexer trial"
+    );
+}
+
+#[tokio::test]
+async fn an_indexer_with_no_recent_results_gets_a_test_search() {
+    let _serial = SERIAL.lock().await;
+    let old = MockServer::start().await;
+    let proven = MockServer::start().await;
+    mount_indexer(&old, 1).await;
+    mount_indexer(&proven, 0).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    let old_id = app.add_named_indexer(&old, "Old").await;
+    let proven_id = app.add_named_indexer(&proven, "Proven").await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    record_ranking_history(
+        &app,
+        old_id,
+        0,
+        false,
+        false,
+        false,
+        "2020-01-01T00:00:00.000Z",
+        None,
+    )
+    .await;
+    let recent = db::now();
+    let cutoff_quality = unseenarr_core::quality::Quality::Bluray1080p.id();
+    record_ranking_history(
+        &app,
+        proven_id,
+        cutoff_quality,
+        true,
+        true,
+        true,
+        &recent,
+        Some(&recent),
+    )
+    .await;
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(endpoint_requests(&old, "movie").await, 1);
+    assert!(
+        proven
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "the periodic test search ran before the proven indexer"
+    );
+}
+
+#[tokio::test]
+async fn turning_ranking_off_searches_every_indexer() {
+    let _serial = SERIAL.lock().await;
+    let good = MockServer::start().await;
+    let bad = MockServer::start().await;
+    mount_indexer(&good, 1).await;
+    mount_indexer(&bad, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    let good_id = app.add_indexer(&good).await;
+    let bad_id = app.add_named_indexer(&bad, "Beta").await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    let recent = db::now();
+    let cutoff_quality = unseenarr_core::quality::Quality::Bluray1080p.id();
+    record_ranking_history(
+        &app,
+        good_id,
+        cutoff_quality,
+        true,
+        true,
+        true,
+        &recent,
+        Some(&recent),
+    )
+    .await;
+    record_ranking_history(&app, bad_id, 0, false, false, false, &recent, None).await;
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/search",
+            Some(json!({ "rankAutomaticIndexers": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["rankAutomaticIndexers"], false);
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(endpoint_requests(&good, "movie").await, 1);
+    assert_eq!(endpoint_requests(&bad, "movie").await, 1);
+}
+
+#[tokio::test]
+async fn automatic_search_keeps_part_of_a_query_limit_for_manual_search() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 2).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Capped",
+                "url": indexer.uri(),
+                "apiKey": KEY,
+                "queryLimit": 2,
+                "queryLimitPeriod": "hour",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    api::missing_search::run(&app.state).await.unwrap();
+    api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(
+        endpoint_requests(&indexer, "movie").await,
+        1,
+        "automatic searches stop at the reserve"
+    );
+
+    let movie = db::movies::find_movie_by_tmdb_id(&app.state.db, 603)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{}/releases", movie.model.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(
+        endpoint_requests(&indexer, "movie").await,
+        2,
+        "the manual search still uses the reserved slot"
+    );
 }

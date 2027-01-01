@@ -35,6 +35,7 @@ pub mod history;
 pub mod import_exclusions;
 pub mod import_sources;
 pub mod indexer_history;
+pub mod indexer_ranking;
 pub mod indexer_usage;
 pub mod indexers;
 pub mod libraries;
@@ -3709,5 +3710,46 @@ mod tests {
         let columns = table_columns(&db, "indexers").await;
         assert!(!columns.contains(&"prefer_magnet".to_owned()));
         assert!(!columns.contains(&"minimum_seeders".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn m0070_indexer_ranking_migrates_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0070_indexer_ranking")
+            .expect("the indexer ranking migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        assert!(
+            !tables(&db)
+                .await
+                .iter()
+                .any(|name| name == "indexer_ranking")
+        );
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexer_ranking").await;
+        for column in [
+            "indexer_id",
+            "media_kind",
+            "quality_id",
+            "searches",
+            "result_searches",
+            "accepted_searches",
+            "cutoff_searches",
+            "last_searched_at",
+            "last_result_at",
+        ] {
+            assert!(columns.contains(&column.to_owned()), "{column}");
+        }
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !tables(&db)
+                .await
+                .iter()
+                .any(|name| name == "indexer_ranking")
+        );
     }
 }

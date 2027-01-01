@@ -81,6 +81,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0067IndexerLimits),
             Box::new(M0068IndexerSeedGoals),
             Box::new(M0069DefinitionRollbackHash),
+            Box::new(M0070IndexerRanking),
         ]
     }
 }
@@ -4773,5 +4774,56 @@ impl MigrationTrait for M0069DefinitionRollbackHash {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "definitions", "rolled_back_hash").await
+    }
+}
+
+struct M0070IndexerRanking;
+
+impl MigrationName for M0070IndexerRanking {
+    fn name(&self) -> &str {
+        "m0070_indexer_ranking"
+    }
+}
+
+/// Automatic search results per indexer, media kind and accepted quality
+/// (issue #740, docs/04-database.md, "Indexer ranking"). One row holds the
+/// running counts for one indexer and quality so ranking reads a bounded
+/// table instead of scanning the request history.
+#[async_trait::async_trait]
+impl MigrationTrait for M0070IndexerRanking {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS indexer_ranking (
+    indexer_id integer NOT NULL REFERENCES indexers (id) ON DELETE CASCADE,
+    media_kind text NOT NULL CHECK (media_kind IN ('movie', 'show')),
+    quality_id integer NOT NULL DEFAULT 0 CHECK (quality_id >= 0),
+    searches integer NOT NULL DEFAULT 0 CHECK (searches >= 0),
+    result_searches integer NOT NULL DEFAULT 0 CHECK (result_searches >= 0),
+    accepted_searches integer NOT NULL DEFAULT 0 CHECK (accepted_searches >= 0),
+    cutoff_searches integer NOT NULL DEFAULT 0 CHECK (cutoff_searches >= 0),
+    last_searched_at text NOT NULL,
+    last_result_at text,
+    PRIMARY KEY (indexer_id, media_kind, quality_id)
+);
+CREATE INDEX IF NOT EXISTS indexer_ranking_media_idx
+    ON indexer_ranking (media_kind, indexer_id);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS indexer_ranking_media_idx; \
+             DROP TABLE IF EXISTS indexer_ranking",
+        )
+        .await
     }
 }

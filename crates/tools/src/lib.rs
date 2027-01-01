@@ -682,6 +682,7 @@ settings_section!(
         minimum_seeders: Option<i64>,
         missing_run_limit: Option<i64>,
         missing_search_delay_ms: Option<i64>,
+        rank_automatic_indexers: Option<bool>,
     }
 );
 
