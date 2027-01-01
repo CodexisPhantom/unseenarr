@@ -594,12 +594,12 @@ fn duration_seconds(value: Duration) -> u64 {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Ticket {
-    indexer_id: i32,
-    key_id: i32,
-    target: String,
-    file: String,
-    expires_at_ms: u64,
+pub(crate) struct Ticket {
+    pub(crate) indexer_id: i32,
+    pub(crate) key_id: i32,
+    pub(crate) target: String,
+    pub(crate) file: String,
+    pub(crate) expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,26 +652,15 @@ fn signed_download_url(
     ))
 }
 
-/// A signed download link for the search API, valid until `expires_at_ms`.
-/// Returns `None` when the ticket cannot be sealed.
+/// A signed download link for the search API. Returns `None` when the ticket
+/// cannot be sealed.
 pub(crate) fn proxy_download_link(
     state: &AppState,
     base: &str,
     api_key: &str,
-    key_id: i32,
-    indexer_id: i32,
-    target: &str,
-    file: &str,
-    expires_at_ms: u64,
+    ticket: &Ticket,
 ) -> Option<String> {
-    let ticket = Ticket {
-        indexer_id,
-        key_id,
-        target: target.to_owned(),
-        file: file.to_owned(),
-        expires_at_ms,
-    };
-    signed_download_url(state, base, api_key, &ticket).ok()
+    signed_download_url(state, base, api_key, ticket).ok()
 }
 
 fn xml_escape(value: &str) -> String {

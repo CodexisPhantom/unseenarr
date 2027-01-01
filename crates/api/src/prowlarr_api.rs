@@ -601,40 +601,19 @@ fn release_resource(
 ) -> Option<ReleaseResource> {
     let title = release.title.trim();
     let file = if title.is_empty() { "release" } else { title };
-    let download_url = release
-        .download_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|target| !target.is_empty())
-        .and_then(|target| {
-            prowlarr_feed::proxy_download_link(
-                links.state,
-                links.base,
-                links.api_key,
-                links.key_id,
-                indexer_id,
-                target,
-                file,
-                links.expires_at_ms,
-            )
-        });
-    let magnet_url = release
-        .magnet_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|target| !target.is_empty())
-        .and_then(|target| {
-            prowlarr_feed::proxy_download_link(
-                links.state,
-                links.base,
-                links.api_key,
-                links.key_id,
-                indexer_id,
-                target,
-                file,
-                links.expires_at_ms,
-            )
-        });
+    let link = |target: Option<&str>| {
+        let target = target.map(str::trim).filter(|target| !target.is_empty())?;
+        let ticket = prowlarr_feed::Ticket {
+            indexer_id,
+            key_id: links.key_id,
+            target: target.to_owned(),
+            file: file.to_owned(),
+            expires_at_ms: links.expires_at_ms,
+        };
+        prowlarr_feed::proxy_download_link(links.state, links.base, links.api_key, &ticket)
+    };
+    let download_url = link(release.download_url.as_deref());
+    let magnet_url = link(release.magnet_url.as_deref());
     if download_url.is_none() && magnet_url.is_none() {
         return None;
     }
