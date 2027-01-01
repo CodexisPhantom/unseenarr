@@ -268,7 +268,10 @@ fn xml(body: &str) -> ResponseTemplate {
         .set_body_string(body)
 }
 
-fn feed(items: &[(&str, &str, u64, Option<&str>, Option<&str>)]) -> String {
+/// Title, GUID, size, download URL and info hash of one feed item.
+type FeedItem<'a> = (&'a str, &'a str, u64, Option<&'a str>, Option<&'a str>);
+
+fn feed(items: &[FeedItem<'_>]) -> String {
     let mut body = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
