@@ -1177,7 +1177,7 @@ async fn download_inner(
             ));
         }
     };
-    if let Some(limit) = indexer_limits::reserve_grab(state, &model) {
+    if let Some(limit) = indexer_limits::reserve_grab(state, &model, false) {
         let retry = seconds_until_text(&limit.available_again).unwrap_or(60);
         return Err(FeedError::too_many(limit.message, retry));
     }
@@ -1224,6 +1224,8 @@ async fn download_inner(
         group: None,
         password_protected: None,
         indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
     };
     let started = Instant::now();
     match client.download_release(&release).await {
