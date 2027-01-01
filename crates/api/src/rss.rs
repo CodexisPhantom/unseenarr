@@ -239,7 +239,8 @@ async fn fetch_feed(
             categories.push(id);
         }
     }
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    let mut factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    factory.prepare_definitions(state, &[model]).await;
     let client = factory
         .build(state, model, api_key.expose())
         .map_err(|error| IndexerFailure::not_retryable(error.message()))?;

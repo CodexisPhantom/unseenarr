@@ -1202,3 +1202,66 @@ async fn a_socks4_proxy_routes_indexer_requests() {
     assert!(seen.iter().any(|line| line.contains("t=caps")), "{seen:?}");
     assert!(seen.iter().any(|line| line.contains("t=movie")), "{seen:?}");
 }
+
+#[tokio::test]
+async fn cardigann_indexer_uses_its_assigned_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let body = crate::definition_support::html_feed(
+        "The.Matrix.1999.1080p.BluRay.x264-ALPHA",
+        "1",
+        "10 GB",
+        "50",
+        "2026-11-22T18:30:00Z",
+    );
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buffer[..read]);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                log.lock().unwrap().push(line);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let app = App::new().await;
+    let created = create_proxy(&app, "Definition proxy", &format!("http://{addr}"), true).await;
+    let proxy_id = created["id"].as_i64().unwrap();
+    let yaml = crate::definition_support::DEFINITION
+        .replace("  - https://tracker.test/", "  - http://tracker.test/");
+    crate::definition_support::store_definition(&app.state, "tracker", &yaml).await;
+    let indexer_id = crate::definition_support::add_indexer(
+        &app.state,
+        "Public Tracker",
+        "tracker",
+        &MockServer::start().await,
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: db::entities::indexers::ActiveModel = stored.model.into();
+    active.url = Set("http://tracker.test/".into());
+    active.proxy_id = Set(Some(proxy_id as i32));
+    active.update(&app.state.db).await.unwrap();
+
+    let (status, reply) = test_indexer(&app, i64::from(indexer_id)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.as_slice(), ["GET http://tracker.test/search HTTP/1.1"]);
+}

@@ -95,6 +95,7 @@ fn clone_error(error: &IndexerError) -> IndexerError {
             retry_after: *retry_after,
         },
         IndexerError::Unsupported(reason) => IndexerError::Unsupported(reason.clone()),
+        IndexerError::Definition(reason) => IndexerError::Definition(reason.clone()),
         IndexerError::Unavailable(reason) => IndexerError::Unavailable(reason.clone()),
     }
 }

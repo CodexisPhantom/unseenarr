@@ -469,7 +469,9 @@ pub async fn search_releases(
         .iter()
         .map(|indexer| indexer.model.proxy_id)
         .collect();
-    let factory = IndexerFactory::new(&state, proxy_ids).await;
+    let mut factory = IndexerFactory::new(&state, proxy_ids).await;
+    let models: Vec<_> = selected.iter().map(|indexer| &indexer.model).collect();
+    factory.prepare_definitions(&state, &models).await;
     let backoff_now = Utc::now();
     let total = selected.len();
     let (sender, receiver) = mpsc::unbounded_channel::<StreamEvent>();

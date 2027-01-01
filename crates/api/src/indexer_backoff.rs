@@ -91,9 +91,10 @@ impl IndexerFailure {
                 retry_after,
                 ..
             } => (*retry_after, *status >= 500),
-            IndexerError::Url(_) | IndexerError::ApiKey | IndexerError::Unsupported(_) => {
-                (None, false)
-            }
+            IndexerError::Url(_)
+            | IndexerError::ApiKey
+            | IndexerError::Unsupported(_)
+            | IndexerError::Definition(_) => (None, false),
         };
         Self {
             message: error.to_string(),

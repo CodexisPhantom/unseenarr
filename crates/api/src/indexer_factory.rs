@@ -15,7 +15,8 @@ use crate::indexer_backoff::pace;
 use crate::proxy::client_for;
 
 /// The stored kinds with an implementation.
-pub(crate) const SUPPORTED_KINDS: &[&str] = &[indexer::TORZNAB, indexer::NEWZNAB];
+pub(crate) const SUPPORTED_KINDS: &[&str] =
+    &[indexer::TORZNAB, indexer::NEWZNAB, indexer::CARDIGANN];
 
 /// Whether a stored kind has an implementation.
 pub(crate) fn is_supported_kind(kind: &str) -> bool {
@@ -54,9 +55,35 @@ pub(crate) fn request_timeout(model: &db::entities::indexers::Model) -> Duration
     Duration::from_secs(u64::try_from(seconds).unwrap_or(30))
 }
 
+async fn load_definition(
+    state: &AppState,
+    definition_id: &str,
+) -> Result<definitions::Definition, String> {
+    let row = match db::definitions::find(&state.db, definition_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(format!("the definition `{definition_id}` is not stored")),
+        Err(error) => {
+            tracing::error!(%error, "indexer definition lookup");
+            return Err("the indexer definition could not be read".to_owned());
+        }
+    };
+    let schema = u32::try_from(row.schema_version)
+        .ok()
+        .and_then(|number| definitions::SchemaVersion::from_number(number).ok())
+        .ok_or_else(|| {
+            format!(
+                "the definition `{definition_id}` has unsupported schema version {}",
+                row.schema_version
+            )
+        })?;
+    definitions::parse_definition(&row.definition_id, schema, &row.content)
+        .map_err(|error| format!("the definition `{definition_id}` could not be parsed: {error}"))
+}
+
 /// The proxy clients shared by the indexers of one search or sync run.
 pub(crate) struct IndexerFactory {
     clients: HashMap<i32, Result<OutboundClient, Problem>>,
+    definitions: HashMap<String, Result<definitions::Definition, String>>,
 }
 
 impl IndexerFactory {
@@ -83,7 +110,32 @@ impl IndexerFactory {
             };
             clients.insert(proxy_id, client);
         }
-        Self { clients }
+        Self {
+            clients,
+            definitions: HashMap::new(),
+        }
+    }
+
+    /// Loads and parses the stored definitions the run's cardigann indexers
+    /// need, once per definition id.
+    pub(crate) async fn prepare_definitions(
+        &mut self,
+        state: &AppState,
+        models: &[&db::entities::indexers::Model],
+    ) {
+        for model in models {
+            if model.kind != indexer::CARDIGANN {
+                continue;
+            }
+            let Some(definition_id) = model.definition_id.as_deref() else {
+                continue;
+            };
+            if self.definitions.contains_key(definition_id) {
+                continue;
+            }
+            let loaded = load_definition(state, definition_id).await;
+            self.definitions.insert(definition_id.to_owned(), loaded);
+        }
     }
 
     pub(crate) fn check_kind(kind: &str) -> Result<(), BuildError> {
@@ -123,6 +175,31 @@ impl IndexerFactory {
                 indexer::NewznabIndexer::new(http, &model.url, api_key, min_delay, pacer)
                     .with_timeout(timeout),
             )),
+            indexer::CARDIGANN => {
+                let Some(definition_id) = model.definition_id.as_deref() else {
+                    return Err(BuildError::Unsupported(format!(
+                        "the indexer `{}` has no definition",
+                        model.name
+                    )));
+                };
+                let definition = match self.definitions.get(definition_id) {
+                    Some(Ok(definition)) => definition.clone(),
+                    Some(Err(message)) => return Err(BuildError::Unsupported(message.clone())),
+                    None => {
+                        return Err(BuildError::Unsupported(format!(
+                            "the definition `{definition_id}` was not prepared for this run"
+                        )));
+                    }
+                };
+                let settings = std::collections::HashMap::new();
+                let client = definitions::DefinitionIndexer::new(
+                    definition, &model.url, &settings, http, min_delay, pacer,
+                )
+                .map_err(|error| BuildError::Unsupported(error.to_string()))?
+                .with_timeout(timeout)
+                .with_name(model.name.clone());
+                Ok(Box::new(client))
+            }
             _ => Err(BuildError::Unsupported(format!(
                 "unsupported indexer kind `{}`",
                 model.kind
@@ -137,10 +214,11 @@ mod tests {
     use unseenarr_core::indexer::{NEWZNAB, TORZNAB};
 
     #[test]
-    fn supported_kinds_are_torznab_and_newznab() {
+    fn supported_kinds_are_torznab_newznab_and_cardigann() {
         assert!(is_supported_kind(TORZNAB));
         assert!(is_supported_kind(NEWZNAB));
-        assert!(!is_supported_kind("cardigann"));
+        assert!(is_supported_kind(indexer::CARDIGANN));
+        assert!(!is_supported_kind("other"));
         assert!(!is_supported_kind(""));
     }
 

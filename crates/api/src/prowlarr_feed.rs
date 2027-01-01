@@ -1099,7 +1099,8 @@ async fn ready_client(
             error.message(),
         ));
     }
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    let mut factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    factory.prepare_definitions(state, &[model]).await;
     match factory.build(state, model, api_key_secret.expose()) {
         Ok(client) => Ok(client),
         Err(BuildError::Proxy(problem)) => Err(FeedError::new(
