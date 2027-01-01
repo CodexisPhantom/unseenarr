@@ -638,8 +638,11 @@ async fn send_standalone_to_client(
     }
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
     let contacts_indexer = delivery_contacts_indexer(release, indexer.as_ref());
+    let keep_for_manual = source == db::indexer_history::Source::Automatic
+        && crate::indexer_ranking::enabled(state).await;
     if let Some(stored) = indexer.as_ref()
-        && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
+        && let Some(limit) =
+            crate::indexer_limits::reserve_grab(state, &stored.model, keep_for_manual)
     {
         let mut problem = Problem::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1076,8 +1079,11 @@ async fn send_to_client_inner(
     // starts, so it neither spends an attempt nor writes a grab history row.
     let connected = connect(state, &client.model).map_err(GrabFailure::stop)?;
     let contacts_indexer = delivery_contacts_indexer(release, indexer.as_ref());
+    let keep_for_manual = source == db::indexer_history::Source::Automatic
+        && crate::indexer_ranking::enabled(state).await;
     if let Some(stored) = indexer.as_ref()
-        && let Some(limit) = crate::indexer_limits::reserve_grab(state, &stored.model)
+        && let Some(limit) =
+            crate::indexer_limits::reserve_grab(state, &stored.model, keep_for_manual)
     {
         let mut problem = Problem::new(
             StatusCode::TOO_MANY_REQUESTS,

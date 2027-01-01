@@ -7426,6 +7426,8 @@ export interface components {
              *     are read-only: a change is refused with 409 `setting_overridden`.
              */
             overridden: string[];
+            /** @description Rank indexers for automatic searches by past results (issue #740). */
+            rankAutomaticIndexers: boolean;
         };
         /** @description A field that is absent keeps the stored value. */
         SearchSettingsPatch: {
@@ -7435,6 +7437,7 @@ export interface components {
             missingRunLimit?: number | null;
             /** Format: int64 */
             missingSearchDelayMs?: number | null;
+            rankAutomaticIndexers?: boolean | null;
         };
         /** @description What one search did. */
         SearchSummary: {

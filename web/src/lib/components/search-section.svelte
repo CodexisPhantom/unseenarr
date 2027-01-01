@@ -7,6 +7,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
+	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
@@ -33,7 +34,8 @@
 	let draft = $state<SearchDraft>({
 		minimumSeeders: 1,
 		missingRunLimit: 10,
-		missingSearchDelayMs: 1000
+		missingSearchDelayMs: 1000,
+		rankAutomaticIndexers: true
 	});
 	let loaded: SearchSettings | null = null;
 	let failure = $state('');
@@ -57,6 +59,7 @@
 			minimumSeeders?: number;
 			missingRunLimit?: number;
 			missingSearchDelayMs?: number;
+			rankAutomaticIndexers?: boolean;
 		}) => {
 			const { data, error } = await api.PUT('/api/v1/settings/search', { body: patch });
 			if (error) throw problemError(error);
@@ -102,6 +105,26 @@
 				save.mutate(body);
 			}}
 		>
+			<div class="grid gap-2">
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-1">
+						<Label for="search-rank-indexers">Rank indexers for automatic searches</Label>
+						<p class="text-xs text-muted-foreground">
+							Automatic searches try the indexers most likely to answer first and stop once a
+							release meets the cutoff. Part of each indexer limit stays free for manual searches and
+							grabs.
+						</p>
+					</div>
+					<Switch
+						id="search-rank-indexers"
+						bind:checked={draft.rankAutomaticIndexers}
+						disabled={!manage || current.overridden.includes('rankAutomaticIndexers')}
+					/>
+				</div>
+				{#if current.overridden.includes('rankAutomaticIndexers')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
+			</div>
 			<div class="grid gap-2">
 				<Label for="search-minimum-seeders">Minimum seeders</Label>
 				<Input

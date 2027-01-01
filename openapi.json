@@ -25105,6 +25105,7 @@
           "minimumSeeders",
           "missingRunLimit",
           "missingSearchDelayMs",
+          "rankAutomaticIndexers",
           "overridden"
         ],
         "properties": {
@@ -25129,6 +25130,10 @@
               "type": "string"
             },
             "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "rankAutomaticIndexers": {
+            "type": "boolean",
+            "description": "Rank indexers for automatic searches by past results (issue #740)."
           }
         }
       },
@@ -25156,6 +25161,12 @@
               "null"
             ],
             "format": "int64"
+          },
+          "rankAutomaticIndexers": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },

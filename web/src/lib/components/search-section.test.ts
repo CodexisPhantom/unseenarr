@@ -18,6 +18,7 @@ const settings: SearchSettings = {
 	minimumSeeders: 1,
 	missingRunLimit: 10,
 	missingSearchDelayMs: 1000,
+	rankAutomaticIndexers: true,
 	overridden: []
 };
 
@@ -85,6 +86,18 @@ describe('SearchSection', () => {
 		await vi.waitFor(() =>
 			expect(put).toHaveBeenCalledWith('/api/v1/settings/search', {
 				body: { missingRunLimit: 5 }
+			})
+		);
+	});
+
+	it('sends the changed indexer ranking switch', async () => {
+		await renderWith();
+		await fireEvent.click(screen.getByLabelText('Rank indexers for automatic searches'));
+		await fireEvent.submit(formOf());
+
+		await vi.waitFor(() =>
+			expect(put).toHaveBeenCalledWith('/api/v1/settings/search', {
+				body: { rankAutomaticIndexers: false }
 			})
 		);
 	});
