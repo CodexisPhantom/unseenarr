@@ -220,7 +220,7 @@ off, as in Radarr.
   showing it as met while the client still lists it; once it is gone, it
   leaves the page and never raises a disappeared alert. A torrent Unseenarr
   removes itself (the completed sweep, a confirmed queue removal or a failed
-  insert rollback) is closed the same way before the delete. If storing met
+  insert rollback) is closed the same way and raises no alert. If storing met
   fails, the sweep logs it and skips that torrent's removal, so a missing
   write cannot become a false alarm on a later poll. A later grab of the same
   hash inserts a new row with no met or seen flag, so a stricter obligation
