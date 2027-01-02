@@ -459,6 +459,21 @@ calling app as the source. Feed searches and downloads use the whole limit,
 like manual searches and grabs, and do not keep the manual reserve. See
 [14-compatibility.md](14-compatibility.md), section E.
 
+## Prowlarr v1 API (issue #732)
+
+A read-only subset of Prowlarr's v1 API is served at `/prowlarr/api/v1` for
+companion tools that read the indexer list or search through Prowlarr's own
+API instead of a Torznab feed. It serves `GET /system/status`, `GET
+/indexer`, `GET /indexer/{id}`, `GET /indexerstatus` and `GET /search`. The
+API key is accepted as `X-Api-Key` or `?apikey=`, requires `indexers:read`
+for the reads and `search:run` for search, and download links need
+`release:grab` like the per-indexer feeds. Secret indexer fields carry
+Prowlarr's `********` mask. Search runs the selected enabled indexers in
+parallel, applies limits, back-off and history, returns signed proxy links
+instead of tracker URLs, and leaves unsupported paths and methods at `404`.
+The supported tools, endpoint table, mapped fields and pinned OpenAPI
+schema are in [14-compatibility.md](14-compatibility.md), section F.
+
 ## Newznab (M9)
 
 | | |

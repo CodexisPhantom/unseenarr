@@ -913,7 +913,7 @@ fn canonical_route_path(path: &str) -> String {
 /// Lowercases the URI path and removes trailing slashes (except `/`), leaving
 /// the query string untouched so case-sensitive query values (like `apikey` or
 /// search terms) are preserved.
-fn lowercase_uri_path(uri: &Uri) -> Uri {
+pub(crate) fn lowercase_uri_path(uri: &Uri) -> Uri {
     let path = uri.path();
     let trimmed = path.trim_end_matches('/');
     let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
