@@ -1,0 +1,78 @@
+[
+  {
+    "enableRss": true,
+    "enableAutomaticSearch": true,
+    "enableInteractiveSearch": true,
+    "supportsRss": true,
+    "supportsSearch": true,
+    "protocol": "torrent",
+    "priority": 40,
+    "downloadClientId": 0,
+    "name": "Existing Tracker",
+    "fields": [
+      {
+        "order": 0,
+        "name": "baseUrl",
+        "label": "URL",
+        "value": "https://tracker.example/api",
+        "type": "textbox",
+        "advanced": false,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 1,
+        "name": "apiPath",
+        "label": "API Path",
+        "helpText": "Path to the api, usually /api",
+        "value": "/api",
+        "type": "textbox",
+        "advanced": true,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 2,
+        "name": "apiKey",
+        "label": "API Key",
+        "value": "********",
+        "type": "textbox",
+        "advanced": false,
+        "privacy": "apiKey",
+        "isFloat": false
+      },
+      {
+        "order": 3,
+        "name": "categories",
+        "label": "Categories",
+        "helpText": "Drop down list, leave blank to disable standard/daily shows",
+        "value": [
+          2000,
+          2040
+        ],
+        "type": "select",
+        "advanced": false,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 4,
+        "name": "minimumSeeders",
+        "label": "Minimum Seeders",
+        "value": 5,
+        "type": "number",
+        "advanced": true,
+        "privacy": "normal",
+        "isFloat": false
+      }
+    ],
+    "implementationName": "Torznab",
+    "implementation": "Torznab",
+    "configContract": "TorznabSettings",
+    "infoLink": "https://wiki.servarr.com/whisparr/supported#torznab",
+    "tags": [
+      2
+    ],
+    "id": 4
+  }
+]

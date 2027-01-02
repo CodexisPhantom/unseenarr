@@ -372,6 +372,7 @@ async fn add_tagged_indexer(state: &AppState, server: &MockServer, tags: Vec<i32
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags,
         },
     )
@@ -413,6 +414,7 @@ async fn add_indexer_kind(
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -448,6 +450,7 @@ async fn add_spaced_indexer(state: &AppState, server: &MockServer, seconds: i32)
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -1780,6 +1783,7 @@ async fn manual_tv_search_groups_same_info_hash_from_two_indexers() {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -1880,6 +1884,7 @@ async fn manual_season_search_groups_same_pack_and_grabs_the_alternate_source() 
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -2022,6 +2027,7 @@ async fn tv_proper_and_v2_do_not_group_with_the_original() {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -9500,6 +9506,7 @@ async fn a_failed_tv_download_retry_skips_an_indexer_with_automatic_search_off()
             enable_rss: true,
             enable_automatic_search: false,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -9840,4 +9847,58 @@ async fn a_query_limit_skips_a_tv_search_without_backing_the_indexer_off() {
         .unwrap();
     assert_eq!(indexer.model.consecutive_failures, 0);
     assert!(indexer.model.backoff_until.is_none());
+}
+
+#[tokio::test]
+async fn a_saved_public_definition_answers_a_tv_search() {
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-cardigann").await;
+    let tracker = MockServer::start().await;
+    crate::definition_support::mount_tracker(
+        &tracker,
+        crate::definition_support::html_feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "2",
+            "5 GB",
+            "40",
+            "2026-11-22T18:30:00Z",
+        ),
+    )
+    .await;
+    crate::definition_support::store_definition(
+        &app.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    crate::definition_support::add_indexer(
+        &app.state,
+        "Public Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+    let episode_id = episode_ids[1];
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["showId"], show_id);
+    assert_eq!(reply["episodeId"], episode_id);
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["indexerName"], "Public Tracker");
+    assert_eq!(
+        releases[0]["title"],
+        "Example.Show.S01E02.1080p.WEBDL.x264-GRP"
+    );
+    assert_eq!(releases[0]["accepted"], true);
+    assert_eq!(releases[0]["episodeIds"], json!([episode_id]));
 }

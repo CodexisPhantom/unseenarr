@@ -1228,6 +1228,56 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/indexer-apps",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/indexer-apps",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/indexer-apps/{id}",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::PATCH,
+                "/api/v1/indexer-apps/{id}",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/indexer-apps/sync",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/indexer-apps/{id}/sync",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/indexer-apps/{id}/takeover",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/indexer-apps/{id}/takeover-preview",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/indexer-sync",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/indexer-sync",
+                Permission::IndexersManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/download-clients",
                 Permission::ClientsRead
             ),
@@ -1252,6 +1302,7 @@ fn app_router_passes_route_coverage() {
                 Permission::ClientsManage
             ),
             profiles(Method::GET, "/api/v1/queue", Permission::QueueRead),
+            profiles(Method::GET, "/api/v1/seeding", Permission::QueueRead),
             profiles(Method::GET, "/api/v1/history", Permission::QueueRead),
             profiles(
                 Method::DELETE,

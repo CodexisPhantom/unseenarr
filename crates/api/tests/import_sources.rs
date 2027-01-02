@@ -1060,6 +1060,7 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: vec![],
         },
     )

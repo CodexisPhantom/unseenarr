@@ -749,6 +749,13 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+/// Encodes a query component in `encoding` as Prowlarr's `WebUtility.UrlEncode`
+/// does on those bytes: unreserved characters stay, space is `+`, everything
+/// else is `%XX`, and characters the encoding cannot represent become `?`.
+pub(crate) fn url_encode_encoded(input: &str, encoding: &'static Encoding) -> String {
+    url_encode(input, encoding, usize::MAX).unwrap_or_default()
+}
+
 fn url_encode(input: &str, encoding: &'static Encoding, limit: usize) -> Result<String, ()> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut output = String::new();

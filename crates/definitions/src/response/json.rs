@@ -38,7 +38,7 @@ fn compile_json(cache: &mut JsonCache, source: &str) -> Result<Rc<JsonSelector>,
     }
 }
 
-pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadResponse, ResponseError> {
+pub(super) fn parse_root(state: &ParseState<'_>, text: &str) -> Result<Value, ResponseError> {
     let mut limit_state = JsonLimitState { nodes: 0 };
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let root = LimitedJson {
@@ -50,6 +50,52 @@ pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadRespons
     deserializer
         .end()
         .map_err(|error| json_parse_error(&state.definition.id, error))?;
+    Ok(root)
+}
+
+pub(super) fn error(
+    state: &mut ParseState<'_>,
+    root: &Value,
+    block: &crate::model::ErrorBlock,
+) -> Result<Option<String>, ResponseError> {
+    let base = state.base.clone();
+    let selector = state.render(&block.selector, &base, Some("search.error"))?;
+    if selector.trim().is_empty() {
+        return Err(state.selector_error("search.error", "selector is empty"));
+    }
+    let mut cache = JsonCache::new();
+    let compiled = compile_json(&mut cache, &selector)
+        .map_err(|error| state.selector_error("search.error", error.reason))?;
+    state.check_deadline(Some("search.error"))?;
+    let Some(token) = compiled.evaluate(root) else {
+        return Ok(None);
+    };
+    if let Some(message_block) = &block.message {
+        let value = eval_json_block(
+            state,
+            &mut cache,
+            token,
+            message_block,
+            &base,
+            "search.error.message",
+        )?;
+        if let Some(value) = value {
+            let trimmed = value.trim().to_owned();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed));
+            }
+        }
+    }
+    Ok(Some(
+        json_field_value(token)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    ))
+}
+
+pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadResponse, ResponseError> {
+    let root = parse_root(state, text)?;
     let definition = state.definition;
     let rows = &definition.search.rows;
     let base_context = state.base.clone();

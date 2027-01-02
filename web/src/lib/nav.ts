@@ -8,7 +8,7 @@ export interface NavEntry {
 	anyOf: readonly Permission[];
 }
 
-export const navEntries: readonly NavEntry[] = [
+export const navEntries = [
 	{ title: 'Library', path: 'library', anyOf: ['library:read'] },
 	{ title: 'TV shows', path: 'shows', anyOf: ['library:read'] },
 	{ title: 'Calendar', path: 'calendar', anyOf: ['library:read'] },
@@ -23,16 +23,18 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Requests', path: 'requests', anyOf: ['requests:approve'] },
 	{ title: 'Import', path: 'import', anyOf: ['import:run'] },
 	{ title: 'Activity', path: 'activity', anyOf: ['queue:read'] },
+	{ title: 'Seeding', path: 'seeding', anyOf: ['queue:read'] },
 	{
 		title: 'Settings',
 		path: 'settings',
-		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'clients:read', 'library:read', 'ai:manage']
+		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'indexers:manage', 'clients:read', 'library:read', 'ai:manage']
 	},
 	{ title: 'Profiles', path: 'settings/profiles', anyOf: ['profiles:read'] },
 	{ title: 'Quality sizes', path: 'settings/quality-sizes', anyOf: ['profiles:read'] },
 	{ title: 'Custom formats', path: 'settings/custom-formats', anyOf: ['profiles:read'] },
 	{ title: 'TRaSH guides', path: 'settings/trash-guides', anyOf: ['profiles:read'] },
 	{ title: 'Indexers', path: 'settings/indexers', anyOf: ['indexers:read'] },
+	{ title: 'Indexer sync', path: 'settings/indexer-sync', anyOf: ['indexers:manage'] },
 	{ title: 'Notifications', path: 'settings/notifications', anyOf: ['settings:read'] },
 	{ title: 'Language profiles', path: 'settings/language-profiles', anyOf: ['library:read'] },
 	{ title: 'Server addresses', path: 'settings/server-addresses', anyOf: ['settings:manage'] },
@@ -47,7 +49,9 @@ export const navEntries: readonly NavEntry[] = [
 		anyOf: ['system:tasks', 'system:logs', 'system:backup', 'system:audit']
 	},
 	{ title: 'Tasks', path: 'system/tasks', anyOf: ['system:tasks'] }
-];
+] as const satisfies readonly NavEntry[];
+
+export type NavPath = (typeof navEntries)[number]['path'];
 
 /**
  * The entry that owns `relativePath` (the path after the app root, without a
@@ -61,7 +65,7 @@ export function entryFor(relativePath: string): NavEntry | undefined {
 /** Sidebar sections, in display order. Each entry belongs to exactly one. */
 export const navGroups: readonly { title: string; paths: readonly string[] }[] = [
 	{ title: 'Media', paths: ['library', 'shows', 'calendar', 'collections', 'wanted', 'search', 'add', 'import'] },
-	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'approvals', 'my-requests', 'requests', 'activity'] },
+	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'approvals', 'my-requests', 'requests', 'activity', 'seeding'] },
 	{
 		title: 'Configuration',
 		paths: [
@@ -71,6 +75,7 @@ export const navGroups: readonly { title: string; paths: readonly string[] }[] =
 			'settings/custom-formats',
 			'settings/trash-guides',
 			'settings/indexers',
+			'settings/indexer-sync',
 			'settings/notifications',
 			'settings/language-profiles',
 			'settings/server-addresses',

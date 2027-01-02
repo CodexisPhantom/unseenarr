@@ -26,7 +26,9 @@ const allEvents: NotificationEvent[] = [
 	'request_created',
 	'request_approved',
 	'request_denied',
-	'request_fulfilled'
+	'request_fulfilled',
+	'seeding_stopped',
+	'seeding_disappeared'
 ];
 
 const target: NotificationTarget = {
@@ -111,7 +113,9 @@ describe('notification-form-dialog', () => {
 			'Request created',
 			'Request approved',
 			'Request denied',
-			'Request fulfilled'
+			'Request fulfilled',
+			'Seeding stopped',
+			'Seeding disappeared'
 		]) {
 			expect(checkbox(new RegExp(label))).toBeTruthy();
 		}

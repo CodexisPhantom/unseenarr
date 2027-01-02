@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
-use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -290,7 +290,6 @@ async fn mount_qb_torrents(
     ]);
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", "radarr"))
         .respond_with(ResponseTemplate::new(200).set_body_json(payload))
         .mount(server)
         .await;
@@ -1083,7 +1082,6 @@ async fn retry_refreshes_the_content_path_from_the_client() {
     std::fs::write(&moved, b"movie").unwrap();
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", "radarr"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "hash": TORRENT_HASH,
             "name": "The.Matrix.1999.1080p.BluRay",
@@ -1734,5 +1732,217 @@ async fn confirmed_removal_with_an_unreachable_client_leaves_the_row() {
             .state,
         "downloading"
     );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn deleting_a_queue_torrent_keeps_files_a_cross_seed_torrent_uses() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let other = "2222222222222222222222222222222222222222";
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": TORRENT_HASH,
+                "name": "Shared",
+                "category": "radarr",
+                "state": "downloading",
+                "progress": 0.5,
+                "size": 10_000_000_000_i64,
+                "content_path": "/downloads/Shared/Shared.mkv",
+            },
+            {
+                "hash": other,
+                "name": "Shared",
+                "category": "radarr",
+                "state": "uploading",
+                "progress": 1.0,
+                "size": 10_000_000_000_i64,
+                "content_path": "/downloads/Shared/Shared.mkv",
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains(TORRENT_HASH))
+        .and(body_string_contains("deleteFiles=false"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains("deleteFiles=true"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/queue/{}?removeFromClient=true", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn queue_removal_closes_seeding_rows_before_the_client_delete() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, 0.5, 1_000_000, 120, "downloading").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    let download = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+    app.state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_seeding_met BEFORE UPDATE OF seeding_met ON downloads \
+             WHEN NEW.seeding_met = 1 BEGIN SELECT RAISE(ABORT, 'met write failed'); END",
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!(
+                "/api/v1/queue/{}?removeFromClient=true&confirm=true",
+                download.id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "downloading"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn queue_removal_restores_seeding_state_when_the_client_delete_fails() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, 0.5, 1_000_000, 120, "downloading").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7_200), SeedRule::Both).expect("obligation");
+    let download = db::downloads::create_with_client_item_added_flags_and_obligation(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        false,
+        &[],
+        Some(&obligation),
+    )
+    .await
+    .unwrap();
+    app.state
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE downloads SET seeding_seen = 0, seeding_met = 0, \
+             seeding_alert = 'seeding_stopped' WHERE id = {}",
+            download.id
+        ))
+        .await
+        .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!(
+                "/api/v1/queue/{}?removeFromClient=true&confirm=true",
+                download.id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let row = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "downloading");
+    assert!(!row.seeding_seen);
+    assert!(!row.seeding_met);
+    assert_eq!(row.seeding_alert.as_deref(), Some("seeding_stopped"));
     server.verify().await;
 }

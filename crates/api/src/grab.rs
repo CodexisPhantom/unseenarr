@@ -1586,7 +1586,7 @@ async fn definition_seed_minimums(
 
 /// Builds the seeding obligation stored with a torrent grab (issue #738):
 /// the feed or definition minimum, overridden by the indexer's seed rules.
-async fn grab_seed_obligation(
+pub(crate) async fn grab_seed_obligation(
     state: &AppState,
     release: &CachedRelease,
     indexer: Option<&db::indexers::Indexer>,
@@ -1632,7 +1632,7 @@ async fn grab_seed_obligation(
 
 /// Sends the indexer's seed goals to qBittorrent for a torrent the grab just
 /// added (issue #725). A refusal is logged without failing the grab.
-async fn apply_seed_goals(
+pub(crate) async fn apply_seed_goals(
     qbittorrent: &QbClient,
     hash: &str,
     indexer: &db::entities::indexers::Model,
@@ -1729,7 +1729,7 @@ async fn fetch_delivery(
     let api_key = decrypt(&state.secrets, &indexer.model.api_key).map_err(|_| {
         release_download_problem("the stored API key cannot be read; enter it again")
     })?;
-    let factory = IndexerFactory::new(state, [indexer.model.proxy_id]).await;
+    let factory = IndexerFactory::new(state, &[&indexer.model]).await;
     let client = factory
         .build(state, &indexer.model, api_key.expose())
         .map_err(|error| release_download_problem(&error.message()))?;
@@ -2186,10 +2186,28 @@ async fn settle_insert_failure(
     }
     match added_by_grab {
         AddedByGrab::Yes => {
+            let kind = match connected {
+                ConnectedClient::Qbittorrent(_) => "qbittorrent",
+                ConnectedClient::Sabnzbd(_) => "sabnzbd",
+            };
+            if let Err(error) = db::downloads::close_seeding_for_client_item(
+                &state.db,
+                client_id,
+                kind,
+                client_download_id,
+            )
+            .await
+            {
+                tracing::error!(
+                    %error,
+                    "could not close seeding rows before taking the release back; leaving the item in the client"
+                );
+                return failed(insert_error);
+            }
             let ids = [client_download_id.to_owned()];
             let taken_back = match connected {
                 ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
-                    .delete(category, &ids, true, |_| true)
+                    .delete_keeping_shared_files(category, &ids, |_| true)
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string()),

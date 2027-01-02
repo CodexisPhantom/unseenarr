@@ -502,6 +502,7 @@ async fn link_indexer(app: &App, name: &str, definition_id: &str) -> i64 {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             minimum_delay_seconds: 0,
             query_limit: 0,
             query_limit_period: "day".to_owned(),

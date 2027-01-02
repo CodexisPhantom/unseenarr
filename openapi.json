@@ -4453,6 +4453,484 @@
         "x-permission": "import:run"
       }
     },
+    "/api/v1/indexer-apps": {
+      "get": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Lists the app entries.",
+        "operationId": "list_apps",
+        "responses": {
+          "200": {
+            "description": "The app entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IndexerApp"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      },
+      "post": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Adds an app entry and creates the feed API key it uses.",
+        "operationId": "create_app",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewIndexerApp"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerApp"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another app has this name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexer-apps/sync": {
+      "post": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Syncs every app entry. An app that fails does not stop the others.",
+        "operationId": "sync_all",
+        "responses": {
+          "200": {
+            "description": "What the sync changed in each app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkSyncReport"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexer-apps/{id}": {
+      "delete": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Deletes an app entry, its links and the feed API key it generated. The\nfeeds in the app stay where they are.",
+        "operationId": "delete_app",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App entry id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      },
+      "patch": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Changes an app entry. It keeps its id, kind and feed key.",
+        "operationId": "update_app",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App entry id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerAppPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerApp"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another app has this name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexer-apps/{id}/sync": {
+      "post": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Syncs one app entry now.",
+        "operationId": "sync_one",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App entry id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the sync changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncReport"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A stored key cannot be read, or the base URL is unknown",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The app did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexer-apps/{id}/takeover": {
+      "post": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Takes over the selected Prowlarr-created feeds: each becomes a feed of\nthis server and is linked so later syncs manage it.",
+        "operationId": "takeover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App entry id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakeoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The feeds that were taken over",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverReport"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A selected feed cannot be taken over",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The app did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
+    "/api/v1/indexer-apps/{id}/takeover-preview": {
+      "get": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Lists the Prowlarr-created feeds of one app and the local indexer each\nwould become, without changing anything.",
+        "operationId": "takeover_preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App entry id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The feeds that can be taken over",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverPreview"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The app did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      }
+    },
     "/api/v1/indexers": {
       "get": {
         "tags": [
@@ -10719,6 +11197,62 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/seeding": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Every seeding torrent visible to the caller, filtered by `status` when\ngiven. An unreachable client is reported as `unknown`.",
+        "operationId": "list_seeding",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only items with this status: `open`, `met`, `atRisk` or `unknown`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Seeding torrents and their obligations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SeedingItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:read"
+      }
+    },
     "/api/v1/settings/ai": {
       "get": {
         "tags": [
@@ -11269,6 +11803,98 @@
           }
         },
         "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/indexer-sync": {
+      "get": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "The sync profile settings.",
+        "operationId": "get_indexer_sync_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerSyncSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
+      },
+      "put": {
+        "tags": [
+          "indexer-sync"
+        ],
+        "summary": "Changes the sync profile settings.",
+        "operationId": "update_indexer_sync_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerSyncSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerSyncSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "indexers:manage"
       }
     },
     "/api/v1/settings/logs": {
@@ -16464,6 +17090,43 @@
           }
         }
       },
+      "AppSyncOutcome": {
+        "type": "object",
+        "description": "One app in a bulk sync answer, including a failure that did not stop the\nother apps.",
+        "required": [
+          "appId",
+          "appName",
+          "ok"
+        ],
+        "properties": {
+          "appId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "appName": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SyncReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "AppliedChange": {
         "type": "object",
         "required": [
@@ -17090,6 +17753,21 @@
           "seasonNumber": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "BulkSyncReport": {
+        "type": "object",
+        "description": "The result of syncing every app entry.",
+        "required": [
+          "apps"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AppSyncOutcome"
+            }
           }
         }
       },
@@ -19122,6 +19800,7 @@
           "enableRss",
           "enableAutomaticSearch",
           "enableInteractiveSearch",
+          "enableCrossSeed",
           "tags",
           "createdAt"
         ],
@@ -19156,6 +19835,10 @@
           "enableAutomaticSearch": {
             "type": "boolean",
             "description": "Use this indexer for automatic searches: missing search, search on\nadd and failed-download retry (issue #722)."
+          },
+          "enableCrossSeed": {
+            "type": "boolean",
+            "description": "Use this indexer as a target for cross-seeding (issue #746)."
           },
           "enableInteractiveSearch": {
             "type": "boolean",
@@ -19285,6 +19968,118 @@
           }
         }
       },
+      "IndexerApp": {
+        "type": "object",
+        "description": "One app entry as the API returns it. Neither key is ever returned.",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "url",
+          "hasApiKey",
+          "apiKeyMustBeReentered",
+          "feedKeyMustBeReentered",
+          "categories",
+          "tags",
+          "syncLevel",
+          "createdAt"
+        ],
+        "properties": {
+          "apiKeyMustBeReentered": {
+            "type": "boolean"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "feedKeyMustBeReentered": {
+            "type": "boolean"
+          },
+          "hasApiKey": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastSyncError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastSyncStatus": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "syncLevel": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "IndexerAppPatch": {
+        "type": "object",
+        "description": "Changes an app entry. An absent field keeps the stored value; the kind\nstays. A different URL needs `apiKey`.",
+        "properties": {
+          "apiKey": {
+            "type": "string",
+            "format": "password"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "syncLevel": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "IndexerBulkPatch": {
         "type": "object",
         "description": "Changes the same fields of several indexers at once. An absent field\nkeeps its stored value on every selected indexer.",
@@ -19308,6 +20103,13 @@
               "boolean",
               "null"
             ]
+          },
+          "enableCrossSeed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Use this indexer as a target for cross-seeding (issue #746)."
           },
           "enableInteractiveSearch": {
             "type": [
@@ -19596,6 +20398,13 @@
               "boolean",
               "null"
             ]
+          },
+          "enableCrossSeed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Use this indexer as a target for cross-seeding (issue #746)."
           },
           "enableInteractiveSearch": {
             "type": [
@@ -19909,6 +20718,70 @@
             "items": {
               "$ref": "#/components/schemas/FreeTextRelease"
             }
+          }
+        }
+      },
+      "IndexerSyncSettings": {
+        "type": "object",
+        "required": [
+          "enableRss",
+          "enableAutomaticSearch",
+          "enableInteractiveSearch",
+          "overridden"
+        ],
+        "properties": {
+          "enableAutomaticSearch": {
+            "type": "boolean"
+          },
+          "enableInteractiveSearch": {
+            "type": "boolean"
+          },
+          "enableRss": {
+            "type": "boolean"
+          },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "IndexerSyncSettingsPatch": {
+        "type": "object",
+        "properties": {
+          "enableAutomaticSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableInteractiveSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enableRss": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absent keeps the stored value; `null` clears it."
           }
         }
       },
@@ -22084,6 +22957,10 @@
           "enableAutomaticSearch": {
             "type": "boolean"
           },
+          "enableCrossSeed": {
+            "type": "boolean",
+            "description": "Use this indexer as a target for cross-seeding (issue #746).\nDefaults to false."
+          },
           "enableInteractiveSearch": {
             "type": "boolean"
           },
@@ -22196,6 +23073,60 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "NewIndexerApp": {
+        "type": "object",
+        "description": "What a caller sends to add an app entry. No `Debug`: it holds a key.",
+        "required": [
+          "kind",
+          "name",
+          "url",
+          "apiKey"
+        ],
+        "properties": {
+          "apiKey": {
+            "type": "string",
+            "format": "password",
+            "description": "The app's API key. It is stored encrypted and never returned."
+          },
+          "categories": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Category ids to send to this app. Absent or empty uses no category\nfilter, except that a new app starts with its kind's defaults."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`radarr`, `sonarr`, `lidarr`, `readarr` or `whisparr`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "syncLevel": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`off`, `add_remove` or `full`. Defaults to `off`."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Local indexer tag ids to sync. Empty syncs every enabled indexer."
+          },
+          "url": {
+            "type": "string",
+            "description": "Base URL of the app, such as `http://radarr:7878`."
           }
         }
       },
@@ -22354,7 +23285,7 @@
             "items": {
               "$ref": "#/components/schemas/NotificationEvent"
             },
-            "description": "At least one of `grabbed`, `imported`, `failed` and the request\nevents in [`db::notifications::EVENTS`]. The `radarr_webhook` and\n`sonarr_webhook` kinds only send `grabbed` and `imported`, so the\nother events are rejected for them."
+            "description": "At least one of `grabbed`, `imported`, `failed`, the request events\nand the seeding events in [`db::notifications::EVENTS`]. The\n`radarr_webhook` and `sonarr_webhook` kinds only send `grabbed` and\n`imported`, so the other events are rejected for them."
           },
           "kind": {
             "type": "string",
@@ -22779,7 +23710,9 @@
           "request_created",
           "request_approved",
           "request_denied",
-          "request_fulfilled"
+          "request_fulfilled",
+          "seeding_stopped",
+          "seeding_disappeared"
         ]
       },
       "NotificationTarget": {
@@ -22806,7 +23739,7 @@
             "items": {
               "$ref": "#/components/schemas/NotificationEvent"
             },
-            "description": "`grabbed`, `imported`, `failed` and the request events\n`request_created`, `request_approved`, `request_denied` and\n`request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`\nkinds only send `grabbed` and `imported`."
+            "description": "`grabbed`, `imported`, `failed`, the request events\n`request_created`, `request_approved`, `request_denied` and\n`request_fulfilled`, and the seeding events `seeding_stopped` and\n`seeding_disappeared`. The `radarr_webhook` and `sonarr_webhook`\nkinds only send `grabbed` and `imported`."
           },
           "hasUrl": {
             "type": "boolean",
@@ -25236,6 +26169,154 @@
           }
         }
       },
+      "SeedingItem": {
+        "type": "object",
+        "description": "One torrent Unseenarr added that still has a seeding obligation.",
+        "required": [
+          "id",
+          "releaseTitle",
+          "downloadClientId",
+          "downloadClientName",
+          "torrentHash",
+          "status",
+          "rule"
+        ],
+        "properties": {
+          "downloadClientId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "downloadClientName": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minimumRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "minimumSeedTimeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a movie download, `null` for a show download."
+          },
+          "movieTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movieYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Client-reported upload ratio, null when unknown."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the item is at risk or unknown: `paused`, `stopped`, `missing` or\n`unreachable`. Null otherwise."
+          },
+          "releaseTitle": {
+            "type": "string"
+          },
+          "remainingRatio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Upload ratio still needed, null when unknown or no ratio minimum."
+          },
+          "remainingSeedTimeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seeding seconds still needed, null when unknown or no time minimum."
+          },
+          "rule": {
+            "type": "string",
+            "description": "`either` or `both`."
+          },
+          "seedingTimeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Client-reported seeding time in seconds, null when unknown."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a show download, `null` for a movie download."
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `met`, `atRisk` or `unknown`."
+          },
+          "torrentHash": {
+            "type": "string"
+          },
+          "torrentState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw qBittorrent state, null when the torrent is missing or the client\nis unreachable."
+          }
+        }
+      },
       "SetupRequest": {
         "type": "object",
         "required": [
@@ -26319,6 +27400,64 @@
           }
         }
       },
+      "SyncReport": {
+        "type": "object",
+        "description": "What one sync run changed in one app.",
+        "required": [
+          "appId",
+          "appName",
+          "kind",
+          "created",
+          "updated",
+          "removed",
+          "unchanged",
+          "skipped",
+          "notes"
+        ],
+        "properties": {
+          "appId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "appName": {
+            "type": "string"
+          },
+          "created": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "SyncResult": {
         "type": "object",
         "required": [
@@ -26381,6 +27520,128 @@
           "label": {
             "type": "string",
             "description": "Lower case letters, digits and `-`. Upper case is lowered."
+          }
+        }
+      },
+      "TakeoverCandidate": {
+        "type": "object",
+        "description": "A feed in the app that Prowlarr created and Unseenarr can take over.",
+        "required": [
+          "appIndexerId",
+          "name",
+          "implementation",
+          "protocol",
+          "canTakeOver"
+        ],
+        "properties": {
+          "appIndexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "baseUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "canTakeOver": {
+            "type": "boolean"
+          },
+          "implementation": {
+            "type": "string"
+          },
+          "localIndexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "localIndexerName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          }
+        }
+      },
+      "TakeoverPreview": {
+        "type": "object",
+        "description": "The preview of Prowlarr-created feeds in one app. Nothing is changed.",
+        "required": [
+          "candidates",
+          "notes"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakeoverCandidate"
+            }
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TakeoverReport": {
+        "type": "object",
+        "description": "What a takeover changed.",
+        "required": [
+          "takenOver",
+          "names",
+          "notes",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Feeds that could not be taken over."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "takenOver": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "TakeoverRequest": {
+        "type": "object",
+        "required": [
+          "appIndexerIds"
+        ],
+        "properties": {
+          "appIndexerIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "The app indexer ids to take over, from the preview."
           }
         }
       },

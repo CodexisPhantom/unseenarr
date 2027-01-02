@@ -239,7 +239,7 @@ async fn fetch_feed(
             categories.push(id);
         }
     }
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    let factory = IndexerFactory::new(state, &[model]).await;
     let client = factory
         .build(state, model, api_key.expose())
         .map_err(|error| IndexerFailure::not_retryable(error.message()))?;
@@ -1077,6 +1077,21 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             }
         }
     }
+
+    // RSS results also find matching releases for older completed downloads.
+    // The worker runs off this path, and a cross-seed failure never fails the
+    // RSS run or holds its markers.
+    let feeds: Vec<(i32, String, Vec<IndexerRelease>)> = fetched
+        .iter()
+        .map(|feed| {
+            (
+                feed.indexer_id,
+                feed.indexer_name.clone(),
+                feed.payloads.clone(),
+            )
+        })
+        .collect();
+    crate::cross_seed::trigger_rss(state, feeds).await;
 
     // A run that lost its last usable client must not mark any release seen.
     if has_payloads && !clients.has_usable() {

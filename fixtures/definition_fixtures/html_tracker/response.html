@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Test Tracker</title>
+</head>
+<body>
+  <div id="banner"><a class="banner" href="browse.php?cat=14">Movies</a></div>
+  <table id="results" class="results">
+    <thead>
+      <tr><th>Category</th><th>Title</th><th>Size</th><th>Seeders</th><th>Leechers</th><th>Date</th><th>Flags</th></tr>
+    </thead>
+    <tbody>
+      <tr class="row ad"><td colspan="7">advertisement</td></tr>
+      <tr class="row" data-row="0" id="torrent_1">
+        <td class="cat"><a href="browse.php?cat=14">Movies</a></td>
+        <td class="name"><a href="details.php?id=101" title="Example Release 1080p">Example Release 1080p<span class="tag">FREE</span></a></td>
+        <td class="size">1.5 GB</td>
+        <td class="seeders"><a href="details.php?id=101&amp;seeders=1">12</a></td>
+        <td class="leechers">3</td>
+        <td class="date"><span class="time" data-time="2026-01-02 03:04:05">2 Jan</span></td>
+        <td class="flags"><a class="free" href="?freeleech=1">FREE</a></td>
+      </tr>
+      <tr class="row" data-row="1" id="torrent_2">
+        <td class="cat"><a href="browse.php?cat=20">TV</a></td>
+        <td class="name"><a href="details.php?id=202" title="Another Show 720p">Another Show 720p</a></td>
+        <td class="size">700 MB</td>
+        <td class="seeders"><a href="details.php?id=202&amp;seeders=1">5</a></td>
+        <td class="leechers">1</td>
+        <td class="date"><span class="time" data-time="2026-01-03 04:05:06">3 Jan</span></td>
+        <td class="flags"></td>
+      </tr>
+      <tr class="row hidden"><td colspan="7">hidden</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>

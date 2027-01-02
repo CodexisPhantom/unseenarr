@@ -23,6 +23,8 @@ use crate::scoring::Protocol;
 pub const TORZNAB: &str = "torznab";
 /// Stored kind of a Newznab indexer.
 pub const NEWZNAB: &str = "newznab";
+/// Stored kind of a Cardigann definition indexer.
+pub const CARDIGANN: &str = "cardigann";
 /// Radarr indexer flag for a freeleech release (`G_Freeleech`).
 pub const INDEXER_FLAG_FREELEECH: i32 = 1;
 
@@ -61,6 +63,9 @@ pub enum IndexerError {
     /// (no search mode for it, or a missing required query field). This is
     /// a configuration gap, not a failure of the indexer.
     Unsupported(String),
+    /// A definition rule, an allowlist refusal or the tracker's own error
+    /// block stopped the request. Waiting will not fix it.
+    Definition(String),
     /// No answer, or an answer that is not an indexer feed.
     Unavailable(String),
 }
@@ -87,6 +92,7 @@ impl fmt::Display for IndexerError {
                 ..
             } => write!(f, "the indexer answered HTTP {status}: {description}"),
             Self::Unsupported(reason) => f.write_str(reason),
+            Self::Definition(reason) => f.write_str(reason),
             Self::Unavailable(reason) => write!(f, "the indexer is not available: {reason}"),
         }
     }

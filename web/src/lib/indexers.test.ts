@@ -48,6 +48,7 @@ const indexer: Indexer = {
   enableRss: true,
   enableAutomaticSearch: true,
   enableInteractiveSearch: true,
+  enableCrossSeed: false,
   preferMagnet: true,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
@@ -147,6 +148,7 @@ describe('draftOf', () => {
       enableRss: true,
       enableAutomaticSearch: true,
       enableInteractiveSearch: true,
+      enableCrossSeed: false,
       apiKey: ''
     });
   });
@@ -177,7 +179,8 @@ describe('draftOf', () => {
       enabled: false,
       enableRss: true,
       enableAutomaticSearch: true,
-      enableInteractiveSearch: true
+      enableInteractiveSearch: true,
+      enableCrossSeed: false,
     });
     expect(draftOf(usenetIndexer)).toEqual({
       name: 'NZBgeek',
@@ -204,7 +207,8 @@ describe('draftOf', () => {
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
-      enableInteractiveSearch: true
+      enableInteractiveSearch: true,
+      enableCrossSeed: false,
     });
     expect(draftOf({ ...indexer, kind: 'unknown' }).kind).toBe('torznab');
   });
@@ -380,7 +384,8 @@ describe('requestBody and createRequestBody', () => {
       enabled: false,
       enableRss: true,
       enableAutomaticSearch: true,
-      enableInteractiveSearch: true
+      enableInteractiveSearch: true,
+      enableCrossSeed: false,
     });
     expect(
       createRequestBody({ ...draftOf(usenetIndexer), name: ' Geek ', apiKey: ' nzb-token ' })
@@ -409,7 +414,8 @@ describe('requestBody and createRequestBody', () => {
       enabled: true,
       enableRss: true,
       enableAutomaticSearch: true,
-      enableInteractiveSearch: true
+      enableInteractiveSearch: true,
+      enableCrossSeed: false,
     });
   });
 

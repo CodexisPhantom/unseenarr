@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { activeEntry, entryFor, navEntries, navGroups } from './nav.js';
+import { activeEntry, entryFor, navEntries, navGroups, type NavEntry } from './nav.js';
 
 describe('entryFor', () => {
 	it('matches the first segment only', () => {
@@ -13,6 +13,11 @@ describe('entryFor', () => {
 	it('lists the indexers page for indexers:read only', () => {
 		const entry = navEntries.find((candidate) => candidate.path === 'settings/indexers');
 		expect(entry?.anyOf).toEqual(['indexers:read']);
+	});
+
+	it('lists the indexer sync page for indexers:manage only', () => {
+		const entry = navEntries.find((candidate) => candidate.path === 'settings/indexer-sync');
+		expect(entry?.anyOf).toEqual(['indexers:manage']);
 	});
 
 	it('lists the notifications page for settings:read only', () => {
@@ -112,6 +117,14 @@ describe('entryFor', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
 	});
 
+	it('guards the seeding page with queue:read', () => {
+		expect(entryFor('seeding')).toEqual({
+			title: 'Seeding',
+			path: 'seeding',
+			anyOf: ['queue:read']
+		});
+	});
+
 	it('lists the tasks page for system:tasks only', () => {
 		const entry = navEntries.find((e) => e.path === 'system/tasks');
 		expect(entry).toBeDefined();
@@ -132,7 +145,7 @@ describe('navGroups', () => {
 });
 
 describe('activeEntry', () => {
-	const active = (path: string, entries = navEntries) => activeEntry(path, entries)?.path;
+	const active = (path: string, entries: readonly NavEntry[] = navEntries) => activeEntry(path, entries)?.path;
 
 	it('picks the most specific entry', () => {
 		expect(active('settings')).toBe('settings');

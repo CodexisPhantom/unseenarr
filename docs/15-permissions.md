@@ -27,12 +27,12 @@ in `crates/core` compares this table with the enum.
 | `library:delete` | Remove a movie, with or without files |
 | `search:run` | Start a manual or automatic search, including the free-text search across indexers |
 | `release:grab` | Send a chosen release to a download client; a free-text match to a library movie or show also needs this permission in the target's library |
-| `queue:read` | See downloads and their progress |
+| `queue:read` | See downloads, seeding torrents and their progress |
 | `queue:manage` | Remove, retry or blocklist downloads; confirm a removal with an open seeding obligation; match a failed import to a movie or show, and map a failed TV import's files to episodes; send a free-text release with no library match to a download client |
 | `import:run` | Adopt a library folder; import files from a folder on the server (a download client's local path only with `import:run` in every library); run an import from Radarr/Sonarr/Prowlarr. An import adds new root folders only with `settings:manage` |
 | `subtitles:manage` | Create, edit and delete language profiles; set the language profile of a movie and the default profile; scan for, search, download and delete subtitles (M10) |
 | `indexers:read` | See indexers without secrets |
-| `indexers:manage` | Create, edit, delete and test indexers, including seeding rules |
+| `indexers:manage` | Create, edit, delete and test indexers, including seeding rules; manage indexer sync to companion apps |
 | `clients:read` | See download clients without secrets |
 | `clients:manage` | Create, edit, delete and test download clients |
 | `profiles:read` | See quality profiles, qualities, quality definitions, custom formats and the TRaSH guide browser |
@@ -303,12 +303,12 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `POST /proxies`, `PATCH /proxies/{id}`, `DELETE /proxies/{id}`, `POST /proxies/{id}/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/ai`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention`, `PUT /settings/definitions` | `settings:manage` |
 | `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `POST /import/manual/scan`, `POST /import/manual`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}`, `GET /indexers/history`, `GET /indexers/statistics`, `GET /definitions` | `indexers:read` |
-| `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test`, `POST /indexers/bulk-edit`, `POST /indexers/bulk-delete`, `POST /indexers/test` (including assigning a proxy with `proxyId`), `POST /definitions/sync`, `POST /definitions/{id}/rollback` | `indexers:manage` |
+| `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test`, `POST /indexers/bulk-edit`, `POST /indexers/bulk-delete`, `POST /indexers/test` (including assigning a proxy with `proxyId`), `POST /definitions/sync`, `POST /definitions/{id}/rollback`, `GET/POST /indexer-apps`, `PATCH/DELETE /indexer-apps/{id}`, `POST /indexer-apps/{id}/sync`, `POST /indexer-apps/sync`, `GET /indexer-apps/{id}/takeover-preview`, `POST /indexer-apps/{id}/takeover`, `GET/PUT /settings/indexer-sync` | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search`, `POST /wanted/search`, `GET /releases/search`, `GET /releases/search/options` | `search:run` |
 | `POST /releases/grab` | `release:grab`; a grab without a library match also needs `queue:manage` |
 | `GET /download-clients` | `clients:read` |
 | `POST /download-clients`, `PATCH /download-clients/{id}`, `DELETE /download-clients/{id}`, `POST /download-clients/{id}/test` | `clients:manage` |
-| `GET /queue`, `GET /history` | `queue:read` |
+| `GET /queue`, `GET /seeding`, `GET /history` | `queue:read` |
 | `DELETE /queue/{id}` (including `confirm=true` for an open seeding obligation), `POST /queue/{id}/retry`, `GET /queue/{id}/files`, `GET /blocklist`, `DELETE /blocklist/{id}` | `queue:manage` |
 | `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie and show pickers |
 | `GET /events` | authenticated; events filtered per permission |

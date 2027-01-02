@@ -30,6 +30,14 @@ const NOTIFICATION_EVENT_DETAILS: Record<NotificationEvent, { label: string; hin
   request_fulfilled: {
     label: 'Request fulfilled',
     hint: 'The requested movie or show is now in the library.'
+  },
+  seeding_stopped: {
+    label: 'Seeding stopped',
+    hint: 'A torrent with an open seeding obligation stopped seeding.'
+  },
+  seeding_disappeared: {
+    label: 'Seeding disappeared',
+    hint: 'A torrent with an open seeding obligation left the download client.'
   }
 };
 
@@ -48,7 +56,9 @@ const ARR_EVENTS: Record<NotificationEvent, boolean> = {
   request_created: false,
   request_approved: false,
   request_denied: false,
-  request_fulfilled: false
+  request_fulfilled: false,
+  seeding_stopped: false,
+  seeding_disappeared: false
 };
 
 function isArrEvent(event: NotificationEvent): boolean {

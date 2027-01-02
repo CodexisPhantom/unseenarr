@@ -1,0 +1,38 @@
+{
+  "context": {
+    "config": {
+      "sitelink": "https://tracker.test/"
+    },
+    "keywords": "example",
+    "query": {
+      "Keywords": "example"
+    }
+  },
+  "description": "Hostile definition: the regexp filter exceeds the backtrack limit and fails the read.",
+  "expected": {
+    "droppedRows": 0,
+    "error": {
+      "field": "title",
+      "filter": "regexp",
+      "reason": "regular expression exceeded the backtrack limit"
+    },
+    "rows": [],
+    "skippedRows": [],
+    "totalCount": null
+  },
+  "path": 0,
+  "request": {
+    "body": null,
+    "headers": {
+      "Accept": "text/html"
+    },
+    "method": "GET",
+    "url": "https://tracker.test/search?q=example"
+  },
+  "response": {
+    "contentType": "text/html; charset=UTF-8",
+    "file": "response.html",
+    "status": 200
+  },
+  "schemaVersion": 11
+}

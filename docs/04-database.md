@@ -148,7 +148,7 @@ missing movie.
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
-| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `seed_obligation` json null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
+| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `seed_obligation` json null, `seeding_alert` text null, `seeding_seen` bool default false, `seeding_met` bool default false, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
 | `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
@@ -196,7 +196,17 @@ the import copies them to the file row. Null means the flags are unknown:
 rows written before the migration, files adopted from disk, and files from a
 source that reported no usable flags. An empty array is known to have no
 flags. `downloads.seed_obligation` is written by the grab from the tracker
-minimums and the indexer rules.
+minimums and the indexer rules. `downloads.seeding_alert` stores the last
+seeding alert sent for the row (`seeding_stopped` or `seeding_disappeared`),
+and is cleared when the torrent seeds again or meets its obligation (issue
+#739). `downloads.seeding_seen` records that a sweep saw the torrent in the
+client, so a disappeared alert needs a prior sighting. `downloads.seeding_met`
+records that every obligation of the row was met, or that Unseenarr removed
+the torrent itself, so a later disappearance is not reported as an open
+obligation. The alert fields are written to every row of a shared client
+item, so an older row cannot bring an alert back after the newest row is
+deleted. The `cross_seeds` table carries the same three alert columns for a
+cross-seeded target torrent.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
 stored without a show profile before imports and adoption assigned one. An
@@ -257,6 +267,15 @@ indexer state no minimum. A non-null value that cannot be decoded is treated
 as an open obligation, so automatic cleanup keeps the torrent and manual
 removal asks for confirmation.
 
+Migration `m0075_seeding_alerts` (issue #739) adds `downloads.seeding_alert`,
+`downloads.seeding_seen` and `downloads.seeding_met`, the stored alert state
+used for the seeding page and its notifications.
+
+Migration `m0076_cross_seeding` (issue #746) adds `indexers.enable_cross_seed`
+(off by default), `indexers.cross_seed_enabled_at` (when the switch was last
+turned on, for completion searches) and the `cross_seeds` and
+`cross_seed_sources` tables. See "Cross-seed tables" below.
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -273,6 +292,27 @@ refused with a 409 `no_download_client` problem and nothing is sent.
 A download client's remote path mapping is `remote_path` (the folder as the
 client sees it) and `local_path` (the same folder as Unseenarr sees it). Both are
 set or both are null.
+
+## Indexer sync apps
+
+Created by migration `m0074_indexer_sync` (issue #733).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `indexer_apps` | `id` int PK, `kind` text, `name` text, `url` text, `api_key` text (secret), `categories` json default `[]`, `sync_level` text (`off`, `add_remove`, `full`) default `off`, `feed_api_key` text (secret), `feed_api_key_id` int null FK set null `api_keys`, `last_sync_at` text null, `last_sync_status` text null, `last_sync_error` text null, `created_at`, `updated_at` | unique(`name`); check `sync_level in ('off', 'add_remove', 'full')` |
+| `indexer_app_tags` | `app_id` FK cascade `indexer_apps`, `tag_id` FK cascade `tags` | PK(`app_id`, `tag_id`); index(`tag_id`) |
+| `indexer_app_links` | `app_id` FK cascade `indexer_apps`, `app_indexer_id` int, `indexer_id` int null FK set null `indexers`, `local_indexer_id` int, `local_name` text, `source` text (`created`, `taken_over`), `created_at`, `updated_at` | PK(`app_id`, `app_indexer_id`); unique(`app_id`, `local_indexer_id`); index(`indexer_id`); index(`local_indexer_id`); check `source in ('created', 'taken_over')` |
+
+One `indexer_apps` row is one companion app entry. Both `api_key` and
+`feed_api_key` are encrypted (ADR 0011). The generated feed key is a real
+API key row with `search:run` and `release:grab`; deleting the app entry
+revokes it. `indexer_app_tags` limits which local indexers sync to the app;
+no tag means every enabled indexer. `indexer_app_links` records the feeds
+Unseenarr owns in the app, so the sync changes no other indexer.
+`local_indexer_id` keeps the local id after a local indexer is deleted, so the
+next sync can check the remote `baseUrl` path before removing the feed and
+then delete the link. Changing an app entry's URL to another app instance
+clears its links.
 
 ## Indexer history
 
@@ -384,6 +424,25 @@ release. Deleting an indexer deletes its rows. Ranking reads this table
 instead of scanning `indexer_history`, so its size stays bounded by indexers,
 media kinds and qualities.
 
+## Cross-seed tables
+
+Created by migration `m0076_cross_seeding` (issue #746).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `cross_seed_sources` | `download_id` int PK FK `downloads` cascade, `searched_at` text null, `scanned_at` text null, `created_at` text | index(`scanned_at`) |
+| `cross_seeds` | `id` int PK, `download_client_id` int null FK `download_clients` set null, `source_download_id` int null FK `downloads` set null, `source_indexer_id` int null FK `indexers` set null, `target_indexer_id` int null FK `indexers` set null, `source_hash` text, `source_release_title` text, `target_indexer_name` text, `target_guid` text, `target_release_title` text, `target_info_hash` text null, `target_save_path` text null, `match_kind` text null (`exact`, `renamed`, `partial`, `no match`), `state` text (`adding`, `seeding`, `incomplete`, `rejected`, `failed`), `reason` text null, `seed_obligation` json null, `seeding_alert` text null, `seeding_seen` bool default false, `seeding_met` bool default false, `created_at`, `updated_at` | unique(`download_client_id`, `source_hash`, `target_indexer_id`, `target_guid`); index(`state`); index(`download_client_id`, `source_hash`) |
+
+`cross_seed_sources` records when a completed source download had its
+completion search and when the slow scheduled scan last visited it.
+`cross_seeds` holds one row per checked target release of a source. The row
+is written before the stopped add so a restart can settle the recheck, and
+its unique key makes a checked release one row that is never fetched again.
+`seed_obligation` stores the target tracker obligation as JSON with the same
+shape as `downloads.seed_obligation`. `seeding_alert`, `seeding_seen` and
+`seeding_met` hold the same alert state as on `downloads`, for the seeding
+page and its notification sweep.
+
 ## Subtitle tables (M10)
 
 Designed in the subtitles design. Created by migration `m0010_subtitles`.
@@ -423,7 +482,7 @@ Created by migration `m0024_notifications`.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`, `radarr_webhook`, `sonarr_webhook`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`), `enabled` bool default true, `created_at` | unique(`name`) |
+| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`, `radarr_webhook`, `sonarr_webhook`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`, `seeding_stopped`, `seeding_disappeared`), `enabled` bool default true, `created_at` | unique(`name`) |
 | `notification_deliveries` | `id` int PK, `target_id` int FK cascade, `event` text, `payload` json, `attempts` int default 0, `next_attempt_at`, `last_error` text null, `created_at` | index(`next_attempt_at`) |
 
 `notification_deliveries` is the send queue. An event adds one row per enabled
@@ -887,6 +946,10 @@ erDiagram
   custom_formats ||--o{ quality_profile_custom_formats : ""
   user ||--o{ user_permissions : ""
   indexers ||--o{ indexer_tags : ""
+  indexer_apps ||--o{ indexer_app_tags : ""
+  tags ||--o{ indexer_app_tags : ""
+  indexer_apps ||--o{ indexer_app_links : ""
+  indexers ||--o{ indexer_app_links : ""
   proxies ||--o{ indexers : ""
   indexers ||--o{ indexer_history : ""
   download_clients ||--o{ download_client_tags : ""

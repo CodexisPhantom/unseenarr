@@ -182,6 +182,7 @@ impl Fixture {
                 enable_rss,
                 enable_automatic_search: true,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )
@@ -1219,6 +1220,7 @@ impl Fixture {
                 enable_rss: true,
                 enable_automatic_search: true,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )
@@ -2011,4 +2013,53 @@ async fn an_rss_query_limit_keeps_part_free_for_manual_use() {
         "{failure}"
     );
     assert_eq!(torznab.received_requests().await.unwrap().len(), requests);
+}
+
+#[tokio::test]
+async fn rss_sync_grabs_a_release_from_a_saved_definition() {
+    let tracker = MockServer::start().await;
+    crate::definition_support::mount_tracker(
+        &tracker,
+        crate::definition_support::html_feed(
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            "1",
+            "10 GB",
+            "50",
+            "2026-11-22T18:30:00Z",
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    crate::definition_support::store_definition(
+        &fixture.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    crate::definition_support::add_indexer(
+        &fixture.state,
+        "Public Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([]),
+    )
+    .await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 1);
+    let rows = downloads::Entity::find()
+        .all(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0].release_title,
+        "The.Matrix.1999.1080p.BluRay.x264-GROUP"
+    );
 }

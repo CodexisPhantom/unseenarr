@@ -88,9 +88,10 @@ pub struct NotificationTarget {
     has_url: bool,
     /// A URL is stored but cannot be decrypted: enter it again.
     url_must_be_reentered: bool,
-    /// `grabbed`, `imported`, `failed` and the request events
+    /// `grabbed`, `imported`, `failed`, the request events
     /// `request_created`, `request_approved`, `request_denied` and
-    /// `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
+    /// `request_fulfilled`, and the seeding events `seeding_stopped` and
+    /// `seeding_disappeared`. The `radarr_webhook` and `sonarr_webhook`
     /// kinds only send `grabbed` and `imported`.
     #[schema(value_type = Vec<NotificationEventName>)]
     events: Vec<String>,
@@ -116,10 +117,10 @@ pub struct NewNotificationTarget {
     kind: String,
     /// Stored encrypted and never returned.
     url: String,
-    /// At least one of `grabbed`, `imported`, `failed` and the request
-    /// events in [`db::notifications::EVENTS`]. The `radarr_webhook` and
-    /// `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
-    /// other events are rejected for them.
+    /// At least one of `grabbed`, `imported`, `failed`, the request events
+    /// and the seeding events in [`db::notifications::EVENTS`]. The
+    /// `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed` and
+    /// `imported`, so the other events are rejected for them.
     #[schema(value_type = Vec<NotificationEventName>)]
     events: Vec<String>,
     #[serde(default = "default_true")]
@@ -705,7 +706,7 @@ pub async fn notify(state: &AppState, event: &str, mut payload: Value) {
 }
 
 fn discord_content(event: &str, payload: &Value) -> String {
-    let title = ["movieTitle", "releaseTitle", "title"]
+    let title = ["movieTitle", "showTitle", "releaseTitle", "title"]
         .iter()
         .find_map(|key| payload.get(key).and_then(Value::as_str))
         .unwrap_or("a movie");
@@ -724,6 +725,12 @@ fn discord_content(event: &str, payload: &Value) -> String {
             Some(message) if !message.is_empty() => format!("Failed {title}: {message}"),
             _ => format!("Failed {title}"),
         },
+        "seeding_stopped" => {
+            format!("Seeding stopped for {title} with an open seeding obligation")
+        }
+        "seeding_disappeared" => {
+            format!("Seeding torrent disappeared for {title} with an open seeding obligation")
+        }
         other => other.to_owned(),
     }
 }
@@ -1525,6 +1532,20 @@ mod tests {
             "Failed Heat.1995"
         );
         assert_eq!(discord_content("failed", &json!({})), "Failed a movie");
+        assert_eq!(
+            discord_content(
+                "seeding_stopped",
+                &json!({ "showTitle": "Severance", "releaseTitle": "Severance.S02" })
+            ),
+            "Seeding stopped for Severance with an open seeding obligation"
+        );
+        assert_eq!(
+            discord_content(
+                "seeding_disappeared",
+                &json!({ "movieTitle": "Heat", "releaseTitle": "Heat.1995" })
+            ),
+            "Seeding torrent disappeared for Heat with an open seeding obligation"
+        );
         assert_eq!(discord_content("test", &json!({})), "Test notification");
         assert_eq!(discord_content("other", &json!({})), "other");
     }

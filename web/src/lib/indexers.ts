@@ -127,6 +127,8 @@ export interface Draft {
   enableAutomaticSearch: boolean;
   /** Show this indexer's releases in manual search. */
   enableInteractiveSearch: boolean;
+  /** Use this indexer as a target for cross-seeding. */
+  enableCrossSeed: boolean;
 }
 
 /** The form values for a new indexer, or for the indexer being edited. */
@@ -158,7 +160,8 @@ export function draftOf(indexer: Indexer | null): Draft {
     enabled: indexer?.enabled ?? true,
     enableRss: indexer?.enableRss ?? true,
     enableAutomaticSearch: indexer?.enableAutomaticSearch ?? true,
-    enableInteractiveSearch: indexer?.enableInteractiveSearch ?? true
+    enableInteractiveSearch: indexer?.enableInteractiveSearch ?? true,
+    enableCrossSeed: indexer?.kind === 'newznab' ? false : (indexer?.enableCrossSeed ?? false)
   };
 }
 
@@ -299,7 +302,8 @@ export function requestBody(draft: Draft) {
     enabled: draft.enabled,
     enableRss: draft.enableRss,
     enableAutomaticSearch: draft.enableAutomaticSearch,
-    enableInteractiveSearch: draft.enableInteractiveSearch
+    enableInteractiveSearch: draft.enableInteractiveSearch,
+    enableCrossSeed: draft.enableCrossSeed
   };
 }
 

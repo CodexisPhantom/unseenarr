@@ -723,18 +723,53 @@ async fn remove_download(
                 "the client item is shared with an imported download; leaving it in the client"
             );
         } else {
+            // Unseenarr removes this item itself, so close the seeding rows
+            // first; restore them if the client delete does not happen.
+            let saved_rows = db::downloads::seeding_rows_for_client_item(
+                &state.db,
+                client_id,
+                &model.kind,
+                &existing.client_download_id,
+            )
+            .await
+            .map_err(failed)?;
+            if !saved_rows.is_empty() {
+                db::downloads::close_seeding_for_client_item(
+                    &state.db,
+                    client_id,
+                    &model.kind,
+                    &existing.client_download_id,
+                )
+                .await
+                .map_err(failed)?;
+            }
             let ids = [existing.client_download_id.clone()];
-            match connect(state, &model)? {
-                ConnectedClient::Qbittorrent(qb) => {
-                    qb.delete(&model.category, &ids, true, |_| true)
-                        .await
-                        .map_err(qb_error)?;
+            let deleted = match connect(state, &model) {
+                Ok(ConnectedClient::Qbittorrent(qb)) => qb
+                    .delete_keeping_shared_files(&model.category, &ids, |_| true)
+                    .await
+                    .map(|_| ())
+                    .map_err(qb_error),
+                Ok(ConnectedClient::Sabnzbd(sab)) => sab
+                    .delete(&model.category, &ids, true)
+                    .await
+                    .map(|_| ())
+                    .map_err(sab_error),
+                Err(problem) => Err(problem),
+            };
+            if let Err(problem) = deleted {
+                if !saved_rows.is_empty()
+                    && let Err(error) =
+                        db::downloads::restore_seeding_rows(&state.db, &saved_rows).await
+                {
+                    tracing::error!(
+                        download_id = id,
+                        client_id,
+                        %error,
+                        "could not restore seeding rows after a failed client delete"
+                    );
                 }
-                ConnectedClient::Sabnzbd(sab) => {
-                    sab.delete(&model.category, &ids, true)
-                        .await
-                        .map_err(sab_error)?;
-                }
+                return Err(problem);
             }
             removed_from_client = true;
         }
@@ -1213,7 +1248,7 @@ mod tests {
         use db::movies::{Metadata, NewMovie};
         use sea_orm::{ActiveModelTrait, EntityTrait, Set};
         use serde_json::json;
-        use wiremock::matchers::{method, path, query_param};
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         const HASH: &str = "8c212779b4abde7c6bc608063a0d008b7e40ce32";
@@ -1276,7 +1311,6 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v2/torrents/info"))
-            .and(query_param("category", "radarr"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
                 "hash": HASH,
                 "name": "The.Matrix.1999.1080p.BluRay",

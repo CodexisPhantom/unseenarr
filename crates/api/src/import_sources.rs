@@ -170,6 +170,72 @@ fn is_windows_path(path: &str) -> bool {
     is_drive_path(path) || is_unc_path(path)
 }
 
+fn remote_separator(path: &str) -> char {
+    if is_windows_path(path) && path.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+/// The parent of a path reported by a download client, keeping the
+/// separator style of that server. Windows paths accept both separators;
+/// POSIX paths only `/`. None for a root or a path without a parent.
+pub(crate) fn remote_parent(path: &str) -> Option<String> {
+    let normalized = if is_windows_path(path) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_unc_path(path)
+        && trimmed
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .count()
+            <= 2
+    {
+        return None;
+    }
+    let index = trimmed.rfind('/')?;
+    let mut parent = if index == 0 {
+        "/".to_owned()
+    } else {
+        trimmed[..index].to_owned()
+    };
+    if is_windows_path(path) && is_drive_path(&parent) && parent.len() == 2 {
+        parent.push('/');
+    }
+    if remote_separator(path) == '\\' {
+        parent = parent.replace('/', "\\");
+    }
+    Some(parent)
+}
+
+/// Joins child path parts onto a remote base with the base's separator style.
+pub(crate) fn remote_join(base: &str, parts: &[&str]) -> String {
+    let separator = remote_separator(base);
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    let root = trimmed.is_empty()
+        || (is_windows_path(base) && is_drive_path(trimmed) && trimmed.len() == 2);
+    let mut out = if root {
+        format!("{trimmed}{separator}")
+    } else {
+        trimmed.to_owned()
+    };
+    for part in parts {
+        if !out.ends_with(['/', '\\']) {
+            out.push(separator);
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 fn strip_prefix_ignore_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     let head = path.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
@@ -1568,6 +1634,7 @@ impl Run<'_> {
                         enable_rss: item.enable_rss,
                         enable_automatic_search: item.enable_automatic_search,
                         enable_interactive_search: item.enable_interactive_search,
+                        enable_cross_seed: false,
                         tags: self.local_tags(&item.tags),
                     },
                 )
@@ -1677,6 +1744,7 @@ impl Run<'_> {
                                 enable_rss: item.enable_rss,
                                 enable_automatic_search: item.enable_automatic_search,
                                 enable_interactive_search: item.enable_interactive_search,
+                                enable_cross_seed: false,
                                 tags: Vec::new(),
                             },
                         )
@@ -2917,6 +2985,7 @@ impl SonarrRun<'_> {
                         enable_rss: item.enable_rss,
                         enable_automatic_search: item.enable_automatic_search,
                         enable_interactive_search: item.enable_interactive_search,
+                        enable_cross_seed: false,
                         tags: self.local_tags(&item.tags),
                     },
                 )
@@ -4449,6 +4518,52 @@ mod tests {
         assert_eq!(
             local_path(Some("/movies"), Some("/data/we\\ird"), "/movies/a"),
             "/data/we\\ird/a"
+        );
+    }
+
+    #[test]
+    fn remote_parent_and_join_keep_the_server_separators() {
+        assert_eq!(
+            remote_parent("/downloads/movie.mkv").as_deref(),
+            Some("/downloads")
+        );
+        assert_eq!(
+            remote_parent(r"D:\downloads\movie.mkv").as_deref(),
+            Some(r"D:\downloads")
+        );
+        assert_eq!(remote_parent(r"D:\movie.mkv").as_deref(), Some(r"D:\"));
+        assert_eq!(
+            remote_parent(r"\\server\share\movie.mkv").as_deref(),
+            Some(r"\\server\share")
+        );
+        assert_eq!(remote_parent(r"\\server\share"), None);
+        assert_eq!(remote_parent(r"\\server\share\"), None);
+        assert_eq!(remote_parent("//server/share"), None);
+        assert_eq!(remote_parent("/"), None);
+        assert_eq!(
+            remote_parent("/downloads/we\\ird/movie.mkv").as_deref(),
+            Some("/downloads/we\\ird")
+        );
+
+        assert_eq!(
+            remote_join("/downloads", &[".cross-seed", "abc"]),
+            "/downloads/.cross-seed/abc"
+        );
+        assert_eq!(
+            remote_join("/", &[".cross-seed", "abc"]),
+            "/.cross-seed/abc"
+        );
+        assert_eq!(
+            remote_join(r"D:\downloads", &[".cross-seed", "abc"]),
+            r"D:\downloads\.cross-seed\abc"
+        );
+        assert_eq!(
+            remote_join(r"D:\", &[".cross-seed", "abc"]),
+            r"D:\.cross-seed\abc"
+        );
+        assert_eq!(
+            remote_join(r"\\server\share", &[".cross-seed", "abc"]),
+            r"\\server\share\.cross-seed\abc"
         );
     }
 

@@ -1073,6 +1073,119 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexer-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the app entries. */
+        get: operations["list_apps"];
+        put?: never;
+        /** Adds an app entry and creates the feed API key it uses. */
+        post: operations["create_app"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexer-apps/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Syncs every app entry. An app that fails does not stop the others. */
+        post: operations["sync_all"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexer-apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes an app entry, its links and the feed API key it generated. The
+         *     feeds in the app stay where they are.
+         */
+        delete: operations["delete_app"];
+        options?: never;
+        head?: never;
+        /** Changes an app entry. It keeps its id, kind and feed key. */
+        patch: operations["update_app"];
+        trace?: never;
+    };
+    "/api/v1/indexer-apps/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Syncs one app entry now. */
+        post: operations["sync_one"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexer-apps/{id}/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Takes over the selected Prowlarr-created feeds: each becomes a feed of
+         *     this server and is linked so later syncs manage it.
+         */
+        post: operations["takeover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexer-apps/{id}/takeover-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the Prowlarr-created feeds of one app and the local indexer each
+         *     would become, without changing anything.
+         */
+        get: operations["takeover_preview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers": {
         parameters: {
             query?: never;
@@ -2652,6 +2765,26 @@ export interface paths {
         patch: operations["update_root_folder"];
         trace?: never;
     };
+    "/api/v1/seeding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every seeding torrent visible to the caller, filtered by `status` when
+         *     given. An unreachable client is reported as `unknown`.
+         */
+        get: operations["list_seeding"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/ai": {
         parameters: {
             query?: never;
@@ -2757,6 +2890,24 @@ export interface paths {
         get: operations["get_import"];
         /** Changes the import settings. */
         put: operations["update_import"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/indexer-sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The sync profile settings. */
+        get: operations["get_indexer_sync_settings"];
+        /** Changes the sync profile settings. */
+        put: operations["update_indexer_sync_settings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -4054,6 +4205,18 @@ export interface components {
             userId: string;
             userName: string;
         };
+        /**
+         * @description One app in a bulk sync answer, including a failure that did not stop the
+         *     other apps.
+         */
+        AppSyncOutcome: {
+            /** Format: int32 */
+            appId: number;
+            appName: string;
+            error?: string | null;
+            ok: boolean;
+            report?: components["schemas"]["SyncReport"] | null;
+        };
         AppliedChange: {
             /** @description `create`, `update` or `skip`. */
             action: string;
@@ -4283,6 +4446,10 @@ export interface components {
             monitored: boolean;
             /** Format: int32 */
             seasonNumber: number;
+        };
+        /** @description The result of syncing every app entry. */
+        BulkSyncReport: {
+            apps: components["schemas"]["AppSyncOutcome"][];
         };
         /** @description One item on the calendar: a movie release or an episode air date. */
         CalendarEvent: {
@@ -5035,6 +5202,8 @@ export interface components {
              *     add and failed-download retry (issue #722).
              */
             enableAutomaticSearch: boolean;
+            /** @description Use this indexer as a target for cross-seeding (issue #746). */
+            enableCrossSeed: boolean;
             /**
              * @description Use this indexer for interactive searches started by a user
              *     (issue #722).
@@ -5131,6 +5300,37 @@ export interface components {
             tvCategories: number[];
             url: string;
         };
+        /** @description One app entry as the API returns it. Neither key is ever returned. */
+        IndexerApp: {
+            apiKeyMustBeReentered: boolean;
+            categories: number[];
+            createdAt: string;
+            feedKeyMustBeReentered: boolean;
+            hasApiKey: boolean;
+            /** Format: int32 */
+            id: number;
+            kind: string;
+            lastSyncAt?: string | null;
+            lastSyncError?: string | null;
+            lastSyncStatus?: string | null;
+            name: string;
+            syncLevel: string;
+            tags: number[];
+            url: string;
+        };
+        /**
+         * @description Changes an app entry. An absent field keeps the stored value; the kind
+         *     stays. A different URL needs `apiKey`.
+         */
+        IndexerAppPatch: {
+            /** Format: password */
+            apiKey?: string;
+            categories?: number[];
+            name?: string;
+            syncLevel?: string;
+            tags?: number[];
+            url?: string;
+        };
         /**
          * @description Changes the same fields of several indexers at once. An absent field
          *     keeps its stored value on every selected indexer.
@@ -5139,6 +5339,8 @@ export interface components {
             /** @description Tag ids added to every selected indexer. */
             addTags?: number[] | null;
             enableAutomaticSearch?: boolean | null;
+            /** @description Use this indexer as a target for cross-seeding (issue #746). */
+            enableCrossSeed?: boolean | null;
             enableInteractiveSearch?: boolean | null;
             enableRss?: boolean | null;
             enabled?: boolean | null;
@@ -5245,6 +5447,8 @@ export interface components {
             apiKey?: string | null;
             categories?: number[] | null;
             enableAutomaticSearch?: boolean | null;
+            /** @description Use this indexer as a target for cross-seeding (issue #746). */
+            enableCrossSeed?: boolean | null;
             enableInteractiveSearch?: boolean | null;
             enableRss?: boolean | null;
             enabled?: boolean | null;
@@ -5367,6 +5571,24 @@ export interface components {
             indexerId: number;
             indexerName: string;
             releases: components["schemas"]["FreeTextRelease"][];
+        };
+        IndexerSyncSettings: {
+            enableAutomaticSearch: boolean;
+            enableInteractiveSearch: boolean;
+            enableRss: boolean;
+            /** Format: int32 */
+            minimumSeeders?: number | null;
+            overridden: string[];
+        };
+        IndexerSyncSettingsPatch: {
+            enableAutomaticSearch?: boolean | null;
+            enableInteractiveSearch?: boolean | null;
+            enableRss?: boolean | null;
+            /**
+             * Format: int32
+             * @description Absent keeps the stored value; `null` clears it.
+             */
+            minimumSeeders?: number | null;
         };
         IndexerTestCategory: {
             /** Format: int32 */
@@ -6166,6 +6388,11 @@ export interface components {
             apiKey: string;
             categories?: number[];
             enableAutomaticSearch?: boolean;
+            /**
+             * @description Use this indexer as a target for cross-seeding (issue #746).
+             *     Defaults to false.
+             */
+            enableCrossSeed?: boolean;
             enableInteractiveSearch?: boolean;
             enableRss?: boolean;
             enabled?: boolean;
@@ -6243,6 +6470,28 @@ export interface components {
             tvCategories?: number[];
             url: string;
         };
+        /** @description What a caller sends to add an app entry. No `Debug`: it holds a key. */
+        NewIndexerApp: {
+            /**
+             * Format: password
+             * @description The app's API key. It is stored encrypted and never returned.
+             */
+            apiKey: string;
+            /**
+             * @description Category ids to send to this app. Absent or empty uses no category
+             *     filter, except that a new app starts with its kind's defaults.
+             */
+            categories?: number[] | null;
+            /** @description `radarr`, `sonarr`, `lidarr`, `readarr` or `whisparr`. */
+            kind: string;
+            name: string;
+            /** @description `off`, `add_remove` or `full`. Defaults to `off`. */
+            syncLevel?: string | null;
+            /** @description Local indexer tag ids to sync. Empty syncs every enabled indexer. */
+            tags?: number[];
+            /** @description Base URL of the app, such as `http://radarr:7878`. */
+            url: string;
+        };
         NewLanguageProfile: {
             /** Format: int32 */
             cutoff?: number | null;
@@ -6302,10 +6551,10 @@ export interface components {
         NewNotificationTarget: {
             enabled?: boolean;
             /**
-             * @description At least one of `grabbed`, `imported`, `failed` and the request
-             *     events in [`db::notifications::EVENTS`]. The `radarr_webhook` and
-             *     `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
-             *     other events are rejected for them.
+             * @description At least one of `grabbed`, `imported`, `failed`, the request events
+             *     and the seeding events in [`db::notifications::EVENTS`]. The
+             *     `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed` and
+             *     `imported`, so the other events are rejected for them.
              */
             events: components["schemas"]["NotificationEvent"][];
             /**
@@ -6492,14 +6741,15 @@ export interface components {
          * @description One event a notification target can select.
          * @enum {string}
          */
-        NotificationEvent: "grabbed" | "imported" | "failed" | "request_created" | "request_approved" | "request_denied" | "request_fulfilled";
+        NotificationEvent: "grabbed" | "imported" | "failed" | "request_created" | "request_approved" | "request_denied" | "request_fulfilled" | "seeding_stopped" | "seeding_disappeared";
         NotificationTarget: {
             createdAt: string;
             enabled: boolean;
             /**
-             * @description `grabbed`, `imported`, `failed` and the request events
+             * @description `grabbed`, `imported`, `failed`, the request events
              *     `request_created`, `request_approved`, `request_denied` and
-             *     `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
+             *     `request_fulfilled`, and the seeding events `seeding_stopped` and
+             *     `seeding_disappeared`. The `radarr_webhook` and `sonarr_webhook`
              *     kinds only send `grabbed` and `imported`.
              */
             events: components["schemas"]["NotificationEvent"][];
@@ -7466,6 +7716,71 @@ export interface components {
         SeasonPatch: {
             monitored: boolean;
         };
+        /** @description One torrent Unseenarr added that still has a seeding obligation. */
+        SeedingItem: {
+            /** Format: int32 */
+            downloadClientId: number;
+            downloadClientName: string;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            indexerId?: number | null;
+            indexerName?: string | null;
+            /** Format: double */
+            minimumRatio?: number | null;
+            /** Format: int64 */
+            minimumSeedTimeSeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a movie download, `null` for a show download.
+             */
+            movieId?: number | null;
+            movieTitle?: string | null;
+            /** Format: int32 */
+            movieYear?: number | null;
+            /**
+             * Format: double
+             * @description Client-reported upload ratio, null when unknown.
+             */
+            ratio?: number | null;
+            /**
+             * @description Why the item is at risk or unknown: `paused`, `stopped`, `missing` or
+             *     `unreachable`. Null otherwise.
+             */
+            reason?: string | null;
+            releaseTitle: string;
+            /**
+             * Format: double
+             * @description Upload ratio still needed, null when unknown or no ratio minimum.
+             */
+            remainingRatio?: number | null;
+            /**
+             * Format: int64
+             * @description Seeding seconds still needed, null when unknown or no time minimum.
+             */
+            remainingSeedTimeSeconds?: number | null;
+            /** @description `either` or `both`. */
+            rule: string;
+            /**
+             * Format: int64
+             * @description Client-reported seeding time in seconds, null when unknown.
+             */
+            seedingTimeSeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a show download, `null` for a movie download.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
+            /** @description `open`, `met`, `atRisk` or `unknown`. */
+            status: string;
+            torrentHash: string;
+            /**
+             * @description Raw qBittorrent state, null when the torrent is missing or the client
+             *     is unreachable.
+             */
+            torrentState?: string | null;
+        };
         SetupRequest: {
             email: string;
             name: string;
@@ -7875,6 +8190,24 @@ export interface components {
             /** @description A new username. Absent keeps the stored one. */
             username?: string | null;
         };
+        /** @description What one sync run changed in one app. */
+        SyncReport: {
+            /** Format: int32 */
+            appId: number;
+            appName: string;
+            /** Format: int32 */
+            created: number;
+            kind: string;
+            notes: string[];
+            /** Format: int32 */
+            removed: number;
+            /** Format: int32 */
+            skipped: number;
+            /** Format: int32 */
+            unchanged: number;
+            /** Format: int32 */
+            updated: number;
+        };
         SyncResult: {
             added: number;
             applied: components["schemas"]["AppliedChange"][];
@@ -7891,6 +8224,37 @@ export interface components {
         TagBody: {
             /** @description Lower case letters, digits and `-`. Upper case is lowered. */
             label: string;
+        };
+        /** @description A feed in the app that Prowlarr created and Unseenarr can take over. */
+        TakeoverCandidate: {
+            /** Format: int32 */
+            appIndexerId: number;
+            baseUrl?: string | null;
+            canTakeOver: boolean;
+            implementation: string;
+            /** Format: int32 */
+            localIndexerId?: number | null;
+            localIndexerName?: string | null;
+            name: string;
+            protocol: string;
+        };
+        /** @description The preview of Prowlarr-created feeds in one app. Nothing is changed. */
+        TakeoverPreview: {
+            candidates: components["schemas"]["TakeoverCandidate"][];
+            notes: string[];
+        };
+        /** @description What a takeover changed. */
+        TakeoverReport: {
+            /** @description Feeds that could not be taken over. */
+            errors: string[];
+            names: string[];
+            notes: string[];
+            /** Format: int32 */
+            takenOver: number;
+        };
+        TakeoverRequest: {
+            /** @description The app indexer ids to take over, from the preview. */
+            appIndexerIds: number[];
         };
         TaskCounts: {
             /**
@@ -11794,6 +12158,389 @@ export interface operations {
             };
             /** @description The path is not an allowed readable folder */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The app entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerApp"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewIndexerApp"];
+            };
+        };
+        responses: {
+            /** @description The new app entry */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerApp"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another app has this name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not valid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_all: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the sync changed in each app */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkSyncReport"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App entry id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app entry */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App entry id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerAppPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed app entry */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerApp"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app entry */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another app has this name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not valid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_one: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App entry id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the sync changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncReport"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app entry */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A stored key cannot be read, or the base URL is unknown */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The app did not answer */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    takeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App entry id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TakeoverRequest"];
+            };
+        };
+        responses: {
+            /** @description The feeds that were taken over */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TakeoverReport"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app entry */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A selected feed cannot be taken over */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The app did not answer */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    takeover_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App entry id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The feeds that can be taken over */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TakeoverPreview"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app entry */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The app did not answer */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16679,6 +17426,47 @@ export interface operations {
             };
         };
     };
+    list_seeding: {
+        parameters: {
+            query?: {
+                /** @description Only items with this status: `open`, `met`, `atRisk` or `unknown`. */
+                status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Seeding torrents and their obligations */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedingItem"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_ai_settings: {
         parameters: {
             query?: never;
@@ -17149,6 +17937,86 @@ export interface operations {
                 };
             };
             /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_indexer_sync_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerSyncSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_indexer_sync_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexerSyncSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerSyncSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
             422: {
                 headers: {
                     [name: string]: unknown;

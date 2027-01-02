@@ -192,7 +192,10 @@ off, as in Radarr.
   nothing runs at the moment of import itself. When a grab holds the client
   lock for its listing and add, the sweep skips that client instead of
   waiting and retries on the next poll. SABnzbd clients have no seeding, so
-  the option is always stored off for them.
+  the option is always stored off for them. If the seeding rows cannot be
+  loaded, the sweep deletes nothing for that poll. Under the client lock it
+  marks every row loaded for the finished items met before the delete, and
+  skips the delete when that write fails.
 - A torrent grab stores its seeding obligation on the download row. The
   tracker's `minimumratio` and `minimumseedtime` come from the Torznab feed,
   else from the literal text of the indexer's linked definition. The
@@ -207,12 +210,37 @@ off, as in Radarr.
 - Upgrading or deleting a library file never removes a torrent. Finished
   download rows keep the torrent in the client, and the library delete and
   upgrade paths do not call the download client.
+- The seeding page lists imported torrents with a stored obligation and
+  their live client values. A paused or stopped torrent with an open
+  obligation, or one missing from a reachable client, is at risk; an
+  unreachable client is unknown. The download poller checks these torrents on
+  every poll and sends one `seeding_stopped` or `seeding_disappeared`
+  notification per event, not on every poll. Seeding again or meeting the
+  obligation clears the stored alert; an unreachable client changes no alert
+  and sends none. An alert is stored on every row of a shared client item.
+  When the status is `met`, the remaining ratio and seed time are reported as
+  zero.
+- When a sweep sees every obligation of a torrent met, it stores that fact on
+  the rows before `remove_completed` can delete the torrent. The page keeps
+  showing it as met while the client still lists it; once it is gone, it
+  leaves the page and never raises a disappeared alert. A torrent Unseenarr
+  removes itself (the completed sweep, a confirmed queue removal or a failed
+  insert rollback) is closed the same way and raises no alert. If storing met
+  fails, the sweep logs it and skips that torrent's removal, so a missing
+  write cannot become a false alarm on a later poll. A later grab of the same
+  hash inserts a new row with no met or seen flag, so a stricter obligation
+  counts as open again. A disappeared alert needs a sweep that saw the
+  torrent in the client before; rows imported before this feature whose
+  torrent is already gone therefore send no burst of notifications on the
+  first poll after the upgrade.
 - A manual removal from the queue of a download with an open seeding
   obligation needs `confirm=true`. A stored obligation that cannot be decoded
   counts as open. Without confirmation the request answers 409
   `seeding_obligation`, names the obligation in the detail and changes
   nothing. The confirmed removal records the obligation and `confirmed` in
-  the `queue.removed` audit event.
+  the `queue.removed` audit event. When it removes the item from the client,
+  it closes the seeding rows first and restores their previous values if the
+  client delete fails, so a poll or failure cannot raise an alert.
 - A failed download is removed from the client when it is blocklisted,
   whatever the option says, unless a row for that client item carries a
   seeding obligation (open or unreadable). Then the cleanup logs a warning and
@@ -223,6 +251,103 @@ off, as in Radarr.
   ([05-api.md](05-api.md#deleting-movies-and-shows)). Finished download rows
   do not block the delete. Their torrent stays in the client when the title
   is deleted, so seeding rules stay with the client.
+
+## Cross-seed
+
+Stored in `cross_seeds.state`. A cross-seed is a completed torrent of this
+Unseenarr installation matched to the same files on another enabled indexer
+that has `enable_cross_seed` on and is not the source indexer.
+
+```mermaid
+stateDiagram-v2
+  [*] --> adding: files matched, torrent added stopped
+  adding --> seeding: recheck 100%, started
+  adding --> incomplete: recheck below 100%, stays stopped
+  adding --> rejected: release or files refused
+  adding --> failed: client or add failed
+  [*] --> rejected: file fetched and rejected
+  seeding --> [*]
+  incomplete --> [*]
+  rejected --> [*]
+  failed --> [*]
+```
+
+Rules:
+- The feature is off by default and turned on per target indexer. The source
+  indexer is never a target. `indexers.cross_seed_enabled_at` records when the
+  switch was last turned on.
+- A completion search runs after a download poll reports a completed torrent,
+  for source downloads whose `completed_at` is at or after the target
+  indexer's `cross_seed_enabled_at`. Older torrents are left to the slow
+  scheduled scan and RSS matching; turning the switch on does not search the
+  whole history at once.
+- RSS results also match older completed downloads, and the slow scheduled
+  task `cross_seed.scan` visits up to five existing source torrents every six
+  hours. Starting it by hand uses `POST /api/v1/tasks/cross_seed.scan/run`
+  with `system:tasks`.
+- The download poll and RSS sync only queue work for one background worker,
+  which stops with shutdown. They return without waiting for a search, file
+  fetch or recheck.
+- A target release is fetched once per source, target indexer and GUID,
+  compared by size and relative path, and remembered in `cross_seeds`. A
+  target torrent that is already in any category of the client is rejected as
+  already in the client. The release size must be within two percent of the
+  source size before the file is fetched; the file match and the recheck still
+  decide. Only `exact` and `renamed` matches continue. A `renamed` match is hardlinked into
+  `.cross-seed/<info hash>` before the add. For a folder source that folder
+  sits beside the source folder; for a single-file source it sits in the
+  holder folder of the source file. A renamed target whose remote folder is
+  outside the client's mapped `remote_path` is rejected. The folder is
+  removed when the add fails for good, when the client cannot be used, or
+  when recovery deletes a row whose torrent is missing. Cleanup removes only
+  regular links that this code created, never follows a symbolic link and
+  removes folders only when they are empty and refuses paths outside
+  `.cross-seed/<40-char hash>`. Before cleanup it lists every category of the
+  client; it keeps the folder and the row when the torrent is listed in
+  another category, marking the row `failed`, and keeps the folder when the
+  listing fails.
+- The matched torrent is added stopped on top of the existing files. The
+  client lock covers only the stopped upload and the category listing. The
+  client then rechecks the torrent without that lock, and only a complete
+  torrent (100%, `pausedUP` or `stoppedUP`) is started. Every other state
+  stays stopped. When the client is already checking the files, that check
+  is waited for without sending another recheck. Reading resume data does not
+  count as a check: a recheck is sent in every state except `checkingUP` and
+  `checkingDL`, and only `checkingUP`, `checkingDL` or a complete torrent
+  count as the recheck having started, with the grace period still covering
+  a check too fast to see.
+- A restart or a temporary client failure between the stopped add and the
+  recheck leaves the row `adding`. An unavailable client or a recheck timeout
+  keeps it `adding`, so a later run settles it. Recovery rechecks the torrent
+  in the client once and starts it only when complete, including when its
+  target indexer is disabled or has cross-seeding off, and still applies the
+  target indexer's share limits. A missing torrent
+  deletes the row so a later scan or RSS run can try the release again; a
+  final refusal marks the row `failed`; a refused release or an upload
+  qBittorrent answered `Fails.` to is `rejected`.
+- A cross-seed never writes a `downloads` row, creates an import, moves or
+  changes a library file. It is not a queue item.
+- Removing a torrent on any path never deletes files another torrent in the
+  client still uses, including a torrent in another category. The check
+  compares the content path with every torrent of the client, and a failed
+  full listing deletes no files. A delete that shares a path removes only the
+  torrent entry and keeps the files. The delete calls still act only on
+  torrents of Unseenarr's category.
+- Completion searches and the scheduled scan reserve query and release fetch
+  grab slots against the target indexer's limits. Backed-off or limited
+  indexers are skipped without a request and without a failure; RSS skips a
+  backed-off target indexer too, and a successful torrent download clears its
+  back-off. The completion search excludes the source's own indexer and
+  records `searched_at` only when at least one query ran. RSS feeds are
+  queued only for indexers that are cross-seed targets, keeping at most the
+  four newest waiting feeds of each indexer. A target release that is not fetched
+  because of a grab limit is not remembered, so a later run can check it.
+- The target release's seeding obligation is stored on the cross-seed row and
+  the target indexer's share limits are sent to qBittorrent. The obligation
+  uses the same feed, definition and indexer rules as a normal grab. The
+  target appears on the seeding page with its own release title, indexer and
+  hash once its state is `seeding`, and its alert state is recorded on the
+  cross-seed row.
 
 ## TV (M7)
 

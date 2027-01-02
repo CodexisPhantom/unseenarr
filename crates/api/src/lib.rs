@@ -1,5 +1,7 @@
 //! HTTP API: routes, the OpenAPI document and the Axum router.
 
+#![recursion_limit = "256"]
+
 pub mod access;
 mod ai_approvals;
 pub mod ai_chat;
@@ -18,6 +20,7 @@ mod calendar;
 mod collections;
 pub mod compat;
 mod compat_addresses;
+pub mod cross_seed;
 mod custom_formats;
 mod dashboard;
 pub mod definitions;
@@ -39,6 +42,7 @@ mod indexer_factory;
 mod indexer_history;
 mod indexer_limits;
 mod indexer_ranking;
+pub mod indexer_sync;
 mod indexers;
 mod libraries;
 mod library;
@@ -56,6 +60,7 @@ pub mod notifications;
 mod organize;
 mod owner;
 mod profiles;
+mod prowlarr_api;
 mod prowlarr_feed;
 mod proxy;
 mod quality_definitions;
@@ -76,6 +81,7 @@ pub mod rss;
 pub mod scheduler;
 mod scoring_settings;
 mod search_settings;
+mod seeding;
 pub mod setup;
 mod shows;
 pub mod shutdown;
@@ -188,6 +194,8 @@ pub struct AppState {
     pub definitions_source: Option<definitions::UpdateSource>,
     /// Serializes definition updates from the scheduled task and the endpoint.
     pub(crate) definitions_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes indexer sync and takeover runs across the task and endpoints.
+    pub(crate) indexer_sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
     /// Parsed indexer capabilities cached between searches (issue #702).
@@ -203,6 +211,8 @@ pub struct AppState {
     pub(crate) ai_turns: ai_chat::TurnSet,
     /// In-process headroom reserved against the daily AI token caps.
     pub(crate) ai_budget: ai_settings::BudgetReservations,
+    /// Queued completion and RSS cross-seed jobs for the background worker.
+    pub(crate) cross_seed_trigger: crate::cross_seed::Trigger,
 }
 
 impl AppState {
@@ -488,6 +498,7 @@ impl AppState {
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             definitions_source: None,
             definitions_sync: Arc::new(tokio::sync::Mutex::new(())),
+            indexer_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
             indexer_caps: crate::indexer_caps::IndexerCapsCache::default(),
             indexer_history,
@@ -495,6 +506,7 @@ impl AppState {
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),
+            cross_seed_trigger: crate::cross_seed::Trigger::default(),
         };
         db::proxies::apply_environment(&state.db, &state.secrets, &state.settings_overrides)
             .await
@@ -1170,6 +1182,25 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::IndexersManage, routes!(indexers::test_indexers))
         .require(
+            Permission::IndexersManage,
+            routes!(
+                indexer_sync::list_apps,
+                indexer_sync::create_app,
+                indexer_sync::update_app,
+                indexer_sync::delete_app
+            ),
+        )
+        .require(Permission::IndexersManage, routes!(indexer_sync::sync_all))
+        .require(Permission::IndexersManage, routes!(indexer_sync::sync_one))
+        .require(
+            Permission::IndexersManage,
+            routes!(indexer_sync::takeover_preview, indexer_sync::takeover),
+        )
+        .require(
+            Permission::IndexersManage,
+            routes!(indexer_sync::get_settings, indexer_sync::update_settings),
+        )
+        .require(
             Permission::ClientsRead,
             routes!(download_clients::list_clients),
         )
@@ -1186,6 +1217,7 @@ pub fn routes() -> ApiRouter {
             ),
         )
         .require(Permission::QueueRead, routes!(queue::list_queue))
+        .require(Permission::QueueRead, routes!(seeding::list_seeding))
         .require(Permission::QueueRead, routes!(history::list_history))
         .require(
             Permission::QueueManage,
@@ -1320,6 +1352,8 @@ pub fn router(state: AppState) -> Router {
     let sonarr_feed = sonarr_feed_routes().into_service(&state);
     let sonarr_feed_fallback = sonarr_feed.clone();
     let prowlarr_feeds = prowlarr_feed::routes();
+    let prowlarr_api = prowlarr_api::service(&state);
+    let prowlarr_api_fallback = prowlarr_api.clone();
     let mcp = mcp::router(&state);
     let web_state = state.clone();
     let named_state = state.clone();
@@ -1329,6 +1363,7 @@ pub fn router(state: AppState) -> Router {
         .nest_service(sonarr::API_BASE, sonarr)
         .nest_service(radarr::FEED_BASE, radarr_feed)
         .nest_service(sonarr::FEED_BASE, sonarr_feed)
+        .nest_service(prowlarr_api::API_BASE, prowlarr_api)
         .merge(prowlarr_feeds)
         .merge(mcp)
         .fallback(move |req: axum::extract::Request| {
@@ -1336,8 +1371,17 @@ pub fn router(state: AppState) -> Router {
             let sonarr = sonarr_fallback.clone();
             let radarr_feed = radarr_feed_fallback.clone();
             let sonarr_feed = sonarr_feed_fallback.clone();
+            let prowlarr_api = prowlarr_api_fallback.clone();
             let named_state = named_state.clone();
             async move {
+                let req = match compat::dispatch_prefix(req, prowlarr_api::API_BASE) {
+                    Ok(rewritten) => {
+                        return tower::ServiceExt::oneshot(prowlarr_api, rewritten)
+                            .await
+                            .unwrap_or_else(|never| match never {});
+                    }
+                    Err(req) => req,
+                };
                 let req = match compat::dispatch_prefix(req, radarr::FEED_BASE) {
                     Ok(rewritten) => {
                         return tower::ServiceExt::oneshot(radarr_feed, rewritten)

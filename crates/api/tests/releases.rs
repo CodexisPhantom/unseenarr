@@ -4415,3 +4415,119 @@ async fn search_uses_profile_sizes_and_falls_back_to_the_shared_ones() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["releases"][0]["accepted"], true, "{reply}");
 }
+
+#[tokio::test]
+async fn a_saved_public_definition_answers_a_movie_search() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let tracker = MockServer::start().await;
+    crate::definition_support::mount_tracker(
+        &tracker,
+        crate::definition_support::html_feed(
+            "The.Matrix.1999.1080p.BluRay.x264-ALPHA",
+            "1",
+            "10 GB",
+            "50",
+            "2026-11-22T18:30:00Z",
+        ),
+    )
+    .await;
+    crate::definition_support::store_definition(
+        &fx.app.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    crate::definition_support::add_indexer(
+        &fx.app.state,
+        "Public Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert!(
+        releases.iter().any(|release| {
+            release["indexerName"] == "Public Tracker"
+                && release["title"] == "The.Matrix.1999.1080p.BluRay.x264-ALPHA"
+                && release["accepted"].as_bool() == Some(true)
+        }),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_cardigann_indexer_backs_off_after_a_5xx_answer() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    crate::definition_support::store_definition(
+        &fx.app.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    let indexer_id = crate::definition_support::add_indexer(
+        &fx.app.state,
+        "Public Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert_eq!(errors[0]["indexerId"], indexer_id);
+    assert!(errors[0]["backoffUntil"].is_string(), "{reply}");
+    let stored = db::indexers::find(&fx.app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.model.consecutive_failures, 1);
+
+    // A second search while backed off makes no request.
+    let (status, second) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(tracker.received_requests().await.unwrap().len(), 1);
+}

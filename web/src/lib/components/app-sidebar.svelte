@@ -26,6 +26,8 @@
 	import SlidersIcon from '@lucide/svelte/icons/sliders-horizontal';
 	import ServerIcon from '@lucide/svelte/icons/server';
 	import SettingsIcon from '@lucide/svelte/icons/settings';
+	import SproutIcon from '@lucide/svelte/icons/sprout';
+	import CableIcon from '@lucide/svelte/icons/cable';
 	import WorkflowIcon from '@lucide/svelte/icons/workflow';
 	import { afterNavigate } from '$app/navigation';
 	import { resolve } from '$app/paths';
@@ -33,15 +35,17 @@
 	import Logo from '#lib/components/logo.svelte';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 	import UserMenu from '#lib/components/user-menu.svelte';
-	import { activeEntry, navEntries, navGroups } from '#lib/nav.js';
+	import { activeEntry, navEntries, navGroups, type NavPath } from '#lib/nav.js';
 	import { session } from '#lib/session.svelte.js';
+	import type { Component } from 'svelte';
 
-	const icons = {
+	const icons: Record<NavPath, Component> = {
 		library: LibraryIcon,
 		shows: TvIcon,
 		calendar: CalendarIcon,
 		collections: LayersIcon,
 		wanted: ListChecksIcon,
+		search: SearchIcon,
 		add: PlusIcon,
 		assistant: MessageCircleIcon,
 		automations: WorkflowIcon,
@@ -50,12 +54,14 @@
 		requests: InboxIcon,
 		import: ImportIcon,
 		activity: ActivityIcon,
+		seeding: SproutIcon,
 		settings: SettingsIcon,
 		'settings/profiles': SlidersIcon,
 		'settings/quality-sizes': RulerIcon,
 		'settings/custom-formats': FileCodeIcon,
 		'settings/trash-guides': BookOpenIcon,
 		'settings/indexers': SearchIcon,
+		'settings/indexer-sync': CableIcon,
 		'settings/notifications': BellIcon,
 		'settings/language-profiles': CaptionsIcon,
 		'settings/server-addresses': ServerIcon,
@@ -66,14 +72,15 @@
 		roles: ShieldIcon,
 		system: ServerIcon,
 		'system/tasks': ClockIcon
-	} as const;
+	};
 
-	const hrefs = {
+	const hrefs: Record<NavPath, string> = {
 		'library': resolve('library'),
 		'shows': resolve('shows'),
 		'calendar': resolve('calendar'),
 		'collections': resolve('collections'),
 		'wanted': resolve('wanted'),
+		'search': resolve('search'),
 		'add': resolve('add'),
 		'assistant': resolve('assistant'),
 		'automations': resolve('automations'),
@@ -82,12 +89,14 @@
 		'requests': resolve('requests'),
 		'import': resolve('import'),
 		'activity': resolve('activity'),
+		'seeding': resolve('seeding'),
 		'settings': resolve('settings'),
 		'settings/profiles': resolve('settings/profiles'),
 		'settings/quality-sizes': resolve('settings/quality-sizes'),
 		'settings/custom-formats': resolve('settings/custom-formats'),
 		'settings/trash-guides': resolve('settings/trash-guides'),
 		'settings/indexers': resolve('settings/indexers'),
+		'settings/indexer-sync': resolve('settings/indexer-sync'),
 		'settings/notifications': resolve('settings/notifications'),
 		'settings/language-profiles': resolve('settings/language-profiles'),
 		'settings/server-addresses': resolve('settings/server-addresses'),
@@ -97,8 +106,8 @@
 		'users': resolve('users'),
 		'roles': resolve('roles'),
 		'system': resolve('system'),
-		'system/tasks': resolve('system/tasks'),
-	} as const;
+		'system/tasks': resolve('system/tasks')
+	};
 
 	// Presentation only: hidden entries still answer 403 from the API.
 	const visible = $derived(navEntries.filter((entry) => session.canAny(entry.anyOf)));
@@ -149,7 +158,7 @@
 				<Sidebar.GroupContent>
 					<Sidebar.Menu class="gap-0.5">
 						{#each group.entries as entry (entry.path)}
-							{@const Icon = icons[entry.path as keyof typeof icons]}
+							{@const Icon = icons[entry.path]}
 							{@const current = entry.path === active?.path}
 							<Sidebar.MenuItem>
 								<Sidebar.MenuButton
@@ -159,7 +168,7 @@
 								>
 									{#snippet child({ props })}
 										<a
-											href={hrefs[entry.path as keyof typeof icons]}
+											href={hrefs[entry.path]}
 											aria-current={current ? 'page' : undefined}
 											{...props}
 										>

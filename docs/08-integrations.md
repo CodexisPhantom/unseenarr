@@ -157,6 +157,12 @@ release lists. The overall `enabled` switch gates all three. A flow skips
 an indexer with its switch off without sending a request, and the skip is
 not an error or a back-off.
 
+The per-indexer `enable_cross_seed` switch (issue #746, off by default) makes
+the indexer a target for cross-seeding completed downloads. Cross-seed
+searches count as automatic queries, and fetching a target release file counts
+as a grab, so both stay inside the same query and grab limits and the manual
+reserve of automatic ranking. The source indexer is never a target.
+
 Request history (issue #723, docs/04-database.md, docs/05-api.md): every
 caps fetch, search request, RSS fetch, client add attempt and indexer test
 writes one row to `indexer_history` with the indexer, kind, source, result
@@ -395,6 +401,62 @@ copy and is marked `removed`. A definition named in another definition's
 `replaces` is marked `replaced`. Both report the indexers that still use
 them. The last working version of each definition is kept for rollback.
 
+## Definition search engine (issue #710)
+
+A saved public Cardigann definition runs through the same `Indexer` trait as
+Torznab and Newznab. `caps` comes from the definition's `caps` block, using
+the category mapping and search modes from issue #709. Movie, TV, text and
+latest-release queries build one request per selected `search.paths` entry:
+
+- `keywordsfilters` clean the keywords before templates run. `search.inputs`
+  and path `inputs` are rendered in order; a path that does not inherit top
+  level inputs uses only its own. A `$raw` input is rendered with URL
+  escaping, split on `&` and added to the same query collection, so Prowlarr's
+  second encoding step applies to it too. An empty input is skipped unless
+  `allowEmptyInputs` is set. `queryseparator` joins GET query pairs, and a GET
+  URL already sent in the same search is skipped.
+- Query and POST form values are URL-encoded in the definition's `encoding`;
+  names are sent as the definition writes them, as in Prowlarr. Path
+  templates keep UTF-8 URL encoding. Characters the encoding cannot represent
+  become `?` before the percent encoding. An unknown encoding fails as a `Definition` error.
+- Paths are chosen by mapping the query's Newznab categories to tracker
+  categories, falling back to the definition's default categories. A path's
+  `categories` filter selects or excludes it the way Prowlarr does.
+- `method: post` sends an `application/x-www-form-urlencoded` body; every
+  other method is GET unless it is neither `get` nor `post`, which is refused.
+- `followredirect` is per path. A redirect is followed at most five times,
+  each hop must match the allowlist and the outbound URL check, and an HTTPS
+  URL never redirects to HTTP. Without `followredirect` a 3xx answer fails.
+  An origin match compares scheme, host and port. Custom headers stay on that
+  origin, or on an HTTP to HTTPS upgrade of the same host on the default
+  ports. Another origin keeps only `User-Agent` and `Content-Type`.
+- `headers` are templated with the same request variables. A `User-Agent`
+  header replaces `Unseenarr/<version>`, except one containing `Prowlarr`,
+  which is refused and replaced by the default. Forbidden headers, a name or
+  value over its limit, or more than 16 headers fail before anything is sent.
+- `search.error` blocks are checked on every answer. A matching block returns
+  the tracker's message as a `Definition` error, never an empty result. On a
+  5xx answer the same message is part of the retryable HTTP failure. HTTP 401
+  and 403 check the error blocks first and return `Definition(message)` when
+  one matches, otherwise `ApiKey`. HTTP 429 returns `RateLimited`.
+
+`requestDelay` is capped at 10 seconds between requests and 60 seconds per
+operation, and it is the lower bound of the spacing: the indexer's
+`minimum_delay_seconds` wins when it is larger. Both share the per-indexer
+pacer used by Torznab. One operation makes at most 20 requests, each URL is at
+most 8 KiB, and every response body is capped at 4 MiB.
+
+The engine builds a host allowlist when the indexer is constructed. Entries
+match scheme, host and port and hold the chosen base URL, absolute request
+URLs in the definition and URLs named by user settings. A literal loopback or
+private address in a definition is refused unless it matches the base URL or
+a user setting. Requests, redirect hops and release download URLs must match
+an entry and pass the outbound URL check; a proxy does not bypass either.
+Error text and logs scrub secret settings, secret query parameters from the
+request and answer URLs, and values of custom headers whose name is secret.
+Other custom header values are not scrubbed. A definition with a login block
+is refused until issue #716, and resolving download pages is issue #711.
+
 ## Prowlarr per-indexer feeds (issue #731)
 
 Each saved indexer is served at `/prowlarr/{id}/api` with caps, search,
@@ -408,6 +470,21 @@ Limits, back-off and history apply to feed requests, and history names the
 calling app as the source. Feed searches and downloads use the whole limit,
 like manual searches and grabs, and do not keep the manual reserve. See
 [14-compatibility.md](14-compatibility.md), section E.
+
+## Prowlarr v1 API (issue #732)
+
+A read-only subset of Prowlarr's v1 API is served at `/prowlarr/api/v1` for
+companion tools that read the indexer list or search through Prowlarr's own
+API instead of a Torznab feed. It serves `GET /system/status`, `GET
+/indexer`, `GET /indexer/{id}`, `GET /indexerstatus` and `GET /search`. The
+API key is accepted as `X-Api-Key` or `?apikey=`, requires `indexers:read`
+for the reads and `search:run` for search, and download links need
+`release:grab` like the per-indexer feeds. Secret indexer fields carry
+Prowlarr's `********` mask. Search runs the selected enabled indexers in
+parallel, applies limits, back-off and history, returns signed proxy links
+instead of tracker URLs, and leaves unsupported paths and methods at `404`.
+The supported tools, endpoint table, mapped fields and pinned OpenAPI
+schema are in [14-compatibility.md](14-compatibility.md), section F.
 
 ## Newznab (M9)
 
@@ -529,11 +606,13 @@ Rules of the client in `core` (`qbittorrent.rs`):
   qBittorrent 5. The major version comes from `app/version` on every call, so
   an upgrade between calls uses the new parameter names. The client then
   finds the torrent in the category listing and calls `torrents/recheck` with
-  that hash. It lists the category every second until a checking state
-  appears, then until the torrent leaves `checkingUP`, `checkingDL` and
-  `checkingResumeData`, for a deadline of 10 minutes. After a grace period of
-  5 seconds a non-checking state is accepted, for a tiny torrent that
-  finished before the first listing saw checking. Up to three consecutive
+  that hash unless the state is `checkingUP` or `checkingDL`. It lists the
+  category until `checkingUP`, `checkingDL` or a complete torrent appears;
+  `checkingResumeData` does not count as the recheck having started. Once a
+  check is running it waits until the torrent leaves `checkingUP`,
+  `checkingDL` and `checkingResumeData`, for a deadline of 10 minutes. After
+  a grace period of 5 seconds a non-checking state is accepted, for a tiny
+  torrent that finished before the first listing saw checking. Up to three consecutive
   transient listing errors are retried. A torrent is complete only when
   progress is a finite value of at least 1.0 and the state is `pausedUP` or
   `stoppedUP`. Every other state, including `error`, `missingFiles`,
@@ -627,6 +706,77 @@ Rules of the client in `core` (`qbittorrent.rs`):
   `mode=history&name=delete&value=&archive=0&del_files=` (`archive=0` fully
   removes the slot; the default archives). `del_files=1` when files go too.
 - A wrong key is HTTP 401.
+
+## Cross-seeding
+
+Completed torrents added by Unseenarr are matched on the other enabled
+indexers with `enable_cross_seed` on, using their search results when a
+download completes, RSS results for older downloads, and the slow scheduled
+scan `cross_seed.scan` (every six hours, up to five source torrents per run).
+The download poll and RSS sync only queue the work for one background worker
+and return at once. The worker stops with shutdown. The completion search
+covers only source downloads whose `completed_at` is at or after the target
+indexer's `cross_seed_enabled_at`, so turning the switch on does not search
+the whole history at once.
+
+The target release file is fetched through the target indexer's client, proxy,
+pacer and history, then compared with the source files by
+`core::torrent_match`. A torrent already present in any category of the client
+is rejected as already in the client. A release whose reported size is more
+than two percent from the source size is skipped before the fetch; rounding is
+tolerated because the file match and the recheck still decide.
+
+Only an `exact` or `renamed` match continues. The torrent is uploaded stopped
+with `add_existing_stopped` on top of the existing files with `contentLayout`
+`NoSubfolder` and the `cross-seed` tag. An `exact` match uses the source
+content folder (the parent folder for a single-file torrent); a `renamed`
+match is hardlinked into `.cross-seed/<info hash>` and that folder is the save
+path. For a folder source the link folder sits beside the source folder; for
+a single-file source it sits in the holder folder of the source file. Remote
+paths from the client keep the client's separator style through
+`import_sources::remote_parent` and `remote_join`.
+
+The client lock covers only the stopped upload and the listing. qBittorrent
+then rechecks the torrent without that lock, through `settle_existing`, and
+only a complete torrent in `pausedUP` or `stoppedUP` is started; a torrent
+under 100% stays stopped. When the client is already checking the files
+(`checkingUP` or `checkingDL`), that check is waited for without sending
+another recheck. A restart or temporary
+client failure between the stopped add and the recheck leaves the row `adding`
+and is settled by a later run; an unavailable client or recheck timeout keeps
+it `adding`, a missing torrent deletes the row so a later scan or RSS run can
+try again, and a final refusal marks it `failed`.
+
+The checked release is stored before the add in `cross_seeds` with the target
+indexer, GUID, match kind and seeding obligation. The obligation uses the same
+feed, definition and indexer rules as a normal grab, and the target indexer's
+share limits are sent with `torrents/setShareLimits`. A failed release fetch
+does not store the checked row, so a later run can retry; a fetched release
+that is rejected or added is never fetched again. An upload answer `Fails.`
+is a final rejection; a rejected answer to the recheck or start call is not.
+A missing torrent after the add deletes the row so a later run can check the
+release again. The renamed link folder is removed when the add fails for
+good, when the client cannot be used, or when recovery deletes a missing
+torrent, but not while the client still lists the torrent or its state is
+unknown. Cleanup checks all categories of the client first, refuses paths
+outside `.cross-seed/<40-char hash>`, removes only regular files that this
+code hardlinked, never follows symbolic links, never touches the source files
+and removes only empty folders. A torrent found in another category is marked
+`failed` and keeps its row and links; a failed listing also keeps the links. A renamed target outside the client's mapped `remote_path` is
+rejected; `remote_parent` returns `None` for a UNC share root. RSS skips a
+backed-off target indexer and queues feeds only when an indexer has
+cross-seeding on, up to a small newest-first maximum. A successful torrent
+download clears the indexer back-off. The completion search excludes the
+source indexer and records it as searched only after at least one query ran.
+Recovery settles `adding` rows even when the target indexer is disabled or has
+its cross-seed switch off, and still applies that indexer's share limits.
+
+Deleting torrents with their files goes through
+`QbClient::delete_keeping_shared_files`. It lists all torrents of the client,
+including other categories, and a torrent whose files overlap another torrent
+that stays in the client has only its entry deleted. A failed full listing
+deletes no files, and the delete calls still act only on torrents of
+Unseenarr's category.
 
 ## Subtitle providers
 
@@ -884,6 +1034,28 @@ The page is `/import/prowlarr`: saved sources with preview and run, the
 `POST /import-sources/test` accepts a `kind` of `prowlarr` for these
 sources.
 
+## Companion app indexer sync (issue #733)
+
+| App | Indexer endpoints |
+|---|---|
+| Radarr, Sonarr, Whisparr | `GET/POST /api/v3/indexer`, `PUT/DELETE /api/v3/indexer/{id}` |
+| Lidarr, Readarr | `GET/POST /api/v1/indexer`, `PUT/DELETE /api/v1/indexer/{id}` |
+
+Auth is the app's `X-Api-Key` header. The sync writes only those endpoints
+and sends `Unseenarr/<version>` as the User-Agent. It adds feeds at
+`<base>/prowlarr/{id}/` with `apiPath` `/api` and the per-app feed API key,
+and updates only the fields it manages; all other fields stay as the app
+stored them. Sonarr gets TV categories in `categories` and 5070 in
+`animeCategories`, never movie categories. `minimumSeeders` is sent only on
+Torznab feeds, not on Newznab. Apps mask `apiKey` as `********` on GET; the
+sync treats that as equal to the stored key. A 400 validation error on a
+write is retried once with `forceSave=true`, except a name validation error.
+Tests use the indexer list fixtures in `fixtures/indexer_sync/`, shaped from
+the Radarr and Sonarr recorded fixtures, and a fake app that masks keys and
+drops unknown fields, never a real app.
+[14-compatibility.md](14-compatibility.md) section F describes the
+ownership, takeover preview and idempotence rules.
+
 ## Notifications (M11)
 
 Target kinds are decided (#109): exactly the four below, with Discord as
@@ -894,8 +1066,8 @@ log line or audit row shows it.
 
 | Kind | Payload | Selectable events |
 |---|---|---|
-| `webhook` | The Unseenarr payload (`event` plus the movie or show, release or request fields, and message) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled` |
-| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled` |
+| `webhook` | The Unseenarr payload (`event` plus the movie or show, release or request fields, and message) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`, `seeding_stopped`, `seeding_disappeared` |
+| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`, `seeding_stopped`, `seeding_disappeared` |
 | `radarr_webhook` | The Radarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
 | `sonarr_webhook` | The Sonarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
 

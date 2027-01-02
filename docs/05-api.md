@@ -30,17 +30,19 @@ This document explains the conventions. The compat APIs are in
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history`, `/indexers/statistics` | M3, #729 |
 | Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
+| Indexer sync apps | `/indexer-apps`, `/indexer-apps/{id}`, `/indexer-apps/{id}/sync`, `/indexer-apps/sync`, `/indexer-apps/{id}/takeover-preview`, `/indexer-apps/{id}/takeover` | #733 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
+| Seeding | `/seeding` | #739 |
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions`, `/settings/indexer-sync` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -315,6 +317,48 @@ records `removeFromClient` as whether the item was deleted,
 `removeFromClientRequested` as the request value, and `clientItemKept` when a
 requested delete left the item in the client.
 
+## Seeding
+
+`GET /api/v1/seeding` (`queue:read`) lists the torrents Unseenarr added that
+still have a stored seeding obligation, live from their qBittorrent clients.
+Rows are scoped to the caller's libraries. A cross-seeded target appears with
+its target release title, target indexer and target hash, not the source
+torrent's fields. Each item carries the movie or show, release title, client
+and indexer names, the client-reported `ratio` and
+`seedingTimeSeconds`, the obligation minimums (`minimumRatio`,
+`minimumSeedTimeSeconds`, `rule`), what is left (`remainingRatio`,
+`remainingSeedTimeSeconds`), the raw `torrentState` and a `status`:
+
+- `met`: the client reports the obligation met. The remaining ratio and seed
+  time are zero or null.
+- `open`: the obligation is open and the torrent is seeding.
+- `atRisk`: the obligation is open and the torrent is paused, stopped, or no
+  longer in the client (`reason` is `paused`, `stopped` or `missing`).
+- `unknown`: the client could not be reached (`reason` is `unreachable`); it
+  is never reported as a disappeared torrent.
+
+The optional `status` query filter accepts `open`, `met`, `atRisk` or
+`unknown`; any other value answers 422. Seed time counts only while the client
+reports the torrent complete and seeding or stopped after seeding, as for
+seeding obligations. Torrents that Unseenarr did not add are not listed.
+
+The download poller checks imported torrents and cross-seeded targets in the
+`seeding` state with an obligation on every poll.
+When the client reports every obligation of a torrent met, the poller stores
+that fact before any automatic removal can delete the torrent; the page keeps
+showing `met` while the torrent is still in the client, and the torrent leaves
+the page without an alert once it is gone. A torrent that Unseenarr itself
+deletes is closed the same way and never raises an alarm. A torrent whose open
+obligation stopped or disappeared queues one notification for that event
+(`seeding_stopped` or `seeding_disappeared`), with the movie or show, release,
+client, indexer, live values and reason in the payload. A further poll of the
+same state queues nothing; seeding again or meeting the obligation clears the
+stored alert, so a later stop or disappearance notifies again. An unreachable
+client leaves the alert unchanged and queues no notification. A disappeared
+alert needs a sweep that saw the torrent in the client before, so rows
+imported before this feature whose torrent is already gone send no burst of
+notifications on the first poll.
+
 ## Manual import from a server folder
 
 `POST /api/v1/import/manual/scan` and `POST /api/v1/import/manual`
@@ -487,6 +531,50 @@ the user enters the key again with `PATCH`. Both answer `502
 import_source_failed` when the source fails, and a failed run keeps the writes
 already made. `DELETE /api/v1/import-sources/{id}` removes the source and its
 `import_map` rows; imported library rows stay.
+
+## Indexer sync apps (#733)
+
+`GET /api/v1/indexer-apps` (`indexers:manage`) lists the companion app
+entries. Each carries `id`, `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`
+or `whisparr`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
+`feedKeyMustBeReentered`, `categories`, `tags`, `syncLevel` (`off`,
+`add_remove` or `full`), `lastSyncAt`, `lastSyncStatus`, `lastSyncError` and
+`createdAt`. Neither key is ever returned.
+
+`POST /api/v1/indexer-apps` accepts `kind`, `name`, `url`, `apiKey` and
+optional `categories`, `tags` and `syncLevel` (default `off`). A new entry
+starts with the kind's Prowlarr default category list when `categories` is
+absent, and creates the dedicated feed API key it will use. `PATCH
+/api/v1/indexer-apps/{id}` changes `name`, `url`, `apiKey`, `categories`,
+`tags` or `syncLevel`; an absent field keeps its stored value, a different
+URL needs `apiKey`, and the kind stays. A URL that names another app instance
+drops the entry's feed links. A duplicate name answers `409
+indexer_app_name_taken`. `DELETE /api/v1/indexer-apps/{id}` removes the entry,
+its links and revokes its feed key; feeds already in the app stay.
+
+`POST /api/v1/indexer-apps/{id}/sync` syncs one app and answers a report with
+`created`, `updated`, `removed`, `unchanged`, `skipped` and `notes`. A feed
+error does not stop the other feeds; the app is recorded as failed with those
+messages and the request answers `502 indexer_app_failed`. A stored key that
+cannot be read answers `409 indexer_app_key_unreadable`. `POST
+/api/v1/indexer-apps/sync` syncs every app and answers `{ apps }` with one
+outcome per app; a failed app carries `error` and does not stop the others.
+Syncing an `off` app contacts no app. Sync and takeover runs are serialized.
+`GET /api/v1/indexer-apps/{id}/takeover-preview` lists Prowlarr-created feeds
+matched to local indexers without writing. `POST
+/api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` from that preview,
+turns those feeds into this server's feeds and links them. Its report has
+`takenOver`, `names`, `notes` and `errors`; a partial run returns the feeds
+taken over and the failed ones in `errors`, while all failing answers `502
+indexer_app_failed`. An audit event lists the feeds that changed.
+
+`GET /api/v1/settings/indexer-sync` (`indexers:manage`) returns
+`enableRss`, `enableAutomaticSearch`, `enableInteractiveSearch`,
+`minimumSeeders` and `overridden`. `PUT /api/v1/settings/indexer-sync`
+changes any of the four; `minimumSeeders` accepts a whole number from 0 to
+1000000 or `null` to clear it, and an absent field keeps the stored value.
+Only a field that the request sends and the environment overrides answers
+`409 setting_overridden`.
 
 ## Bulk editing
 
@@ -754,6 +842,15 @@ of a release whose indexer has reached its grab limit answers 429
 `indexer_grab_limit` with the reset instant in `detail` and sends nothing
 to a download client. See [08-integrations.md](08-integrations.md) for the
 limits and [04-database.md](04-database.md) for the stored counters.
+
+## Cross-seeding
+
+There is no cross-seed resource route in this issue. Indexer responses and
+the create, patch and bulk-edit bodies carry `enableCrossSeed`, off by default,
+which turns the indexer into a cross-seed target (issue #746).
+`POST /api/v1/tasks/cross_seed.scan/run` starts the slow scan and requires
+`system:tasks`, like every task run. The task exists in `GET /api/v1/tasks`
+with the name `cross_seed.scan`.
 
 ## Indexer statistics
 

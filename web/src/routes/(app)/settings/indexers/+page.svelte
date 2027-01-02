@@ -336,7 +336,8 @@
 								{#if indexer.enableRss}<Badge variant="outline">RSS</Badge>{/if}
 								{#if indexer.enableAutomaticSearch}<Badge variant="outline">Automatic</Badge>{/if}
 								{#if indexer.enableInteractiveSearch}<Badge variant="outline">Interactive</Badge>{/if}
-								{#if !indexer.enableRss && !indexer.enableAutomaticSearch && !indexer.enableInteractiveSearch}
+								{#if indexer.kind !== 'newznab' && indexer.enableCrossSeed}<Badge variant="outline">Cross-seed</Badge>{/if}
+								{#if !indexer.enableRss && !indexer.enableAutomaticSearch && !indexer.enableInteractiveSearch && !(indexer.kind !== 'newznab' && indexer.enableCrossSeed)}
 									<span class="text-xs text-muted-foreground">None</span>
 								{/if}
 							</div>

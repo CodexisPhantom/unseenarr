@@ -38,7 +38,7 @@ pub async fn serve(State(state): State<AppState>, uri: Uri) -> Response {
 /// SvelteKit's asset folder (a missing asset must be a 404, not HTML).
 fn is_reserved(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or_default();
-    ["api", "radarr", "sonarr", "mcp", "_app"]
+    ["api", "radarr", "sonarr", "prowlarr", "mcp", "_app"]
         .iter()
         .any(|prefix| first.eq_ignore_ascii_case(prefix))
         && Assets::get(path).is_none()
@@ -105,6 +105,8 @@ mod tests {
             "api/v1/nope",
             "radarr/api/v3/movie",
             "sonarr",
+            "prowlarr",
+            "prowlarr/api/v1/nope",
             "mcp",
             "mcp/",
             "mcp/extra",

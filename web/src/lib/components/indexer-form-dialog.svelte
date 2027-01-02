@@ -116,7 +116,8 @@
 					'preferMagnet',
 					'enableRss',
 					'enableAutomaticSearch',
-					'enableInteractiveSearch'
+					'enableInteractiveSearch',
+					'enableCrossSeed'
 				]
 			});
 			fieldErrors = applied.fields;
@@ -156,7 +157,10 @@
 							type="single"
 							value={draft.kind}
 							onValueChange={(value) => {
-								if (isIndexerKind(value)) draft.kind = value;
+								if (isIndexerKind(value)) {
+									draft.kind = value;
+									if (value === 'newznab') draft.enableCrossSeed = false;
+								}
 							}}
 						>
 							<Select.Trigger id="indexer-kind" class="w-full">
@@ -520,6 +524,22 @@
 					/>
 				</div>
 				<FieldError message={fieldErrors.enableInteractiveSearch} />
+				{#if draft.kind !== 'newznab'}
+					<div class="flex items-center justify-between gap-4">
+						<div class="grid gap-0.5">
+							<Label for="indexer-enable-cross-seed">Cross-seed</Label>
+							<p id="indexer-enable-cross-seed-description" class="text-xs text-muted-foreground">
+								Search this indexer for releases of completed downloads to seed there.
+							</p>
+						</div>
+						<Switch
+							id="indexer-enable-cross-seed"
+							aria-describedby="indexer-enable-cross-seed-description"
+							bind:checked={draft.enableCrossSeed}
+						/>
+					</div>
+					<FieldError message={fieldErrors.enableCrossSeed} />
+				{/if}
 				<div class="flex items-center justify-between gap-4">
 					<div class="grid gap-0.5">
 						<Label for="indexer-prefer-magnet">Prefer magnet link</Label>

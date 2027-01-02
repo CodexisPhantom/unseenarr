@@ -159,8 +159,9 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<ApiKey>, Db
     Ok(Some(key))
 }
 
-/// Revokes a key. Returns false when there is no such key or it was revoked.
-pub async fn revoke(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+/// Revokes a key inside a caller's transaction. Returns false when there is
+/// no such key or it was already revoked.
+pub async fn revoke_in(db: &impl ConnectionTrait, id: i32) -> Result<bool, DbErr> {
     let done = db
         .execute_raw(statement(
             db,
@@ -169,6 +170,11 @@ pub async fn revoke(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
         ))
         .await?;
     Ok(done.rows_affected() > 0)
+}
+
+/// Revokes a key. Returns false when there is no such key or it was revoked.
+pub async fn revoke(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    revoke_in(db, id).await
 }
 
 /// Resolves a key by its hash. A revoked key, and a key of a disabled user,

@@ -171,6 +171,7 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["enableRss"], true);
     assert_eq!(reply["enableAutomaticSearch"], true);
     assert_eq!(reply["enableInteractiveSearch"], true);
+    assert_eq!(reply["enableCrossSeed"], false);
     assert_eq!(reply["hasApiKey"], true);
     assert_eq!(reply["apiKeyMustBeReentered"], false);
     assert_eq!(reply["tags"], json!([]));
@@ -186,7 +187,8 @@ async fn create_get_list_update_and_delete() {
                 "enabled": false,
                 "enableRss": false,
                 "enableAutomaticSearch": false,
-                "enableInteractiveSearch": false
+                "enableInteractiveSearch": false,
+                "enableCrossSeed": true
             })),
         )
         .await;
@@ -198,6 +200,7 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["enableRss"], false);
     assert_eq!(reply["enableAutomaticSearch"], false);
     assert_eq!(reply["enableInteractiveSearch"], false);
+    assert_eq!(reply["enableCrossSeed"], true);
 
     create(&app, "Beta").await;
     let (_, reply) = app.owner(Method::GET, PATH, None).await;

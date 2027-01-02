@@ -58,7 +58,7 @@ fn now_utc() -> DateTime<Utc> {
 }
 
 /// Parses the HTTP `Retry-After` forms: delta-seconds or an HTTP date.
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     retry_after_value(value, now_utc())
 }
@@ -372,6 +372,7 @@ pub struct OutboundClient {
     client: Client,
     streaming: Client,
     download: Client,
+    manual: Client,
 }
 
 impl OutboundClient {
@@ -419,6 +420,9 @@ impl OutboundClient {
             // never let reqwest put the previous URL in a Referer header on a
             // redirect to another host, and never keep cookies.
             download: builder(download_redirect_policy(), total_timeout, false)?,
+            // Callers that validate each redirect hop themselves (definition
+            // searches) need the 3xx answer instead of automatic following.
+            manual: builder(Policy::none(), total_timeout, false)?,
         })
     }
 
@@ -448,6 +452,12 @@ impl OutboundClient {
     /// cookie forwarding.
     pub fn download_request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
         self.request_with(&self.download, method, url)
+    }
+
+    /// Starts a request without following redirects, so the caller can check
+    /// every hop against its own rules. No referer or cookies are kept.
+    pub fn manual_request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
+        self.request_with(&self.manual, method, url)
     }
 
     fn request_with(

@@ -20,7 +20,7 @@ use unseenarr_core::http::MAX_RESPONSE_BYTES;
 
 use crate::filters::{FilterEngine, FilterError, RowFilterInput, TemplateExpander};
 use crate::model::{
-    Definition, Field, Filter, ResponseType, SearchPath, SearchResponse, SelectorBlock,
+    Definition, ErrorBlock, Field, Filter, ResponseType, SearchPath, SearchResponse, SelectorBlock,
 };
 use crate::template::{Template, TemplateContext, Value};
 
@@ -210,21 +210,8 @@ impl<'a> ResponseReader<'a> {
         self.read_with_response(format, path.response.as_ref(), body)
     }
 
-    fn read_with_response(
-        &self,
-        format: PageFormat,
-        response: Option<&SearchResponse>,
-        body: &[u8],
-    ) -> Result<ReadResponse, ResponseError> {
+    fn decode_body(&self, body: &[u8]) -> Result<(String, ParseState<'_>), ResponseError> {
         let definition_id = self.definition.id.clone();
-        if self.definition.search.fields.len() > MAX_FIELDS_PER_ROW {
-            return Err(ResponseError {
-                definition: definition_id,
-                field: Some("search.fields".to_owned()),
-                filter: None,
-                reason: format!("definition has more than {MAX_FIELDS_PER_ROW} fields per row"),
-            });
-        }
         if body.len() > MAX_RESPONSE_BYTES {
             return Err(ResponseError {
                 definition: definition_id,
@@ -243,15 +230,79 @@ impl<'a> ResponseReader<'a> {
                 }
             })?;
         let (decoded, _, _) = encoding.decode(body);
-        let text = decoded.as_ref();
+        let text = decoded.into_owned();
         let deadline = Instant::now() + self.timeout;
-        let mut state = ParseState::new(
+        let state = ParseState::new(
             self.definition,
             &self.context,
             self.query.clone(),
             deadline,
             self.now,
         );
+        Ok((text, state))
+    }
+
+    /// Finds the first `search.error` block that matches a response and
+    /// returns the tracker's message. An empty list checks nothing.
+    pub fn find_error(
+        &self,
+        blocks: &[ErrorBlock],
+        format: PageFormat,
+        body: &[u8],
+    ) -> Result<Option<String>, ResponseError> {
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let (text, mut state) = self.decode_body(body)?;
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        match format {
+            PageFormat::Json => {
+                let root = json::parse_root(&state, &text)?;
+                for block in blocks {
+                    if let Some(message) = json::error(&mut state, &root, block)? {
+                        return Ok(Some(message));
+                    }
+                }
+            }
+            PageFormat::Xml => {
+                let mut engine = xml::error_engine(&state, &text)?;
+                for block in blocks {
+                    if let Some(message) = xml::error(&mut state, &mut engine, block)? {
+                        return Ok(Some(message));
+                    }
+                }
+            }
+            PageFormat::Html => {
+                let mut engine = html::error_engine(&state, &text)?;
+                for block in blocks {
+                    if let Some(message) = html::error(&mut state, &mut engine, block)? {
+                        return Ok(Some(message));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_with_response(
+        &self,
+        format: PageFormat,
+        response: Option<&SearchResponse>,
+        body: &[u8],
+    ) -> Result<ReadResponse, ResponseError> {
+        let definition_id = self.definition.id.clone();
+        if self.definition.search.fields.len() > MAX_FIELDS_PER_ROW {
+            return Err(ResponseError {
+                definition: definition_id,
+                field: Some("search.fields".to_owned()),
+                filter: None,
+                reason: format!("definition has more than {MAX_FIELDS_PER_ROW} fields per row"),
+            });
+        }
+        let (text, mut state) = self.decode_body(body)?;
+        let text = text.as_str();
         if format == PageFormat::Json
             && let Some(response) = response
             && let Some(message) = response.no_results_message.as_deref()
