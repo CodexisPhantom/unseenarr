@@ -7,7 +7,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -387,21 +386,10 @@ pub async fn scan_cross_seeds(
     caller: Require<SystemTasks>,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Bytes,
+    body: Option<Json<CrossSeedScanRequest>>,
 ) -> Result<Json<CrossSeedScanResult>, Problem> {
-    let request: CrossSeedScanRequest = if body.is_empty() {
-        CrossSeedScanRequest { download_id: None }
-    } else {
-        serde_json::from_slice(&body).map_err(|error| {
-            let mut problem = Problem::validation(
-                "downloadId",
-                "must be a JSON object with an optional download id",
-            );
-            problem.detail = Some(format!("The request body could not be read: {error}"));
-            problem
-        })?
-    };
-    let (scanned, target) = if let Some(download_id) = request.download_id {
+    let download_id = body.and_then(|Json(request)| request.download_id);
+    let (scanned, target) = if let Some(download_id) = download_id {
         if db::downloads::find(&state.db, download_id)
             .await
             .map_err(failed)?
@@ -423,7 +411,7 @@ pub async fn scan_cross_seeds(
     };
     let event = Event::new("cross_seed.scanned")
         .target("cross_seed", target)
-        .data(json!({"downloadId": request.download_id, "scanned": scanned}));
+        .data(json!({"downloadId": download_id, "scanned": scanned}));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(Json(CrossSeedScanResult { scanned }))
 }
