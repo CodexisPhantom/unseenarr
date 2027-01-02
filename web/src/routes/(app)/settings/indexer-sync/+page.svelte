@@ -449,20 +449,22 @@
 								<span class="text-muted-foreground">Never</span>
 							{/if}
 						</Table.Cell>
-						<Table.Cell class="flex justify-end gap-2 whitespace-nowrap">
-							<Button
-								variant="outline"
-								size="sm"
-								disabled={syncingIds.includes(app.id) || syncAll.isPending}
-								onclick={() => syncOne.mutate(app)}
-							>
-								{syncingIds.includes(app.id) ? 'Syncing…' : 'Sync'}
-							</Button>
-							<Button variant="outline" size="sm" onclick={() => openTakeover(app)}>
-								Take over
-							</Button>
-							<Button variant="outline" size="sm" onclick={() => openForm(app)}>Edit</Button>
-							<Button variant="outline" size="sm" onclick={() => (removing = app)}>Remove</Button>
+						<Table.Cell class="whitespace-nowrap">
+							<div class="flex justify-end gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={syncingIds.includes(app.id) || syncAll.isPending}
+									onclick={() => syncOne.mutate(app)}
+								>
+									{syncingIds.includes(app.id) ? 'Syncing…' : 'Sync'}
+								</Button>
+								<Button variant="outline" size="sm" onclick={() => openTakeover(app)}>
+									Take over
+								</Button>
+								<Button variant="outline" size="sm" onclick={() => openForm(app)}>Edit</Button>
+								<Button variant="outline" size="sm" onclick={() => (removing = app)}>Remove</Button>
+							</div>
 						</Table.Cell>
 					</Table.Row>
 				{/each}
