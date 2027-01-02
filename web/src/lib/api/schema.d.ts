@@ -6551,10 +6551,10 @@ export interface components {
         NewNotificationTarget: {
             enabled?: boolean;
             /**
-             * @description At least one of `grabbed`, `imported`, `failed` and the request
-             *     events in [`db::notifications::EVENTS`]. The `radarr_webhook` and
-             *     `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
-             *     other events are rejected for them.
+             * @description At least one of `grabbed`, `imported`, `failed`, the request events
+             *     and the seeding events in [`db::notifications::EVENTS`]. The
+             *     `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed` and
+             *     `imported`, so the other events are rejected for them.
              */
             events: components["schemas"]["NotificationEvent"][];
             /**
@@ -6746,9 +6746,10 @@ export interface components {
             createdAt: string;
             enabled: boolean;
             /**
-             * @description `grabbed`, `imported`, `failed` and the request events
+             * @description `grabbed`, `imported`, `failed`, the request events
              *     `request_created`, `request_approved`, `request_denied` and
-             *     `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
+             *     `request_fulfilled`, and the seeding events `seeding_stopped` and
+             *     `seeding_disappeared`. The `radarr_webhook` and `sonarr_webhook`
              *     kinds only send `grabbed` and `imported`.
              */
             events: components["schemas"]["NotificationEvent"][];

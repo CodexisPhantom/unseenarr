@@ -600,11 +600,13 @@ Rules of the client in `core` (`qbittorrent.rs`):
   qBittorrent 5. The major version comes from `app/version` on every call, so
   an upgrade between calls uses the new parameter names. The client then
   finds the torrent in the category listing and calls `torrents/recheck` with
-  that hash. It lists the category every second until a checking state
-  appears, then until the torrent leaves `checkingUP`, `checkingDL` and
-  `checkingResumeData`, for a deadline of 10 minutes. After a grace period of
-  5 seconds a non-checking state is accepted, for a tiny torrent that
-  finished before the first listing saw checking. Up to three consecutive
+  that hash unless the state is `checkingUP` or `checkingDL`. It lists the
+  category until `checkingUP`, `checkingDL` or a complete torrent appears;
+  `checkingResumeData` does not count as the recheck having started. Once a
+  check is running it waits until the torrent leaves `checkingUP`,
+  `checkingDL` and `checkingResumeData`, for a deadline of 10 minutes. After
+  a grace period of 5 seconds a non-checking state is accepted, for a tiny
+  torrent that finished before the first listing saw checking. Up to three consecutive
   transient listing errors are retried. A torrent is complete only when
   progress is a finite value of at least 1.0 and the state is `pausedUP` or
   `stoppedUP`. Every other state, including `error`, `missingFiles`,
@@ -744,7 +746,22 @@ indexer, GUID, match kind and seeding obligation. The obligation uses the same
 feed, definition and indexer rules as a normal grab, and the target indexer's
 share limits are sent with `torrents/setShareLimits`. A failed release fetch
 does not store the checked row, so a later run can retry; a fetched release
-that is rejected or added is never fetched again.
+that is rejected or added is never fetched again. An upload answer `Fails.`
+is a final rejection; a rejected answer to the recheck or start call is not.
+A missing torrent after the add deletes the row so a later run can check the
+release again. The renamed link folder is removed when the add fails for
+good, when the client cannot be used, or when recovery deletes a missing
+torrent, but not while the client still lists the torrent or its state is
+unknown. Cleanup removes only regular files that this code hardlinked, never
+follows symbolic links, never touches the source files and removes only empty
+folders. A renamed target outside the client's mapped `remote_path` is
+rejected; `remote_parent` returns `None` for a UNC share root. RSS skips a
+backed-off target indexer and queues feeds only when an indexer has
+cross-seeding on, up to a small newest-first maximum. A successful torrent
+download clears the indexer back-off. The completion search excludes the
+source indexer and records it as searched only after at least one query ran.
+Recovery settles `adding` rows even when the target indexer is disabled or has
+its cross-seed switch off.
 
 Deleting torrents with their files goes through
 `QbClient::delete_keeping_shared_files`. It lists all torrents of the client,

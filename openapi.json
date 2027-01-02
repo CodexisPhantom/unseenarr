@@ -23285,7 +23285,7 @@
             "items": {
               "$ref": "#/components/schemas/NotificationEvent"
             },
-            "description": "At least one of `grabbed`, `imported`, `failed` and the request\nevents in [`db::notifications::EVENTS`]. The `radarr_webhook` and\n`sonarr_webhook` kinds only send `grabbed` and `imported`, so the\nother events are rejected for them."
+            "description": "At least one of `grabbed`, `imported`, `failed`, the request events\nand the seeding events in [`db::notifications::EVENTS`]. The\n`radarr_webhook` and `sonarr_webhook` kinds only send `grabbed` and\n`imported`, so the other events are rejected for them."
           },
           "kind": {
             "type": "string",
@@ -23739,7 +23739,7 @@
             "items": {
               "$ref": "#/components/schemas/NotificationEvent"
             },
-            "description": "`grabbed`, `imported`, `failed` and the request events\n`request_created`, `request_approved`, `request_denied` and\n`request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`\nkinds only send `grabbed` and `imported`."
+            "description": "`grabbed`, `imported`, `failed`, the request events\n`request_created`, `request_approved`, `request_denied` and\n`request_fulfilled`, and the seeding events `seeding_stopped` and\n`seeding_disappeared`. The `radarr_webhook` and `sonarr_webhook`\nkinds only send `grabbed` and `imported`."
           },
           "hasUrl": {
             "type": "boolean",

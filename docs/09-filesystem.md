@@ -420,8 +420,12 @@ a single-file source it sits in the holder folder of the source file, which
 `hardlink_renamed` allows below the source root only for a `.cross-seed`
 folder. Remote paths from the client keep the client's separator style through
 `import_sources::remote_parent` and `remote_join`, so a Windows client and a
-Linux server produce a correct save path. Neither path changes the library or
-creates an import.
+Linux server produce a correct save path. A UNC share root has no parent.
+A renamed target outside the client's mapped path is rejected. Neither path
+changes the library or creates an import. The renamed link folder is removed
+when the add fails for good or recovery deletes a missing torrent, removing
+only regular hardlinked files, never following symbolic links, never touching
+the source files and removing folders only when they are empty.
 
 Deleting a torrent with its files lists every torrent of the client,
 including torrents in other categories, before any delete. When another

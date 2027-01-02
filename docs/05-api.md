@@ -329,7 +329,8 @@ and indexer names, the client-reported `ratio` and
 `minimumSeedTimeSeconds`, `rule`), what is left (`remainingRatio`,
 `remainingSeedTimeSeconds`), the raw `torrentState` and a `status`:
 
-- `met`: the client reports the obligation met.
+- `met`: the client reports the obligation met. The remaining ratio and seed
+  time are zero or null.
 - `open`: the obligation is open and the torrent is seeding.
 - `atRisk`: the obligation is open and the torrent is paused, stopped, or no
   longer in the client (`reason` is `paused`, `stopped` or `missing`).

@@ -203,8 +203,10 @@ and is cleared when the torrent seeds again or meets its obligation (issue
 client, so a disappeared alert needs a prior sighting. `downloads.seeding_met`
 records that every obligation of the row was met, or that Unseenarr removed
 the torrent itself, so a later disappearance is not reported as an open
-obligation. The `cross_seeds` table carries the same three alert columns for
-a cross-seeded target torrent.
+obligation. The alert fields are written to every row of a shared client
+item, so an older row cannot bring an alert back after the newest row is
+deleted. The `cross_seeds` table carries the same three alert columns for a
+cross-seeded target torrent.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
 stored without a show profile before imports and adoption assigned one. An
