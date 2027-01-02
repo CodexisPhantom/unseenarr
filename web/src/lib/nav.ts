@@ -8,7 +8,7 @@ export interface NavEntry {
 	anyOf: readonly Permission[];
 }
 
-export const navEntries: readonly NavEntry[] = [
+export const navEntries = [
 	{ title: 'Library', path: 'library', anyOf: ['library:read'] },
 	{ title: 'TV shows', path: 'shows', anyOf: ['library:read'] },
 	{ title: 'Calendar', path: 'calendar', anyOf: ['library:read'] },
@@ -49,7 +49,9 @@ export const navEntries: readonly NavEntry[] = [
 		anyOf: ['system:tasks', 'system:logs', 'system:backup', 'system:audit']
 	},
 	{ title: 'Tasks', path: 'system/tasks', anyOf: ['system:tasks'] }
-];
+] as const satisfies readonly NavEntry[];
+
+export type NavPath = (typeof navEntries)[number]['path'];
 
 /**
  * The entry that owns `relativePath` (the path after the app root, without a

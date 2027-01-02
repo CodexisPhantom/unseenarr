@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { activeEntry, entryFor, navEntries, navGroups } from './nav.js';
+import { activeEntry, entryFor, navEntries, navGroups, type NavEntry } from './nav.js';
 
 describe('entryFor', () => {
 	it('matches the first segment only', () => {
@@ -145,7 +145,7 @@ describe('navGroups', () => {
 });
 
 describe('activeEntry', () => {
-	const active = (path: string, entries = navEntries) => activeEntry(path, entries)?.path;
+	const active = (path: string, entries: readonly NavEntry[] = navEntries) => activeEntry(path, entries)?.path;
 
 	it('picks the most specific entry', () => {
 		expect(active('settings')).toBe('settings');
