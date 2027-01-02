@@ -1062,16 +1062,21 @@ tests cover the endpoints and parameters these four tools use.
 Each saved Torznab, Newznab or Cardigann indexer is served at
 `/prowlarr/{id}/api`. A Cardigann indexer is synced as a Torznab torrent
 feed. Issue #733 adds its feed to Sonarr, Radarr, Lidarr, Readarr and
-Whisparr through the indexer endpoints of each app, and only those endpoints:
-Sonarr, Radarr and Whisparr use `GET/POST /api/v3/indexer` and
-`PUT/DELETE /api/v3/indexer/{id}`; Lidarr and Readarr use `GET/POST
-/api/v1/indexer` and `PUT/DELETE /api/v1/indexer/{id}`. Every request carries
-`X-Api-Key` and `Unseenarr/<version>`. No other setting, quality profile,
-library item, file or command in the app is written.
+Whisparr through the indexer endpoints of each app, and issue #734 adds it to
+Mylar3 and LazyLibrarian through their provider commands. Only those
+endpoints and commands are written. Sonarr, Radarr and Whisparr use
+`GET/POST /api/v3/indexer` and `PUT/DELETE /api/v3/indexer/{id}`; Lidarr and
+Readarr use `GET/POST /api/v1/indexer` and `PUT/DELETE /api/v1/indexer/{id}`.
+Mylar3 and LazyLibrarian use `GET /api` with `cmd=listProviders` or
+`listNabProviders`, `addProvider`, `changeProvider` and `delProvider`, passing
+the app key as the `apikey` query parameter and provider fields as query
+parameters. Every request carries `Unseenarr/<version>`. No other setting,
+quality profile, library item, file or command in the app is written.
 
-An app entry has `kind` (`radarr`, `sonarr`, `lidarr`, `readarr` or
-`whisparr`), `name`, `url`, the app's API key, categories, local indexer tag
-ids and a sync level: `off`, `add_remove` or `full`. The app key is stored
+An app entry has `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`, `whisparr`,
+`mylar3` or `lazylibrarian`), `name`, `url`, the app's API key, categories,
+local indexer tag ids and a sync level: `off`, `add_remove` or `full`. The
+app key is stored
 encrypted and never returned. Creating an app entry also creates a dedicated
 Unseenarr API key owned by an enabled Owner with `search:run` and
 `release:grab`, stores it encrypted, and uses it as the `apiKey` of every feed
@@ -1080,7 +1085,9 @@ carry either key; `hasApiKey`, `apiKeyMustBeReentered` and
 `feedKeyMustBeReentered` report whether the stored keys can be decrypted.
 
 The feed URL of local indexer `{id}` is `<base>/prowlarr/{id}/`, with
-`apiPath` `/api` on every app, including Sonarr. `<base>` comes from
+`apiPath` `/api` on the five arr apps, including Sonarr. Mylar3 and
+LazyLibrarian store the full provider host `<base>/prowlarr/{id}/api`.
+`<base>` comes from
 `UNSEENARR_BASE_URL` including its sub-path; without it, a manual sync or
 takeover takes the request origin and stores it so the scheduled task can use
 the same base. The origin follows the same `Host` and trusted-proxy
@@ -1091,10 +1098,13 @@ cannot create the same feed twice or change an app entry in the middle of a
 sync.
 
 The sync profile holds the three search switches and an optional minimum
-seeders value. Every synced feed gets `enableRss`, `enableAutomaticSearch`
-and `enableInteractiveSearch` from the profile. When the profile sets
-`minimumSeeders`, the feed gets that value; when it is blank, an existing
-feed keeps its own value and a new feed gets 0.
+seeders value. Every synced feed of the five arr apps gets `enableRss`,
+`enableAutomaticSearch` and `enableInteractiveSearch` from the profile. When
+the profile sets `minimumSeeders`, the feed gets that value; when it is
+blank, an existing feed keeps its own value and a new feed gets 0. Mylar3
+and LazyLibrarian provider answers have no search switches and no minimum
+seeders field, so the sync manages their name, provider type, host, API key,
+categories and enabled flag, and leaves their other provider settings alone.
 
 A local indexer is selected for an app when it is enabled, shares one of the
 app entry's tags unless that list is empty, and has at least one category
@@ -1106,16 +1116,20 @@ Prowlarr's: Radarr 2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070,
 2080 and 2090; Sonarr 5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070 and
 5090; Lidarr 3000, 3010, 3030, 3040, 3050 and 3060; Readarr 3030, 7000, 7010,
 7020, 7030, 7040, 7050 and 7060; Whisparr 6000, 6010, 6020, 6030, 6040, 6045,
-6050, 6070, 6080 and 6090.
+6050, 6070, 6080 and 6090; Mylar3 7030; LazyLibrarian 3030, 7000, 7010, 7020,
+7030, 7040, 7050 and 7060.
 
 Ownership is stored per app in `indexer_app_links`: each row records the app
-indexer id and the local indexer id, kept after a local indexer is deleted.
-A feed is linked only after Unseenarr created it or after the user took it
-over, so the app never changes an indexer it did not create or take over.
-Changing an app entry's URL to another app instance clears its links in the
-same transaction as the update, and before any update or delete the remote
-`baseUrl` path must end in `/prowlarr/<local indexer id>/`. A linked id that now belongs to a user's own
-indexer drops its link, changes nothing and records a note. An app sync:
+indexer id or, for Mylar3 and LazyLibrarian, the provider type and name, and
+the local indexer id, kept after a local indexer is deleted. A feed is linked
+only after Unseenarr created it or after the user took it over, so the app
+never changes an indexer it did not create or take over. Changing an app
+entry's URL to another app instance clears its links in the same lock as the
+update, and before any update or delete the remote `baseUrl` path must end in
+`/prowlarr/<local indexer id>/`, or the remote host path must end in
+`/prowlarr/<local indexer id>/api` for the two book apps. A linked identity
+that now belongs to a user's own indexer drops its link, changes nothing and
+records a note. An app sync:
 
 - `off` makes no request and changes nothing.
 - `add_remove` adds missing linked feeds and removes feeds whose local
@@ -1124,49 +1138,58 @@ indexer drops its link, changes nothing and records a note. An app sync:
 - `full` also updates a linked feed when a field Unseenarr manages changed.
   An update sends the existing resource back with only the managed fields
   changed, keeping the priority, tags, download client, other field values
-  and unknown keys the user changed in the app. A masked `apiKey` of
-  `********` from a GET counts as equal to the stored feed key, so a second
-  run sends no write, while any real update sends the real key.
+  and unknown keys the user changed in the app. For Mylar3 and LazyLibrarian
+  `changeProvider` sends only the managed provider parameters, so priority,
+  seed settings and other provider settings stay as the app stored them. A
+  masked `apiKey` of `********` from a GET counts as equal to the stored feed
+  key, so a second run sends no write, while any real update sends the real
+  key.
 
-Managed fields are the name, implementation, protocol, config contract, the
-three search switches, `baseUrl`, `apiPath`, `apiKey`, `categories`, Sonarr
-`animeCategories` and `minimumSeeders` on Torznab feeds when the profile sets
-it. Newznab feeds never get `minimumSeeders`. A field the app kind does not
-know is not sent. A second run with the same local indexers and profile sends
-no write. A refused feed is recorded as an error with the other errors of the
-same run, and the remaining feeds still sync. A 400 validation error on create
-or update is retried once with `forceSave=true`; a name validation error is
-not retried and is recorded with a clear note. A 404 on delete counts as
-already removed, and syncing stops early only on an unavailable app or a
-refused API key. The app is recorded as failed when any feed failed, with
-those messages; syncing every app continues with the other apps, so an
-offline app does not stop the sync of the others. A single app sync answers
-`502 indexer_app_failed` when it fails, and a stored key that cannot be
-decrypted answers `409 indexer_app_key_unreadable`.
+Managed fields of the five arr apps are the name, implementation, protocol,
+config contract, the three search switches, `baseUrl`, `apiPath`, `apiKey`,
+`categories`, Sonarr `animeCategories` and `minimumSeeders` on Torznab feeds
+when the profile sets it. Newznab feeds never get `minimumSeeders`. Managed
+fields of Mylar3 and LazyLibrarian are the provider type, name, host, API
+key, categories and enabled flag. A field the app kind does not know is not
+sent. A second run with the same local indexers and profile sends no write. A
+refused feed is recorded as an error with the other errors of the same run,
+and the remaining feeds still sync. A 400 validation error on create or
+update of an arr app is retried once with `forceSave=true`; a name validation
+error is not retried and is recorded with a clear note. A missing provider on
+delete counts as already removed, and syncing stops early only on an
+unavailable app or a refused API key. The app is recorded as failed when any
+feed failed, with those messages; syncing every app continues with the other
+apps, so an offline app does not stop the sync of the others. A single app
+sync answers `502 indexer_app_failed` when it fails, and a stored key that
+cannot be decrypted answers `409 indexer_app_key_unreadable`.
 
 Takeover lists feeds in the app that Prowlarr created. A feed is recognized
-when its `baseUrl` belongs to a configured Prowlarr import source and points
-at a positive indexer id path with a slash boundary after the source path.
-The local indexer comes from that source's `import_map`, with the local
-indexer name as a fallback. The preview
+when its `baseUrl` for an arr app, or its host for Mylar3 and LazyLibrarian,
+belongs to a configured Prowlarr import source and points at a positive
+indexer id path with a slash boundary after the source path. The local
+indexer comes from that source's `import_map`, with the local indexer name as
+a fallback. The preview
 (`GET /api/v1/indexer-apps/{id}/takeover-preview`) changes nothing and marks
 as not takeable feeds without a matching local indexer, feeds whose local
 indexer is already synced to the app, and feeds whose local indexer is not
 selected for the app entry. When two feeds map to the same local indexer, the
-preview adds a note that the user may choose one of them. The
-takeover (`POST /api/v1/indexer-apps/{id}/takeover`) rejects two selected
-feeds with the same local indexer before any write, changes only the selected
-feeds, turns each into this server's feed, and links it as taken over. Feeds
-not selected and feeds the user created stay unchanged. When one feed fails,
-the response reports the feeds taken over and the errors, and the audit event
-records what changed. All feeds failing answer `502 indexer_app_failed`.
+preview adds a note that the user may choose one of them. Arr candidates use
+`appIndexerIds` and Mylar3 or LazyLibrarian candidates carry an
+`appIndexerKey` of provider type and name. The takeover
+(`POST /api/v1/indexer-apps/{id}/takeover`) accepts `appIndexerIds`
+or `appIndexerKeys`, rejects two selected feeds with the same local indexer
+before any write, changes only the selected feeds, turns each into this
+server's feed, and links it as taken over. Feeds not selected and feeds the
+user created stay unchanged. When one feed fails, the response reports the
+feeds taken over and the errors, and the audit event records what changed.
+All feeds failing answer `502 indexer_app_failed`.
 
 The page is `/settings/indexer-sync`, with the app entries, the sync profile
 and the takeover preview. Its endpoints and the sync profile settings need
 `indexers:manage`. Tests use the indexer list fixtures in
-`fixtures/indexer_sync/` for each of the five apps, shaped from the Radarr
-and Sonarr recorded fixtures, and a fake app that masks keys and drops unknown
-fields like the real apps; no test contacts a real app.
+`fixtures/indexer_sync/` for each of the seven apps, shaped from recorded
+answers, and fake apps that mirror how the real apps answer; no test contacts
+a real app.
 
 ## Known differences
 

@@ -536,8 +536,8 @@ already made. `DELETE /api/v1/import-sources/{id}` removes the source and its
 ## Indexer sync apps (#733)
 
 `GET /api/v1/indexer-apps` (`indexers:manage`) lists the companion app
-entries. Each carries `id`, `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`
-or `whisparr`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
+entries. Each carries `id`, `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`,
+`whisparr`, `mylar3` or `lazylibrarian`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
 `feedKeyMustBeReentered`, `categories`, `tags`, `syncLevel` (`off`,
 `add_remove` or `full`), `lastSyncAt`, `lastSyncStatus`, `lastSyncError` and
 `createdAt`. Neither key is ever returned.
@@ -563,7 +563,8 @@ outcome per app; a failed app carries `error` and does not stop the others.
 Syncing an `off` app contacts no app. Sync and takeover runs are serialized.
 `GET /api/v1/indexer-apps/{id}/takeover-preview` lists Prowlarr-created feeds
 matched to local indexers without writing. `POST
-/api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` from that preview,
+/api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` for the five arr
+apps or `appIndexerKeys` for Mylar3 and LazyLibrarian from that preview,
 turns those feeds into this server's feeds and links them. Its report has
 `takenOver`, `names`, `notes` and `errors`; a partial run returns the feeds
 taken over and the failed ones in `errors`, while all failing answers `502

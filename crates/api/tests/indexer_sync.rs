@@ -1,6 +1,6 @@
 //! Indexer sync to Sonarr, Radarr, Lidarr, Readarr and Whisparr (issue #733).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +31,8 @@ fn fixture(kind: &str) -> Value {
         "lidarr" => include_str!("../../../fixtures/indexer_sync/lidarr.json"),
         "readarr" => include_str!("../../../fixtures/indexer_sync/readarr.json"),
         "whisparr" => include_str!("../../../fixtures/indexer_sync/whisparr.json"),
+        "mylar3" => include_str!("../../../fixtures/indexer_sync/mylar3.json"),
+        "lazylibrarian" => include_str!("../../../fixtures/indexer_sync/lazylibrarian.json"),
         _ => panic!("unknown fixture {kind}"),
     };
     serde_json::from_str(text).unwrap()
@@ -276,6 +278,311 @@ impl FakeApp {
 }
 
 async fn mount_fake(server: &MockServer, fake: Arc<Mutex<FakeApp>>) {
+    let state = fake;
+    Mock::given(any())
+        .respond_with(move |request: &WireRequest| state.lock().unwrap().respond(request))
+        .mount(server)
+        .await;
+}
+
+struct BookRequest {
+    cmd: String,
+    params: BTreeMap<String, String>,
+}
+
+struct FakeBookApp {
+    kind: String,
+    newznabs: Vec<Value>,
+    torznabs: Vec<Value>,
+    requests: Vec<BookRequest>,
+    offline: Option<u16>,
+}
+
+fn book_item(
+    kind: &str,
+    provider_type: &str,
+    name: &str,
+    host: &str,
+    apikey: &str,
+    categories: &str,
+    enabled: bool,
+) -> Value {
+    match kind {
+        "mylar3" => {
+            let categories = if provider_type == "torznab" {
+                categories.replace(',', "#")
+            } else {
+                categories.to_owned()
+            };
+            json!({
+                "name": name,
+                "host": host,
+                "apikey": apikey,
+                "categories": categories,
+                "enabled": enabled,
+                "id": 7
+            })
+        }
+        "lazylibrarian" => json!({
+            "Name": name,
+            "Dispname": name,
+            "Host": host,
+            "Apikey": apikey,
+            "Enabled": if enabled { 1 } else { 0 },
+            "Categories": categories
+        }),
+        _ => panic!("unknown book kind {kind}"),
+    }
+}
+
+impl FakeBookApp {
+    fn new(kind: &str, fixture: &Value) -> Arc<Mutex<Self>> {
+        let (newznabs, torznabs) = match kind {
+            "mylar3" => (
+                fixture["data"]["newznabs"].as_array().unwrap().clone(),
+                fixture["data"]["torznabs"].as_array().unwrap().clone(),
+            ),
+            "lazylibrarian" => (
+                fixture["Data"]["Newznabs"].as_array().unwrap().clone(),
+                fixture["Data"]["Torznabs"].as_array().unwrap().clone(),
+            ),
+            _ => panic!("unknown book kind {kind}"),
+        };
+        Arc::new(Mutex::new(Self {
+            kind: kind.to_owned(),
+            newznabs,
+            torznabs,
+            requests: Vec::new(),
+            offline: None,
+        }))
+    }
+
+    fn item_name(&self, item: &Value) -> String {
+        if self.kind == "mylar3" {
+            item["name"].as_str().unwrap_or_default().to_owned()
+        } else {
+            item["Name"].as_str().unwrap_or_default().to_owned()
+        }
+    }
+
+    fn items(&self, provider_type: &str) -> &Vec<Value> {
+        if provider_type == "newznab" {
+            &self.newznabs
+        } else {
+            &self.torznabs
+        }
+    }
+
+    fn items_mut(&mut self, provider_type: &str) -> &mut Vec<Value> {
+        if provider_type == "newznab" {
+            &mut self.newznabs
+        } else {
+            &mut self.torznabs
+        }
+    }
+
+    fn find_name(&self, provider_type: &str, name: &str) -> Option<usize> {
+        self.items(provider_type)
+            .iter()
+            .position(|item| self.item_name(item) == name)
+    }
+
+    fn ok_response(&self) -> ResponseTemplate {
+        if self.kind == "mylar3" {
+            ResponseTemplate::new(200).set_body_json(json!({"success": true, "data": "ok"}))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "Success": true,
+                "Data": "ok",
+                "Error": {"Code": 200, "Message": "OK"}
+            }))
+        }
+    }
+
+    fn error_response(&self, code: i32, message: &str) -> ResponseTemplate {
+        if self.kind == "mylar3" {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success": false,
+                "error": {"code": code, "message": message}
+            }))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "Success": false,
+                "Data": "",
+                "Error": {"Code": code, "Message": message}
+            }))
+        }
+    }
+
+    fn list_response(&self) -> ResponseTemplate {
+        if self.kind == "mylar3" {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "data": {
+                    "newznabs": self.newznabs,
+                    "torznabs": self.torznabs
+                }
+            }))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "Success": true,
+                "Data": {
+                    "Newznabs": self.newznabs,
+                    "Torznabs": self.torznabs
+                },
+                "Error": {"Code": 200, "Message": "OK"}
+            }))
+        }
+    }
+
+    fn add_provider(&mut self, params: &BTreeMap<String, String>) -> ResponseTemplate {
+        let provider_type = params.get("providertype").cloned().unwrap_or_default();
+        if !matches!(provider_type.as_str(), "newznab" | "torznab") {
+            return self.error_response(400, "Invalid parameter: providertype");
+        }
+        let name = params.get("name").cloned().unwrap_or_default();
+        if self.find_name(&provider_type, &name).is_some() {
+            let message = format!("{name} already exists as a provider.");
+            return self.error_response(if self.kind == "mylar3" { 460 } else { 409 }, &message);
+        }
+        let host = params.get("host").cloned().unwrap_or_default();
+        let apikey = params.get("prov_apikey").cloned().unwrap_or_default();
+        let categories = params.get("categories").cloned().unwrap_or_default();
+        let enabled = params.get("enabled").is_some_and(|value| value == "true");
+        let item = book_item(
+            &self.kind,
+            &provider_type,
+            &name,
+            &host,
+            &apikey,
+            &categories,
+            enabled,
+        );
+        self.items_mut(&provider_type).push(item);
+        self.ok_response()
+    }
+
+    fn change_provider(&mut self, params: &BTreeMap<String, String>) -> ResponseTemplate {
+        let provider_type = params.get("providertype").cloned().unwrap_or_default();
+        let current = params.get("name").cloned().unwrap_or_default();
+        let Some(position) = self.find_name(&provider_type, &current) else {
+            return self.error_response(
+                if self.kind == "mylar3" { 460 } else { 404 },
+                &format!("Provider {current} not found"),
+            );
+        };
+        let name = params
+            .get("altername")
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .unwrap_or_else(|| current.clone());
+        let host = params.get("host").cloned();
+        let apikey = params.get("prov_apikey").cloned();
+        let categories = params.get("categories").cloned();
+        let enabled = params.get("enabled").map(|value| value == "true");
+        let kind = self.kind.clone();
+        let item = &mut self.items_mut(&provider_type)[position];
+        if kind == "mylar3" {
+            item["name"] = json!(name);
+            if let Some(host) = host {
+                item["host"] = json!(host);
+            }
+            if let Some(apikey) = apikey {
+                item["apikey"] = json!(apikey);
+            }
+            if let Some(categories) = categories {
+                item["categories"] = json!(if provider_type == "torznab" {
+                    categories.replace(',', "#")
+                } else {
+                    categories
+                });
+            }
+            if let Some(enabled) = enabled {
+                item["enabled"] = json!(enabled);
+            }
+        } else {
+            item["Name"] = json!(name);
+            item["Dispname"] = json!(name);
+            if let Some(host) = host {
+                item["Host"] = json!(host);
+            }
+            if let Some(apikey) = apikey {
+                item["Apikey"] = json!(apikey);
+            }
+            if let Some(categories) = categories {
+                item["Categories"] = json!(categories);
+            }
+            if let Some(enabled) = enabled {
+                item["Enabled"] = json!(if enabled { 1 } else { 0 });
+            }
+        }
+        self.ok_response()
+    }
+
+    fn del_provider(&mut self, params: &BTreeMap<String, String>) -> ResponseTemplate {
+        let provider_type = params.get("providertype").cloned().unwrap_or_default();
+        let name = params.get("name").cloned().unwrap_or_default();
+        let Some(position) = self.find_name(&provider_type, &name) else {
+            return self.error_response(
+                if self.kind == "mylar3" { 460 } else { 404 },
+                &format!("Cannot remove {name} as a provider, as it does not exist"),
+            );
+        };
+        self.items_mut(&provider_type).remove(position);
+        self.ok_response()
+    }
+
+    fn respond(&mut self, request: &WireRequest) -> ResponseTemplate {
+        let params: BTreeMap<String, String> = request
+            .url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let cmd = params.get("cmd").cloned().unwrap_or_default();
+        self.requests.push(BookRequest {
+            cmd: cmd.clone(),
+            params: params.clone(),
+        });
+        if let Some(status) = self.offline {
+            return ResponseTemplate::new(status).set_body_string("offline");
+        }
+        if request.url.path() != "/api" {
+            return ResponseTemplate::new(404).set_body_string("not found");
+        }
+        if params.get("apikey").map(String::as_str) != Some(APP_KEY) {
+            return self.error_response(401, "Incorrect API key");
+        }
+        match (self.kind.as_str(), cmd.as_str()) {
+            ("mylar3", "listProviders") | ("lazylibrarian", "listNabProviders") => {
+                self.list_response()
+            }
+            (_, "addProvider") => self.add_provider(&params),
+            (_, "changeProvider") => self.change_provider(&params),
+            (_, "delProvider") => self.del_provider(&params),
+            _ => self.error_response(400, "Unknown command"),
+        }
+    }
+
+    fn writes(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        self.requests
+            .iter()
+            .filter(|request| request.cmd != "listProviders" && request.cmd != "listNabProviders")
+            .map(|request| (request.cmd.clone(), request.params.clone()))
+            .collect()
+    }
+
+    fn provider_names(&self) -> BTreeMap<String, String> {
+        let mut names = BTreeMap::new();
+        for (provider_type, items) in [("newznab", &self.newznabs), ("torznab", &self.torznabs)] {
+            for item in items {
+                names.insert(self.item_name(item), provider_type.to_owned());
+            }
+        }
+        names
+    }
+}
+
+async fn mount_fake_book(server: &MockServer, fake: Arc<Mutex<FakeBookApp>>) {
     let state = fake;
     Mock::given(any())
         .respond_with(move |request: &WireRequest| state.lock().unwrap().respond(request))
@@ -585,6 +892,8 @@ fn kind_categories(kind: &str) -> Value {
         "lidarr" => json!([3000, 3010, 3030, 3040, 3050, 3060]),
         "readarr" => json!([3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060]),
         "whisparr" => json!([6000, 6010, 6020, 6030, 6040, 6045, 6050, 6070, 6080, 6090]),
+        "mylar3" => json!([7030]),
+        "lazylibrarian" => json!([3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060]),
         _ => panic!("unknown kind"),
     }
 }
@@ -2551,4 +2860,534 @@ async fn sync_base_url_uses_forwarded_proto_only_from_a_trusted_proxy() {
     let untrusted = App::with_trusted_proxies(None).await;
     let base = run(untrusted).await;
     assert!(base.starts_with(&format!("http://{HOST}/")), "{base}");
+}
+
+#[tokio::test]
+async fn book_apps_sync_feeds_with_their_provider_commands_and_answers() {
+    for kind in ["mylar3", "lazylibrarian"] {
+        let app = App::new().await;
+        let server = MockServer::start().await;
+        let fake = FakeBookApp::new(kind, &fixture(kind));
+        mount_fake_book(&server, fake.clone()).await;
+        let torznab_id = app
+            .add_indexer(
+                "Book Torznab",
+                "torznab",
+                "http://torznab.example/api",
+                json!([7000, 7030]),
+            )
+            .await;
+        let newznab_id = app
+            .add_indexer(
+                "Book Newznab",
+                "newznab",
+                "http://newznab.example/api",
+                json!([7000]),
+            )
+            .await;
+        let mut body = app_body(kind, kind, &server.uri(), "full");
+        body["categories"] = json!([7000, 7030]);
+        let entry = app.create_app(body).await;
+        let app_id = entry["id"].as_i64().unwrap();
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["created"], 2, "{kind}: {report}");
+        {
+            let state = fake.lock().unwrap();
+            let list_cmd = if kind == "mylar3" {
+                "listProviders"
+            } else {
+                "listNabProviders"
+            };
+            assert_eq!(state.requests[0].cmd, list_cmd, "{kind}");
+            assert_eq!(
+                state.requests[0].params.get("apikey").map(String::as_str),
+                Some(APP_KEY),
+                "{kind}"
+            );
+            let writes = state.writes();
+            assert_eq!(writes.len(), 2, "{kind}: {writes:?}");
+            let torznab = writes
+                .iter()
+                .find(|(_, params)| params.get("name").map(String::as_str) == Some("Book Torznab"))
+                .unwrap();
+            assert_eq!(torznab.0, "addProvider");
+            assert_eq!(
+                torznab.1.get("providertype").map(String::as_str),
+                Some("torznab")
+            );
+            assert_eq!(
+                torznab.1.get("host").map(String::as_str),
+                Some(format!("http://{HOST}/prowlarr/{torznab_id}/api").as_str())
+            );
+            assert_eq!(
+                torznab.1.get("categories").map(String::as_str),
+                Some("7000,7030")
+            );
+            assert_eq!(torznab.1.get("enabled").map(String::as_str), Some("true"));
+            let feed_key = torznab.1.get("prov_apikey").unwrap();
+            assert!(!feed_key.is_empty());
+            assert_ne!(feed_key, APP_KEY);
+            let newznab = writes
+                .iter()
+                .find(|(_, params)| params.get("name").map(String::as_str) == Some("Book Newznab"))
+                .unwrap();
+            assert_eq!(
+                newznab.1.get("providertype").map(String::as_str),
+                Some("newznab")
+            );
+            assert_eq!(
+                newznab.1.get("host").map(String::as_str),
+                Some(format!("http://{HOST}/prowlarr/{newznab_id}/api").as_str())
+            );
+            assert_eq!(
+                newznab.1.get("categories").map(String::as_str),
+                Some("7000")
+            );
+            let names = state.provider_names();
+            assert_eq!(names.len(), 4, "{kind}: {names:?}");
+            assert_eq!(
+                names.get("Existing Torznab").map(String::as_str),
+                Some("torznab")
+            );
+            assert_eq!(
+                names.get("Existing Newznab").map(String::as_str),
+                Some("newznab")
+            );
+        }
+        let writes_before = fake.lock().unwrap().writes().len();
+        let (status, second) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {second}");
+        assert_eq!(second["created"], 0, "{kind}: {second}");
+        assert_eq!(second["updated"], 0, "{kind}: {second}");
+        assert_eq!(second["unchanged"], 2, "{kind}: {second}");
+        assert_eq!(
+            fake.lock().unwrap().writes().len(),
+            writes_before,
+            "{kind}: second sync wrote"
+        );
+    }
+}
+
+#[tokio::test]
+async fn book_full_sync_updates_renamed_feed_and_keeps_unmanaged_fields() {
+    for kind in ["mylar3", "lazylibrarian"] {
+        let app = App::new().await;
+        let server = MockServer::start().await;
+        let fake = FakeBookApp::new(kind, &fixture(kind));
+        mount_fake_book(&server, fake.clone()).await;
+        let local_id = app
+            .add_indexer(
+                "Book Tracker",
+                "torznab",
+                "http://tracker.example/api",
+                json!([7030]),
+            )
+            .await;
+        let mut body = app_body(kind, kind, &server.uri(), "full");
+        body["categories"] = json!([7030]);
+        let entry = app.create_app(body).await;
+        let app_id = entry["id"].as_i64().unwrap();
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["created"], 1, "{kind}: {report}");
+        let feed_key = fake
+            .lock()
+            .unwrap()
+            .writes()
+            .remove(0)
+            .1
+            .get("prov_apikey")
+            .cloned()
+            .unwrap();
+        {
+            let mut state = fake.lock().unwrap();
+            let index = state
+                .torznabs
+                .iter()
+                .position(|item| state.item_name(item) == "Book Tracker")
+                .unwrap();
+            state.torznabs[index]["Priority"] = json!(42);
+            state.torznabs[index]["SeedExtra"] = json!("keep");
+        }
+        let (status, reply) = app
+            .owner(
+                Method::PATCH,
+                &format!("/api/v1/indexers/{local_id}"),
+                Some(json!({ "name": "Renamed Tracker" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {reply}");
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["updated"], 1, "{kind}: {report}");
+        {
+            let state = fake.lock().unwrap();
+            let writes = state.writes();
+            let (cmd, params) = writes.last().unwrap();
+            assert_eq!(cmd, "changeProvider", "{kind}");
+            assert_eq!(
+                params.get("name").map(String::as_str),
+                Some("Book Tracker"),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("altername").map(String::as_str),
+                Some("Renamed Tracker"),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("providertype").map(String::as_str),
+                Some("torznab"),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("host").map(String::as_str),
+                Some(format!("http://{HOST}/prowlarr/{local_id}/api").as_str()),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("prov_apikey").map(String::as_str),
+                Some(feed_key.as_str()),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("categories").map(String::as_str),
+                Some("7030"),
+                "{kind}"
+            );
+            assert!(params.get("Priority").is_none(), "{kind}");
+            assert!(params.get("SeedExtra").is_none(), "{kind}");
+            let item = state
+                .torznabs
+                .iter()
+                .find(|item| state.item_name(item) == "Renamed Tracker")
+                .unwrap();
+            assert_eq!(item["Priority"], json!(42), "{kind}");
+            assert_eq!(item["SeedExtra"], json!("keep"), "{kind}");
+        }
+        let writes_before = fake.lock().unwrap().writes().len();
+        let (status, second) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {second}");
+        assert_eq!(second["updated"], 0, "{kind}: {second}");
+        assert_eq!(second["unchanged"], 1, "{kind}: {second}");
+        assert_eq!(fake.lock().unwrap().writes().len(), writes_before, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn book_add_remove_level_skips_updates_and_removes_only_created_feeds() {
+    for kind in ["mylar3", "lazylibrarian"] {
+        let app = App::new().await;
+        let server = MockServer::start().await;
+        let fake = FakeBookApp::new(kind, &fixture(kind));
+        mount_fake_book(&server, fake.clone()).await;
+        let local_id = app
+            .add_indexer(
+                "Book Tracker",
+                "torznab",
+                "http://tracker.example/api",
+                json!([7030]),
+            )
+            .await;
+        let mut body = app_body(kind, kind, &server.uri(), "add_remove");
+        body["categories"] = json!([7030]);
+        let entry = app.create_app(body).await;
+        let app_id = entry["id"].as_i64().unwrap();
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["created"], 1, "{kind}: {report}");
+        let (status, reply) = app
+            .owner(
+                Method::PATCH,
+                &format!("/api/v1/indexers/{local_id}"),
+                Some(json!({ "name": "Renamed Tracker" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {reply}");
+        let writes_before = fake.lock().unwrap().writes().len();
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["unchanged"], 1, "{kind}: {report}");
+        assert_eq!(report["updated"], 0, "{kind}: {report}");
+        assert_eq!(fake.lock().unwrap().writes().len(), writes_before, "{kind}");
+        app.owner(
+            Method::POST,
+            "/api/v1/indexers/bulk-delete",
+            Some(json!({ "ids": [local_id] })),
+        )
+        .await;
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["removed"], 1, "{kind}: {report}");
+        {
+            let state = fake.lock().unwrap();
+            let writes = state.writes();
+            let (cmd, params) = writes.last().unwrap();
+            assert_eq!(cmd, "delProvider", "{kind}");
+            assert_eq!(
+                params.get("name").map(String::as_str),
+                Some("Book Tracker"),
+                "{kind}"
+            );
+            let names = state.provider_names();
+            assert!(!names.contains_key("Book Tracker"), "{kind}: {names:?}");
+            assert!(names.contains_key("Existing Torznab"), "{kind}: {names:?}");
+            assert!(names.contains_key("Existing Newznab"), "{kind}: {names:?}");
+            assert_eq!(names.len(), 2, "{kind}: {names:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_link_pointing_at_a_user_feed_is_dropped_without_a_delete() {
+    for kind in ["mylar3", "lazylibrarian"] {
+        let app = App::new().await;
+        let server = MockServer::start().await;
+        let fake = FakeBookApp::new(kind, &fixture(kind));
+        mount_fake_book(&server, fake.clone()).await;
+        let local_id = app
+            .add_indexer(
+                "Book Tracker",
+                "torznab",
+                "http://tracker.example/api",
+                json!([7030]),
+            )
+            .await;
+        let mut body = app_body(kind, kind, &server.uri(), "full");
+        body["categories"] = json!([7030]);
+        let entry = app.create_app(body).await;
+        let app_id = entry["id"].as_i64().unwrap();
+        app.owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+        {
+            let mut state = fake.lock().unwrap();
+            let index = state
+                .torznabs
+                .iter()
+                .position(|item| state.item_name(item) == "Book Tracker")
+                .unwrap();
+            let key = if kind == "mylar3" { "host" } else { "Host" };
+            state.torznabs[index][key] = json!("https://user.example/api");
+        }
+        app.owner(
+            Method::POST,
+            "/api/v1/indexers/bulk-delete",
+            Some(json!({ "ids": [local_id] })),
+        )
+        .await;
+        let writes_before = fake.lock().unwrap().writes().len();
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["removed"], 0, "{kind}: {report}");
+        assert!(
+            report["notes"].as_array().unwrap().iter().any(|note| note
+                .as_str()
+                .unwrap()
+                .contains("no longer this server's feed")),
+            "{kind}: {report}"
+        );
+        assert_eq!(fake.lock().unwrap().writes().len(), writes_before, "{kind}");
+        assert!(
+            fake.lock()
+                .unwrap()
+                .provider_names()
+                .contains_key("Book Tracker"),
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn book_takeover_previews_and_links_prowlarr_feeds_by_provider_key() {
+    for kind in ["mylar3", "lazylibrarian"] {
+        let app = App::new().await;
+        let prowlarr = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/indexer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(PROWLARR_INDEXERS.as_bytes(), "application/json"),
+            )
+            .mount(&prowlarr)
+            .await;
+        let (status, source) = app
+            .owner(
+                Method::POST,
+                "/api/v1/import-sources",
+                Some(json!({
+                    "kind": "prowlarr",
+                    "name": "Prowlarr",
+                    "url": prowlarr.uri(),
+                    "apiKey": "prowlarr-key",
+                    "resources": ["indexers"],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{kind}: {source}");
+        let source_id = source["id"].as_i64().unwrap() as i32;
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/import-sources/{source_id}/run"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        let local_id =
+            db::import_sources::map_for(&app.state.db, source_id, db::import_sources::INDEXER)
+                .await
+                .unwrap()
+                .get(&1)
+                .copied()
+                .expect("the imported Example Tracker indexer");
+        let server = MockServer::start().await;
+        let fake = FakeBookApp::new(kind, &fixture(kind));
+        {
+            let mut state = fake.lock().unwrap();
+            state.torznabs.push(book_item(
+                kind,
+                "torznab",
+                "Example Tracker (Prowlarr)",
+                &format!("{}/1/api", prowlarr.uri()),
+                "prowlarr-key",
+                "5000",
+                true,
+            ));
+        }
+        mount_fake_book(&server, fake.clone()).await;
+        let mut body = app_body(kind, kind, &server.uri(), "full");
+        body["categories"] = json!([5000]);
+        let entry = app.create_app(body).await;
+        let app_id = entry["id"].as_i64().unwrap();
+        let (status, preview) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/indexer-apps/{app_id}/takeover-preview"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {preview}");
+        assert!(fake.lock().unwrap().writes().is_empty(), "{kind}");
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{kind}: {preview}");
+        let candidate = &candidates[0];
+        assert_eq!(
+            candidate["appIndexerKey"],
+            json!("torznab:Example Tracker (Prowlarr)"),
+            "{kind}: {preview}"
+        );
+        assert_eq!(
+            candidate["localIndexerId"],
+            json!(local_id),
+            "{kind}: {preview}"
+        );
+        assert_eq!(candidate["canTakeOver"], json!(true), "{kind}: {preview}");
+        let key = candidate["appIndexerKey"].as_str().unwrap().to_owned();
+        let (status, taken) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/takeover"),
+                Some(json!({ "appIndexerKeys": [key] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {taken}");
+        assert_eq!(taken["takenOver"], 1, "{kind}: {taken}");
+        assert_eq!(
+            taken["names"],
+            json!(["Example Tracker"]),
+            "{kind}: {taken}"
+        );
+        {
+            let state = fake.lock().unwrap();
+            let writes = state.writes();
+            let (cmd, params) = writes.last().unwrap();
+            assert_eq!(cmd, "changeProvider", "{kind}");
+            assert_eq!(
+                params.get("name").map(String::as_str),
+                Some("Example Tracker (Prowlarr)"),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("altername").map(String::as_str),
+                Some("Example Tracker"),
+                "{kind}"
+            );
+            assert_eq!(
+                params.get("host").map(String::as_str),
+                Some(format!("http://{HOST}/prowlarr/{local_id}/api").as_str()),
+                "{kind}"
+            );
+        }
+        let writes_before = fake.lock().unwrap().writes().len();
+        let (status, report) = app
+            .owner(
+                Method::POST,
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {report}");
+        assert_eq!(report["unchanged"], 1, "{kind}: {report}");
+        assert_eq!(report["created"], 0, "{kind}: {report}");
+        assert_eq!(fake.lock().unwrap().writes().len(), writes_before, "{kind}");
+    }
 }

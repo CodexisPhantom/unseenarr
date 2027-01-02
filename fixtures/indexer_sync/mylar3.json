@@ -1,0 +1,26 @@
+{
+  "success": true,
+  "data": {
+    "newznabs": [
+      {
+        "name": "Existing Newznab",
+        "host": "https://newznab.example/api",
+        "apikey": "existing-newznab-key",
+        "categories": "7000,7020",
+        "uid": "existing-uid",
+        "enabled": true,
+        "id": 4
+      }
+    ],
+    "torznabs": [
+      {
+        "name": "Existing Torznab",
+        "host": "https://torznab.example/api",
+        "apikey": "existing-torznab-key",
+        "categories": "7000#7030",
+        "enabled": true,
+        "id": 5
+      }
+    ]
+  }
+}

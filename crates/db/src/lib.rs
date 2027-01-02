@@ -4020,4 +4020,62 @@ mod tests {
         );
         assert_eq!(row.try_get::<String>("", "api_key").unwrap(), "v1:a:b");
     }
+
+    #[tokio::test]
+    async fn m0078_indexer_sync_book_keys_rebuilds_links_and_keeps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0078_indexer_sync_book_keys")
+            .expect("the book app link key migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO indexer_apps (id, kind, name, url, api_key, categories, sync_level, \
+             feed_api_key, created_at, updated_at) \
+             VALUES (1, 'radarr', 'Radarr', 'http://radarr:7878', 'v1:a:b', '[]', \
+             'off', 'v1:c:d', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO indexer_app_links (app_id, app_indexer_id, indexer_id, \
+             local_indexer_id, local_name, source, created_at, updated_at) \
+             VALUES (1, 7, NULL, 5, 'Tracker', 'created', \
+             '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let links = crate::indexer_apps::links_for(&db, 1).await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].app_indexer_id, 7);
+        assert_eq!(links[0].app_provider_type, "");
+        assert_eq!(links[0].app_indexer_name, "");
+        crate::indexer_apps::link_put(
+            &db,
+            1,
+            &crate::indexer_apps::RemoteRef::named("torznab", "Book Tracker"),
+            None,
+            6,
+            "Book Tracker",
+            crate::indexer_apps::LINK_CREATED,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::indexer_apps::links_for(&db, 1).await.unwrap().len(),
+            2
+        );
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT app_indexer_id FROM indexer_app_links WHERE app_id = 1",
+            ))
+            .await
+            .unwrap()
+            .expect("the arr link is still there");
+        assert_eq!(row.try_get::<i32>("", "app_indexer_id").unwrap(), 7);
+    }
 }

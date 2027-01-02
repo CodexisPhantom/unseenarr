@@ -1,0 +1,29 @@
+{
+  "Success": true,
+  "Data": {
+    "Newznabs": [
+      {
+        "Name": "Existing Newznab",
+        "Dispname": "Existing Newznab",
+        "Host": "https://newznab.example/api",
+        "Apikey": "existing-newznab-key",
+        "Enabled": 1,
+        "Categories": "7000,7020"
+      }
+    ],
+    "Torznabs": [
+      {
+        "Name": "Existing Torznab",
+        "Dispname": "Existing Torznab",
+        "Host": "https://torznab.example/api",
+        "Apikey": "existing-torznab-key",
+        "Enabled": 1,
+        "Categories": "7000,7030"
+      }
+    ]
+  },
+  "Error": {
+    "Code": 200,
+    "Message": "OK"
+  }
+}
