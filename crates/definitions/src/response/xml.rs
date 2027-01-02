@@ -63,7 +63,7 @@ struct XmlElement<'a> {
     visible: XmlVisible<'a>,
 }
 
-struct XmlEngine {
+pub(super) struct XmlEngine {
     doc: XmlDoc,
     cache: HashMap<String, Result<Rc<CssSelector>, String>>,
 }
@@ -367,14 +367,7 @@ impl<'a> ElementNode for XmlElement<'a> {
     }
 }
 
-pub(super) fn error(
-    state: &mut ParseState<'_>,
-    text: &str,
-    block: &crate::model::ErrorBlock,
-) -> Result<Option<String>, ResponseError> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
+pub(super) fn error_engine(state: &ParseState<'_>, text: &str) -> Result<XmlEngine, ResponseError> {
     check_xml_bounds(text).map_err(|reason| ResponseError {
         definition: state.definition.id.clone(),
         field: Some("search.error".to_owned()),
@@ -405,7 +398,14 @@ pub(super) fn error(
         filter: None,
         reason,
     })?;
-    let mut engine = XmlEngine::new(doc);
+    Ok(XmlEngine::new(doc))
+}
+
+pub(super) fn error(
+    state: &mut ParseState<'_>,
+    mut engine: &mut XmlEngine,
+    block: &crate::model::ErrorBlock,
+) -> Result<Option<String>, ResponseError> {
     let base = state.base.clone();
     let selector = state.render(&block.selector, &base, Some("search.error"))?;
     if selector.trim().is_empty() {

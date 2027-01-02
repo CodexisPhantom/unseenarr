@@ -19,7 +19,7 @@ enum CompiledCss {
     Custom(CssSelector),
 }
 
-struct HtmlEngine {
+pub(super) struct HtmlEngine {
     doc: Html,
     cache: HashMap<String, Result<Rc<CompiledCss>, String>>,
 }
@@ -228,14 +228,10 @@ impl<'a> ElementNode for HtmlElement<'a> {
     }
 }
 
-pub(super) fn error(
-    state: &mut ParseState<'_>,
+pub(super) fn error_engine(
+    state: &ParseState<'_>,
     text: &str,
-    block: &crate::model::ErrorBlock,
-) -> Result<Option<String>, ResponseError> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
+) -> Result<HtmlEngine, ResponseError> {
     check_html_bounds(text).map_err(|reason| ResponseError {
         definition: state.definition.id.clone(),
         field: Some("search.error".to_owned()),
@@ -249,7 +245,14 @@ pub(super) fn error(
         filter: None,
         reason,
     })?;
-    let mut engine = HtmlEngine::new(document);
+    Ok(HtmlEngine::new(document))
+}
+
+pub(super) fn error(
+    state: &mut ParseState<'_>,
+    mut engine: &mut HtmlEngine,
+    block: &crate::model::ErrorBlock,
+) -> Result<Option<String>, ResponseError> {
     let base = state.base.clone();
     let selector = state.render(&block.selector, &base, Some("search.error"))?;
     if selector.trim().is_empty() {
