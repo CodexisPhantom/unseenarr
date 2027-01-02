@@ -1,12 +1,13 @@
 //! `definition-support`: check definitions, compare a support baseline and
 //! run definition fixtures (issue #715).
 
+use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
 use definitions::{
-    SupportBaseline, SupportReport, check_fixtures, support_report_archive, support_report_folder,
-    write_expected,
+    MAX_ARCHIVE_BYTES, SupportBaseline, SupportReport, check_fixtures, support_report_archive,
+    support_report_folder, write_expected,
 };
 
 fn main() -> ExitCode {
@@ -40,7 +41,12 @@ fn usage() -> String {
 fn load_report(path: &str) -> Result<SupportReport, String> {
     let path = Path::new(path);
     if path.is_file() {
-        let bytes = std::fs::read(path)
+        let handle = std::fs::File::open(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let mut limited = handle.take(MAX_ARCHIVE_BYTES + 1);
+        let mut bytes = Vec::new();
+        limited
+            .read_to_end(&mut bytes)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         support_report_archive(&bytes)
     } else {
@@ -199,5 +205,19 @@ fn fixtures(args: &[String]) -> Result<ExitCode, String> {
             eprintln!("{error}");
             Ok(ExitCode::FAILURE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_report_refuses_an_oversized_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexers.zip");
+        std::fs::write(&path, vec![0_u8; MAX_ARCHIVE_BYTES as usize + 1]).unwrap();
+        let error = load_report(path.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
 }

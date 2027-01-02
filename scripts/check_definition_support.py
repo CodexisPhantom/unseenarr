@@ -26,6 +26,8 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_BASELINE = REPO / "fixtures/definition_support.json"
 ARCHIVE_BASE = "https://codeload.github.com/Prowlarr/Indexers/zip"
 USER_AGENT = "Unseenarr-definition-support/0.1"
+MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
 
 def load_baseline(path):
@@ -104,7 +106,20 @@ def main():
             try:
                 request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310
-                    archive.write_bytes(response.read())
+                    size = 0
+                    with archive.open("wb") as handle:
+                        while True:
+                            chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > MAX_ARCHIVE_BYTES:
+                                print(
+                                    f"the pinned archive exceeds the {MAX_ARCHIVE_BYTES} byte limit",
+                                    file=sys.stderr,
+                                )
+                                return 1
+                            handle.write(chunk)
             except OSError as error:
                 print(f"cannot download the pinned archive: {error}", file=sys.stderr)
                 return 1

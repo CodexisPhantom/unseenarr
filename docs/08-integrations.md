@@ -427,13 +427,18 @@ latest-release queries build one request per selected `search.paths` entry:
 - `followredirect` is per path. A redirect is followed at most five times,
   each hop must match the allowlist and the outbound URL check, and an HTTPS
   URL never redirects to HTTP. Without `followredirect` a 3xx answer fails.
+  An origin match compares scheme, host and port. Custom headers stay on that
+  origin, or on an HTTP to HTTPS upgrade of the same host on the default
+  ports. Another origin keeps only `User-Agent` and `Content-Type`.
 - `headers` are templated with the same request variables. A `User-Agent`
   header replaces `Unseenarr/<version>`, except one containing `Prowlarr`,
   which is refused and replaced by the default. Forbidden headers, a name or
   value over its limit, or more than 16 headers fail before anything is sent.
 - `search.error` blocks are checked on every answer. A matching block returns
   the tracker's message as a `Definition` error, never an empty result. On a
-  5xx answer the same message is part of the retryable HTTP failure.
+  5xx answer the same message is part of the retryable HTTP failure. HTTP 401
+  and 403 check the error blocks first and return `Definition(message)` when
+  one matches, otherwise `ApiKey`. HTTP 429 returns `RateLimited`.
 
 `requestDelay` is capped at 10 seconds between requests and 60 seconds per
 operation, and it is the lower bound of the spacing: the indexer's
@@ -447,9 +452,10 @@ URLs in the definition and URLs named by user settings. A literal loopback or
 private address in a definition is refused unless it matches the base URL or
 a user setting. Requests, redirect hops and release download URLs must match
 an entry and pass the outbound URL check; a proxy does not bypass either.
-Error text and logs scrub secret settings, secret query parameters and custom
-header values. A definition with a login block is refused until issue #716,
-and resolving download pages is issue #711.
+Error text and logs scrub secret settings, secret query parameters from the
+request and answer URLs, and values of custom headers whose name is secret.
+Other custom header values are not scrubbed. A definition with a login block
+is refused until issue #716, and resolving download pages is issue #711.
 
 ## Prowlarr per-indexer feeds (issue #731)
 

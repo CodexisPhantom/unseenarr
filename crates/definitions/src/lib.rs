@@ -14,6 +14,23 @@
 //! the repository archive and a user-supplied folder under the same limits
 //! (issue #712).
 
+/// Request headers a definition may not set.
+pub(crate) const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
 pub mod categories;
 mod filters;
 pub mod fixture;

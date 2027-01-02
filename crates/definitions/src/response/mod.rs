@@ -254,14 +254,33 @@ impl<'a> ResponseReader<'a> {
             return Ok(None);
         }
         let (text, mut state) = self.decode_body(body)?;
-        for block in blocks {
-            let found = match format {
-                PageFormat::Json => json::error(&mut state, &text, block)?,
-                PageFormat::Xml => xml::error(&mut state, &text, block)?,
-                PageFormat::Html => html::error(&mut state, &text, block)?,
-            };
-            if let Some(message) = found {
-                return Ok(Some(message));
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        match format {
+            PageFormat::Json => {
+                let root = json::parse_root(&state, &text)?;
+                for block in blocks {
+                    if let Some(message) = json::error(&mut state, &root, block)? {
+                        return Ok(Some(message));
+                    }
+                }
+            }
+            PageFormat::Xml => {
+                let mut engine = xml::error_engine(&state, &text)?;
+                for block in blocks {
+                    if let Some(message) = xml::error(&mut state, &mut engine, block)? {
+                        return Ok(Some(message));
+                    }
+                }
+            }
+            PageFormat::Html => {
+                let mut engine = html::error_engine(&state, &text)?;
+                for block in blocks {
+                    if let Some(message) = html::error(&mut state, &mut engine, block)? {
+                        return Ok(Some(message));
+                    }
+                }
             }
         }
         Ok(None)

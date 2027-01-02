@@ -38,16 +38,26 @@ fn compile_json(cache: &mut JsonCache, source: &str) -> Result<Rc<JsonSelector>,
     }
 }
 
+pub(super) fn parse_root(state: &ParseState<'_>, text: &str) -> Result<Value, ResponseError> {
+    let mut limit_state = JsonLimitState { nodes: 0 };
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let root = LimitedJson {
+        state: &mut limit_state,
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|error| json_parse_error(&state.definition.id, error))?;
+    deserializer
+        .end()
+        .map_err(|error| json_parse_error(&state.definition.id, error))?;
+    Ok(root)
+}
+
 pub(super) fn error(
     state: &mut ParseState<'_>,
-    text: &str,
+    root: &Value,
     block: &crate::model::ErrorBlock,
 ) -> Result<Option<String>, ResponseError> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let root: Value = serde_json::from_str(text)
-        .map_err(|error| json_parse_error(&state.definition.id, error))?;
     let base = state.base.clone();
     let selector = state.render(&block.selector, &base, Some("search.error"))?;
     if selector.trim().is_empty() {
@@ -57,7 +67,7 @@ pub(super) fn error(
     let compiled = compile_json(&mut cache, &selector)
         .map_err(|error| state.selector_error("search.error", error.reason))?;
     state.check_deadline(Some("search.error"))?;
-    let Some(token) = compiled.evaluate(&root) else {
+    let Some(token) = compiled.evaluate(root) else {
         return Ok(None);
     };
     if let Some(message_block) = &block.message {
@@ -85,17 +95,7 @@ pub(super) fn error(
 }
 
 pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadResponse, ResponseError> {
-    let mut limit_state = JsonLimitState { nodes: 0 };
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let root = LimitedJson {
-        state: &mut limit_state,
-        depth: 0,
-    }
-    .deserialize(&mut deserializer)
-    .map_err(|error| json_parse_error(&state.definition.id, error))?;
-    deserializer
-        .end()
-        .map_err(|error| json_parse_error(&state.definition.id, error))?;
+    let root = parse_root(state, text)?;
     let definition = state.definition;
     let rows = &definition.search.rows;
     let base_context = state.base.clone();

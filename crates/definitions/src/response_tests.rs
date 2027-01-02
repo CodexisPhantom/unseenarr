@@ -2452,3 +2452,74 @@ search:
         .expect_err("HTML node limit");
     assert!(error.reason.contains("more than"), "{}", error.reason);
 }
+
+fn error_block(selector: &str, message_selector: Option<&str>) -> ErrorBlock {
+    ErrorBlock {
+        path: None,
+        selector: selector.to_owned(),
+        message: message_selector.map(|selector| SelectorBlock {
+            selector: Some(selector.to_owned()),
+            attribute: None,
+            optional: false,
+            default: None,
+            case: indexmap::IndexMap::new(),
+            remove: None,
+            text: None,
+            filters: Vec::new(),
+        }),
+    }
+}
+
+#[test]
+fn find_error_parses_once_and_applies_the_json_node_limit() {
+    let definition = html_definition();
+    let reader = ResponseReader::new(&definition, &context());
+    let block = error_block("error", Some("message"));
+    let oversized = format!("{{\"error\": [{}0]}}", "0,".repeat(MAX_DOCUMENT_NODES + 10));
+    let error = reader
+        .find_error(&[block], PageFormat::Json, oversized.as_bytes())
+        .expect_err("JSON error block enforces the node limit");
+    assert!(error.reason.contains("more than"), "{}", error.reason);
+
+    let json_blocks = [
+        error_block("missing", Some("message")),
+        error_block("error", Some("message")),
+    ];
+    let found = reader
+        .find_error(
+            &json_blocks,
+            PageFormat::Json,
+            br#"{"error": {"message": "json second"}}"#,
+        )
+        .expect("json error blocks parse")
+        .expect("second json block matches");
+    assert_eq!(found, "json second");
+
+    let xml_blocks = [
+        error_block("missing", Some("message")),
+        error_block("error", Some("message")),
+    ];
+    let found = reader
+        .find_error(
+            &xml_blocks,
+            PageFormat::Xml,
+            b"<response><error><message>xml second</message></error></response>",
+        )
+        .expect("xml error blocks parse")
+        .expect("second xml block matches");
+    assert_eq!(found, "xml second");
+
+    let html_blocks = [
+        error_block("div.missing", Some("span.message")),
+        error_block("div.error", Some("span.message")),
+    ];
+    let found = reader
+        .find_error(
+            &html_blocks,
+            PageFormat::Html,
+            br#"<div class="error"><span class="message">html second</span></div>"#,
+        )
+        .expect("html error blocks parse")
+        .expect("second html block matches");
+    assert_eq!(found, "html second");
+}

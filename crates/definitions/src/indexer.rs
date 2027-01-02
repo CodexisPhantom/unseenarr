@@ -30,6 +30,7 @@ use unseenarr_core::qbittorrent::magnet_hash;
 use unseenarr_core::scoring::Protocol;
 use unseenarr_core::seed_obligation::{parse_minimum_ratio, parse_seed_time_seconds};
 
+use crate::FORBIDDEN_HEADERS;
 use crate::categories::{CategoryMap, build_caps};
 use crate::filters::{FilterEngine, TemplateExpander, url_encode_encoded};
 use crate::model::{Definition, Filter, IndexerType, SearchPath, SettingField, SettingType};
@@ -53,22 +54,6 @@ const MAX_HEADER_VALUE_BYTES: usize = 1024;
 const MAX_HEADERS_TOTAL_BYTES: usize = 8 * 1024;
 
 const DEFAULT_USER_AGENT: &str = concat!("Unseenarr/", env!("CARGO_PKG_VERSION"));
-
-const FORBIDDEN_HEADERS: &[&str] = &[
-    "host",
-    "cookie",
-    "authorization",
-    "proxy-authorization",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "upgrade",
-];
 
 const FLAG_HALFLEECH: i32 = 2;
 const FLAG_DOUBLE_UPLOAD: i32 = 4;
@@ -280,14 +265,14 @@ fn build_context(
     (context, secrets)
 }
 
-fn resolve_site_link(definition: &Definition, base_url: &str) -> Result<Url, String> {
+fn resolve_site_link(definition: &Definition, base_url: &str) -> Result<(Url, bool), String> {
     let chosen = base_url.trim();
-    let selected = if chosen.is_empty()
+    let use_definition = chosen.is_empty()
         || definition
             .legacy_links
             .iter()
-            .any(|link| link.trim().trim_end_matches('/') == chosen.trim_end_matches('/'))
-    {
+            .any(|link| link.trim().trim_end_matches('/') == chosen.trim_end_matches('/'));
+    let selected = if use_definition {
         definition.links.first().map(String::as_str)
     } else {
         Some(chosen)
@@ -299,7 +284,7 @@ fn resolve_site_link(definition: &Definition, base_url: &str) -> Result<Url, Str
         Url::parse(selected.trim()).map_err(|_| format!("`{selected}` is not a valid base URL"))?;
     check_url(&url)
         .map_err(|error| format!("the base URL `{selected}` is not allowed: {error}"))?;
-    Ok(url)
+    Ok((url, !use_definition))
 }
 
 fn add_url_origin(
@@ -641,6 +626,23 @@ fn origin_label(url: &Url) -> String {
     Origin::from_url(url).map_or_else(|| url.scheme().to_owned(), |origin| origin.label())
 }
 
+fn redirect_keeps_headers(from: &Url, to: &Url) -> bool {
+    let (Some(from_origin), Some(to_origin)) = (Origin::from_url(from), Origin::from_url(to))
+    else {
+        return false;
+    };
+    if from_origin == to_origin {
+        return true;
+    }
+    // core/src/http.rs keeps credentials on an HTTP to HTTPS upgrade of the
+    // same host on the default ports.
+    from_origin.scheme == "http"
+        && to_origin.scheme == "https"
+        && from_origin.host == to_origin.host
+        && from_origin.port == Some(80)
+        && to_origin.port == Some(443)
+}
+
 fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
     let mut kept = HeaderMap::new();
     for name in [USER_AGENT, CONTENT_TYPE] {
@@ -651,8 +653,8 @@ fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
     kept
 }
 
-fn scrub_text(text: &str, secrets: &[String], url: &Url, body: Option<&str>) -> String {
-    let mut values: Vec<String> = secrets.to_vec();
+fn query_secret_values(url: &Url) -> Vec<String> {
+    let mut values = Vec::new();
     if let Some(query) = url.query() {
         for pair in query.split('&') {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -666,6 +668,12 @@ fn scrub_text(text: &str, secrets: &[String], url: &Url, body: Option<&str>) -> 
             values.push(value.into_owned());
         }
     }
+    values
+}
+
+fn scrub_text(text: &str, secrets: &[String], url: &Url, body: Option<&str>) -> String {
+    let mut values: Vec<String> = secrets.to_vec();
+    values.extend(query_secret_values(url));
     if let Some(body) = body {
         for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
             if is_secret_name(&name) && !value.is_empty() {
@@ -811,8 +819,7 @@ impl DefinitionIndexer {
                     definition.encoding.trim()
                 ))
             })?;
-        let user_base = !base_url.trim().is_empty();
-        let site_link = resolve_site_link(&definition, base_url)
+        let (site_link, user_base) = resolve_site_link(&definition, base_url)
             .map_err(|reason| IndexerError::Definition(format!("{name}: {reason}")))?;
         let definition_delay = match definition.request_delay {
             Some(delay) if delay.is_finite() && delay > 0.0 => {
@@ -869,6 +876,7 @@ impl DefinitionIndexer {
     fn all_secrets(&self, prepared: &PreparedRequest) -> Vec<String> {
         let mut secrets = self.secrets.clone();
         secrets.extend(prepared.secrets.iter().cloned());
+        secrets.extend(query_secret_values(&prepared.url));
         secrets
     }
 
@@ -1387,11 +1395,7 @@ impl DefinitionIndexer {
                 } else {
                     current_method.clone()
                 };
-                let same_host = current_url
-                    .host_str()
-                    .zip(next_url.host_str())
-                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
-                let mut next_headers = if same_host {
+                let mut next_headers = if redirect_keeps_headers(&current_url, &next_url) {
                     current_headers.clone()
                 } else {
                     cross_origin_headers(&current_headers)
@@ -1672,12 +1676,26 @@ impl DefinitionIndexer {
                 reader = reader.with_query(query.clone());
             }
             let status = answer.status;
+            let body_secret = prepared.body.as_deref();
             if status.as_u16() == 429 {
                 return Err(IndexerError::RateLimited {
                     retry_after: answer.retry_after,
                 });
             }
             if matches!(status.as_u16(), 401 | 403) {
+                let message = reader
+                    .find_error(&self.definition.search.error, format, &answer.body)
+                    .ok()
+                    .flatten();
+                if let Some(message) = message {
+                    let message = scrub_text(
+                        message.trim(),
+                        &self.all_secrets(&prepared),
+                        &answer.url,
+                        body_secret,
+                    );
+                    return Err(IndexerError::Definition(message));
+                }
                 return Err(IndexerError::ApiKey);
             }
             if status.is_redirection() {
@@ -1687,7 +1705,6 @@ impl DefinitionIndexer {
                     retry_after: answer.retry_after,
                 });
             }
-            let body_secret = prepared.body.as_deref();
             if status.is_success() {
                 let message = reader
                     .find_error(&self.definition.search.error, format, &answer.body)

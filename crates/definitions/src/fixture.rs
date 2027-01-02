@@ -115,7 +115,7 @@ pub struct ExpectedError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FixtureExpected {
-    /// Expected rows, each a map of field names to values in file order.
+    /// Expected rows, each a map of field names to values.
     #[serde(default)]
     pub rows: Vec<IndexMap<String, String>>,
     /// Expected skipped rows.

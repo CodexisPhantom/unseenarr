@@ -356,6 +356,9 @@ search:
   paths:
     - path: redirect
       followredirect: true
+  headers:
+    X-Test:
+      - "same-origin"
   rows:
     selector: "table tr"
   fields:
@@ -379,6 +382,19 @@ search:
         .expect("redirect followed");
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].title, "Final Row");
+    let requests = server.received_requests().await.expect("requests");
+    let final_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/final")
+        .expect("final request");
+    assert_eq!(
+        final_request
+            .headers
+            .get("x-test")
+            .and_then(|value| value.to_str().ok()),
+        Some("same-origin"),
+        "same-origin redirect keeps custom headers"
+    );
 
     let no_follow = redirect_yaml.replace("\n      followredirect: true", "");
     let no_follow = make_engine(&server, &no_follow);
@@ -1395,4 +1411,270 @@ search:
         Some("q=%25D1%2582%25D0%25B5%25D1%2581%25D1%2582&cat%5B%5D=1")
     );
     server.verify().await;
+}
+
+#[tokio::test]
+async fn legacy_base_url_does_not_allow_a_private_definition_link() {
+    let yaml = r#"id: legacy
+name: Legacy
+description: Legacy link fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - http://127.0.0.1:9000/
+legacylinks:
+  - http://old.example/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let http = OutboundClient::new().expect("http client");
+    let engine = DefinitionIndexer::new(
+        parse(yaml),
+        "http://old.example/",
+        &HashMap::new(),
+        http,
+        Duration::ZERO,
+        RequestPacer::default(),
+    )
+    .expect("engine builds");
+    let origin = url::Url::parse("http://127.0.0.1:9000/").expect("url");
+    assert!(!engine.allowlist().allows(&origin));
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("private definition link is refused");
+    assert!(error.to_string().contains("not allowed"), "{error}");
+}
+
+#[tokio::test]
+async fn redirect_drops_custom_headers_across_origins_on_the_same_host() {
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/final", second.uri())),
+        )
+        .mount(&first)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/final"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html_row("Second Row")))
+        .mount(&second)
+        .await;
+    let yaml = r#"id: crossport
+name: Cross Port
+description: Cross origin redirect fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings:
+  - name: apiurl
+    type: text
+search:
+  paths:
+    - path: search
+      followredirect: true
+  headers:
+    X-Test:
+      - "custom-value"
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let mut settings = HashMap::new();
+    settings.insert("apiurl".to_owned(), second.uri());
+    let engine = engine_with(&first, yaml, &settings, Duration::ZERO).expect("engine");
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect("redirect follows");
+    assert_eq!(releases[0].title, "Second Row");
+    let requests = second.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].headers.get("x-test").is_none(),
+        "custom header crossed to another origin"
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_answers_check_error_blocks_before_api_key() {
+    let yaml = r#"id: auth
+name: Auth
+description: Auth error fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  error:
+    - selector: div.error
+      message:
+        selector: span.message
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    for status in [401_u16, 403] {
+        let with_message = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(
+                r#"<div class="error"><span class="message">Key rejected by tracker</span></div>"#,
+            ))
+            .mount(&with_message)
+            .await;
+        let engine = make_engine(&with_message, yaml);
+        let caps = engine.caps().await.expect("caps");
+        let error = engine
+            .search_text(&caps, "anything", &[2000])
+            .await
+            .expect_err("auth failure");
+        assert!(
+            matches!(error, IndexerError::Definition(ref message) if message.contains("Key rejected by tracker")),
+            "{status}: {error:?}"
+        );
+
+        let without_message = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("<html>denied</html>"))
+            .mount(&without_message)
+            .await;
+        let engine = make_engine(&without_message, yaml);
+        let caps = engine.caps().await.expect("caps");
+        let error = engine
+            .search_text(&caps, "anything", &[2000])
+            .await
+            .expect_err("auth failure");
+        assert!(matches!(error, IndexerError::ApiKey), "{status}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn redirected_error_scrubs_secret_query_values_from_the_request_url() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/error", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/error"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<div class="error"><span class="message">bad key urltok123</span></div>"#,
+        ))
+        .mount(&server)
+        .await;
+    let yaml = r#"id: redirectsecret
+name: Redirect Secret
+description: Redirect secret fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  paths:
+    - path: search
+      followredirect: true
+  inputs:
+    apikey: "urltok123"
+  error:
+    - selector: div.error
+      message:
+        selector: span.message
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: a.title
+    category:
+      selector: td.cat
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    let error = engine
+        .search_text(&caps, "anything", &[2000])
+        .await
+        .expect_err("error block");
+    let message = error.to_string();
+    assert!(message.contains("[redacted]"), "{message}");
+    assert!(!message.contains("urltok123"), "{message}");
 }
