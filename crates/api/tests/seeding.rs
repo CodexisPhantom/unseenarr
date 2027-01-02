@@ -15,6 +15,7 @@ use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use unseenarr_core::download::DownloadState;
 use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
 use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -337,7 +338,7 @@ impl App {
                 match_kind: Some("exact".into()),
                 state: state.into(),
                 reason: None,
-                seed_obligation: Some(obligation.clone()),
+                seed_obligation: Some(*obligation),
             },
         )
         .await
@@ -1337,5 +1338,382 @@ async fn sweep_keeps_a_cross_seed_target_and_raises_no_alert_for_the_source() {
     );
     assert_eq!(items[0]["indexerName"], json!("Target"));
     assert_eq!(items[0]["status"], json!("open"));
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn seeding_sweep_skips_deletion_when_the_seeding_listing_fails() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut finished = torrent("stoppedUP", 1.5, 7200);
+    finished[0]["ratio_limit"] = json!(1.0);
+    mount_torrents(&server, finished).await;
+    mount_qb_delete(&server, 0).await;
+    let movie_id = app.seed_movie().await;
+    let indexer_id = app.create_indexer("Alpha").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    app.download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+    app.state
+        .db
+        .execute_unprepared("DROP TABLE cross_seeds")
+        .await
+        .unwrap();
+
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_completed_marks_rows_loaded_under_the_lock_as_met() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut finished = torrent_entry(
+        HASH,
+        "The.Matrix.1999.1080p.BluRay",
+        "stoppedUP",
+        1.5,
+        7200,
+        "/downloads/Shared",
+    );
+    finished["ratio_limit"] = json!(1.0);
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([finished]))
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .mount(&server)
+        .await;
+    mount_qb_delete(&server, 1).await;
+    let movie_id = app.seed_movie().await;
+    let indexer_id = app.create_indexer("Alpha").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    app.download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let mut poller = Poller::new();
+    let finish_import = async {
+        loop {
+            let seen = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == "/api/v2/torrents/info");
+            if seen {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let second = db::downloads::create_with_client_item_added_flags_and_obligation(
+            &app.state.db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: Some(indexer_id),
+                download_client_id: Some(client_id),
+                client_download_id: HASH.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "importing".into(),
+            },
+            false,
+            &[],
+            Some(&obligation),
+        )
+        .await
+        .unwrap()
+        .id;
+        db::downloads::advance(&app.state.db, second, DownloadState::Imported, None)
+            .await
+            .unwrap()
+            .expect("importing -> imported moves");
+        second
+    };
+    let (polled, second) = tokio::join!(poller.poll(&app.state, 1000, 2), finish_import);
+    polled.unwrap();
+    let second_row = db::downloads::find(&app.state.db, second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        second_row.seeding_met,
+        "the under-lock row is marked met before delete"
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_completed_skips_deletion_when_the_under_lock_met_write_fails() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut finished = torrent_entry(
+        HASH,
+        "The.Matrix.1999.1080p.BluRay",
+        "stoppedUP",
+        1.5,
+        7200,
+        "/downloads/Shared",
+    );
+    finished["ratio_limit"] = json!(1.0);
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([finished]))
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .mount(&server)
+        .await;
+    mount_qb_delete(&server, 0).await;
+    let movie_id = app.seed_movie().await;
+    let indexer_id = app.create_indexer("Alpha").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    app.download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let mut poller = Poller::new();
+    let finish_import = async {
+        loop {
+            let seen = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == "/api/v2/torrents/info");
+            if seen {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let second = db::downloads::create_with_client_item_added_flags_and_obligation(
+            &app.state.db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: Some(indexer_id),
+                download_client_id: Some(client_id),
+                client_download_id: HASH.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "importing".into(),
+            },
+            false,
+            &[],
+            Some(&obligation),
+        )
+        .await
+        .unwrap()
+        .id;
+        db::downloads::advance(&app.state.db, second, DownloadState::Imported, None)
+            .await
+            .unwrap()
+            .expect("importing -> imported moves");
+        app.state
+            .db
+            .execute_unprepared(&format!(
+                "CREATE TRIGGER fail_second_met BEFORE UPDATE OF seeding_met ON downloads \
+                 WHEN NEW.id = {second} AND NEW.seeding_met = 1 \
+                 BEGIN SELECT RAISE(ABORT, 'met write failed'); END"
+            ))
+            .await
+            .unwrap();
+        second
+    };
+    let (polled, second) = tokio::join!(poller.poll(&app.state, 1000, 2), finish_import);
+    polled.unwrap();
+    let second_row = db::downloads::find(&app.state.db, second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!second_row.seeding_met);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn seeding_alert_updates_every_row_of_a_shared_group() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("pausedUP", 0.5, 600)).await;
+    let (movie_id, indexer_id, client_id) = attach_movie_indexer_and_client(&app, &server).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let first = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+    let second = app
+        .download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    for id in [first, second] {
+        let row = db::downloads::find(&app.state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.seeding_alert.as_deref(), Some("seeding_stopped"));
+    }
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("uploading", 0.5, 600)).await;
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    for id in [first, second] {
+        let row = db::downloads::find(&app.state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.seeding_alert, None);
+    }
+}
+
+#[tokio::test]
+async fn met_either_obligation_reports_no_amount_left() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, torrent("uploading", 1.5, 600)).await;
+    let (movie_id, indexer_id, client_id) = attach_movie_indexer_and_client(&app, &server).await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Either).expect("obligation");
+    app.download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "met");
+    assert_eq!(items[0]["remainingRatio"], 0.0);
+    assert_eq!(items[0]["remainingSeedTimeSeconds"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn met_row_imported_under_the_lock_does_not_alert_on_the_next_poll() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut finished = torrent_entry(
+        HASH,
+        "The.Matrix.1999.1080p.BluRay",
+        "stoppedUP",
+        1.5,
+        7200,
+        "/downloads/Shared",
+    );
+    finished["ratio_limit"] = json!(1.0);
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([finished]))
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .mount(&server)
+        .await;
+    mount_qb_delete(&server, 1).await;
+    let movie_id = app.seed_movie().await;
+    let indexer_id = app.create_indexer("Alpha").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    app.download(movie_id, client_id, indexer_id, &obligation)
+        .await;
+    let mut poller = Poller::new();
+    let finish_import = async {
+        loop {
+            let seen = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == "/api/v2/torrents/info");
+            if seen {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let second = db::downloads::create_with_client_item_added_flags_and_obligation(
+            &app.state.db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: Some(indexer_id),
+                download_client_id: Some(client_id),
+                client_download_id: HASH.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "importing".into(),
+            },
+            false,
+            &[],
+            Some(&obligation),
+        )
+        .await
+        .unwrap()
+        .id;
+        db::downloads::advance(&app.state.db, second, DownloadState::Imported, None)
+            .await
+            .unwrap()
+            .expect("importing -> imported moves");
+        second
+    };
+    let (polled, second) = tokio::join!(poller.poll(&app.state, 1000, 2), finish_import);
+    polled.unwrap();
+    assert!(
+        db::downloads::find(&app.state.db, second)
+            .await
+            .unwrap()
+            .unwrap()
+            .seeding_met
+    );
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(&server, json!([])).await;
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a met row imported under the lock never alerts as disappeared"
+    );
     hook.verify().await;
 }

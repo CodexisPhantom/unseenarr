@@ -931,18 +931,21 @@ pub async fn list_seeding_for_clients(
         .collect())
 }
 
-/// Stores the seeding alert last sent for a download row, or clears it.
+/// Stores the seeding alert last sent for these download rows, or clears it.
 pub async fn set_seeding_alert(
     db: &DatabaseConnection,
-    id: i32,
+    ids: &[i32],
     alert: Option<&str>,
 ) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     downloads::Entity::update_many()
         .col_expr(
             downloads::Column::SeedingAlert,
             Expr::value(alert.map(str::to_owned)),
         )
-        .filter(downloads::Column::Id.eq(id))
+        .filter(downloads::Column::Id.is_in(ids.iter().copied()))
         .exec(db)
         .await?;
     Ok(())
@@ -972,6 +975,62 @@ pub async fn mark_seeding_met(db: &DatabaseConnection, ids: &[i32]) -> Result<()
         .filter(downloads::Column::Id.is_in(ids.iter().copied()))
         .exec(db)
         .await?;
+    Ok(())
+}
+
+/// The alert state of one seeding row, saved before a close so a failed
+/// client delete can restore it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedingRowState {
+    pub id: i32,
+    pub seen: bool,
+    pub met: bool,
+    pub alert: Option<String>,
+}
+
+/// The seeding rows of one client item, with their current alert state.
+pub async fn seeding_rows_for_client_item(
+    db: &DatabaseConnection,
+    client_id: i32,
+    kind: &str,
+    client_download_id: &str,
+) -> Result<Vec<SeedingRowState>, DbErr> {
+    let key = client_item_key(kind, client_download_id);
+    Ok(downloads::Entity::find()
+        .filter(downloads::Column::DownloadClientId.eq(client_id))
+        .filter(downloads::Column::ClientDownloadId.eq(key))
+        .filter(downloads::Column::SeedObligation.is_not_null())
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| SeedingRowState {
+            id: row.id,
+            seen: row.seeding_seen,
+            met: row.seeding_met,
+            alert: row.seeding_alert,
+        })
+        .collect())
+}
+
+/// Restores seeding rows to their state from before a failed client delete.
+pub async fn restore_seeding_rows(
+    db: &DatabaseConnection,
+    rows: &[SeedingRowState],
+) -> Result<(), DbErr> {
+    let txn = crate::begin_immediate(db).await?;
+    for row in rows {
+        downloads::Entity::update_many()
+            .col_expr(downloads::Column::SeedingSeen, Expr::value(row.seen))
+            .col_expr(downloads::Column::SeedingMet, Expr::value(row.met))
+            .col_expr(
+                downloads::Column::SeedingAlert,
+                Expr::value(row.alert.clone()),
+            )
+            .filter(downloads::Column::Id.eq(row.id))
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
     Ok(())
 }
 

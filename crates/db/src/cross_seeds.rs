@@ -388,18 +388,21 @@ pub async fn list_seeding_for_clients(
         .collect())
 }
 
-/// Stores the seeding alert last sent for a cross-seed row, or clears it.
+/// Stores the seeding alert last sent for these cross-seed rows, or clears it.
 pub async fn set_seeding_alert(
     db: &DatabaseConnection,
-    id: i32,
+    ids: &[i32],
     alert: Option<&str>,
 ) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     cross_seeds::Entity::update_many()
         .col_expr(
             cross_seeds::Column::SeedingAlert,
             Expr::value(alert.map(str::to_owned)),
         )
-        .filter(cross_seeds::Column::Id.eq(id))
+        .filter(cross_seeds::Column::Id.is_in(ids.iter().copied()))
         .exec(db)
         .await?;
     Ok(())

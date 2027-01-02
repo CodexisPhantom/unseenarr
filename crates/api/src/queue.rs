@@ -723,23 +723,9 @@ async fn remove_download(
                 "the client item is shared with an imported download; leaving it in the client"
             );
         } else {
-            let ids = [existing.client_download_id.clone()];
-            match connect(state, &model)? {
-                ConnectedClient::Qbittorrent(qb) => {
-                    qb.delete_keeping_shared_files(&model.category, &ids, |_| true)
-                        .await
-                        .map_err(qb_error)?;
-                }
-                ConnectedClient::Sabnzbd(sab) => {
-                    sab.delete(&model.category, &ids, true)
-                        .await
-                        .map_err(sab_error)?;
-                }
-            }
-            removed_from_client = true;
-            // Unseenarr removes this item itself, so any seeding row for it
-            // must never report the removal as a disappeared torrent.
-            db::downloads::close_seeding_for_client_item(
+            // Unseenarr removes this item itself, so close the seeding rows
+            // first; restore them if the client delete does not happen.
+            let saved_rows = db::downloads::seeding_rows_for_client_item(
                 &state.db,
                 client_id,
                 &model.kind,
@@ -747,6 +733,45 @@ async fn remove_download(
             )
             .await
             .map_err(failed)?;
+            if !saved_rows.is_empty() {
+                db::downloads::close_seeding_for_client_item(
+                    &state.db,
+                    client_id,
+                    &model.kind,
+                    &existing.client_download_id,
+                )
+                .await
+                .map_err(failed)?;
+            }
+            let ids = [existing.client_download_id.clone()];
+            let deleted = match connect(state, &model) {
+                Ok(ConnectedClient::Qbittorrent(qb)) => qb
+                    .delete_keeping_shared_files(&model.category, &ids, |_| true)
+                    .await
+                    .map(|_| ())
+                    .map_err(qb_error),
+                Ok(ConnectedClient::Sabnzbd(sab)) => sab
+                    .delete(&model.category, &ids, true)
+                    .await
+                    .map(|_| ())
+                    .map_err(sab_error),
+                Err(problem) => Err(problem),
+            };
+            if let Err(problem) = deleted {
+                if !saved_rows.is_empty()
+                    && let Err(error) =
+                        db::downloads::restore_seeding_rows(&state.db, &saved_rows).await
+                {
+                    tracing::error!(
+                        download_id = id,
+                        client_id,
+                        %error,
+                        "could not restore seeding rows after a failed client delete"
+                    );
+                }
+                return Err(problem);
+            }
+            removed_from_client = true;
         }
     }
     let previous =

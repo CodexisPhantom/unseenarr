@@ -674,7 +674,7 @@ async fn remove_completed(state: &AppState) {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "seeding sweep failed to list downloads");
-            Vec::new()
+            return;
         }
     };
     let eligible: Vec<i32> = qb_clients
@@ -784,6 +784,26 @@ async fn remove_completed(state: &AppState) {
         }
         finished.retain(|hash| !active_hashes.contains(hash));
         if finished.is_empty() {
+            continue;
+        }
+        let loaded_seeding_ids: Vec<i32> = rows
+            .iter()
+            .filter(|row| row.seed_obligation.is_some())
+            .filter(|row| {
+                let key = db::downloads::client_item_key(&client.kind, &row.client_download_id);
+                finished.contains(&key)
+            })
+            .map(|row| row.id)
+            .collect();
+        if !loaded_seeding_ids.is_empty()
+            && let Err(error) =
+                db::downloads::mark_seeding_met(&state.db, &loaded_seeding_ids).await
+        {
+            tracing::warn!(
+                client_id = client.id,
+                %error,
+                "remove completed sweep cannot mark the loaded seeding rows met; skipping the delete"
+            );
             continue;
         }
         let keep = |torrent: &Torrent| {

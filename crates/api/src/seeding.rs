@@ -96,6 +96,8 @@ pub(crate) struct SeedingGroup {
     pub(crate) rule: SeedRule,
     pub(crate) seen: bool,
     pub(crate) met: bool,
+    pub(crate) alert: Option<String>,
+    pub(crate) alert_synced: bool,
 }
 
 impl SeedingGroup {
@@ -133,6 +135,10 @@ pub(crate) fn group_seeding_rows(rows: Vec<SeedingDownload>) -> Vec<SeedingGroup
             let row_ids: Vec<i32> = rows.iter().map(|row| row.download.id).collect();
             let seen = rows.iter().all(|row| row.download.seeding_seen);
             let met = rows.iter().all(|row| row.download.seeding_met);
+            let alert = rows
+                .first()
+                .and_then(|row| row.download.seeding_alert.clone());
+            let alert_synced = rows.iter().all(|row| row.download.seeding_alert == alert);
             let mut obligations = Vec::new();
             let mut unreadable = false;
             let mut minimum_ratio: Option<f64> = None;
@@ -176,6 +182,8 @@ pub(crate) fn group_seeding_rows(rows: Vec<SeedingDownload>) -> Vec<SeedingGroup
                 rule: rule.unwrap_or(SeedRule::Both),
                 seen,
                 met,
+                alert,
+                alert_synced,
             })
         })
         .collect()
@@ -280,8 +288,8 @@ pub(crate) fn evaluate(
             torrent_state,
             ratio,
             seeding_time_seconds,
-            remaining_ratio,
-            remaining_seed_time_seconds,
+            remaining_ratio: group.minimum_ratio.map(|_| 0.0),
+            remaining_seed_time_seconds: group.minimum_seed_time_seconds.map(|_| 0),
             alert_event: None,
         };
     }
@@ -504,27 +512,30 @@ pub(crate) async fn check_alerts(
             }
         }
         let evaluation = evaluate(&group, Some(live));
-        let current = group.representative.download.seeding_alert.as_deref();
+        let current = group.alert.as_deref();
         let id = group.representative.download.id;
         if let Some(event) = evaluation.alert_event {
-            if current == Some(event) {
+            if current == Some(event) && group.alert_synced {
                 continue;
             }
             let saved = if cross_seed {
-                db::cross_seeds::set_seeding_alert(&state.db, id, Some(event)).await
+                db::cross_seeds::set_seeding_alert(&state.db, &group.row_ids, Some(event)).await
             } else {
-                db::downloads::set_seeding_alert(&state.db, id, Some(event)).await
+                db::downloads::set_seeding_alert(&state.db, &group.row_ids, Some(event)).await
             };
             if let Err(error) = saved {
                 tracing::warn!(download_id = id, %error, "could not store the seeding alert");
                 continue;
             }
-            crate::notifications::notify(state, event, alert_payload(&group, &evaluation)).await;
-        } else if current.is_some() {
+            if current != Some(event) {
+                crate::notifications::notify(state, event, alert_payload(&group, &evaluation))
+                    .await;
+            }
+        } else if current.is_some() || !group.alert_synced {
             let saved = if cross_seed {
-                db::cross_seeds::set_seeding_alert(&state.db, id, None).await
+                db::cross_seeds::set_seeding_alert(&state.db, &group.row_ids, None).await
             } else {
-                db::downloads::set_seeding_alert(&state.db, id, None).await
+                db::downloads::set_seeding_alert(&state.db, &group.row_ids, None).await
             };
             if let Err(error) = saved {
                 tracing::warn!(download_id = id, %error, "could not clear the seeding alert");
