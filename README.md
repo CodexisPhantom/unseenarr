@@ -1,118 +1,103 @@
-![Unseenarr: your media, handled out of sight.](web/static/readme-banner.png)
+<p align="center">
+  <img src="web/static/readme-banner.png" alt="Unseenarr: your media, handled out of sight.">
+</p>
 
-# Unseenarr
+<h1 align="center">Movies, shows, indexers and subtitles in one app</h1>
 
-One self-hosted app that replaces Sonarr, Radarr and Bazarr, including
-multiple Sonarr/Radarr instances, and replaces Prowlarr's role for Torznab
-and Newznab feeds. It does not replace Prowlarr's indexer definitions. A
-Prowlarr indexer can be added or imported as a feed that still goes through
-Prowlarr. Status: pre-release and under active development. Shipped
-milestones M0 to M11 cover movies and TV shows, Torrent and Usenet
-downloads, accounts and library scoping, Radarr and Sonarr compatibility,
-subtitles, notifications, backups, two-factor authentication, requests, and
-sub-path hosting.
+<p align="center">
+  Unseenarr is a self-hosted replacement for Sonarr, Radarr and Bazarr.<br>
+  One container, one port, one SQLite file.
+</p>
 
-Install and set up from the [user guide](docs/user-guide.md). It covers the
-compose file, first setup, migration from Radarr and Sonarr, Seerr, roles and
-API keys, notifications, two-factor authentication, backups, reverse
-proxies, and troubleshooting.
+<p align="center">
+  <a href="https://github.com/CodexisPhantom/unseenarr/actions/workflows/ci.yml"><img src="https://github.com/CodexisPhantom/unseenarr/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-e11d2e" alt="License: AGPL-3.0"></a>
+  <img src="https://img.shields.io/badge/status-pre--release-555" alt="Status: pre-release">
+</p>
 
-## Goal
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#switch-from-radarr-and-sonarr">Switch from Radarr and Sonarr</a> ·
+  <a href="docs/user-guide.md">User guide</a>
+</p>
 
-- One binary, one port, one SQLite file.
-- Multi-user from the start: the first account is the Owner, everyone else
-  only has what the Owner grants through roles.
-- Compatible with an existing Sonarr/Radarr setup: same folders, same download
-  clients, same companion tools.
+## What it replaces
 
-Unseenarr does not replace the download or VPN layer. qBittorrent, SABnzbd and
-Gluetun stay separate containers that Unseenarr drives through their APIs.
-
-## Architecture
-
-| Part | Choice |
+| You run today | In Unseenarr |
 |---|---|
-| Backend | Rust, Axum, Tokio, SeaORM 2 on SQLite |
-| Auth | Better Auth RS for authentication, app-owned roles and permissions |
-| API types | utoipa generates OpenAPI, openapi-typescript generates the client |
-| Live updates | Server-Sent Events |
-| Frontend | SvelteKit 3, Svelte 5, Tailwind v4, shadcn-svelte, static build |
-| Packaging | Frontend embedded in the binary with rust-embed, small Docker image |
+| Radarr and Sonarr | Movies and TV shows side by side, with automatic search and upgrades |
+| Extra instances for 4K | Several quality profiles on the same title |
+| Bazarr | Subtitles from OpenSubtitles |
+| Recyclarr | TRaSH guides built in: browse, preview, apply and keep in sync |
+| Prowlarr | Direct Torznab and Newznab feeds. Other indexers still go through Prowlarr |
 
+You also get:
+
+- **Accounts for the household.** Roles, per-library access, and requests you
+  approve or deny.
+- **Secure sign-in.** Two-factor authentication and passkeys.
+- **An optional AI assistant.** Use Ollama or any OpenAI-compatible provider, or
+  connect your own client to the MCP server. Deletes always wait for your
+  approval.
+- **Less upkeep.** Scheduled backups, plus Discord and webhook notifications.
+
+Unseenarr does not download or play media. It works with your existing
+qBittorrent or SABnzbd.
+
+## Quick start
+
+You need Docker with Compose, a [TMDB](https://www.themoviedb.org/) API key and
+an indexer. There is no published image yet, so the first start builds from
+source and takes several minutes.
+
+```bash
+git clone https://github.com/CodexisPhantom/unseenarr.git
+cd unseenarr
+cp docker-compose.example.yml docker-compose.yml
 ```
-crates/api/         Axum routes, SSE, OpenAPI, auth wiring, permission extractor
-crates/core/        domain logic, no HTTP
-crates/db/          SeaORM entities, queries, migrations
-crates/arr-compat/  Sonarr/Radarr v3 DTOs, mapping, import client
-crates/ai/          AI provider trait and streaming clients (OpenAI-compatible and Ollama)
-crates/tools/       tool catalog for the AI agent and MCP
-web/                SvelteKit app
-docs/               design documents
+
+Edit `docker-compose.yml` to set your user IDs, `/data` folder and VPN provider,
+then start it:
+
+```bash
+docker compose up -d --build
 ```
 
-URL space:
+Open <http://localhost:7979> and create the Owner account. The
+[user guide](docs/user-guide.md#install-with-docker-compose) covers folder
+permissions, download clients and your first movie.
 
-```
-/                   UI
-/api/v1/...         Unseenarr API
-/api/auth/...       authentication endpoints
-/radarr/api/v3/...  Radarr-compatible subset
-/sonarr/api/v3/...  Sonarr-compatible subset
-```
+## Switch from Radarr and Sonarr
 
-Details: [docs/02-architecture.md](docs/02-architecture.md).
+- **Keep your files where they are.** Unseenarr adopts your existing folders
+  without moving or renaming anything.
+- **Bring your setup.** Import profiles, tags and titles from running Radarr and
+  Sonarr instances. The import only reads from them.
+- **Keep your tools.** Seerr works for movies and shows. Recyclarr works through
+  the Radarr-compatible API.
 
-## Compatibility statement
-
-"Compatible" means four things, each with a limited scope
-([docs/14-compatibility.md](docs/14-compatibility.md)):
-
-1. **On disk**: adopt an existing Radarr/Sonarr library in place. Same default
-   naming, same template tokens, same hardlink behaviour.
-2. **Concepts**: same quality names, quality profiles, root folders, tags,
-   monitored state and minimum availability.
-3. **Import**: one-way, read-only import from running Radarr/Sonarr instances.
-4. **API**: the subset of the v3 API that companion tools need. Seerr uses
-   `/radarr` and `/sonarr`; Recyclarr uses the Radarr custom format, quality
-   profile and quality definition endpoints.
-
-Not goals: a 100% drop-in v3 API, writing back to Sonarr/Radarr, reading their
-databases, running their plugins or custom scripts.
-
-## Roadmap
-
-| Milestone | Result | Status |
-|---|---|---|
-| M0 Foundation | Workspace, app shell, embedded UI, CI, Docker image, auth spike, design docs | Shipped |
-| M1 Accounts and permissions | Owner setup, login, roles, users, API keys, audit log | Shipped |
-| M2 Movies library | Add movies from TMDB, collections, quality profiles, adopt a Radarr folder | Shipped |
-| M3 Search | Torznab indexers, custom formats, manual search, scored results | Shipped |
-| M4 Download and import | qBittorrent, live progress, Radarr-compatible import | Shipped |
-| M5 Automation | Scheduler, RSS sync, automatic search, TRaSH guides | Shipped |
-| M6 Radarr compatibility | Import from Radarr, `/radarr/api/v3`, Seerr works | Shipped |
-| **V1 line** | **movies, torrents, qBittorrent, accounts, custom formats, Radarr compatibility** | **Shipped** |
-| M7 TV shows | Shows, seasons, episodes, season packs | Shipped |
-| M8 Sonarr compatibility | Adopt and import Sonarr, `/sonarr/api/v3` | Shipped |
-| M9 Usenet | Newznab and SABnzbd | Shipped |
-| M10 Subtitles | OpenSubtitles | Shipped |
-| M11 Polish | Notifications, backup/restore, 2FA/passkeys, Prowlarr import API, Recyclarr endpoints, library scoping, requests, recycle bin, sub-path hosting, user docs | Shipped |
-
-Not built: import lists (post-V1 design, ADR 0014) and delay profiles (no design
-yet).
+You can run both side by side until you are ready. Pause automatic searches in
+Unseenarr while you do, so both apps don't grab the same release. Follow the
+steps for
+[Radarr](docs/user-guide.md#migrate-from-radarr) or
+[Sonarr](docs/user-guide.md#migrate-from-sonarr), and check the
+[compatibility notes](docs/14-compatibility.md) for what the APIs cover.
 
 ## Documentation
 
-- [User guide](docs/user-guide.md): install, first run, migration, daily
-  operation, the AI assistant and rules, and the MCP server.
-- [Configuration reference](docs/10-configuration.md): environment variables
-  and settings.
-- [Deployment and operations](docs/13-deployment.md): compose examples,
-  reverse proxies, upgrades, logging, and backups.
-- [Security notes](docs/11-security.md) and
-  [permissions](docs/15-permissions.md): accounts, API keys, and the audit log.
-- [Compatibility](docs/14-compatibility.md): what the Radarr and Sonarr APIs
-  cover, and known differences.
+- [User guide](docs/user-guide.md): setup, migration and daily use
+- [Configuration](docs/10-configuration.md): settings and environment variables
+- [Deployment](docs/13-deployment.md): reverse proxies, upgrades and backups
+- [Security](docs/11-security.md) and [permissions](docs/15-permissions.md)
+- [Product scope](docs/01-product.md): what has shipped and what is out of scope
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Unseenarr is built with Rust and SvelteKit. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md) and the
+[architecture overview](docs/02-architecture.md). Report vulnerabilities
+through [SECURITY.md](SECURITY.md).
+
+## License
+
+[AGPL-3.0](LICENSE)
