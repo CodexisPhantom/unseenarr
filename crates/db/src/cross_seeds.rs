@@ -42,10 +42,6 @@ pub struct NewCrossSeed {
     pub seed_obligation: Option<SeedObligation>,
 }
 
-fn failed(error: impl std::fmt::Display) -> DbErr {
-    DbErr::Custom(format!("cross seed: {error}"))
-}
-
 /// Every completed or finished source download that may be cross-seeded.
 pub async fn list_source_downloads(
     db: &DatabaseConnection,
@@ -255,17 +251,6 @@ pub async fn list_all(db: &DatabaseConnection) -> Result<Vec<cross_seeds::Model>
         .order_by_desc(cross_seeds::Column::Id)
         .all(db)
         .await
-}
-
-/// Decodes a stored cross-seed seeding obligation; an unreadable value is an
-/// error so callers fail closed.
-pub fn stored_seed_obligation(row: &cross_seeds::Model) -> Result<Option<SeedObligation>, DbErr> {
-    let Some(value) = row.seed_obligation.as_ref() else {
-        return Ok(None);
-    };
-    serde_json::from_value::<SeedObligation>(value.clone())
-        .map(Some)
-        .map_err(failed)
 }
 
 /// Cross-seeded torrents in the client with a stored seeding obligation, in
