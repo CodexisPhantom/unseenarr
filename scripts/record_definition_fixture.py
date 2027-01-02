@@ -20,6 +20,7 @@ Usage:
 """
 
 import argparse
+import codecs
 import html
 import json
 import os
@@ -76,7 +77,7 @@ QUERY_PARAM = re.compile(
 )
 JSON_SECRET = re.compile(
     rb'(?i)("(?:apikey|api[_-]?key|passkey|password|passwd|token|secret|cookie|'
-    rb'username|user)"\s*:\s*")([^"]*)(")'
+    rb'username|user)"\s*:\s*")((?:\\.|[^"\\])*)(")'
 )
 HEADER_LINE = re.compile(
     rb"(?i)((?:set-)?cookie|authorization|proxy-authorization|x-api-key)\s*:\s*([^\r\n]+)"
@@ -96,6 +97,39 @@ def secret_variants(value):
     return sorted((variant for variant in variants if variant), key=len, reverse=True)
 
 
+def response_encoding(content_type):
+    """Return the codec name from a Content-Type charset, defaulting to UTF-8."""
+    for part in content_type.split(";")[1:]:
+        name, _, value = part.partition("=")
+        if name.strip().lower() != "charset":
+            continue
+        value = value.strip().strip("\"\'")
+        if not value:
+            continue
+        try:
+            return codecs.lookup(value).name
+        except LookupError:
+            return "utf-8"
+    return "utf-8"
+
+
+def encoded_variants(variant, encoding):
+    """Encode a variant in UTF-8 and the response charset, skipping failures."""
+    encodings = []
+    for name in ("utf-8", encoding):
+        if name and name not in encodings:
+            encodings.append(name)
+    encoded = []
+    for name in encodings:
+        try:
+            data = variant.encode(name)
+        except (LookupError, UnicodeEncodeError):
+            continue
+        if data not in encoded:
+            encoded.append(data)
+    return encoded
+
+
 def sensitive_query_values(url):
     """Collect values of sensitive query parameters from a URL."""
     query = urllib.parse.urlsplit(url).query
@@ -106,6 +140,25 @@ def sensitive_query_values(url):
     return values
 
 
+def url_credentials(url):
+    """Collect the user name and password from a URL's userinfo."""
+    parts = urllib.parse.urlsplit(url)
+    if "@" not in parts.netloc:
+        return []
+    userinfo = parts.netloc.rsplit("@", 1)[0]
+    values = []
+    if ":" in userinfo:
+        username, password = userinfo.split(":", 1)
+        for value in (username, password):
+            if value:
+                values.append(urllib.parse.unquote(value))
+                values.append(value)
+    elif userinfo:
+        values.append(urllib.parse.unquote(userinfo))
+        values.append(userinfo)
+    return list(dict.fromkeys(value for value in values if value))
+
+
 def sensitive_header_values(headers):
     """Collect values of sensitive request headers."""
     values = []
@@ -114,11 +167,24 @@ def sensitive_header_values(headers):
             values.append(value)
             if "cookie" in name.lower():
                 for part in value.split(";"):
-                    if "=" in part:
-                        cookie_value = part.split("=", 1)[1].strip()
-                        if cookie_value:
-                            values.append(cookie_value)
+                    if "=" not in part:
+                        continue
+                    cookie_name, cookie_value = part.split("=", 1)
+                    cookie_name = cookie_name.strip()
+                    cookie_value = cookie_value.strip()
+                    if not cookie_value:
+                        continue
+                    if len(cookie_value) < 4:
+                        values.append(f"{cookie_name}={cookie_value}")
+                    else:
+                        values.append(cookie_value)
     return values
+
+
+def add_default_cookie(headers, cookie):
+    """Add the environment Cookie header unless the request has one."""
+    if cookie and not any(name.lower() == "cookie" for name in headers):
+        headers["Cookie"] = cookie
 
 
 def scrub_url(url, secrets=()):
@@ -130,10 +196,11 @@ def scrub_url(url, secrets=()):
             query.append((key, REDACTED))
         else:
             query.append((key, value))
+    netloc = parts.netloc.rsplit("@", 1)[-1]
     redacted = urllib.parse.urlunsplit(
         (
             parts.scheme,
-            parts.netloc,
+            netloc,
             parts.path,
             urllib.parse.urlencode(query, doseq=True),
             parts.fragment,
@@ -150,11 +217,12 @@ def scrub_text(text, secrets=()):
     return scrub_bytes(text.encode(), secrets).decode(errors="replace")
 
 
-def scrub_bytes(body, secrets=()):
+def scrub_bytes(body, secrets=(), encoding="utf-8"):
     """Remove secrets from response bytes without decoding the page encoding."""
     for secret in secrets:
         for variant in secret_variants(secret):
-            body = body.replace(variant.encode(), REDACTED.encode())
+            for encoded in encoded_variants(variant, encoding):
+                body = body.replace(encoded, REDACTED.encode())
     body = QUERY_PARAM.sub(lambda match: match.group(1) + REDACTED.encode(), body)
     body = JSON_SECRET.sub(lambda match: match.group(1) + REDACTED.encode() + match.group(3), body)
     body = HEADER_LINE.sub(lambda match: match.group(1) + b": " + REDACTED.encode(), body)
@@ -172,13 +240,13 @@ def scrub_headers(headers, secrets=()):
     return scrubbed
 
 
-def contains_secret(data, secrets):
+def contains_secret(data, secrets, encoding="utf-8"):
     """True when any given secret, in any common encoding, appears in data."""
     if isinstance(data, str):
         data = data.encode()
     for secret in secrets:
         for variant in secret_variants(secret):
-            if variant.encode() in data:
+            if any(encoded in data for encoded in encoded_variants(variant, encoding)):
                 return True
     return False
 
@@ -224,11 +292,13 @@ def record_fixture(
     secrets = list(dict.fromkeys(secrets))
     secrets.extend(sensitive_query_values(url))
     secrets.extend(sensitive_header_values(headers))
+    secrets.extend(url_credentials(url))
     secrets = list(dict.fromkeys(secret for secret in secrets if secret))
 
     status, content_type, response_body = fetcher(url, method, headers, body)
     response_name = response_file_name(content_type)
-    scrubbed_response = scrub_bytes(response_body, secrets)
+    encoding = response_encoding(content_type)
+    scrubbed_response = scrub_bytes(response_body, secrets, encoding)
     request_record = {
         "method": method.upper(),
         "url": scrub_url(url, secrets),
@@ -257,7 +327,7 @@ def record_fixture(
         response_name: scrubbed_response,
     }
     for name, data in files.items():
-        if contains_secret(data, secrets):
+        if contains_secret(data, secrets, encoding):
             raise ValueError(f"refusing to write {name}: it contains a given secret")
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -299,9 +369,6 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="print the plan, call nothing")
     args = parser.parse_args()
 
-    if args.dry_run:
-        print(f"{args.method.upper()} {scrub_url(args.url)} -> {args.out}")
-        return 0
     headers = {}
     for header in args.header:
         if ":" not in header:
@@ -309,15 +376,22 @@ def main():
             return 2
         name, value = header.split(":", 1)
         headers[name.strip()] = value.strip()
+    cookie = os.environ.get("DEFINITION_COOKIE", "")
+    add_default_cookie(headers, cookie)
     secrets = [
         os.environ.get("DEFINITION_API_KEY", ""),
         os.environ.get("DEFINITION_COOKIE", ""),
         os.environ.get("DEFINITION_USERNAME", ""),
         os.environ.get("DEFINITION_PASSKEY", ""),
     ]
-    cookie = os.environ.get("DEFINITION_COOKIE", "")
-    if cookie:
-        headers.setdefault("Cookie", cookie)
+    secrets = [secret for secret in secrets if secret]
+    secrets.extend(sensitive_query_values(args.url))
+    secrets.extend(sensitive_header_values(headers))
+    secrets.extend(url_credentials(args.url))
+    secrets = list(dict.fromkeys(secret for secret in secrets if secret))
+    if args.dry_run:
+        print(f"{args.method.upper()} {scrub_url(args.url, secrets)} -> {args.out}")
+        return 0
     try:
         context = {
             "keywords": args.keywords,
