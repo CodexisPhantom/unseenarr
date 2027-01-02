@@ -1015,18 +1015,22 @@ impl QbClient {
             if let Some(torrent) = self
                 .next_torrent(category, hash, poll, deadline, &mut errors)
                 .await?
-                && torrent.is_checking()
             {
-                return self
-                    .wait_for_torrent_with_deadline(
-                        category,
-                        hash,
-                        poll,
-                        deadline,
-                        "the recheck did not finish",
-                        recheck_settled,
-                    )
-                    .await;
+                if matches!(torrent.state.as_str(), "checkingUP" | "checkingDL") {
+                    return self
+                        .wait_for_torrent_with_deadline(
+                            category,
+                            hash,
+                            poll,
+                            deadline,
+                            "the recheck did not finish",
+                            recheck_settled,
+                        )
+                        .await;
+                }
+                if recheck_complete(&torrent) {
+                    return Ok(torrent);
+                }
             }
             let now = Instant::now();
             if now >= grace_deadline {
@@ -3748,6 +3752,32 @@ Found",
             );
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn settle_existing_ignores_resume_data_before_the_real_recheck() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/recheck"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resume = torrent_json("checkingResumeData");
+        let incomplete = torrent_json("pausedDL");
+        let checking = torrent_json("checkingUP");
+        let complete = torrent_json("pausedUP");
+        info_responses(
+            &server,
+            &[&resume, &incomplete, &checking, &checking, &complete],
+        )
+        .await;
+        let result = client
+            .settle_existing_with("unseenarr", OURS, false, fast_poll())
+            .await;
+        assert_eq!(result, Ok(Some(RecheckResult::Complete { started: false })));
+        server.verify().await;
     }
 
     #[tokio::test]

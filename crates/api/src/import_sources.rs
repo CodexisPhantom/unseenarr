@@ -191,6 +191,16 @@ pub(crate) fn remote_parent(path: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    if is_unc_path(path)
+        && trimmed
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .count()
+            <= 2
+    {
+        return None;
+    }
     let index = trimmed.rfind('/')?;
     let mut parent = if index == 0 {
         "/".to_owned()
@@ -4526,6 +4536,9 @@ mod tests {
             remote_parent(r"\\server\share\movie.mkv").as_deref(),
             Some(r"\\server\share")
         );
+        assert_eq!(remote_parent(r"\\server\share"), None);
+        assert_eq!(remote_parent(r"\\server\share\"), None);
+        assert_eq!(remote_parent("//server/share"), None);
         assert_eq!(remote_parent("/"), None);
         assert_eq!(
             remote_parent("/downloads/we\\ird/movie.mkv").as_deref(),
