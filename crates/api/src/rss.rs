@@ -1091,7 +1091,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             )
         })
         .collect();
-    crate::cross_seed::trigger_rss(state, feeds);
+    crate::cross_seed::trigger_rss(state, feeds).await;
 
     // A run that lost its last usable client must not mark any release seen.
     if has_payloads && !clients.has_usable() {

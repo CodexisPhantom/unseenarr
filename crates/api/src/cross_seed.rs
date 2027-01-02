@@ -8,6 +8,7 @@
 //! here writes a download row, creates an import or changes the library.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -43,6 +44,9 @@ const SCAN_BATCH: usize = 5;
 pub const CROSS_SEED_TAG: &str = "cross-seed";
 /// The lock key shared by every cross-seed run and resume.
 const RUN_LOCK: &str = "cross_seed";
+/// Most RSS feeds kept waiting for the background worker. Older feeds are
+/// dropped when more arrive.
+const MAX_PENDING_RSS_FEEDS: usize = 8;
 
 /// Jobs queued by the download poll and RSS sync. The poll and RSS return
 /// without waiting; the worker processes them one at a time and stops with
@@ -74,7 +78,13 @@ impl Trigger {
         if feeds.is_empty() {
             return;
         }
-        self.lock().rss.extend(feeds);
+        let mut pending = self.lock();
+        pending.rss.extend(feeds);
+        let excess = pending.rss.len().saturating_sub(MAX_PENDING_RSS_FEEDS);
+        if excess > 0 {
+            pending.rss.drain(..excess);
+        }
+        drop(pending);
         self.inner.notify.notify_one();
     }
 
@@ -99,9 +109,29 @@ pub fn trigger_poll(state: &AppState) {
     state.cross_seed_trigger.poll();
 }
 
-/// Queues RSS results for cross-seed matching. Returns at once.
-pub fn trigger_rss(state: &AppState, feeds: Vec<(i32, String, Vec<IndexerRelease>)>) {
-    state.cross_seed_trigger.rss(feeds);
+/// Queues RSS results for cross-seed matching. Returns at once. Does nothing
+/// when no indexer has cross-seeding on.
+pub async fn trigger_rss(state: &AppState, feeds: Vec<(i32, String, Vec<IndexerRelease>)>) {
+    if feeds.is_empty() {
+        return;
+    }
+    let has_target = match db::indexers::list(&state.db).await {
+        Ok(rows) => rows.iter().any(|indexer| {
+            indexer.model.enabled
+                && indexer.model.enable_cross_seed
+                && matches!(
+                    indexer.model.kind.as_str(),
+                    unseenarr_core::indexer::TORZNAB | unseenarr_core::indexer::CARDIGANN
+                )
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "cross-seed could not check its targets for RSS");
+            false
+        }
+    };
+    if has_target {
+        state.cross_seed_trigger.rss(feeds);
+    }
 }
 
 /// The background worker for queued completion and RSS jobs. It stops when
@@ -186,7 +216,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     });
     let now = db::now();
     for source in sources.into_iter().take(SCAN_BATCH) {
-        search_source(state, &source, &targets).await;
+        let _ = search_source(state, &source, &targets).await;
         if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
         {
             tracing::warn!(
@@ -253,10 +283,11 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
     let target_indexer = match row.target_indexer_id {
         Some(id) => match db::indexers::find(&state.db, id).await {
             Ok(Some(indexer)) => {
-                if !indexer.model.enabled || !indexer.model.enable_cross_seed {
-                    return;
+                if indexer.model.enabled && indexer.model.enable_cross_seed {
+                    Some(indexer)
+                } else {
+                    None
                 }
-                Some(indexer)
             }
             Ok(None) => {
                 mark_row(
@@ -293,6 +324,7 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
             return;
         }
     };
+    let local_target = local_target_for_row(&client, row);
     match qb.settle_existing(&client.category, hash, true).await {
         Ok(Some(RecheckResult::Complete { .. })) => {
             apply_row_seed_goals(state, &qb, row, target_indexer.as_ref()).await;
@@ -304,6 +336,7 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
             mark_row(state, row.id, "incomplete", Some(&reason)).await;
         }
         Ok(None) => {
+            cleanup_hardlinked_folder(local_target).await;
             if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
                 tracing::warn!(
                     cross_seed_id = row.id,
@@ -312,7 +345,8 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
                 );
             }
         }
-        Err(error) if is_final_qb_error(&error) => {
+        Err(error) if is_final_release_error(&error) => {
+            cleanup_if_client_lacks(&qb, &client.category, hash, local_target.as_deref()).await;
             mark_row(state, row.id, "failed", Some(&error.to_string())).await;
         }
         Err(error) => {
@@ -322,8 +356,154 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
     }
 }
 
-fn is_final_qb_error(error: &QbError) -> bool {
+fn is_final_release_error(error: &QbError) -> bool {
     matches!(error, QbError::Release(_))
+}
+
+fn is_final_upload_error(error: &QbError) -> bool {
+    matches!(error, QbError::Release(_) | QbError::Rejected)
+}
+
+#[cfg(unix)]
+fn has_multiple_links(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() > 1
+}
+
+#[cfg(windows)]
+fn has_multiple_links(_meta: &std::fs::Metadata) -> bool {
+    // The target folder belongs to this code and only ever holds its links.
+    true
+}
+
+fn local_target_for_row(
+    client: &download_clients::Model,
+    row: &db::entities::cross_seeds::Model,
+) -> Option<PathBuf> {
+    if row.match_kind.as_deref() != Some("renamed") {
+        return None;
+    }
+    let remote = row.target_save_path.as_deref()?;
+    Some(PathBuf::from(crate::import_sources::local_path(
+        client.remote_path.as_deref(),
+        client.local_path.as_deref(),
+        remote,
+    )))
+}
+
+fn remove_hardlinked_folder(root: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    remove_hardlinks_inside(root)?;
+    match std::fs::remove_dir(root) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    if let Some(parent) = root.parent()
+        && parent.file_name().is_some_and(|name| name == ".cross-seed")
+    {
+        let _ = std::fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
+fn remove_hardlinks_inside(dir: &Path) -> io::Result<()> {
+    let entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in entries {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            remove_hardlinks_inside(&path)?;
+            match std::fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        } else if meta.is_file() && has_multiple_links(&meta) {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+async fn cleanup_hardlinked_folder(path: Option<PathBuf>) {
+    let Some(path) = path else { return };
+    let shown = path.display().to_string();
+    match tokio::task::spawn_blocking(move || remove_hardlinked_folder(&path)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(
+            %error,
+            path = %shown,
+            "cross-seed could not remove the renamed link folder"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            path = %shown,
+            "cross-seed link cleanup task failed"
+        ),
+    }
+}
+
+async fn cleanup_if_client_lacks(qb: &QbClient, category: &str, hash: &str, target: Option<&Path>) {
+    let Some(target) = target else { return };
+    match qb.torrents(category).await {
+        Ok(torrents)
+            if !torrents
+                .iter()
+                .any(|torrent| torrent.hash.eq_ignore_ascii_case(hash)) =>
+        {
+            cleanup_hardlinked_folder(Some(target.to_path_buf())).await;
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            %error,
+            "cross-seed leaves the renamed links because the client state is unknown"
+        ),
+    }
+}
+
+fn remote_is_inside(target: &str, root: &str) -> bool {
+    let windows =
+        root.contains('\\') || root.as_bytes().get(1) == Some(&b':') || root.starts_with("//");
+    let normalize = |value: &str| {
+        let mut text = if windows {
+            value.replace('\\', "/")
+        } else {
+            value.to_owned()
+        };
+        if windows {
+            text.make_ascii_lowercase();
+        }
+        text
+    };
+    let target = normalize(target);
+    let root = normalize(root);
+    if root.chars().all(|ch| ch == '/') {
+        return !root.is_empty() && target.starts_with('/') && target.len() > root.len();
+    }
+    let root = root.trim_end_matches('/');
+    target.len() > root.len()
+        && target.starts_with(root)
+        && target.as_bytes().get(root.len()) == Some(&b'/')
 }
 
 async fn apply_row_seed_goals(
@@ -396,18 +576,21 @@ pub async fn after_poll(state: &AppState) -> Result<(), String> {
         let eligible: Vec<db::indexers::Indexer> = targets
             .iter()
             .filter(|indexer| {
-                indexer
-                    .model
-                    .cross_seed_enabled_at
-                    .as_deref()
-                    .is_some_and(|enabled| enabled <= completed_at)
+                source.download.indexer_id != Some(indexer.model.id)
+                    && indexer
+                        .model
+                        .cross_seed_enabled_at
+                        .as_deref()
+                        .is_some_and(|enabled| enabled <= completed_at)
             })
             .cloned()
             .collect();
         if eligible.is_empty() {
             continue;
         }
-        search_source(state, &source, &eligible).await;
+        if !search_source(state, &source, &eligible).await {
+            continue;
+        }
         if let Err(error) =
             db::cross_seeds::mark_searched(&state.db, source.download.id, &now).await
         {
@@ -447,6 +630,10 @@ pub async fn on_rss(
         let Some(indexer) = by_id.get(indexer_id) else {
             continue;
         };
+        if let Some(message) = skipped_message(&indexer.model, Utc::now()) {
+            tracing::debug!(indexer = %indexer.model.name, %message, "cross-seed RSS skips a backed-off indexer");
+            continue;
+        }
         let mut limit_reached = false;
         for payload in payloads {
             for source in &sources {
@@ -576,7 +763,7 @@ async fn load_sources(state: &AppState) -> Vec<SourceSnapshot> {
                 model.local_path.as_deref(),
                 remote_content,
             );
-            if !Path::new(&local_content).exists() {
+            if !tokio::fs::try_exists(&local_content).await.unwrap_or(false) {
                 continue;
             }
             let size = (torrent.size > 0)
@@ -599,7 +786,8 @@ async fn search_source(
     state: &AppState,
     source: &SourceSnapshot,
     targets: &[db::indexers::Indexer],
-) {
+) -> bool {
+    let mut ran_query = false;
     for indexer in targets {
         let model = &indexer.model;
         if source.download.indexer_id == Some(model.id) {
@@ -631,6 +819,7 @@ async fn search_source(
             tracing::debug!(indexer = %model.name, message = %limit.message, "cross-seed query skipped");
             continue;
         }
+        ran_query = true;
         let client = crate::indexer_history::recorded_client(
             state.indexer_history.clone(),
             client,
@@ -676,6 +865,7 @@ async fn search_source(
             }
         }
     }
+    ran_query
 }
 
 async fn search_query(
@@ -915,7 +1105,10 @@ async fn process_candidate(
     );
     let downloaded = client.download_release(release).await;
     let bytes = match downloaded {
-        Ok(DownloadedRelease::File(bytes)) => bytes,
+        Ok(DownloadedRelease::File(bytes)) => {
+            record_success(state, model.id).await;
+            bytes
+        }
         Ok(DownloadedRelease::Magnet(_)) => {
             record_rejected(
                 state,
@@ -1062,8 +1255,9 @@ async fn process_candidate(
             direct
         }
     };
-    let local_is_file = std::fs::symlink_metadata(Path::new(&source.local_content))
-        .map(|meta| meta.is_file())
+    let local_is_file = tokio::fs::symlink_metadata(Path::new(&source.local_content))
+        .await
+        .map(|meta| meta.file_type().is_file())
         .unwrap_or(false);
     let remote_holder = if local_is_file {
         crate::import_sources::remote_parent(remote_content)
@@ -1101,6 +1295,24 @@ async fn process_candidate(
                 &base_remote,
                 &[".cross-seed", target_hash.as_str()],
             );
+            if let Some(remote_path) = source.client.remote_path.as_deref()
+                && !remote_is_inside(&remote_target, remote_path)
+            {
+                record_rejected(
+                    state,
+                    source,
+                    indexer,
+                    release,
+                    &guid,
+                    "the renamed files would be stored outside the client's mapped path",
+                    Some(target_hash.as_str()),
+                    Some(remote_target.as_str()),
+                    Some("renamed"),
+                    None,
+                )
+                .await;
+                return CandidateOutcome::Checked;
+            }
             let local_target = base_local.join(".cross-seed").join(&target_hash);
             (remote_target, Some(local_target))
         }
@@ -1141,7 +1353,7 @@ async fn process_candidate(
             return CandidateOutcome::Checked;
         }
     };
-    if let Some(target) = hardlink_target {
+    if let Some(target) = hardlink_target.as_ref() {
         let matched_for_link = matched;
         let target_for_link = target.clone();
         let linked = tokio::task::spawn_blocking(move || {
@@ -1165,6 +1377,7 @@ async fn process_candidate(
     let qb = match connect(state, &source.client) {
         Ok(ConnectedClient::Qbittorrent(qb)) => qb,
         Ok(ConnectedClient::Sabnzbd(_)) => {
+            cleanup_hardlinked_folder(hardlink_target.clone()).await;
             mark_row(
                 state,
                 row.id,
@@ -1209,7 +1422,14 @@ async fn process_candidate(
     );
     let listed_hash = match upload {
         Ok(hash) => hash,
-        Err(error) if is_final_qb_error(&error) => {
+        Err(error) if is_final_upload_error(&error) => {
+            cleanup_if_client_lacks(
+                &qb,
+                &source.client.category,
+                &target_hash,
+                hardlink_target.as_deref(),
+            )
+            .await;
             mark_row(state, row.id, "rejected", Some(&error.to_string())).await;
             return CandidateOutcome::Checked;
         }
@@ -1239,16 +1459,24 @@ async fn process_candidate(
             CandidateOutcome::Checked
         }
         Ok(None) => {
-            mark_row(
-                state,
-                row.id,
-                "failed",
-                Some("the torrent is not in the client"),
-            )
-            .await;
+            cleanup_hardlinked_folder(hardlink_target.clone()).await;
+            if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
+                tracing::warn!(
+                    cross_seed_id = row.id,
+                    %error,
+                    "could not delete the cross-seed row whose torrent is missing"
+                );
+            }
             CandidateOutcome::Checked
         }
-        Err(error) if is_final_qb_error(&error) => {
+        Err(error) if is_final_release_error(&error) => {
+            cleanup_if_client_lacks(
+                &qb,
+                &source.client.category,
+                &target_hash,
+                hardlink_target.as_deref(),
+            )
+            .await;
             mark_row(state, row.id, "rejected", Some(&error.to_string())).await;
             CandidateOutcome::Checked
         }
@@ -1394,4 +1622,79 @@ fn torrent_filename(title: &str) -> String {
     let stem = stem.trim_matches('.').trim();
     let stem = if stem.is_empty() { "release" } else { stem };
     format!("{stem}.torrent")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(indexer_id: i32) -> (i32, String, Vec<IndexerRelease>) {
+        (indexer_id, format!("Indexer {indexer_id}"), Vec::new())
+    }
+
+    #[test]
+    fn rss_queue_keeps_only_the_newest_feeds() {
+        let trigger = Trigger::default();
+        trigger.rss((0..12).map(feed).collect());
+        let pending = trigger.take().expect("queued feeds");
+        assert_eq!(pending.rss.len(), MAX_PENDING_RSS_FEEDS);
+        assert_eq!(pending.rss.first().unwrap().0, 12 - 8);
+        assert_eq!(pending.rss.last().unwrap().0, 11);
+    }
+
+    #[tokio::test]
+    async fn trigger_rss_skips_when_no_indexer_has_cross_seed_on() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        trigger_rss(&state, vec![feed(1)]).await;
+        assert!(state.cross_seed_trigger.take().is_none());
+    }
+
+    #[test]
+    fn final_errors_distinguish_upload_from_settle() {
+        assert!(is_final_upload_error(&QbError::Rejected));
+        assert!(is_final_upload_error(&QbError::Release("no".into())));
+        assert!(!is_final_release_error(&QbError::Rejected));
+        assert!(is_final_release_error(&QbError::Release("no".into())));
+    }
+
+    #[test]
+    fn remote_paths_must_be_strictly_inside_the_mapping() {
+        assert!(remote_is_inside(
+            r"D:\downloads\a\.cross-seed\x",
+            r"D:\downloads"
+        ));
+        assert!(!remote_is_inside(r"D:\.cross-seed\x", r"D:\downloads"));
+        assert!(!remote_is_inside(r"D:\downloads", r"D:\downloads"));
+        assert!(remote_is_inside("/downloads/.cross-seed/x", "/downloads"));
+        assert!(!remote_is_inside("/.cross-seed/x", "/downloads"));
+        assert!(remote_is_inside("/.cross-seed/x", "/"));
+    }
+
+    #[test]
+    fn cleanup_removes_only_hardlinked_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mkv");
+        std::fs::write(&source, b"data").unwrap();
+        let target = dir.path().join(".cross-seed").join("hash");
+        std::fs::create_dir_all(&target).unwrap();
+        let linked = target.join("linked.mkv");
+        std::fs::hard_link(&source, &linked).unwrap();
+        let plain = target.join("plain.txt");
+        std::fs::write(&plain, b"keep").unwrap();
+
+        remove_hardlinked_folder(&target).unwrap();
+        assert!(source.is_file(), "the source file must stay");
+        #[cfg(unix)]
+        {
+            assert!(!linked.exists());
+            assert!(plain.exists(), "a file this code did not link must stay");
+            assert!(target.exists(), "a non-empty folder must stay");
+        }
+        #[cfg(windows)]
+        {
+            assert!(!target.exists());
+            assert!(source.is_file());
+        }
+    }
 }
