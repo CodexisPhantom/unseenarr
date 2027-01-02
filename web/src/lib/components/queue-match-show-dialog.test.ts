@@ -35,7 +35,8 @@ const item: QueueItem = {
 	state: 'importFailed',
 	error: 'no match',
 	failureReason: 'noMatch',
-	grabbedAt: '2026-12-05T14:30:00.000Z'
+	grabbedAt: '2026-12-05T14:30:00.000Z',
+	relatedCrossSeeds: []
 };
 
 const show: Show = {

@@ -62,6 +62,14 @@ pub struct SeedingItem {
     pub indexer_id: Option<i32>,
     pub indexer_name: Option<String>,
     pub torrent_hash: String,
+    /// True for a cross-seeded target torrent.
+    pub cross_seed: bool,
+    /// The source download row this torrent belongs to: itself for a source
+    /// download, or the source of a cross-seeded target.
+    pub source_download_id: Option<i32>,
+    /// Source torrent hash, shared by a source download and its cross-seeded
+    /// targets so the page can show related torrents together.
+    pub source_hash: String,
     /// `open`, `met`, `atRisk` or `unknown`.
     pub status: String,
     /// Why the item is at risk or unknown: `paused`, `stopped`, `missing` or
@@ -368,6 +376,9 @@ fn item_from_group(group: &SeedingGroup, evaluation: Evaluation) -> SeedingItem 
         title,
         year,
         indexer_name,
+        cross_seed,
+        source_download_id,
+        source_hash,
         ..
     } = row;
     SeedingItem {
@@ -383,6 +394,9 @@ fn item_from_group(group: &SeedingGroup, evaluation: Evaluation) -> SeedingItem 
         indexer_id: download.indexer_id,
         indexer_name: indexer_name.clone(),
         torrent_hash: db::downloads::client_item_key(&client.kind, &download.client_download_id),
+        cross_seed: *cross_seed,
+        source_download_id: *source_download_id,
+        source_hash: source_hash.clone(),
         status: evaluation.status.to_owned(),
         reason: evaluation.reason.map(str::to_owned),
         torrent_state: evaluation.torrent_state,

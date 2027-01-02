@@ -2545,6 +2545,169 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/cross-seeds": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Every checked cross-seed match visible to the caller, newest first.",
+        "operationId": "list_cross_seeds",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Only rows in this state: `adding`, `seeding`, `incomplete`, `rejected`\nor `failed`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "downloadId",
+            "in": "query",
+            "description": "Only rows of this source download.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checked cross-seed matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CrossSeedItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:read"
+      }
+    },
+    "/api/v1/cross-seeds/scan": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Scans one source download or every source download now. A disabled feature\nor a paused automation scans nothing.",
+        "operationId": "scan_cross_seeds",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrossSeedScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The scan finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrossSeedScanResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such source download",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:tasks"
+      }
+    },
+    "/api/v1/cross-seeds/sources": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Every finished source download visible to the caller, with scan markers\nand match counts. Used to scan one download and to show the list.",
+        "operationId": "list_cross_seed_sources",
+        "responses": {
+          "200": {
+            "description": "Cross-seed source downloads",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CrossSeedSource"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:read"
+      }
+    },
     "/api/v1/custom-formats": {
       "get": {
         "tags": [
@@ -8697,8 +8860,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -11517,6 +11680,98 @@
           },
           "422": {
             "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/cross-seed": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The cross-seed settings.",
+        "operationId": "get_cross_seed_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrossSeedSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the cross-seed settings. A changed interval wakes the running\nscheduler so the next scan waits the new length. Turning the master switch\noff or clearing the target indexers leaves existing torrents alone.",
+        "operationId": "update_cross_seed_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrossSeedSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrossSeedSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -18154,6 +18409,423 @@
           }
         }
       },
+      "CrossSeedIndexer": {
+        "type": "object",
+        "description": "One torrent-capable indexer that can be a cross-seed target.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "enabled",
+          "selected"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "False when the indexer itself is disabled."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`torznab` or `cardigann`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "selected": {
+            "type": "boolean",
+            "description": "True when the indexer is a cross-seed target."
+          }
+        }
+      },
+      "CrossSeedItem": {
+        "type": "object",
+        "description": "One checked target release with the source download it was matched from.",
+        "required": [
+          "id",
+          "sourceReleaseTitle",
+          "sourceHash",
+          "targetIndexerName",
+          "targetGuid",
+          "targetReleaseTitle",
+          "state",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "downloadClientId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "downloadClientName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "matchKind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`exact`, `renamed`, `partial` or `no match`, when the files were compared."
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a movie source, `null` otherwise."
+          },
+          "movieTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movieYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the match was rejected or failed, otherwise null."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a show source, `null` otherwise."
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "showYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "sourceDownloadId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The source download row, null when that row was deleted."
+          },
+          "sourceHash": {
+            "type": "string"
+          },
+          "sourceIndexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "sourceIndexerName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceReleaseTitle": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`adding`, `seeding`, `incomplete`, `rejected` or `failed`."
+          },
+          "targetGuid": {
+            "type": "string"
+          },
+          "targetIndexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "targetIndexerName": {
+            "type": "string"
+          },
+          "targetInfoHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetReleaseTitle": {
+            "type": "string"
+          },
+          "targetSavePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "CrossSeedScanRequest": {
+        "type": "object",
+        "description": "The scan to start: one source download, or every source when `downloadId`\nis absent.",
+        "properties": {
+          "downloadId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Source download to scan. Absent scans every source download."
+          }
+        }
+      },
+      "CrossSeedScanResult": {
+        "type": "object",
+        "description": "What a scan did: the number of source downloads visited.",
+        "required": [
+          "scanned"
+        ],
+        "properties": {
+          "scanned": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CrossSeedSettings": {
+        "type": "object",
+        "description": "The cross-seed settings.",
+        "required": [
+          "enabled",
+          "indexerIds",
+          "indexers",
+          "categories",
+          "tag",
+          "scanIntervalHours",
+          "overridden"
+        ],
+        "properties": {
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Torznab or Newznab category ids cross-seed searches request. Empty\nuses each target indexer's categories."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Master switch. While off no searches or scans start, and existing\ntorrents stay untouched."
+          },
+          "indexerIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the indexers selected as cross-seed targets."
+          },
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrossSeedIndexer"
+            },
+            "description": "Torrent-capable indexers, by name."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "scanIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between scheduled cross-seed scans."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Tag applied to torrents added as cross-seeds."
+          }
+        }
+      },
+      "CrossSeedSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "categories": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "indexerIds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "scanIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CrossSeedSource": {
+        "type": "object",
+        "description": "One finished download that may be cross-seeded, with its scan markers.",
+        "required": [
+          "downloadId",
+          "releaseTitle",
+          "sourceHash",
+          "matchCount",
+          "rejectedCount"
+        ],
+        "properties": {
+          "downloadClientId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "downloadClientName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "downloadId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "matchCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of target releases checked for this source."
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "movieTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movieYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "rejectedCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of those releases rejected."
+          },
+          "releaseTitle": {
+            "type": "string"
+          },
+          "scannedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When a scan last visited this source."
+          },
+          "searchedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the completion-triggered search last ran for this source."
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "showYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "sourceHash": {
+            "type": "string"
+          }
+        }
+      },
       "CustomFormat": {
         "type": "object",
         "required": [
@@ -24603,7 +25275,8 @@
           "progress",
           "speed",
           "state",
-          "grabbedAt"
+          "grabbedAt",
+          "relatedCrossSeeds"
         ],
         "properties": {
           "customFormatScore": {
@@ -24696,6 +25369,13 @@
             "type": "integer",
             "format": "int32"
           },
+          "relatedCrossSeeds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueRelatedCrossSeed"
+            },
+            "description": "Cross-seeded torrents matched from this download, in insertion order."
+          },
           "releaseTitle": {
             "type": "string"
           },
@@ -24746,6 +25426,70 @@
           "path": {
             "type": "string",
             "description": "Video file path relative to the download's content folder."
+          }
+        }
+      },
+      "QueueRelatedCrossSeed": {
+        "type": "object",
+        "description": "A cross-seeded target torrent related to an active download.",
+        "required": [
+          "id",
+          "releaseTitle",
+          "indexerName",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "matchKind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "releaseTitle": {
+            "type": "string"
+          },
+          "savePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceDownloadId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "state": {
+            "type": "string",
+            "description": "`adding`, `seeding`, `incomplete`, `rejected` or `failed`."
+          },
+          "torrentHash": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -26178,10 +26922,16 @@
           "downloadClientId",
           "downloadClientName",
           "torrentHash",
+          "crossSeed",
+          "sourceHash",
           "status",
           "rule"
         ],
         "properties": {
+          "crossSeed": {
+            "type": "boolean",
+            "description": "True for a cross-seeded target torrent."
+          },
           "downloadClientId": {
             "type": "integer",
             "format": "int32"
@@ -26300,6 +27050,18 @@
               "string",
               "null"
             ]
+          },
+          "sourceDownloadId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The source download row this torrent belongs to: itself for a source\ndownload, or the source of a cross-seeded target."
+          },
+          "sourceHash": {
+            "type": "string",
+            "description": "Source torrent hash, shared by a source download and its cross-seeded\ntargets so the page can show related torrents together."
           },
           "status": {
             "type": "string",

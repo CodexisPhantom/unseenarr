@@ -7,9 +7,11 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import {
 		SEEDING_FILTERS,
+		groupSeedingItems,
 		ratioProgress,
 		remainingText,
 		seedTimeProgress,
+		seedingItemKey,
 		seedingItemTitle,
 		seedingReasonLabel,
 		seedingStatusBadgeVariant,
@@ -18,6 +20,7 @@
 		type SeedingStatus
 	} from '#lib/seeding.js';
 	import { session } from '#lib/session.svelte.js';
+	import { cn } from '#lib/utils.js';
 
 	const read = $derived(session.can('queue:read'));
 	let status = $state<SeedingStatus | ''>('');
@@ -42,6 +45,8 @@
 	function leftText(item: SeedingItem): string {
 		return remainingText(item);
 	}
+
+	const groups = $derived(groupSeedingItems(seeding.data ?? []));
 </script>
 
 <svelte:head>
@@ -105,52 +110,63 @@
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
-				{#each seeding.data as item (item.id)}
-					{@const title = seedingItemTitle(item)}
-					<Table.Row>
-						<Table.Cell class="font-medium">
-							{#if item.movieId !== null}
-								<a
-									class="underline-offset-4 hover:underline"
-									href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
-								>
+				{#each groups as group, groupIndex (group.key)}
+					{#each group.items as item, itemIndex (`${group.key}-${seedingItemKey(item)}`)}
+						{@const title = seedingItemTitle(item)}
+						<Table.Row
+							data-cross-seed-group={group.key}
+							class={cn(
+								groupIndex > 0 && itemIndex === 0 && 'border-t-2 border-border',
+								item.crossSeed && 'bg-muted/30'
+							)}
+						>
+							<Table.Cell class="font-medium">
+								{#if item.movieId !== null}
+									<a
+										class="underline-offset-4 hover:underline"
+										href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
+									>
+										{title}
+									</a>
+									{#if item.movieYear !== null}
+										<span class="text-xs text-muted-foreground">({item.movieYear})</span>
+									{/if}
+								{:else if item.showId !== null}
+									<a
+										class="underline-offset-4 hover:underline"
+										href={resolve('/(app)/shows/[id]', { id: String(item.showId) })}
+									>
+										{title}
+									</a>
+								{:else}
 									{title}
-								</a>
-								{#if item.movieYear !== null}
-									<span class="text-xs text-muted-foreground">({item.movieYear})</span>
 								{/if}
-							{:else if item.showId !== null}
-								<a
-									class="underline-offset-4 hover:underline"
-									href={resolve('/(app)/shows/[id]', { id: String(item.showId) })}
-								>
-									{title}
-								</a>
-							{:else}
-								{title}
-							{/if}
-						</Table.Cell>
-						<Table.Cell class="max-w-xs">
-							<div class="truncate" title={item.releaseTitle}>{item.releaseTitle}</div>
-							<div class="mt-0.5 text-xs text-muted-foreground">
-								{item.downloadClientName}
-							</div>
-						</Table.Cell>
-						<Table.Cell>{item.indexerName ?? '—'}</Table.Cell>
-						<Table.Cell class="tabular-nums">{ratioProgress(item)}</Table.Cell>
-						<Table.Cell class="tabular-nums">{seedTimeProgress(item)}</Table.Cell>
-						<Table.Cell>
-							<Badge variant={seedingStatusBadgeVariant(item.status)}>
-								{seedingStatusLabel(item.status)}
-							</Badge>
-							{#if seedingReasonLabel(item.reason)}
-								<p class="mt-1 max-w-xs text-xs text-muted-foreground">
-									{seedingReasonLabel(item.reason)}
-								</p>
-							{/if}
-						</Table.Cell>
-						<Table.Cell class="tabular-nums">{leftText(item)}</Table.Cell>
-					</Table.Row>
+								{#if item.crossSeed}
+									<Badge variant="outline" class="ms-2">Cross-seed</Badge>
+								{/if}
+							</Table.Cell>
+							<Table.Cell class={cn('max-w-xs', item.crossSeed && 'ps-6')}>
+								<div class="truncate" title={item.releaseTitle}>{item.releaseTitle}</div>
+								<div class="mt-0.5 text-xs text-muted-foreground">
+									{item.downloadClientName}
+								</div>
+							</Table.Cell>
+							<Table.Cell>{item.indexerName ?? '—'}</Table.Cell>
+							<Table.Cell class="tabular-nums">{ratioProgress(item)}</Table.Cell>
+							<Table.Cell class="tabular-nums">{seedTimeProgress(item)}</Table.Cell>
+							<Table.Cell>
+								<Badge variant={seedingStatusBadgeVariant(item.status)}>
+									{seedingStatusLabel(item.status)}
+								</Badge>
+								{#if seedingReasonLabel(item.reason)}
+									<p class="mt-1 max-w-xs text-xs text-muted-foreground">
+										{seedingReasonLabel(item.reason)}
+									</p>
+								{/if}
+							</Table.Cell>
+							<Table.Cell class="tabular-nums">{leftText(item)}</Table.Cell>
+						</Table.Row>
+					{/each}
 				{/each}
 			</Table.Body>
 		</Table.Root>

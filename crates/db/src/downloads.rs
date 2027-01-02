@@ -798,6 +798,12 @@ pub struct SeedingDownload {
     pub indexer_name: Option<String>,
     /// True for a cross-seeded target whose row lives in `cross_seeds`.
     pub cross_seed: bool,
+    /// The source download row this torrent belongs to (itself for a source
+    /// download, or the source of a cross-seeded target).
+    pub source_download_id: Option<i32>,
+    /// Hash grouping related torrents: the source torrent hash for both a
+    /// source download and its cross-seeded targets.
+    pub source_hash: String,
 }
 
 /// Every imported download with a stored seeding obligation for the given
@@ -900,6 +906,8 @@ pub async fn list_seeding_for_clients(
             let indexer_name = download
                 .indexer_id
                 .and_then(|id| indexer_map.get(&id).cloned());
+            let source_download_id = Some(download.id);
+            let source_hash = download.client_download_id.to_ascii_lowercase();
             if let Some(movie_id) = download.movie_id {
                 let movie = movie_map.get(&movie_id)?;
                 return Some(SeedingDownload {
@@ -912,6 +920,8 @@ pub async fn list_seeding_for_clients(
                     root_folder_id: movie.root_folder_id,
                     indexer_name,
                     cross_seed: false,
+                    source_download_id,
+                    source_hash,
                 });
             }
             let show = show_map.get(&download.show_id?)?;
@@ -925,6 +935,8 @@ pub async fn list_seeding_for_clients(
                 root_folder_id: show.root_folder_id,
                 indexer_name,
                 cross_seed: false,
+                source_download_id,
+                source_hash,
             })
         })
         .chain(crate::cross_seeds::list_seeding_for_clients(db, client_ids).await?)

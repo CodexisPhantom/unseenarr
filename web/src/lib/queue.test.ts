@@ -61,6 +61,8 @@ function sampleItem(overrides: Partial<QueueItem> = {}): QueueItem {
 		state: 'downloading',
 		error: null,
 		grabbedAt: '2026-11-26T12:00:00.000Z',
+		failureReason: null,
+		relatedCrossSeeds: [],
 		...overrides
 	};
 }

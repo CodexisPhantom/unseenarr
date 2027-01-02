@@ -36,13 +36,14 @@ This document explains the conventions. The compat APIs are in
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
 | Seeding | `/seeding` | #739 |
+| Cross-seed | `/cross-seeds`, `/cross-seeds/sources`, `/cross-seeds/scan` | #747 |
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions`, `/settings/indexer-sync` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/cross-seed`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions`, `/settings/indexer-sync` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -845,12 +846,44 @@ limits and [04-database.md](04-database.md) for the stored counters.
 
 ## Cross-seeding
 
-There is no cross-seed resource route in this issue. Indexer responses and
-the create, patch and bulk-edit bodies carry `enableCrossSeed`, off by default,
-which turns the indexer into a cross-seed target (issue #746).
-`POST /api/v1/tasks/cross_seed.scan/run` starts the slow scan and requires
-`system:tasks`, like every task run. The task exists in `GET /api/v1/tasks`
-with the name `cross_seed.scan`.
+`GET /api/v1/settings/cross-seed` and `PUT /api/v1/settings/cross-seed` need
+`settings:manage` (issue #747). The resource carries `enabled` (the master
+switch), `indexerIds`, `indexers`, `categories`, `tag`, `scanIntervalHours` and
+`overridden`. `indexers` lists the Torznab and Cardigann indexers with their
+`selected` flag. `PUT` changes present fields only; an unknown or non-torrent
+indexer, a negative or oversized category, an empty or comma-bearing tag, or a
+scan interval outside 1 to 8760 hours answers 422. Environment overrides
+answer 409 `setting_overridden`.
+
+Target indexers stay in `indexers.enable_cross_seed`, so indexer responses and
+the create, patch and bulk-edit bodies keep `enableCrossSeed`, off by default.
+The `cross_seed.enabled` switch defaults to true, but no indexer is a target
+until one is selected. While the switch is off no completion search, RSS
+matching or scan starts, and existing `cross_seeds` rows and client torrents
+stay unchanged. `categories` replaces each target indexer's categories for
+cross-seed searches when non-empty. `tag` is put on added torrents in place of
+`cross-seed`. `tasks.cross_seed_scan_interval_hours` sets the interval of the
+`cross_seed.scan` task.
+
+`GET /api/v1/cross-seeds` (`queue:read`) lists checked matches newest first,
+scoped to the caller's libraries. `?state=` accepts `adding`, `seeding`,
+`incomplete`, `rejected` or `failed`; `?downloadId=` limits rows to one source
+download. Each item carries the source download and release, target tracker
+and release, match kind, state and reason. `GET /api/v1/cross-seeds/sources`
+(`queue:read`) lists finished source downloads with `searchedAt`, `scannedAt`,
+`matchCount` and `rejectedCount`.
+
+`POST /api/v1/cross-seeds/scan` (`system:tasks`) takes an optional
+`downloadId`. With an id it scans that source download, otherwise every source
+download, and answers `{ "scanned": n }`. An unknown id answers 404. A disabled
+feature or paused automation scans nothing and answers 0. The existing
+`POST /api/v1/tasks/cross_seed.scan/run` still starts the scheduled batch task
+with `system:tasks`. The task exists in `GET /api/v1/tasks` with the name
+`cross_seed.scan`.
+
+`GET /api/v1/queue` items carry `relatedCrossSeeds`, and `GET /api/v1/seeding`
+items carry `crossSeed`, `sourceDownloadId` and `sourceHash`, so the queue and
+seeding pages show a source torrent and its cross-seeded targets together.
 
 ## Indexer statistics
 

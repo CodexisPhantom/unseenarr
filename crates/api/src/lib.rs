@@ -21,6 +21,8 @@ mod collections;
 pub mod compat;
 mod compat_addresses;
 pub mod cross_seed;
+mod cross_seed_settings;
+mod cross_seeds;
 mod custom_formats;
 mod dashboard;
 pub mod definitions;
@@ -1019,6 +1021,13 @@ pub fn routes() -> ApiRouter {
             Permission::SettingsManage,
             routes!(tasks_settings::update_settings),
         )
+        .require(
+            Permission::SettingsManage,
+            routes!(
+                cross_seed_settings::get_settings,
+                cross_seed_settings::update_settings
+            ),
+        )
         .require(Permission::SettingsRead, routes!(ai_settings::get_settings))
         .require(
             Permission::SettingsManage,
@@ -1218,6 +1227,18 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::QueueRead, routes!(queue::list_queue))
         .require(Permission::QueueRead, routes!(seeding::list_seeding))
+        .require(
+            Permission::QueueRead,
+            routes!(cross_seeds::list_cross_seeds),
+        )
+        .require(
+            Permission::QueueRead,
+            routes!(cross_seeds::list_cross_seed_sources),
+        )
+        .require(
+            Permission::SystemTasks,
+            routes!(cross_seeds::scan_cross_seeds),
+        )
         .require(Permission::QueueRead, routes!(history::list_history))
         .require(
             Permission::QueueManage,

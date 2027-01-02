@@ -353,6 +353,28 @@ pub async fn update_in(
     find(db, id).await?.ok_or(IndexerError::NotFound)
 }
 
+/// Selects the cross-seed target indexers in one transaction. Turning a
+/// target on records when it was enabled; turning it off clears the stamp.
+pub async fn set_cross_seed_targets(
+    db: &DatabaseConnection,
+    target_ids: &[i32],
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    let now = crate::now();
+    for model in indexers::Entity::find().all(&txn).await? {
+        let selected = target_ids.contains(&model.id);
+        if model.enable_cross_seed == selected {
+            continue;
+        }
+        let mut active: indexers::ActiveModel = model.into();
+        active.enable_cross_seed = Set(selected);
+        active.cross_seed_enabled_at = Set(selected.then(|| now.clone()));
+        active.update(&txn).await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), IndexerError> {
     delete_in(db, id).await
 }

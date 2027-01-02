@@ -37,6 +37,9 @@ function item(overrides: Partial<SeedingItem> = {}): SeedingItem {
     indexerId: 2,
     indexerName: 'Alpha',
     torrentHash: 'abc',
+    crossSeed: false,
+    sourceDownloadId: 1,
+    sourceHash: 'abc',
     status: 'open',
     reason: null,
     torrentState: 'uploading',
@@ -188,5 +191,39 @@ describe('SeedingPage', () => {
     render(SeedingPageView, {}, { wrapper: QueryWrapper });
 
     expect(await screen.findByText(/No seeding torrents/)).toBeTruthy();
+  });
+
+  it('shows a source torrent and its cross-seed targets together', async () => {
+    const source = item({
+      id: 4,
+      releaseTitle: 'The.Matrix.1999.1080p.BluRay',
+      torrentHash: 'source',
+      sourceHash: 'source',
+      sourceDownloadId: 4,
+      crossSeed: false
+    });
+    const target = item({
+      id: 1,
+      releaseTitle: 'The.Matrix.1999.2160p.BluRay.x265-TARGET',
+      indexerName: 'Target',
+      torrentHash: 'target',
+      sourceHash: 'source',
+      sourceDownloadId: 4,
+      crossSeed: true
+    });
+    get.mockResolvedValue({
+      data: [target, source],
+      error: undefined,
+      response: { status: 200 }
+    } as never);
+
+    render(SeedingPageView, {}, { wrapper: QueryWrapper });
+
+    expect(await screen.findByText('The.Matrix.1999.2160p.BluRay.x265-TARGET')).toBeTruthy();
+    expect(screen.getByText('Cross-seed')).toBeTruthy();
+    const rows = document.querySelectorAll('tr[data-cross-seed-group="1:source"]');
+    expect(rows.length).toBe(2);
+    expect(rows[0].textContent).toContain('The.Matrix.1999.1080p.BluRay');
+    expect(rows[1].textContent).toContain('The.Matrix.1999.2160p.BluRay.x265-TARGET');
   });
 });

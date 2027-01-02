@@ -592,7 +592,13 @@ impl Scheduler {
                 ),
                 Task::new(
                     crate::cross_seed::TASK_NAME,
-                    Interval::Fixed(crate::cross_seed::SCAN_INTERVAL_SECONDS),
+                    Interval::Setting {
+                        key: crate::cross_seed_settings::SCAN_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: crate::cross_seed_settings::DEFAULT_SCAN_INTERVAL_HOURS
+                            as u64,
+                        max_seconds: None,
+                    },
                     cross_seed,
                 ),
                 Task::new(
