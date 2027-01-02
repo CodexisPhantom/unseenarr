@@ -651,7 +651,7 @@ fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
 fn query_secret_values(url: &Url) -> Vec<String> {
     let mut values = Vec::new();
     if let Some(query) = url.query() {
-        for pair in query.split('&') {
+        for pair in query.split(['&', ';']) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             if is_secret_name(name) && !value.is_empty() {
                 values.push(value.to_owned());
@@ -1545,15 +1545,30 @@ impl DefinitionIndexer {
         }
     }
 
+    fn scrub_download_text(&self, text: &str, request: &DownloadRequest<'_>) -> String {
+        let mut secrets = self.secrets.clone();
+        secrets.extend(request.secrets.iter().cloned());
+        scrub_text(text, &secrets, request.url, None)
+    }
+
     fn build_before_request(
         &self,
         before: &Before,
         path: &str,
+        base: &Url,
         request: &DownloadRequest<'_>,
     ) -> Result<PreparedRequest, IndexerError> {
-        let mut url = self.site_link.join(path.trim()).map_err(|_| {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(IndexerError::Definition(format!(
+                "{}: download.before path rendered empty",
+                self.name
+            )));
+        }
+        let mut url = base.join(trimmed).map_err(|_| {
+            let scrubbed = self.scrub_download_text(trimmed, request);
             IndexerError::Definition(format!(
-                "{}: download.before path `{path}` is not a valid URL",
+                "{}: download.before path `{scrubbed}` is not a valid URL",
                 self.name
             ))
         })?;
@@ -1592,20 +1607,27 @@ impl DefinitionIndexer {
             )));
         }
         self.check_allowed(&url)?;
-        let mut request_headers = request.headers.clone();
+        let same_origin = redirect_keeps_headers(request.url, &url);
+        let mut request_headers = if same_origin {
+            request.headers.clone()
+        } else {
+            cross_origin_headers(request.headers)
+        };
         if method == Method::POST && !request_headers.contains_key(CONTENT_TYPE) {
             request_headers.insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/x-www-form-urlencoded"),
             );
         }
-        let referer = HeaderValue::from_str(request.url.as_str()).map_err(|_| {
-            IndexerError::Definition(format!(
-                "{}: the download URL is not a valid Referer header",
-                self.name
-            ))
-        })?;
-        request_headers.insert(REFERER, referer);
+        if same_origin {
+            let referer = HeaderValue::from_str(request.url.as_str()).map_err(|_| {
+                IndexerError::Definition(format!(
+                    "{}: the download URL is not a valid Referer header",
+                    self.name
+                ))
+            })?;
+            request_headers.insert(REFERER, referer);
+        }
         Ok(PreparedRequest {
             method,
             url,
@@ -1621,13 +1643,22 @@ impl DefinitionIndexer {
         request: &DownloadRequest<'_>,
         operation: &mut Operation,
     ) -> Result<(PreparedRequest, HttpAnswer), IndexerError> {
-        let path = if let Some(path) = before.path.as_deref() {
-            render_template(path, request.context, Escape::UrlPath).map_err(|error| {
-                IndexerError::Definition(format!(
-                    "{}: download.before.path template: {error}",
+        let (path, base) = if let Some(path) = before.path.as_deref() {
+            let rendered =
+                render_template(path, request.context, Escape::None).map_err(|error| {
+                    IndexerError::Definition(format!(
+                        "{}: download.before.path template: {error}",
+                        self.name
+                    ))
+                })?;
+            let trimmed = rendered.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(IndexerError::Definition(format!(
+                    "{}: download.before path rendered empty",
                     self.name
-                ))
-            })?
+                )));
+            }
+            (trimmed, &self.site_link)
         } else if let Some(field) = &before.path_selector {
             let (prepared, answer) = self
                 .fetch_document(request.url, request.headers, request.secrets, operation)
@@ -1640,7 +1671,7 @@ impl DefinitionIndexer {
                 .map(|text| text.trim().to_owned())
                 .filter(|text| !text.is_empty())
             {
-                Some(value) => value,
+                Some(value) => (value, request.url),
                 None => {
                     return Err(IndexerError::Definition(format!(
                         "{}: download.before.pathselector did not match",
@@ -1654,7 +1685,7 @@ impl DefinitionIndexer {
                 self.name
             )));
         };
-        let prepared = self.build_before_request(before, &path, request)?;
+        let prepared = self.build_before_request(before, &path, base, request)?;
         match self.fetch_url(&prepared, true, false, operation).await? {
             Fetched::Http(answer) => {
                 self.check_download_status(&prepared, &answer)?;
@@ -1674,33 +1705,6 @@ impl DefinitionIndexer {
         request: &DownloadRequest<'_>,
         operation: &mut Operation,
     ) -> Result<DownloadedRelease, IndexerError> {
-        let use_before = infohash.use_before_response
-            || infohash
-                .hash
-                .as_ref()
-                .is_some_and(|field| field.use_before_response)
-            || infohash
-                .title
-                .as_ref()
-                .is_some_and(|field| field.use_before_response);
-        let fresh = if use_before && before.is_some() {
-            None
-        } else {
-            Some(
-                self.fetch_document(request.url, request.headers, request.secrets, operation)
-                    .await?,
-            )
-        };
-        let (prepared, answer) = match (fresh.as_ref(), before) {
-            (Some((prepared, answer)), _) => (prepared, answer),
-            (None, Some((prepared, answer))) => (prepared, answer),
-            (None, None) => {
-                return Err(IndexerError::Definition(format!(
-                    "{}: download.infohash has no response to read",
-                    self.name
-                )));
-            }
-        };
         let hash_field = infohash.hash.as_ref().ok_or_else(|| {
             IndexerError::Definition(format!(
                 "{}: download.infohash has no hash selector",
@@ -1713,10 +1717,31 @@ impl DefinitionIndexer {
                 self.name
             ))
         })?;
+        let hash_from_before = infohash.use_before_response || hash_field.use_before_response;
+        let title_from_before = infohash.use_before_response || title_field.use_before_response;
+        if (hash_from_before || title_from_before) && before.is_none() {
+            return Err(IndexerError::Definition(format!(
+                "{}: download.infohash needs a before response, but there is none",
+                self.name
+            )));
+        }
+        let fresh = if hash_from_before && title_from_before {
+            None
+        } else {
+            Some(
+                self.fetch_document(request.url, request.headers, request.secrets, operation)
+                    .await?,
+            )
+        };
         let reader = ResponseReader::new(&self.definition, request.context).with_now(self.now);
+        let (hash_prepared, hash_answer) = if hash_from_before {
+            before.expect("a before response was checked above")
+        } else {
+            fresh.as_ref().expect("a fresh response was fetched above")
+        };
         let hash = reader
-            .select_html_field(hash_field, &answer.body, "download.infohash.hash")
-            .map_err(|error| self.response_error(&error, prepared, &answer.url))?
+            .select_html_field(hash_field, &hash_answer.body, "download.infohash.hash")
+            .map_err(|error| self.response_error(&error, hash_prepared, &hash_answer.url))?
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
@@ -1725,9 +1750,25 @@ impl DefinitionIndexer {
                     self.name
                 ))
             })?;
+        let valid_hash = (hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || (hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphabetic() || (b'2'..=b'7').contains(&byte)));
+        if !valid_hash {
+            return Err(IndexerError::Definition(format!(
+                "{}: download.infohash hash is not a 40-character hex or 32-character base32 infohash",
+                self.name
+            )));
+        }
+        let (title_prepared, title_answer) = if title_from_before {
+            before.expect("a before response was checked above")
+        } else {
+            fresh.as_ref().expect("a fresh response was fetched above")
+        };
         let title = reader
-            .select_html_field(title_field, &answer.body, "download.infohash.title")
-            .map_err(|error| self.response_error(&error, prepared, &answer.url))?
+            .select_html_field(title_field, &title_answer.body, "download.infohash.title")
+            .map_err(|error| self.response_error(&error, title_prepared, &title_answer.url))?
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
@@ -1792,7 +1833,12 @@ impl DefinitionIndexer {
         })?;
         self.check_allowed(&target)?;
         let method = parse_request_method(download.method.as_deref(), &self.name)?;
-        self.fetch_release_target(target, method, request.headers, request.secrets, operation)
+        let headers = if redirect_keeps_headers(request.url, &target) {
+            request.headers.clone()
+        } else {
+            cross_origin_headers(request.headers)
+        };
+        self.fetch_release_target(target, method, &headers, request.secrets, operation)
             .await
     }
 

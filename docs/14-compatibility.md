@@ -1105,6 +1105,11 @@ blank, an existing feed keeps its own value and a new feed gets 0. Mylar3
 and LazyLibrarian provider answers have no search switches and no minimum
 seeders field, so the sync manages their name, provider type, host, API key,
 categories and enabled flag, and leaves their other provider settings alone.
+Mylar3 commands use the provider id from `listProviders` as `prov_id` on
+`changeProvider` and `delProvider`, and pass a newznab provider's `uid` back
+on `changeProvider` so changing categories keeps it. LazyLibrarian keeps only
+categories in 3000 to 3999 and 7000 to 7999, so the sync filters the
+categories it sends to that range and a second run sends no write.
 
 A local indexer is selected for an app when it is enabled, shares one of the
 app entry's tags unless that list is empty, and has at least one category
@@ -1140,7 +1145,8 @@ records a note. An app sync:
   changed, keeping the priority, tags, download client, other field values
   and unknown keys the user changed in the app. For Mylar3 and LazyLibrarian
   `changeProvider` sends only the managed provider parameters, so priority,
-  seed settings and other provider settings stay as the app stored them. A
+  seed settings and other provider settings stay as the app stored them.
+  A Mylar3 case-only rename changes the provider name through `prov_id`. A
   masked `apiKey` of `********` from a GET counts as equal to the stored feed
   key, so a second run sends no write, while any real update sends the real
   key.
@@ -1171,8 +1177,9 @@ indexer comes from that source's `import_map`, with the local indexer name as
 a fallback. The preview
 (`GET /api/v1/indexer-apps/{id}/takeover-preview`) changes nothing and marks
 as not takeable feeds without a matching local indexer, feeds whose local
-indexer is already synced to the app, and feeds whose local indexer is not
-selected for the app entry. When two feeds map to the same local indexer, the
+indexer is already synced to the app, feeds whose local indexer is not
+selected for the app entry, and book-app feeds whose provider type differs
+from their local indexer. When two feeds map to the same local indexer, the
 preview adds a note that the user may choose one of them. Arr candidates use
 `appIndexerIds` and Mylar3 or LazyLibrarian candidates carry an
 `appIndexerKey` of provider type and name. The takeover

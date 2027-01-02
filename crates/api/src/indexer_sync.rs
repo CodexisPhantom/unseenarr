@@ -1048,7 +1048,7 @@ async fn sync_app_inner(
     public_base: Option<&str>,
 ) -> Result<(), Problem> {
     if kind.is_book() {
-        return sync_book_app_inner(state, app, report, public_base).await;
+        return sync_book_app_inner(state, app, kind, report, public_base).await;
     }
     let api_key = db::secret::decrypt(&state.secrets, &app.model.api_key)
         .map_err(|_| key_unreadable("API key"))?;
@@ -1289,19 +1289,36 @@ fn book_client_for(
     ))
 }
 
-fn book_indexer_for(feed: &DesiredFeed<'_>, base: &str, feed_key: &str) -> BookIndexer {
-    let (implementation, _) = implementation_for(feed.local);
-    let provider_type = if implementation == "Newznab" {
+fn book_provider_type_for(local: &LocalIndexer) -> ProviderType {
+    if implementation_for(local).0 == "Newznab" {
         ProviderType::Newznab
     } else {
         ProviderType::Torznab
+    }
+}
+
+fn book_indexer_for(
+    feed: &DesiredFeed<'_>,
+    base: &str,
+    feed_key: &str,
+    kind: AppKind,
+) -> BookIndexer {
+    let provider_type = book_provider_type_for(feed.local);
+    let categories: Vec<i32> = if kind == AppKind::LazyLibrarian {
+        feed.categories
+            .iter()
+            .copied()
+            .filter(|id| (3000..4000).contains(id) || (7000..8000).contains(id))
+            .collect()
+    } else {
+        feed.categories.clone()
     };
     BookIndexer::new(
         provider_type,
         &feed.local.model.name,
         &format!("{base}/prowlarr/{}/api", feed.local.model.id),
         feed_key,
-        &feed.categories,
+        &categories,
         true,
     )
 }
@@ -1318,6 +1335,7 @@ fn has_our_book_feed_path(remote: &BookIndexer, local_indexer_id: i32) -> bool {
 async fn sync_book_app_inner(
     state: &AppState,
     app: &App,
+    kind: AppKind,
     report: &mut SyncReport,
     public_base: Option<&str>,
 ) -> Result<(), Problem> {
@@ -1383,10 +1401,7 @@ async fn sync_book_app_inner(
                 skipped_links += 1;
                 continue;
             }
-            match client
-                .delete_indexer(current.provider_type, &current.name)
-                .await
-            {
+            match client.delete_indexer(current).await {
                 Ok(()) => report.removed += 1,
                 Err(SyncError::NotFound(_)) => {
                     report.notes.push(format!(
@@ -1446,7 +1461,7 @@ async fn sync_book_app_inner(
                 }
                 continue;
             }
-            let wanted = book_indexer_for(feed, &base, feed_key.expose());
+            let wanted = book_indexer_for(feed, &base, feed_key.expose(), kind);
             if wanted.same_managed(current) {
                 report.unchanged += 1;
                 if link.local_name != feed.local.model.name {
@@ -1465,10 +1480,7 @@ async fn sync_book_app_inner(
                 continue;
             }
             if wanted.provider_type != current.provider_type {
-                match client
-                    .delete_indexer(current.provider_type, &current.name)
-                    .await
-                {
+                match client.delete_indexer(current).await {
                     Ok(()) | Err(SyncError::NotFound(_)) => {}
                     Err(error) if error.stops_sync() => return Err(app_error(error)),
                     Err(error) => {
@@ -1507,7 +1519,7 @@ async fn sync_book_app_inner(
                 }
                 continue;
             }
-            match client.update_indexer(&current.name, &wanted).await {
+            match client.update_indexer(current, &wanted).await {
                 Ok(()) => {
                     store::link_put(
                         &state.db,
@@ -1534,7 +1546,7 @@ async fn sync_book_app_inner(
             }
             continue;
         }
-        let wanted = book_indexer_for(feed, &base, feed_key.expose());
+        let wanted = book_indexer_for(feed, &base, feed_key.expose(), kind);
         match client.add_indexer(&wanted).await {
             Ok(()) => {
                 let source = existing_link.map_or(store::LINK_CREATED, |link| link.source.as_str());
@@ -1963,6 +1975,17 @@ async fn takeover_book_preview(
                             "Feed \"{}\" maps to local indexer \"{local_name}\", which is not selected for this app entry, and cannot be taken over.",
                             item.name
                         ));
+                    } else {
+                        let local_type = book_provider_type_for(local_indexer);
+                        if local_type != item.provider_type {
+                            can_take_over = false;
+                            notes.push(format!(
+                                "Feed \"{}\" is a {} provider but local indexer \"{local_name}\" is {}, and cannot be taken over.",
+                                item.name,
+                                item.provider_type.display_name(),
+                                local_type.display_name()
+                            ));
+                        }
                     }
                 } else {
                     can_take_over = false;
@@ -2014,6 +2037,7 @@ async fn takeover_book_preview(
 async fn takeover_book(
     state: &AppState,
     app: &App,
+    kind: AppKind,
     caller: &Caller,
     ip: &ClientIp,
     base: &str,
@@ -2088,7 +2112,7 @@ async fn takeover_book(
             ));
             continue;
         };
-        let wanted = book_indexer_for(&feed, base, feed_key.expose());
+        let wanted = book_indexer_for(&feed, base, feed_key.expose(), kind);
         if wanted.provider_type != item.provider_type {
             let message = format!(
                 "Could not take over {}: the provider type cannot change",
@@ -2098,14 +2122,14 @@ async fn takeover_book(
             errors.push(message);
             continue;
         }
-        updates.push((local_indexer.model.id, item.name.clone(), wanted));
+        updates.push((local_indexer.model.id, item.clone(), wanted));
     }
-    for (local_id, current_name, wanted) in updates {
+    for (local_id, current, wanted) in updates {
         let local_name = local_by_id
             .get(&local_id)
             .map(|row| row.model.name.clone())
             .unwrap_or_default();
-        match client.update_indexer(&current_name, &wanted).await {
+        match client.update_indexer(&current, &wanted).await {
             Ok(()) => {
                 store::link_put(
                     &state.db,
@@ -2316,12 +2340,6 @@ pub async fn takeover(
     let mut selected_keys = app_indexer_keys.unwrap_or_default();
     selected_keys.sort();
     selected_keys.dedup();
-    if selected.is_empty() && selected_keys.is_empty() {
-        return Err(Problem::validation(
-            "appIndexerIds",
-            "must name at least one feed",
-        ));
-    }
     let _guard = state.indexer_sync_lock.lock().await;
     let app = load(&state, id).await?;
     let kind = AppKind::parse(&app.model.kind).ok_or_else(|| {
@@ -2331,7 +2349,7 @@ pub async fn takeover(
         )
     })?;
     if kind.is_book() {
-        return takeover_book(&state, &app, &caller, &ip, &base, selected_keys).await;
+        return takeover_book(&state, &app, kind, &caller, &ip, &base, selected_keys).await;
     }
     if selected.is_empty() {
         return Err(Problem::validation(

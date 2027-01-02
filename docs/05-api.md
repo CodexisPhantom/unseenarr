@@ -903,9 +903,10 @@ and release, match kind, state and reason. `GET /api/v1/cross-seeds/sources`
 `matchCount` and `rejectedCount`.
 
 `POST /api/v1/cross-seeds/scan` (`system:tasks`) takes an optional
-`downloadId`. With an id it scans that source download, otherwise every source
-download, and answers `{ "scanned": n }`. An unknown id answers 404. A disabled
-feature or paused automation scans nothing and answers 0. The existing
+`downloadId`. With an id it scans that source download and answers
+`{ "scanned": n }`. Without an id it queues a full scan in the background
+worker and answers `{ "scanned": 0 }` at once. An unknown id answers 404. A
+disabled feature or paused automation scans nothing. The existing
 `POST /api/v1/tasks/cross_seed.scan/run` still starts the scheduled batch task
 with `system:tasks`. The task exists in `GET /api/v1/tasks` with the name
 `cross_seed.scan`.

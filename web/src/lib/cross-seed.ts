@@ -116,7 +116,7 @@ export function crossSeedFieldErrors(draft: CrossSeedDraft): Record<string, stri
 		errors.tag = 'Enter a tag.';
 	} else if (tag.includes(',')) {
 		errors.tag = 'The tag cannot contain commas.';
-	} else if (tag.length > 64) {
+	} else if ([...tag].length > 64) {
 		errors.tag = 'Use at most 64 characters.';
 	}
 	const hours = draft.scanIntervalHours;

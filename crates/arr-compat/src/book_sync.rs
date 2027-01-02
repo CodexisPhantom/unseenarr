@@ -55,7 +55,7 @@ impl ProviderType {
 
 /// One provider of Mylar3 or LazyLibrarian, reduced to the fields both apps
 /// list and Unseenarr manages.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BookIndexer {
     pub provider_type: ProviderType,
     pub name: String,
@@ -63,6 +63,26 @@ pub struct BookIndexer {
     pub api_key: String,
     pub categories: Vec<i32>,
     pub enabled: bool,
+    /// Mylar3's numeric provider id, used by `changeProvider` and
+    /// `delProvider`.
+    pub remote_id: Option<i32>,
+    /// Mylar3's newznab uid, kept when `changeProvider` rewrites categories.
+    pub uid: Option<String>,
+}
+
+impl fmt::Debug for BookIndexer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BookIndexer")
+            .field("provider_type", &self.provider_type)
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("api_key", &"[redacted]")
+            .field("categories", &self.categories)
+            .field("enabled", &self.enabled)
+            .field("remote_id", &self.remote_id)
+            .field("uid", &self.uid)
+            .finish()
+    }
 }
 
 impl BookIndexer {
@@ -84,6 +104,8 @@ impl BookIndexer {
             api_key: api_key.to_owned(),
             categories,
             enabled,
+            remote_id: None,
+            uid: None,
         }
     }
 
@@ -212,12 +234,16 @@ struct ListData {
 
 #[derive(Debug, Deserialize, Default)]
 struct ListItem {
+    #[serde(default, alias = "Id")]
+    id: Option<i32>,
     #[serde(default, alias = "Name")]
     name: String,
     #[serde(default, alias = "Host")]
     host: String,
     #[serde(default, alias = "Apikey")]
     apikey: String,
+    #[serde(default, alias = "Uid")]
+    uid: Option<String>,
     #[serde(default, alias = "Categories")]
     categories: Option<String>,
     #[serde(default, alias = "Enabled", deserialize_with = "boolish")]
@@ -363,6 +389,12 @@ impl BookIndexerClient {
         {
             return SyncError::NameTaken;
         }
+        if lower.contains("nothing to change") {
+            return SyncError::Api {
+                code: error.code,
+                message: snippet(&message),
+            };
+        }
         if matches!(error.code, 404)
             || lower.contains("not found")
             || lower.contains("does not exist")
@@ -418,14 +450,17 @@ impl BookIndexerClient {
                     .as_deref()
                     .map(parse_categories)
                     .unwrap_or_default();
-                indexers.push(BookIndexer::new(
+                let mut indexer = BookIndexer::new(
                     provider_type,
                     &name,
                     &item.host,
                     &item.apikey,
                     &categories,
                     item.enabled,
-                ));
+                );
+                indexer.remote_id = item.id;
+                indexer.uid = item.uid;
+                indexers.push(indexer);
             }
         }
         Ok(indexers)
@@ -447,17 +482,17 @@ impl BookIndexerClient {
             .await
     }
 
-    /// `GET /api?cmd=changeProvider`. `current_name` is the provider name in
-    /// the app; a changed name is sent as `altername`.
+    /// `GET /api?cmd=changeProvider`. Mylar3 matches by `prov_id` and keeps a
+    /// newznab provider's `uid`; LazyLibrarian matches by the provider name.
     pub async fn update_indexer(
         &self,
-        current_name: &str,
+        current: &BookIndexer,
         indexer: &BookIndexer,
     ) -> Result<(), SyncError> {
         let categories = category_string(&indexer.categories);
         let enabled = if indexer.enabled { "true" } else { "false" };
-        let params = [
-            ("name", current_name),
+        let remote_id = current.remote_id.map(|id| id.to_string());
+        let mut params = vec![
             ("altername", indexer.name.as_str()),
             ("providertype", indexer.provider_type.as_str()),
             ("host", indexer.host.as_str()),
@@ -465,17 +500,37 @@ impl BookIndexerClient {
             ("enabled", enabled),
             ("categories", categories.as_str()),
         ];
+        if self.kind == AppKind::Mylar3 {
+            if let Some(id) = remote_id.as_deref() {
+                params.push(("prov_id", id));
+            } else {
+                params.push(("name", current.name.as_str()));
+            }
+            if current.provider_type == ProviderType::Newznab
+                && let Some(uid) = current.uid.as_deref()
+            {
+                params.push(("uid", uid));
+            }
+        } else {
+            params.push(("name", current.name.as_str()));
+        }
         self.run_status("changeProvider", &params, Some(&indexer.api_key))
             .await
     }
 
-    /// `GET /api?cmd=delProvider`
-    pub async fn delete_indexer(
-        &self,
-        provider_type: ProviderType,
-        name: &str,
-    ) -> Result<(), SyncError> {
-        let params = [("name", name), ("providertype", provider_type.as_str())];
+    /// `GET /api?cmd=delProvider`. Mylar3 matches by `prov_id` when it has
+    /// one; LazyLibrarian matches by the provider name.
+    pub async fn delete_indexer(&self, current: &BookIndexer) -> Result<(), SyncError> {
+        let remote_id = current.remote_id.map(|id| id.to_string());
+        let mut params = vec![
+            ("name", current.name.as_str()),
+            ("providertype", current.provider_type.as_str()),
+        ];
+        if self.kind == AppKind::Mylar3
+            && let Some(id) = remote_id.as_deref()
+        {
+            params.push(("prov_id", id));
+        }
         self.run_status("delProvider", &params, None).await
     }
 }
@@ -604,12 +659,15 @@ mod tests {
         let client = book_client(&server, AppKind::Mylar3);
         client.add_indexer(&created).await.unwrap();
 
+        let mut current = created.clone();
+        current.remote_id = Some(5);
+        current.uid = Some("existing-uid".to_owned());
         let mut renamed = created.clone();
         renamed.name = "Tracker (Prowlarr)".to_owned();
         Mock::given(method("GET"))
             .and(path("/api"))
             .and(query_param("cmd", "changeProvider"))
-            .and(query_param("name", "Tracker"))
+            .and(query_param("prov_id", "5"))
             .and(query_param("altername", "Tracker (Prowlarr)"))
             .and(query_param("providertype", "torznab"))
             .and(query_param("prov_apikey", FEED_KEY))
@@ -618,7 +676,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        client.update_indexer("Tracker", &renamed).await.unwrap();
+        client.update_indexer(&current, &renamed).await.unwrap();
 
         Mock::given(method("GET"))
             .and(path("/api"))
@@ -626,19 +684,32 @@ mod tests {
             .and(query_param("apikey", KEY))
             .and(query_param("name", "Tracker"))
             .and(query_param("providertype", "torznab"))
+            .and(query_param("prov_id", "5"))
             .respond_with(json_body(json!({"success": true, "data": "ok"})))
             .expect(1)
             .mount(&server)
             .await;
-        client
-            .delete_indexer(ProviderType::Torznab, "Tracker")
-            .await
-            .unwrap();
+        client.delete_indexer(&current).await.unwrap();
         server.verify().await;
     }
 
+    #[test]
+    fn book_indexer_debug_hides_the_api_key() {
+        let indexer = BookIndexer::new(
+            ProviderType::Torznab,
+            "Tracker",
+            "http://tracker.example/api",
+            FEED_KEY,
+            &[7030],
+            true,
+        );
+        let text = format!("{indexer:?}");
+        assert!(!text.contains(FEED_KEY), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
     #[tokio::test]
-    async fn lazzylibrarian_envelopes_map_errors_and_hide_keys() {
+    async fn lazylibrarian_envelopes_map_errors_and_hide_keys() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(query_param("cmd", "addProvider"))
@@ -693,7 +764,7 @@ mod tests {
             .await;
         assert!(matches!(
             book_client(&server, AppKind::LazyLibrarian)
-                .delete_indexer(ProviderType::Torznab, "Tracker")
+                .delete_indexer(&indexer)
                 .await
                 .unwrap_err(),
             SyncError::NotFound(_)
@@ -710,7 +781,7 @@ mod tests {
             .mount(&server)
             .await;
         let error = book_client(&server, AppKind::LazyLibrarian)
-            .update_indexer("Tracker", &indexer)
+            .update_indexer(&indexer, &indexer)
             .await
             .unwrap_err();
         let text = error.to_string();
@@ -755,11 +826,29 @@ mod tests {
             .await;
         assert!(matches!(
             book_client(&server, AppKind::Mylar3)
-                .delete_indexer(ProviderType::Torznab, "Tracker")
+                .delete_indexer(&indexer)
                 .await
                 .unwrap_err(),
             SyncError::NotFound(_)
         ));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("cmd", "changeProvider"))
+            .respond_with(json_body(json!({
+                "success": false,
+                "error": {"code": 460, "message": "Nothing to change for torznab provider Tracker. It does not exist as a torznab provider or nothing to change"}
+            })))
+            .mount(&server)
+            .await;
+        let error = book_client(&server, AppKind::Mylar3)
+            .update_indexer(&indexer, &indexer)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SyncError::Api { code: 460, .. }),
+            "{error:?}"
+        );
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))

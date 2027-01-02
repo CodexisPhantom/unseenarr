@@ -95,7 +95,10 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<definitions::Model>, Db
         .await
 }
 
-pub async fn find(db: &DatabaseConnection, id: &str) -> Result<Option<definitions::Model>, DbErr> {
+pub async fn find(
+    db: &impl ConnectionTrait,
+    id: &str,
+) -> Result<Option<definitions::Model>, DbErr> {
     definitions::Entity::find_by_id(id.to_owned()).one(db).await
 }
 

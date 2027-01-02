@@ -9,7 +9,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{
-    notification_deliveries, quality_profiles, role_permissions, roles, root_folders, user_roles,
+    libraries, notification_deliveries, quality_profiles, role_permissions, roles, root_folders,
+    user_role_libraries, user_roles,
 };
 use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
@@ -103,6 +104,15 @@ impl App {
     }
 
     async fn member(&self, email: &str, permissions: &[&str]) -> String {
+        self.member_scoped(email, permissions, None).await
+    }
+
+    async fn member_scoped(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_id: Option<i32>,
+    ) -> String {
         self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let (status, cookie, reply) = self
@@ -130,14 +140,74 @@ impl App {
             .unwrap();
         }
         user_roles::ActiveModel {
-            user_id: Set(user_id),
+            user_id: Set(user_id.clone()),
             role_id: Set(role.id),
-            all_libraries: Set(true),
+            all_libraries: Set(library_id.is_none()),
         }
         .insert(&self.state.db)
         .await
         .unwrap();
+        if let Some(library_id) = library_id {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role.id),
+                library_id: Set(library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
         cookie.unwrap()
+    }
+
+    async fn seed_movie_in_library(&self, title: &str, year: i32, library_id: i32) -> i32 {
+        let folder = root_folders::ActiveModel {
+            path: Set(format!("/{library_id}/{title}")),
+            library_id: Set(library_id),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let profile = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        db::movies::create(
+            &self.state.db,
+            NewMovie {
+                metadata: Metadata {
+                    tmdb_id: year * 100 + title.len() as i32,
+                    imdb_id: None,
+                    title: title.to_owned(),
+                    original_title: None,
+                    original_language: None,
+                    sort_title: title.to_ascii_lowercase(),
+                    year,
+                    overview: None,
+                    runtime: Some(120),
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                    genres: Vec::new(),
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: format!("{title} ({year})"),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &[profile.id],
+            &[],
+        )
+        .await
+        .unwrap()
+        .model
+        .id
     }
 
     async fn seed_movie(&self) -> i32 {
@@ -190,12 +260,16 @@ impl App {
     }
 
     async fn create_indexer(&self, name: &str) -> i32 {
+        self.create_indexer_kind(name, "torznab").await
+    }
+
+    async fn create_indexer_kind(&self, name: &str, kind: &str) -> i32 {
         db::indexers::create(
             &self.state.db,
             db::indexers::Values {
                 tv_categories: json!([]),
                 name: name.into(),
-                kind: "torznab".into(),
+                kind: kind.into(),
                 url: "http://indexer.test/api".into(),
                 api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("key")),
                 categories: json!([]),
@@ -2099,4 +2173,224 @@ async fn related_torrents_share_source_details_on_seeding_and_queue() {
     );
     assert_eq!(related[0]["indexerName"], "Target");
     assert_eq!(related[0]["state"], "seeding");
+}
+
+#[tokio::test]
+async fn cross_seed_settings_validation_edges_and_environment_overrides() {
+    let mut app = App::new().await;
+    let torznab = app.create_indexer("Torznab").await;
+    let newznab = app.create_indexer_kind("Newznab", "newznab").await;
+    let manage = app
+        .member("manager@example.com", &["settings:manage"])
+        .await;
+
+    let too_many: Vec<i32> = (0..101).collect();
+    for (patch, field) in [
+        (json!({ "indexerIds": [newznab] }), "indexerIds"),
+        (json!({ "categories": [1_000_001] }), "categories"),
+        (json!({ "categories": too_many }), "categories"),
+        (json!({ "tag": "a".repeat(65) }), "tag"),
+        (json!({ "scanIntervalHours": 8761 }), "scanIntervalHours"),
+    ] {
+        let (status, _, body) = app
+            .send(
+                Method::PUT,
+                "/api/v1/settings/cross-seed",
+                Some(&manage),
+                Some(patch),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["errors"][0]["field"], field, "{body}");
+    }
+
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_CROSS_SEED_ENABLED".to_owned(),
+        "OFF".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            "/api/v1/settings/cross-seed",
+            Some(&manage),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["overridden"], json!(["enabled"]));
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/cross-seed",
+            Some(&manage),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "setting_overridden");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_CROSS_SEED_ENABLED"),
+        "{body}"
+    );
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/cross-seed",
+            Some(&manage),
+            Some(json!({ "indexerIds": [torznab], "tag": "other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["indexerIds"], json!([torznab]));
+    assert_eq!(body["tag"], "other");
+}
+
+#[tokio::test]
+async fn cross_seed_results_and_sources_are_scoped_and_filter_by_download() {
+    let app = App::new().await;
+    let kids = libraries::ActiveModel {
+        name: Set("Kids".into()),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let client_id = app.qb_client("http://qb.test").await;
+    let source_indexer = app.create_indexer("Source").await;
+    let target_indexer = app.create_indexer("Target").await;
+    let default_movie = app.seed_movie().await;
+    let kids_movie = app.seed_movie_in_library("Kids Movie", 2024, kids.id).await;
+    let default_source = app
+        .source_download(default_movie, client_id, source_indexer)
+        .await;
+    let kids_hash = "AAAABBBBCCCCDDDDEEEEFFFF0000111122223333";
+    let kids_source = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id: kids_movie,
+            movie_profile_id: None,
+            indexer_id: Some(source_indexer),
+            download_client_id: Some(client_id),
+            client_download_id: kids_hash.into(),
+            release_title: "Kids.Movie.2024.1080p".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1_000,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    for (source, hash, title, guid, state) in [
+        (
+            default_source,
+            HASH,
+            "The.Matrix.1999.1080p.BluRay.x264-TARGET",
+            "default-guid",
+            "seeding",
+        ),
+        (
+            kids_source,
+            kids_hash,
+            "Kids.Movie.2024.1080p.x264-TARGET",
+            "kids-guid",
+            "rejected",
+        ),
+    ] {
+        db::cross_seeds::insert_checked(
+            &app.state.db,
+            db::cross_seeds::NewCrossSeed {
+                download_client_id: Some(client_id),
+                source_download_id: Some(source),
+                source_indexer_id: Some(source_indexer),
+                target_indexer_id: Some(target_indexer),
+                source_hash: hash.into(),
+                source_release_title: title.into(),
+                target_indexer_name: "Target".into(),
+                target_guid: guid.into(),
+                target_release_title: title.into(),
+                target_info_hash: Some(TARGET_HASH.into()),
+                target_save_path: None,
+                match_kind: Some("exact".into()),
+                state: state.into(),
+                reason: None,
+                seed_obligation: Some(obligation),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/cross-seeds", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 2, "{body}");
+
+    let scoped = app
+        .member_scoped("kid@example.com", &["queue:read"], Some(kids.id))
+        .await;
+    let (status, _, body) = app
+        .send(Method::GET, "/api/v1/cross-seeds", Some(&scoped), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["sourceDownloadId"], kids_source);
+    assert_eq!(items[0]["movieTitle"], "Kids Movie");
+    assert_eq!(items[0]["sourceHash"], kids_hash.to_ascii_lowercase());
+
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            &format!("/api/v1/cross-seeds?downloadId={kids_source}"),
+            Some(&scoped),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            &format!("/api/v1/cross-seeds?downloadId={default_source}"),
+            Some(&scoped),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+    let (status, body) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/cross-seeds?downloadId={default_source}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body[0]["sourceDownloadId"], default_source);
+
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            "/api/v1/cross-seeds/sources",
+            Some(&scoped),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sources = body.as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{body}");
+    assert_eq!(sources[0]["downloadId"], kids_source);
+    assert_eq!(sources[0]["movieTitle"], "Kids Movie");
 }

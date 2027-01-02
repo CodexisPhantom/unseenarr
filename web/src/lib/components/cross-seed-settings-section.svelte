@@ -6,8 +6,8 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
+	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import {
 		MAX_SCAN_INTERVAL_HOURS,
@@ -107,129 +107,137 @@
 		<p role="alert" class="mt-4 text-destructive">{settings.error.message}</p>
 	{:else}
 		<form
-			class="mt-4 grid max-w-2xl gap-5"
+			class="mt-4 max-w-2xl"
 			onsubmit={(event) => {
 				event.preventDefault();
 				if (!dirty || hasClientErrors || save.isPending) return;
 				save.mutate(body);
 			}}
 		>
-			<div class="grid gap-2">
-				<div class="flex items-center gap-2">
-					<Switch
-						id="cross-seed-enabled"
-						disabled={settings.data.overridden.includes('enabled')}
-						bind:checked={draft.enabled}
-					/>
-					<Label for="cross-seed-enabled">Enable cross-seeding</Label>
+			<Field.FieldGroup class="gap-4">
+				<Field.FieldSet data-invalid={Boolean(fieldErrors.enabled)}>
+					<Field.Field orientation="horizontal" class="w-auto">
+						<Switch
+							id="cross-seed-enabled"
+							disabled={settings.data.overridden.includes('enabled')}
+							bind:checked={draft.enabled}
+						/>
+						<Field.FieldLabel for="cross-seed-enabled">Enable cross-seeding</Field.FieldLabel>
+					</Field.Field>
+					<FieldError message={fieldErrors.enabled} />
 					{#if settings.data.overridden.includes('enabled')}
-						<Badge variant="secondary">Set by an environment variable</Badge>
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
 					{/if}
-				</div>
-				<FieldError message={fieldErrors.enabled} />
-			</div>
+				</Field.FieldSet>
 
-			<div class="grid gap-2">
-				<Label>Target indexers</Label>
-				{#if settings.data.indexers.length === 0}
-					<p class="text-sm text-muted-foreground">
-						No Torznab or Cardigann indexer is configured. Add one under Indexers first.
-					</p>
-				{:else}
-					<div class="flex flex-col gap-2">
-						{#each settings.data.indexers as indexer (indexer.id)}
-							<div class="flex items-center gap-2">
-								<Checkbox
-									id={`cross-seed-indexer-${indexer.id}`}
-									checked={draft.indexerIds.includes(indexer.id)}
-									aria-label={`Cross-seed on ${indexer.name}`}
-									onCheckedChange={(on) => toggleIndexer(indexer.id, on === true)}
-								/>
-								<Label for={`cross-seed-indexer-${indexer.id}`}>
-									{indexer.name}
-									<span class="text-xs font-normal text-muted-foreground">
-										{indexerKind(indexer.kind)}
-									</span>
-								</Label>
-								{#if !indexer.enabled}
-									<Badge variant="secondary">Disabled</Badge>
-								{/if}
-							</div>
-						{/each}
-					</div>
-				{/if}
-				<FieldError message={fieldErrors.indexerIds} />
-				<p class="text-xs text-muted-foreground">
-					Only enabled Torznab and Cardigann indexers are searched. The indexer the source
-					download came from is never a target.
-				</p>
-			</div>
+				<Field.FieldSet data-invalid={Boolean(fieldErrors.indexerIds)}>
+					<Field.FieldLegend variant="label">Target indexers</Field.FieldLegend>
+					{#if settings.data.indexers.length === 0}
+						<Field.Description>
+							No Torznab or Cardigann indexer is configured. Add one under Indexers first.
+						</Field.Description>
+					{:else}
+						<div class="flex flex-col gap-2">
+							{#each settings.data.indexers as indexer (indexer.id)}
+								<Field.Field orientation="horizontal" class="w-auto">
+									<Checkbox
+										id={`cross-seed-indexer-${indexer.id}`}
+										checked={draft.indexerIds.includes(indexer.id)}
+										aria-label={`Cross-seed on ${indexer.name}`}
+										onCheckedChange={(on) => toggleIndexer(indexer.id, on === true)}
+									/>
+									<Field.FieldLabel for={`cross-seed-indexer-${indexer.id}`}>
+										{indexer.name}
+										<span class="text-xs font-normal text-muted-foreground">
+											{indexerKind(indexer.kind)}
+										</span>
+									</Field.FieldLabel>
+									{#if !indexer.enabled}
+										<Badge variant="secondary">Disabled</Badge>
+									{/if}
+								</Field.Field>
+							{/each}
+						</div>
+					{/if}
+					<FieldError message={fieldErrors.indexerIds} />
+					<Field.Description>
+						Only enabled Torznab and Cardigann indexers are searched. The indexer the source
+						download came from is never a target.
+					</Field.Description>
+				</Field.FieldSet>
 
-			<div class="grid gap-2">
-				<Label for="cross-seed-categories">Search categories</Label>
-				<Input
-					id="cross-seed-categories"
-					placeholder="2000, 5000"
-					disabled={settings.data.overridden.includes('categories')}
-					aria-invalid={Boolean(fieldErrors.categories || clientErrors.categories)}
-					bind:value={draft.categories}
-				/>
-				<FieldError message={fieldErrors.categories ?? clientErrors.categories} />
-				<p class="text-xs text-muted-foreground">
-					Comma-separated Torznab or Newznab category ids. Leave empty to use each target
-					indexer's own categories.
-				</p>
-				{#if settings.data.overridden.includes('categories')}
-					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-				{/if}
-			</div>
+				<Field.Field data-invalid={Boolean(fieldErrors.categories || clientErrors.categories)}>
+					<Field.FieldLabel for="cross-seed-categories">Search categories</Field.FieldLabel>
+					<Input
+						id="cross-seed-categories"
+						placeholder="2000, 5000"
+						disabled={settings.data.overridden.includes('categories')}
+						aria-invalid={Boolean(fieldErrors.categories || clientErrors.categories)}
+						bind:value={draft.categories}
+					/>
+					<FieldError message={fieldErrors.categories ?? clientErrors.categories} />
+					<Field.Description>
+						Comma-separated Torznab or Newznab category ids. Leave empty to use each target
+						indexer's own categories.
+					</Field.Description>
+					{#if settings.data.overridden.includes('categories')}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
+				</Field.Field>
 
-			<div class="grid gap-2">
-				<Label for="cross-seed-tag">Tag</Label>
-				<Input
-					id="cross-seed-tag"
-					disabled={settings.data.overridden.includes('tag')}
-					aria-invalid={Boolean(fieldErrors.tag || clientErrors.tag)}
-					bind:value={draft.tag}
-				/>
-				<FieldError message={fieldErrors.tag ?? clientErrors.tag} />
-				<p class="text-xs text-muted-foreground">
-					The qBittorrent tag put on a torrent added as a cross-seed.
-				</p>
-				{#if settings.data.overridden.includes('tag')}
-					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-				{/if}
-			</div>
+				<Field.Field data-invalid={Boolean(fieldErrors.tag || clientErrors.tag)}>
+					<Field.FieldLabel for="cross-seed-tag">Tag</Field.FieldLabel>
+					<Input
+						id="cross-seed-tag"
+						disabled={settings.data.overridden.includes('tag')}
+						aria-invalid={Boolean(fieldErrors.tag || clientErrors.tag)}
+						bind:value={draft.tag}
+					/>
+					<FieldError message={fieldErrors.tag ?? clientErrors.tag} />
+					<Field.Description>
+						The qBittorrent tag put on a torrent added as a cross-seed.
+					</Field.Description>
+					{#if settings.data.overridden.includes('tag')}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
+				</Field.Field>
 
-			<div class="grid gap-2">
-				<Label for="cross-seed-scan-interval">Scan interval, in hours</Label>
-				<Input
-					id="cross-seed-scan-interval"
-					type="number"
-					step="1"
-					min="1"
-					max={MAX_SCAN_INTERVAL_HOURS}
-					class="w-32 tabular-nums"
-					disabled={settings.data.overridden.includes('scanIntervalHours')}
-					aria-invalid={Boolean(fieldErrors.scanIntervalHours || clientErrors.scanIntervalHours)}
-					bind:value={draft.scanIntervalHours}
-				/>
-				<FieldError
-					message={fieldErrors.scanIntervalHours ?? clientErrors.scanIntervalHours}
-				/>
-				<p class="text-xs text-muted-foreground">
-					How often the scheduled scan checks completed downloads that have not been scanned
-					recently. A change applies without a restart.
-				</p>
-				{#if settings.data.overridden.includes('scanIntervalHours')}
-					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-				{/if}
-			</div>
+				<Field.Field
+					data-invalid={Boolean(fieldErrors.scanIntervalHours || clientErrors.scanIntervalHours)}
+				>
+					<Field.FieldLabel for="cross-seed-scan-interval">
+						Scan interval, in hours
+					</Field.FieldLabel>
+					<Input
+						id="cross-seed-scan-interval"
+						type="number"
+						step="1"
+						min="1"
+						max={MAX_SCAN_INTERVAL_HOURS}
+						class="w-32 tabular-nums"
+						disabled={settings.data.overridden.includes('scanIntervalHours')}
+						aria-invalid={Boolean(
+							fieldErrors.scanIntervalHours || clientErrors.scanIntervalHours
+						)}
+						bind:value={draft.scanIntervalHours}
+					/>
+					<FieldError
+						message={fieldErrors.scanIntervalHours ?? clientErrors.scanIntervalHours}
+					/>
+					<Field.Description>
+						How often the scheduled scan checks completed downloads that have not been scanned
+						recently. A change applies without a restart.
+					</Field.Description>
+					{#if settings.data.overridden.includes('scanIntervalHours')}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
+				</Field.Field>
+			</Field.FieldGroup>
 
 			{#if failure}
-				<p role="alert" class="text-sm text-destructive">{failure}</p>
+				<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
 			{/if}
-			<Button type="submit" class="w-fit" disabled={!dirty || hasClientErrors || save.isPending}>
+			<Button type="submit" class="mt-4" disabled={!dirty || hasClientErrors || save.isPending}>
 				{save.isPending ? 'Saving…' : 'Save'}
 			</Button>
 		</form>

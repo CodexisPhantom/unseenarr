@@ -203,5 +203,9 @@ describe('cross-seed helpers', () => {
 			tag: 'The tag cannot contain commas.',
 			scanIntervalHours: 'Enter a whole number from 1 to 8760.'
 		});
+		expect(crossSeedFieldErrors({ ...clean, tag: '😀'.repeat(64) })).toEqual({});
+		expect(crossSeedFieldErrors({ ...clean, tag: '😀'.repeat(65) })).toEqual({
+			tag: 'Use at most 64 characters.'
+		});
 	});
 });

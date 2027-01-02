@@ -54,8 +54,17 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 fn parse_categories_text(raw: &str) -> Vec<i32> {
     raw.split(|character: char| character == ',' || character.is_whitespace())
         .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| entry.parse::<i32>().ok())
-        .filter(|id| (0..=MAX_CATEGORY_ID).contains(id))
+        .filter_map(|entry| match entry.parse::<i32>() {
+            Ok(id) if (0..=MAX_CATEGORY_ID).contains(&id) => Some(id),
+            Ok(id) => {
+                tracing::warn!(entry, id, "ignoring an out-of-range cross-seed category");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(entry, "ignoring a cross-seed category that is not a number");
+                None
+            }
+        })
         .collect()
 }
 
@@ -67,14 +76,17 @@ fn format_categories(categories: &[i32]) -> String {
         .join(",")
 }
 
+fn parse_enabled(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no" | "off"
+    )
+}
+
 /// The master switch, as the background cross-seed work sees it.
 pub async fn enabled(state: &AppState) -> Result<bool, String> {
     if let Some(raw) = state.settings_overrides.get(ENABLED_KEY) {
-        return Ok(raw
-            .expose()
-            .trim()
-            .parse::<bool>()
-            .unwrap_or(DEFAULT_ENABLED));
+        return Ok(parse_enabled(raw.expose()));
     }
     db::settings::get_bool(&state.db, ENABLED_KEY)
         .await
@@ -349,28 +361,42 @@ pub async fn update_settings(
     }
 
     let before = current(&state).await?;
-    if let Some(ids) = &indexer_ids {
-        db::indexers::set_cross_seed_targets(&state.db, ids)
-            .await
-            .map_err(failed)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let saved: Result<(), Problem> = async {
+        if let Some(ids) = &indexer_ids {
+            db::indexers::set_cross_seed_targets_in(&txn, ids)
+                .await
+                .map_err(failed)?;
+        }
+        if let Some(value) = body.enabled {
+            set_bool(&txn, ENABLED_KEY, value).await.map_err(failed)?;
+        }
+        if let Some(categories) = &categories {
+            set_string(&txn, CATEGORIES_KEY, &format_categories(categories))
+                .await
+                .map_err(failed)?;
+        }
+        if let Some(tag) = &tag {
+            set_string(&txn, TAG_KEY, tag).await.map_err(failed)?;
+        }
+        if let Some(hours) = body.scan_interval_hours {
+            set_i64(&txn, SCAN_INTERVAL_KEY, hours)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
     }
-    if let Some(value) = body.enabled {
-        set_bool(&state.db, ENABLED_KEY, value)
-            .await
-            .map_err(failed)?;
+    .await;
+    match saved {
+        Ok(()) => txn.commit().await.map_err(failed)?,
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback cross-seed settings update");
+            }
+            return Err(problem);
+        }
     }
-    if let Some(categories) = &categories {
-        set_string(&state.db, CATEGORIES_KEY, &format_categories(categories))
-            .await
-            .map_err(failed)?;
-    }
-    if let Some(tag) = &tag {
-        set_string(&state.db, TAG_KEY, tag).await.map_err(failed)?;
-    }
-    if let Some(hours) = body.scan_interval_hours {
-        set_i64(&state.db, SCAN_INTERVAL_KEY, hours)
-            .await
-            .map_err(failed)?;
+    if body.scan_interval_hours.is_some() {
         state.reschedule_tasks();
     }
     let after = current(&state).await?;
@@ -390,4 +416,27 @@ pub async fn update_settings(
         .data(changes.into_data());
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(Json(after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enabled_override_parses_false_values_case_insensitively() {
+        for raw in ["false", " FALSE ", "0", "no", "Off"] {
+            assert!(!parse_enabled(raw), "{raw}");
+        }
+        for raw in ["true", " TRUE ", "1", "yes", "on", "anything"] {
+            assert!(parse_enabled(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn category_text_ignores_invalid_entries() {
+        assert_eq!(
+            parse_categories_text("2000, bogus 5000 -1 1000001 7030"),
+            vec![2000, 5000, 7030]
+        );
+    }
 }

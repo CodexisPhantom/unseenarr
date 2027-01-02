@@ -5230,6 +5230,8 @@ impl MigrationName for M0078IndexerSyncBookKeys {
 /// Mylar3 and LazyLibrarian identify a provider by its type and display name,
 /// not by a numeric id (issue #734, docs/04-database.md, "Indexer sync apps").
 /// The link table therefore carries the provider type and name in its key too.
+/// The down migration drops the book-app links because the old key cannot
+/// represent them.
 const M0078_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;

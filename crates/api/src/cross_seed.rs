@@ -35,8 +35,6 @@ use crate::indexer_factory::IndexerFactory;
 
 /// Scheduled task that slowly scans existing torrents for cross-seeds.
 pub const TASK_NAME: &str = "cross_seed.scan";
-/// How often the slow scan runs: every six hours.
-pub const SCAN_INTERVAL_SECONDS: u64 = 6 * 3600;
 /// How many source torrents one scheduled scan visits.
 const SCAN_BATCH: usize = 5;
 /// The default tag put on a torrent added as a cross-seed. The configured
@@ -65,12 +63,18 @@ struct TriggerInner {
 #[derive(Default)]
 struct Pending {
     poll: bool,
+    scan_all: bool,
     rss: Vec<(i32, String, Vec<IndexerRelease>)>,
 }
 
 impl Trigger {
     fn poll(&self) {
         self.lock().poll = true;
+        self.inner.notify.notify_one();
+    }
+
+    fn scan_all(&self) {
+        self.lock().scan_all = true;
         self.inner.notify.notify_one();
     }
 
@@ -104,7 +108,7 @@ impl Trigger {
 
     fn take(&self) -> Option<Pending> {
         let mut pending = self.lock();
-        if !pending.poll && pending.rss.is_empty() {
+        if !pending.poll && !pending.scan_all && pending.rss.is_empty() {
             return None;
         }
         Some(std::mem::take(&mut *pending))
@@ -114,6 +118,11 @@ impl Trigger {
 /// Queues the completion search after a download poll. Returns at once.
 pub fn trigger_poll(state: &AppState) {
     state.cross_seed_trigger.poll();
+}
+
+/// Queues a full cross-seed scan in the background. Returns at once.
+pub fn trigger_scan_all(state: &AppState) {
+    state.cross_seed_trigger.scan_all();
 }
 
 /// Queues RSS results for cross-seed matching. Returns at once. Does nothing
@@ -185,6 +194,11 @@ async fn process_pending(state: &AppState, pending: Pending) {
     {
         tracing::warn!(%error, "cross-seed completion job failed");
     }
+    if pending.scan_all
+        && let Err(error) = scan_all(state).await
+    {
+        tracing::warn!(%error, "cross-seed full scan failed");
+    }
     for feed in pending.rss {
         if let Err(error) = on_rss(state, &[feed]).await {
             tracing::warn!(%error, "cross-seed RSS job failed");
@@ -243,7 +257,9 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     });
     let now = db::now();
     for source in sources.into_iter().take(SCAN_BATCH) {
-        let _ = search_source(state, &source, &targets).await;
+        if !search_source(state, &source, &targets).await {
+            continue;
+        }
         if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
         {
             tracing::warn!(
@@ -275,7 +291,9 @@ pub async fn scan_download(state: &AppState, download_id: i32) -> Result<bool, S
     let now = db::now();
     let mut scanned = false;
     for source in sources {
-        let _ = search_source(state, &source, &targets).await;
+        if !search_source(state, &source, &targets).await {
+            continue;
+        }
         if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
         {
             tracing::warn!(
@@ -307,7 +325,9 @@ pub async fn scan_all(state: &AppState) -> Result<usize, String> {
     let now = db::now();
     let mut scanned = 0;
     for source in sources {
-        let _ = search_source(state, &source, &targets).await;
+        if !search_source(state, &source, &targets).await {
+            continue;
+        }
         if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
         {
             tracing::warn!(
@@ -1907,6 +1927,27 @@ mod tests {
         let state = AppState::new(db, "test secret", None).await.unwrap();
         trigger_rss(&state, vec![feed(1)]).await;
         assert!(state.cross_seed_trigger.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn trigger_rss_skips_when_cross_seeding_is_disabled() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let indexer_id = add_indexer(&state, "target", true).await;
+        db::settings::set_bool(&state.db, crate::cross_seed_settings::ENABLED_KEY, false)
+            .await
+            .unwrap();
+        trigger_rss(&state, vec![feed(indexer_id)]).await;
+        assert!(state.cross_seed_trigger.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn trigger_scan_all_queues_a_full_scan() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        trigger_scan_all(&state);
+        let pending = state.cross_seed_trigger.take().expect("queued scan");
+        assert!(pending.scan_all);
     }
 
     #[test]

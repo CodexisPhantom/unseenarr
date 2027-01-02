@@ -298,7 +298,8 @@ set or both are null.
 Created by migration `m0074_indexer_sync` (issue #733). Migration
 `m0078_indexer_sync_book_keys` (issue #734) adds the provider type and name to
 `indexer_app_links` for the two book apps, whose providers have no stable
-numeric id.
+numeric id. Its down migration drops the book-app links because the old key
+cannot represent them.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|

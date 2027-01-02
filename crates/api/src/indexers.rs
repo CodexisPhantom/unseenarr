@@ -440,26 +440,15 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-async fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
+fn response_with_definition(
+    state: &AppState,
+    stored: Stored,
+    definition: Option<&definitions::Definition>,
+) -> Result<Indexer, Problem> {
     let model = stored.model;
     let definition_settings = if model.kind == indexer::CARDIGANN {
-        match model.definition_id.as_deref() {
-            Some(id) => match db::definitions::find(&state.db, id).await {
-                Ok(Some(row)) => {
-                    definition_indexers::parse_definition_row(&row)
-                        .ok()
-                        .map(|definition| {
-                            definition_indexers::public_settings(&definition, &model.settings)
-                        })
-                }
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::error!(%error, "indexer definition lookup");
-                    None
-                }
-            },
-            None => None,
-        }
+        definition
+            .map(|definition| definition_indexers::public_settings(definition, &model.settings))
     } else {
         None
     };
@@ -502,6 +491,25 @@ async fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> 
     })
 }
 
+async fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
+    let definition = if stored.model.kind == indexer::CARDIGANN {
+        match stored.model.definition_id.as_deref() {
+            Some(id) => match db::definitions::find(&state.db, id).await {
+                Ok(Some(row)) => definition_indexers::parse_definition_row(&row).ok(),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(%error, "indexer definition lookup");
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    response_with_definition(state, stored, definition.as_ref())
+}
+
 async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
     db::indexers::find(db, id)
         .await
@@ -526,6 +534,7 @@ fn supported_kinds() -> String {
 /// The rules for a whole indexer; `api_key` is already encrypted.
 async fn checked(
     state: &AppState,
+    db: &impl ConnectionTrait,
     new: NewIndexer,
     api_key: String,
     previous: Option<&indexer_rows::Model>,
@@ -630,44 +639,53 @@ async fn checked(
                 Problem::validation("definitionId", "must be set for a cardigann indexer")
             })?
             .to_owned();
-        let definition = definition_indexers::require_definition(state, &definition_id).await?;
-        let url = definition_indexers::resolve_base_url(&definition, &raw_url)
-            .map_err(|message| Problem::validation("url", &message))?;
-        if let Err(error) = check_url_text(&url) {
-            return Err(Problem::validation("url", &error.to_string()));
-        }
-        let same_definition = previous.filter(|model| {
+        let metadata_only = previous.filter(|model| {
             model.kind == indexer::CARDIGANN
                 && model.definition_id.as_deref() == Some(definition_id.as_str())
+                && new.settings.is_none()
+                && new.url.trim() == model.url.trim()
         });
-        let settings = match &new.settings {
-            Some(input) => {
-                let existing = same_definition
-                    .map(|model| model.settings.clone())
-                    .unwrap_or_else(|| json!({}));
-                definition_indexers::validate_and_store_settings(
-                    &definition,
-                    input,
-                    &existing,
-                    &state.secrets,
-                )?
+        if let Some(model) = metadata_only {
+            (
+                model.url.clone(),
+                Some(definition_id),
+                model.settings.clone(),
+            )
+        } else {
+            let definition = definition_indexers::require_definition(db, &definition_id).await?;
+            let url = definition_indexers::resolve_base_url(&definition, &raw_url)
+                .map_err(|message| Problem::validation("url", &message))?;
+            if let Err(error) = check_url_text(&url) {
+                return Err(Problem::validation("url", &error.to_string()));
             }
-            None => match same_definition {
-                Some(model) => model.settings.clone(),
-                None => {
+            let same_definition = previous.filter(|model| {
+                model.kind == indexer::CARDIGANN
+                    && model.definition_id.as_deref() == Some(definition_id.as_str())
+            });
+            let settings = match &new.settings {
+                Some(input) => {
                     let existing = same_definition
                         .map(|model| model.settings.clone())
                         .unwrap_or_else(|| json!({}));
                     definition_indexers::validate_and_store_settings(
                         &definition,
-                        &HashMap::new(),
+                        input,
                         &existing,
                         &state.secrets,
                     )?
                 }
-            },
-        };
-        (url, Some(definition_id), settings)
+                None => match same_definition {
+                    Some(model) => model.settings.clone(),
+                    None => definition_indexers::validate_and_store_settings(
+                        &definition,
+                        &HashMap::new(),
+                        &json!({}),
+                        &state.secrets,
+                    )?,
+                },
+            };
+            (url, Some(definition_id), settings)
+        }
     } else {
         if new
             .definition_id
@@ -749,9 +767,31 @@ pub async fn list_indexers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Indexer>>, Problem> {
     let stored = db::indexers::list(&state.db).await.map_err(failed)?;
+    let rows = db::definitions::list(&state.db).await.map_err(failed)?;
+    let rows_by_id: HashMap<String, db::entities::definitions::Model> = rows
+        .into_iter()
+        .map(|row| (row.definition_id.clone(), row))
+        .collect();
+    let mut parsed: HashMap<String, Option<definitions::Definition>> = HashMap::new();
     let mut items = Vec::with_capacity(stored.len());
     for stored in stored {
-        items.push(response(&state, stored).await?);
+        let definition = if stored.model.kind == indexer::CARDIGANN {
+            match stored.model.definition_id.as_deref() {
+                Some(id) => {
+                    if !parsed.contains_key(id) {
+                        let parsed_definition = rows_by_id
+                            .get(id)
+                            .and_then(|row| definition_indexers::parse_definition_row(row).ok());
+                        parsed.insert(id.to_owned(), parsed_definition);
+                    }
+                    parsed.get(id).and_then(|entry| entry.as_ref())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        items.push(response_with_definition(&state, stored, definition)?);
     }
     Ok(Json(items))
 }
@@ -807,7 +847,7 @@ pub async fn create_indexer(
     } else {
         encrypted(&state, &body.api_key, "apiKey")?
     };
-    let values = checked(&state, body, api_key, None).await?;
+    let values = checked(&state, &state.db, body, api_key, None).await?;
     let created = db::indexers::create(&state.db, values)
         .await
         .map_err(indexer_error)?;
@@ -928,7 +968,7 @@ pub async fn update_indexer(
                 .unwrap_or(current.model.enable_cross_seed),
             tags: body.tags.unwrap_or_else(|| current.tags.clone()),
         };
-        let values = checked(&state, merged, api_key, Some(&current.model)).await?;
+        let values = checked(&state, &txn, merged, api_key, Some(&current.model)).await?;
         let updated = db::indexers::update_in(&txn, id, values)
             .await
             .map_err(indexer_error)?;
@@ -1159,6 +1199,7 @@ pub async fn bulk_update_indexers(
             };
             let values = checked(
                 &state,
+                &txn,
                 merged,
                 current.model.api_key.clone(),
                 Some(&current.model),
@@ -1187,6 +1228,12 @@ pub async fn bulk_update_indexers(
     let actor = Actor::of(&state, &caller).await;
     let mut changed = Vec::with_capacity(pairs.len());
     for (current, updated) in pairs {
+        if current.model.url != updated.model.url
+            || current.model.definition_id != updated.model.definition_id
+            || current.model.settings != updated.model.settings
+        {
+            state.indexer_caps.invalidate(updated.model.id);
+        }
         if current.model.query_limit_period != updated.model.query_limit_period {
             state
                 .indexer_limits
@@ -1377,7 +1424,7 @@ async fn run_test(state: &AppState, id: i32) -> Result<IndexerTestResult, Proble
         let definition_id = model.definition_id.as_deref().ok_or_else(|| {
             Problem::validation("definitionId", "must be set for a cardigann indexer")
         })?;
-        let definition = definition_indexers::require_definition(state, definition_id).await?;
+        let definition = definition_indexers::require_definition(&state.db, definition_id).await?;
         definition_indexers::validate_stored_settings(
             &definition,
             &model.settings,

@@ -253,7 +253,7 @@ pub async fn list_all(db: &DatabaseConnection) -> Result<Vec<cross_seeds::Model>
         .await
 }
 
-/// Every crossed-seed row of the given source downloads, oldest first.
+/// Every cross-seed row of the given source downloads, oldest first.
 pub async fn list_for_source_downloads(
     db: &DatabaseConnection,
     source_download_ids: &[i32],
@@ -384,7 +384,7 @@ pub async fn list_seeding_for_clients(
                 indexer_name: Some(row.target_indexer_name),
                 cross_seed: true,
                 source_download_id: row.source_download_id,
-                source_hash: row.source_hash.clone(),
+                source_hash: row.source_hash.to_ascii_lowercase(),
             })
         })
         .collect())

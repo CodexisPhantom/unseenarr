@@ -250,14 +250,29 @@ fn check_api_key(api_key: &str) -> Result<(), DbErr> {
 }
 
 /// Settings are a JSON object whose values are strings. Secret values are
-/// ciphertext by the time they reach this module.
+/// ciphertext by the time they reach this module (ADR 0011).
 fn check_settings(settings: &serde_json::Value) -> Result<(), DbErr> {
-    match settings.as_object() {
-        Some(map) if map.values().all(serde_json::Value::is_string) => Ok(()),
-        _ => Err(DbErr::Custom(
+    let Some(map) = settings.as_object() else {
+        return Err(DbErr::Custom(
             "indexer settings must be a JSON object of strings".into(),
-        )),
+        ));
+    };
+    for (name, value) in map {
+        let Some(value) = value.as_str() else {
+            return Err(DbErr::Custom(
+                "indexer settings must be a JSON object of strings".into(),
+            ));
+        };
+        if unseenarr_core::secret::is_secret_name(name)
+            && !value.is_empty()
+            && !crate::secret::is_ciphertext(value)
+        {
+            return Err(DbErr::Custom(format!(
+                "indexer setting `{name}` is not encrypted"
+            )));
+        }
     }
+    Ok(())
 }
 
 pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, IndexerError> {
@@ -388,8 +403,19 @@ pub async fn set_cross_seed_targets(
     target_ids: &[i32],
 ) -> Result<(), DbErr> {
     let txn = db.begin().await?;
+    set_cross_seed_targets_in(&txn, target_ids).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// [`set_cross_seed_targets`] on an existing transaction. The caller commits
+/// or rolls back.
+pub async fn set_cross_seed_targets_in(
+    db: &impl ConnectionTrait,
+    target_ids: &[i32],
+) -> Result<(), DbErr> {
     let now = crate::now();
-    for model in indexers::Entity::find().all(&txn).await? {
+    for model in indexers::Entity::find().all(db).await? {
         let selected = target_ids.contains(&model.id);
         if model.enable_cross_seed == selected {
             continue;
@@ -397,9 +423,8 @@ pub async fn set_cross_seed_targets(
         let mut active: indexers::ActiveModel = model.into();
         active.enable_cross_seed = Set(selected);
         active.cross_seed_enabled_at = Set(selected.then(|| now.clone()));
-        active.update(&txn).await?;
+        active.update(db).await?;
     }
-    txn.commit().await?;
     Ok(())
 }
 
@@ -1068,5 +1093,12 @@ mod tests {
                 .count(),
             0
         );
+
+        let mut plaintext = values("Plain secret");
+        plaintext.settings = json!({ "username": "alice", "password": "hunter2" });
+        assert!(create(&db, plaintext).await.is_err());
+        let mut empty_secret = values("Empty secret");
+        empty_secret.settings = json!({ "password": "" });
+        assert!(create(&db, empty_secret).await.is_ok());
     }
 }

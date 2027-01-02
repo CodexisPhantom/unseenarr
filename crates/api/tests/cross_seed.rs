@@ -2821,3 +2821,107 @@ async fn manual_scan_checks_one_source_or_every_source() {
             >= 3
     );
 }
+
+#[tokio::test]
+async fn a_scan_counts_and_marks_only_sources_whose_search_ran() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    let target_id = fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    let source_id = fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    db::indexers::record_failure(
+        &fixture.state.db,
+        target_id,
+        Some(Duration::from_secs(3_600)),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    qb_info_responses(&qb, &[fixture.source_torrent(1.0)]).await;
+
+    assert!(
+        !api::cross_seed::scan_download(&fixture.state, source_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(api::cross_seed::scan_all(&fixture.state).await.unwrap(), 0);
+    api::cross_seed::run(&fixture.state).await.unwrap();
+    let tracking = db::cross_seeds::source_tracking(&fixture.state.db)
+        .await
+        .unwrap();
+    assert!(
+        tracking
+            .get(&source_id)
+            .and_then(|row| row.scanned_at.as_ref())
+            .is_none(),
+        "a skipped source must not be marked scanned"
+    );
+    assert!(
+        tracker
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn queued_full_scan_runs_in_the_background_worker() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    let source_id = fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    qb_info_responses(&qb, &[fixture.source_torrent(1.0)]).await;
+    let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
+    let untracked = "http://127.0.0.1:9/dl.torrent";
+    mount_search(
+        &tracker,
+        &feed(&[(
+            title,
+            "scan-guid",
+            12_345,
+            Some(untracked),
+            Some(SOURCE_HASH),
+        )]),
+    )
+    .await;
+
+    let shutdown = fixture.state.shutdown.clone();
+    let handle = tokio::spawn(api::cross_seed::worker(fixture.state.clone()));
+    api::cross_seed::trigger_scan_all(&fixture.state);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let tracking = db::cross_seeds::source_tracking(&fixture.state.db)
+            .await
+            .unwrap();
+        if tracking
+            .get(&source_id)
+            .and_then(|row| row.scanned_at.as_ref())
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never ran the queued scan"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the worker did not stop with shutdown")
+        .unwrap();
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].source_download_id, Some(source_id));
+}

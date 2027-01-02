@@ -170,7 +170,7 @@
 									variant="outline"
 									size="sm"
 									disabled={scan.isPending}
-									aria-label={`Scan ${crossSeedSourceTitle(source)}`}
+									aria-label={`Scan ${crossSeedSourceTitle(source)} (download ${source.downloadId})`}
 									onclick={() => scan.mutate(source.downloadId)}
 								>
 									{scanning(source.downloadId) ? 'Scanning…' : 'Scan'}

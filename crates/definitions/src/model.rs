@@ -934,16 +934,7 @@ pub struct SettingField {
 
 /// True when a setting name may carry a secret that error text must hide.
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "password", "passwd", "passkey", "apikey", "api_key", "api-key", "rsskey", "token",
-        "cookie", "secret", "auth", "session",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-        || lower == "key"
-        || lower.ends_with("_key")
-        || lower.ends_with("-key")
+    unseenarr_core::secret::is_secret_name(name)
 }
 
 impl SettingField {

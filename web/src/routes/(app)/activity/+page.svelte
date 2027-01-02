@@ -313,7 +313,7 @@
 											<Badge variant={crossSeedStateBadgeVariant(related.state)}>
 												{crossSeedStateLabel(related.state)}
 											</Badge>
-											{#if related.reason}
+											{#if related.reason || related.state === 'rejected'}
 												<span class="text-muted-foreground">
 													{crossSeedReason({ state: related.state, reason: related.reason })}
 												</span>

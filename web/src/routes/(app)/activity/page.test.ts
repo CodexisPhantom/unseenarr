@@ -106,4 +106,34 @@ describe('ActivityPage', () => {
 		expect(screen.getByText('Target')).toBeTruthy();
 		expect(screen.getAllByText('Seeding').length).toBeGreaterThan(0);
 	});
+
+	it('shows the fallback reason for a rejected cross-seed without one', async () => {
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/queue') {
+				return {
+					data: [
+						{
+							...active,
+							relatedCrossSeeds: [
+								{ ...active.relatedCrossSeeds[0], state: 'rejected', reason: null }
+							]
+						}
+					],
+					error: undefined,
+					response: { status: 200 }
+				};
+			}
+			if (path === '/api/v1/history') {
+				return {
+					data: { items: [], page: 1, pageSize: 50, total: 0 },
+					error: undefined,
+					response: { status: 200 }
+				};
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(ActivityPage, {}, { wrapper: QueryWrapper });
+
+		expect(await screen.findByText('No reason recorded')).toBeTruthy();
+	});
 });

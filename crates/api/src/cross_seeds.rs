@@ -250,7 +250,7 @@ pub async fn list_cross_seeds(
                 id: row.id,
                 source_download_id: row.source_download_id,
                 source_release_title: row.source_release_title,
-                source_hash: row.source_hash,
+                source_hash: row.source_hash.to_ascii_lowercase(),
                 source_indexer_id,
                 source_indexer_name: source_indexer_id
                     .and_then(|id| lookup.indexers.get(&id).cloned()),
@@ -374,7 +374,7 @@ pub struct CrossSeedScanResult {
     path = "/api/v1/cross-seeds/scan",
     operation_id = "scan_cross_seeds",
     tag = "queue",
-    request_body = CrossSeedScanRequest,
+    request_body = Option<CrossSeedScanRequest>,
     responses(
         (status = 200, description = "The scan finished", body = CrossSeedScanResult),
         (status = 403, description = "Permission denied", body = Problem),
@@ -404,10 +404,8 @@ pub async fn scan_cross_seeds(
         );
         (scanned, download_id.to_string())
     } else {
-        let scanned = crate::cross_seed::scan_all(&state)
-            .await
-            .map_err(scan_failed)?;
-        (i64::try_from(scanned).unwrap_or(i64::MAX), "all".to_owned())
+        crate::cross_seed::trigger_scan_all(&state);
+        (0, "all".to_owned())
     };
     let event = Event::new("cross_seed.scanned")
         .target("cross_seed", target)

@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use db::entities::definitions as definition_rows;
 use db::secret::{Secret, SecretKey, decrypt, encrypt, is_ciphertext};
 use definitions::{Definition, SchemaVersion};
+use sea_orm::ConnectionTrait;
 use serde_json::Value;
 
-use crate::AppState;
 use crate::error::Problem;
 
 fn internal(error: impl std::fmt::Display) -> Problem {
@@ -37,10 +37,10 @@ pub(crate) fn parse_definition_row(row: &definition_rows::Model) -> Result<Defin
 
 /// The stored definition, or none when the id is unknown.
 pub(crate) async fn find_definition(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     definition_id: &str,
 ) -> Result<Option<Definition>, Problem> {
-    let row = db::definitions::find(&state.db, definition_id)
+    let row = db::definitions::find(db, definition_id)
         .await
         .map_err(internal)?;
     match row {
@@ -53,10 +53,10 @@ pub(crate) async fn find_definition(
 
 /// The stored definition; an unknown id fails with 422 on `definitionId`.
 pub(crate) async fn require_definition(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     definition_id: &str,
 ) -> Result<Definition, Problem> {
-    find_definition(state, definition_id)
+    find_definition(db, definition_id)
         .await?
         .ok_or_else(|| Problem::validation("definitionId", "must be an existing definition"))
 }
@@ -137,6 +137,9 @@ pub(crate) fn validate_and_store_settings(
         if field.is_secret() {
             let supplied = input.get(&field.name).map(String::as_str).unwrap_or("");
             if !supplied.trim().is_empty() {
+                field
+                    .validate_value(supplied)
+                    .map_err(|message| Problem::validation(&path, &message))?;
                 stored.insert(field.name.clone(), encrypt(key, &Secret::new(supplied)));
             } else if let Some(existing_secret) = existing_map
                 .and_then(|map| map.get(&field.name))
@@ -285,13 +288,12 @@ pub(crate) fn secret_settings_changed(
     public_before: Option<&BTreeMap<String, String>>,
     public_after: Option<&BTreeMap<String, String>>,
 ) -> bool {
-    let mut public: HashSet<&str> = HashSet::new();
-    if let Some(map) = public_before {
-        public.extend(map.keys().map(String::as_str));
-    }
-    if let Some(map) = public_after {
-        public.extend(map.keys().map(String::as_str));
-    }
+    let before_public: HashSet<&str> = public_before
+        .map(|map| map.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let after_public: HashSet<&str> = public_after
+        .map(|map| map.keys().map(String::as_str).collect())
+        .unwrap_or_default();
     let before_map = before.as_object();
     let after_map = after.as_object();
     let mut keys: HashSet<&str> = HashSet::new();
@@ -302,7 +304,59 @@ pub(crate) fn secret_settings_changed(
         keys.extend(map.keys().map(String::as_str));
     }
     keys.into_iter().any(|key| {
-        !public.contains(key)
+        let before_secret = !before_public.contains(key);
+        let after_secret = !after_public.contains(key);
+        (before_secret || after_secret)
             && before_map.and_then(|map| map.get(key)) != after_map.and_then(|map| map.get(key))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn public(keys: &[&str]) -> BTreeMap<String, String> {
+        keys.iter()
+            .map(|key| ((*key).to_owned(), "public".to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn secret_settings_changed_checks_each_side_for_public_or_secret() {
+        let before = json!({"name": "old", "password": "v1:a:b", "token": "same"});
+        let after = json!({"name": "new", "password": "v1:c:d", "token": "same"});
+        assert!(secret_settings_changed(
+            &before,
+            &after,
+            Some(&public(&["name"])),
+            Some(&public(&["name"]))
+        ));
+        assert!(!secret_settings_changed(
+            &before,
+            &after,
+            Some(&public(&["name", "password"])),
+            Some(&public(&["name", "password"]))
+        ));
+        let after_changed = json!({"name": "old", "password": "v1:e:f", "token": "same"});
+        assert!(secret_settings_changed(
+            &before,
+            &after_changed,
+            Some(&public(&["name", "password"])),
+            Some(&public(&["name"]))
+        ));
+        let before_changed = json!({"name": "old", "password": "v1:a:b", "token": "other"});
+        assert!(secret_settings_changed(
+            &before_changed,
+            &before,
+            Some(&public(&["name"])),
+            Some(&public(&["name", "token"]))
+        ));
+        assert!(!secret_settings_changed(
+            &before,
+            &json!({"name": "new", "password": "v1:a:b", "token": "same"}),
+            Some(&public(&["name", "password", "token"])),
+            Some(&public(&["name", "password", "token"]))
+        ));
+    }
 }

@@ -103,21 +103,28 @@ function signIn(permissions: string[]) {
 	};
 }
 
-beforeEach(async () => {
-	await setup();
-	signIn(['queue:read', 'settings:manage', 'system:tasks']);
+function mockGet(
+	items: CrossSeedItem[] = [rejected],
+	sources: CrossSeedSource[] = [source]
+) {
 	get.mockImplementation((async (path: string) => {
 		if (path === '/api/v1/settings/cross-seed') {
 			return { data: settings, error: undefined, response: { status: 200 } };
 		}
 		if (path === '/api/v1/cross-seeds') {
-			return { data: [rejected], error: undefined, response: { status: 200 } };
+			return { data: items, error: undefined, response: { status: 200 } };
 		}
 		if (path === '/api/v1/cross-seeds/sources') {
-			return { data: [source], error: undefined, response: { status: 200 } };
+			return { data: sources, error: undefined, response: { status: 200 } };
 		}
 		throw new Error(`Unexpected GET ${path}`);
 	}) as never);
+}
+
+beforeEach(async () => {
+	await setup();
+	signIn(['queue:read', 'settings:manage', 'system:tasks']);
+	mockGet();
 	put.mockImplementation((async (_path: string, options?: { body?: unknown }) => {
 		const patch = (options?.body ?? {}) as Partial<CrossSeedSettings>;
 		return {
@@ -172,7 +179,7 @@ describe('CrossSeedPage', () => {
 		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
 		await screen.findByText('Target');
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Scan The Matrix' }));
+		await fireEvent.click(screen.getByRole('button', { name: /Scan The Matrix \(download 11\)/ }));
 		await waitFor(() =>
 			expect(post).toHaveBeenCalledWith('/api/v1/cross-seeds/scan', {
 				body: { downloadId: 11 }
@@ -186,12 +193,81 @@ describe('CrossSeedPage', () => {
 		);
 	});
 
+	it('shows only the settings section to a settings manager', async () => {
+		signIn(['settings:manage']);
+		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
+		await screen.findByRole('heading', { name: 'Settings' });
+		expect(screen.queryByRole('heading', { name: 'Results' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Scan all' })).toBeNull();
+		expect(get).toHaveBeenCalledWith('/api/v1/settings/cross-seed');
+		expect(get).not.toHaveBeenCalledWith('/api/v1/cross-seeds');
+		expect(get).not.toHaveBeenCalledWith('/api/v1/cross-seeds/sources');
+	});
+
+	it('shows the fallback reason for a rejected match without one', async () => {
+		mockGet([{ ...rejected, reason: null }]);
+		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
+		expect(await screen.findByText('No reason recorded')).toBeTruthy();
+	});
+
+	it('gives each scan button a unique label', async () => {
+		mockGet([rejected], [source, { ...source, downloadId: 12 }]);
+		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
+		expect(
+			await screen.findByRole('button', { name: /Scan The Matrix \(download 11\)/ })
+		).toBeTruthy();
+		expect(screen.getByRole('button', { name: /Scan The Matrix \(download 12\)/ })).toBeTruthy();
+	});
+
+	it('shows a 409 setting override error above the form', async () => {
+		put.mockResolvedValueOnce({
+			data: undefined,
+			error: {
+				status: 409,
+				title: 'The environment sets this setting',
+				detail: 'Change UNSEENARR_SETTING_CROSS_SEED_TAG in the environment instead.',
+				code: 'setting_overridden'
+			},
+			response: { status: 409 }
+		} as never);
+		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
+		const tag = await screen.findByLabelText('Tag');
+		await fireEvent.input(tag, { target: { value: 'my-tag' } });
+		const form = screen.getByRole('button', { name: 'Save' }).closest('form');
+		if (!form) throw new Error('The cross-seed settings form did not render.');
+		await fireEvent.submit(form);
+		expect(
+			await screen.findByText(
+				'Change UNSEENARR_SETTING_CROSS_SEED_TAG in the environment instead.'
+			)
+		).toBeTruthy();
+	});
+
+	it('shows a 422 field error next to the field', async () => {
+		put.mockResolvedValueOnce({
+			data: undefined,
+			error: {
+				status: 422,
+				title: 'Validation failed',
+				errors: [{ field: 'tag', message: 'must not contain commas' }]
+			},
+			response: { status: 422 }
+		} as never);
+		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
+		const tag = await screen.findByLabelText('Tag');
+		await fireEvent.input(tag, { target: { value: 'my-tag' } });
+		const form = screen.getByRole('button', { name: 'Save' }).closest('form');
+		if (!form) throw new Error('The cross-seed settings form did not render.');
+		await fireEvent.submit(form);
+		expect(await screen.findByText('must not contain commas')).toBeTruthy();
+	});
+
 	it('hides scan actions without system:tasks and needs an access permission', async () => {
 		signIn(['queue:read']);
 		render(CrossSeedPage, {}, { wrapper: QueryWrapper });
 		await screen.findByText('Target');
 		expect(screen.queryByRole('button', { name: 'Scan all' })).toBeNull();
-		expect(screen.queryByRole('button', { name: 'Scan The Matrix' })).toBeNull();
+		expect(screen.queryByRole('button', { name: /Scan The Matrix/ })).toBeNull();
 
 		const calls = get.mock.calls.length;
 		cleanup();
