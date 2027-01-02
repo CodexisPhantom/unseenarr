@@ -203,7 +203,8 @@ and is cleared when the torrent seeds again or meets its obligation (issue
 client, so a disappeared alert needs a prior sighting. `downloads.seeding_met`
 records that every obligation of the row was met, or that Unseenarr removed
 the torrent itself, so a later disappearance is not reported as an open
-obligation.
+obligation. The `cross_seeds` table carries the same three alert columns for
+a cross-seeded target torrent.
 
 Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
 stored without a show profile before imports and adoption assigned one. An
@@ -428,7 +429,7 @@ Created by migration `m0076_cross_seeding` (issue #746).
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `cross_seed_sources` | `download_id` int PK FK `downloads` cascade, `searched_at` text null, `scanned_at` text null, `created_at` text | index(`scanned_at`) |
-| `cross_seeds` | `id` int PK, `download_client_id` int null FK `download_clients` set null, `source_download_id` int null FK `downloads` set null, `source_indexer_id` int null FK `indexers` set null, `target_indexer_id` int null FK `indexers` set null, `source_hash` text, `source_release_title` text, `target_indexer_name` text, `target_guid` text, `target_release_title` text, `target_info_hash` text null, `target_save_path` text null, `match_kind` text null (`exact`, `renamed`, `partial`, `no match`), `state` text (`adding`, `seeding`, `incomplete`, `rejected`, `failed`), `reason` text null, `seed_obligation` json null, `created_at`, `updated_at` | unique(`download_client_id`, `source_hash`, `target_indexer_id`, `target_guid`); index(`state`); index(`download_client_id`, `source_hash`) |
+| `cross_seeds` | `id` int PK, `download_client_id` int null FK `download_clients` set null, `source_download_id` int null FK `downloads` set null, `source_indexer_id` int null FK `indexers` set null, `target_indexer_id` int null FK `indexers` set null, `source_hash` text, `source_release_title` text, `target_indexer_name` text, `target_guid` text, `target_release_title` text, `target_info_hash` text null, `target_save_path` text null, `match_kind` text null (`exact`, `renamed`, `partial`, `no match`), `state` text (`adding`, `seeding`, `incomplete`, `rejected`, `failed`), `reason` text null, `seed_obligation` json null, `seeding_alert` text null, `seeding_seen` bool default false, `seeding_met` bool default false, `created_at`, `updated_at` | unique(`download_client_id`, `source_hash`, `target_indexer_id`, `target_guid`); index(`state`); index(`download_client_id`, `source_hash`) |
 
 `cross_seed_sources` records when a completed source download had its
 completion search and when the slow scheduled scan last visited it.
@@ -436,7 +437,9 @@ completion search and when the slow scheduled scan last visited it.
 is written before the stopped add so a restart can settle the recheck, and
 its unique key makes a checked release one row that is never fetched again.
 `seed_obligation` stores the target tracker obligation as JSON with the same
-shape as `downloads.seed_obligation`.
+shape as `downloads.seed_obligation`. `seeding_alert`, `seeding_seen` and
+`seeding_met` hold the same alert state as on `downloads`, for the seeding
+page and its notification sweep.
 
 ## Subtitle tables (M10)
 

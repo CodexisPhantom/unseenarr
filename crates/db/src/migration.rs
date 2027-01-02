@@ -5152,6 +5152,9 @@ CREATE TABLE IF NOT EXISTS cross_seeds (
     state text NOT NULL CHECK (state IN ('adding', 'seeding', 'incomplete', 'rejected', 'failed')),
     reason text,
     seed_obligation json,
+    seeding_alert text,
+    seeding_seen boolean NOT NULL DEFAULT FALSE,
+    seeding_met boolean NOT NULL DEFAULT FALSE,
     created_at text NOT NULL,
     updated_at text NOT NULL
 );

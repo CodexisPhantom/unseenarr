@@ -321,8 +321,10 @@ requested delete left the item in the client.
 
 `GET /api/v1/seeding` (`queue:read`) lists the torrents Unseenarr added that
 still have a stored seeding obligation, live from their qBittorrent clients.
-Rows are scoped to the caller's libraries. Each item carries the movie or
-show, release title, client and indexer names, the client-reported `ratio` and
+Rows are scoped to the caller's libraries. A cross-seeded target appears with
+its target release title, target indexer and target hash, not the source
+torrent's fields. Each item carries the movie or show, release title, client
+and indexer names, the client-reported `ratio` and
 `seedingTimeSeconds`, the obligation minimums (`minimumRatio`,
 `minimumSeedTimeSeconds`, `rule`), what is left (`remainingRatio`,
 `remainingSeedTimeSeconds`), the raw `torrentState` and a `status`:
@@ -339,7 +341,8 @@ The optional `status` query filter accepts `open`, `met`, `atRisk` or
 reports the torrent complete and seeding or stopped after seeding, as for
 seeding obligations. Torrents that Unseenarr did not add are not listed.
 
-The download poller checks imported torrents with an obligation on every poll.
+The download poller checks imported torrents and cross-seeded targets in the
+`seeding` state with an obligation on every poll.
 When the client reports every obligation of a torrent met, the poller stores
 that fact before any automatic removal can delete the torrent; the page keeps
 showing `met` while the torrent is still in the client, and the torrent leaves

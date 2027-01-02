@@ -111,12 +111,13 @@ impl SeedingGroup {
 
 /// A group of rows with the same client item, in first-seen order.
 pub(crate) fn group_seeding_rows(rows: Vec<SeedingDownload>) -> Vec<SeedingGroup> {
-    let mut order: Vec<(i32, String)> = Vec::new();
-    let mut groups: HashMap<(i32, String), Vec<SeedingDownload>> = HashMap::new();
+    let mut order: Vec<(i32, String, bool)> = Vec::new();
+    let mut groups: HashMap<(i32, String, bool), Vec<SeedingDownload>> = HashMap::new();
     for row in rows {
         let key = (
             row.client.id,
             db::downloads::client_item_key(&row.client.kind, &row.download.client_download_id),
+            row.cross_seed,
         );
         if !groups.contains_key(&key) {
             order.push(key.clone());
@@ -441,6 +442,7 @@ pub(crate) async fn check_alerts(
             &group.representative.client.kind,
             &group.representative.download.client_download_id,
         );
+        let cross_seed = group.representative.cross_seed;
         let live = match torrents_by_client.get(&client_id) {
             Some(Some(live)) => live,
             _ => continue,
@@ -448,7 +450,12 @@ pub(crate) async fn check_alerts(
         if let Some(torrent) = live.get(&key) {
             if group.met {
                 if !group.seen {
-                    match db::downloads::mark_seeding_seen(&state.db, &group.row_ids).await {
+                    let saved = if cross_seed {
+                        db::cross_seeds::mark_seeding_seen(&state.db, &group.row_ids).await
+                    } else {
+                        db::downloads::mark_seeding_seen(&state.db, &group.row_ids).await
+                    };
+                    match saved {
                         Ok(()) => group.seen = true,
                         Err(error) => tracing::warn!(
                             client_id,
@@ -459,7 +466,12 @@ pub(crate) async fn check_alerts(
                     }
                 }
             } else if group.is_met_by(torrent) {
-                match db::downloads::mark_seeding_met(&state.db, &group.row_ids).await {
+                let saved = if cross_seed {
+                    db::cross_seeds::mark_seeding_met(&state.db, &group.row_ids).await
+                } else {
+                    db::downloads::mark_seeding_met(&state.db, &group.row_ids).await
+                };
+                match saved {
                     Ok(()) => {
                         group.seen = true;
                         group.met = true;
@@ -475,7 +487,12 @@ pub(crate) async fn check_alerts(
                     }
                 }
             } else if !group.seen {
-                match db::downloads::mark_seeding_seen(&state.db, &group.row_ids).await {
+                let saved = if cross_seed {
+                    db::cross_seeds::mark_seeding_seen(&state.db, &group.row_ids).await
+                } else {
+                    db::downloads::mark_seeding_seen(&state.db, &group.row_ids).await
+                };
+                match saved {
                     Ok(()) => group.seen = true,
                     Err(error) => tracing::warn!(
                         client_id,
@@ -493,15 +510,25 @@ pub(crate) async fn check_alerts(
             if current == Some(event) {
                 continue;
             }
-            if let Err(error) = db::downloads::set_seeding_alert(&state.db, id, Some(event)).await {
+            let saved = if cross_seed {
+                db::cross_seeds::set_seeding_alert(&state.db, id, Some(event)).await
+            } else {
+                db::downloads::set_seeding_alert(&state.db, id, Some(event)).await
+            };
+            if let Err(error) = saved {
                 tracing::warn!(download_id = id, %error, "could not store the seeding alert");
                 continue;
             }
             crate::notifications::notify(state, event, alert_payload(&group, &evaluation)).await;
-        } else if current.is_some()
-            && let Err(error) = db::downloads::set_seeding_alert(&state.db, id, None).await
-        {
-            tracing::warn!(download_id = id, %error, "could not clear the seeding alert");
+        } else if current.is_some() {
+            let saved = if cross_seed {
+                db::cross_seeds::set_seeding_alert(&state.db, id, None).await
+            } else {
+                db::downloads::set_seeding_alert(&state.db, id, None).await
+            };
+            if let Err(error) = saved {
+                tracing::warn!(download_id = id, %error, "could not clear the seeding alert");
+            }
         }
     }
     failed_met

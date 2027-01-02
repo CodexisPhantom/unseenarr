@@ -3,14 +3,17 @@
 
 use std::collections::HashMap;
 
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
     Set, SqlErr,
 };
 use unseenarr_core::seed_obligation::SeedObligation;
 
-use crate::entities::{cross_seed_sources, cross_seeds, downloads};
+use crate::downloads::SeedingDownload;
+use crate::entities::{
+    cross_seed_sources, cross_seeds, download_clients, downloads, movies, shows,
+};
 
 /// What a source download has been searched or scanned for.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -263,4 +266,168 @@ pub fn stored_seed_obligation(row: &cross_seeds::Model) -> Result<Option<SeedObl
     serde_json::from_value::<SeedObligation>(value.clone())
         .map(Some)
         .map_err(failed)
+}
+
+/// Cross-seeded torrents in the client with a stored seeding obligation, in
+/// the form the seeding page and its alert sweep use.
+pub async fn list_seeding_for_clients(
+    db: &DatabaseConnection,
+    client_ids: &[i32],
+) -> Result<Vec<SeedingDownload>, DbErr> {
+    if client_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client_map: HashMap<i32, download_clients::Model> = download_clients::Entity::find()
+        .filter(download_clients::Column::Id.is_in(client_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|client| (client.id, client))
+        .collect();
+    let rows = cross_seeds::Entity::find()
+        .filter(cross_seeds::Column::State.eq("seeding"))
+        .filter(cross_seeds::Column::SeedObligation.is_not_null())
+        .filter(cross_seeds::Column::TargetInfoHash.is_not_null())
+        .filter(cross_seeds::Column::DownloadClientId.is_in(client_ids.iter().copied()))
+        .order_by_asc(cross_seeds::Column::Id)
+        .all(db)
+        .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source_ids: Vec<i32> = rows
+        .iter()
+        .filter_map(|row| row.source_download_id)
+        .collect();
+    let source_map: HashMap<i32, downloads::Model> = if source_ids.is_empty() {
+        HashMap::new()
+    } else {
+        downloads::Entity::find()
+            .filter(downloads::Column::Id.is_in(source_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|download| (download.id, download))
+            .collect()
+    };
+    let movie_ids: Vec<i32> = source_map.values().filter_map(|row| row.movie_id).collect();
+    let movie_map: HashMap<i32, movies::Model> = if movie_ids.is_empty() {
+        HashMap::new()
+    } else {
+        movies::Entity::find()
+            .filter(movies::Column::Id.is_in(movie_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|movie| (movie.id, movie))
+            .collect()
+    };
+    let show_ids: Vec<i32> = source_map.values().filter_map(|row| row.show_id).collect();
+    let show_map: HashMap<i32, shows::Model> = if show_ids.is_empty() {
+        HashMap::new()
+    } else {
+        shows::Entity::find()
+            .filter(shows::Column::Id.is_in(show_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|show| (show.id, show))
+            .collect()
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let source = row.source_download_id.and_then(|id| source_map.get(&id))?;
+            let client = row
+                .download_client_id
+                .and_then(|id| client_map.get(&id).cloned())?;
+            let target_hash = row.target_info_hash.clone()?;
+            let (movie_id, show_id, title, year, root_folder_id) =
+                if let Some(movie_id) = source.movie_id {
+                    let movie = movie_map.get(&movie_id)?;
+                    (
+                        Some(movie.id),
+                        None,
+                        movie.title.clone(),
+                        movie.year,
+                        movie.root_folder_id,
+                    )
+                } else {
+                    let show = show_map.get(&source.show_id?)?;
+                    (
+                        None,
+                        Some(show.id),
+                        show.title.clone(),
+                        show.year,
+                        show.root_folder_id,
+                    )
+                };
+            let mut download = source.clone();
+            download.id = row.id;
+            download.download_client_id = row.download_client_id;
+            download.client_download_id = target_hash;
+            download.release_title = row.target_release_title.clone();
+            download.indexer_id = row.target_indexer_id;
+            download.seed_obligation = row.seed_obligation.clone();
+            download.seeding_alert = row.seeding_alert.clone();
+            download.seeding_seen = row.seeding_seen;
+            download.seeding_met = row.seeding_met;
+            download.state = "imported".to_owned();
+            Some(SeedingDownload {
+                download,
+                client,
+                movie_id,
+                show_id,
+                title,
+                year,
+                root_folder_id,
+                indexer_name: Some(row.target_indexer_name),
+                cross_seed: true,
+            })
+        })
+        .collect())
+}
+
+/// Stores the seeding alert last sent for a cross-seed row, or clears it.
+pub async fn set_seeding_alert(
+    db: &DatabaseConnection,
+    id: i32,
+    alert: Option<&str>,
+) -> Result<(), DbErr> {
+    cross_seeds::Entity::update_many()
+        .col_expr(
+            cross_seeds::Column::SeedingAlert,
+            Expr::value(alert.map(str::to_owned)),
+        )
+        .filter(cross_seeds::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Records that a sweep saw these cross-seed torrents in the client.
+pub async fn mark_seeding_seen(db: &DatabaseConnection, ids: &[i32]) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    cross_seeds::Entity::update_many()
+        .col_expr(cross_seeds::Column::SeedingSeen, Expr::value(true))
+        .filter(cross_seeds::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Records that the client reported every obligation of these cross-seeds met.
+pub async fn mark_seeding_met(db: &DatabaseConnection, ids: &[i32]) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    cross_seeds::Entity::update_many()
+        .col_expr(cross_seeds::Column::SeedingSeen, Expr::value(true))
+        .col_expr(cross_seeds::Column::SeedingMet, Expr::value(true))
+        .filter(cross_seeds::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
 }

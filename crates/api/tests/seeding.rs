@@ -16,13 +16,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::seed_obligation::{SeedObligation, SeedRule};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
 const PASSWORD: &str = "correct horse";
 const HASH: &str = "8c212779b4abde7c6bc608063a0d008b7e40ce32";
+const TARGET_HASH: &str = "a805d0e7b651acc7a53443c25e96ca80e1c41e30";
 const CATEGORY: &str = "unseenarr";
 
 struct App {
@@ -215,6 +216,7 @@ impl App {
                 enable_rss: true,
                 enable_automatic_search: true,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )
@@ -286,6 +288,64 @@ impl App {
         .id
     }
 
+    async fn source_download(&self, movie_id: i32, client_id: i32, indexer_id: i32) -> i32 {
+        db::downloads::create(
+            &self.state.db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: Some(indexer_id),
+                download_client_id: Some(client_id),
+                client_download_id: HASH.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "imported".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cross_seed(
+        &self,
+        source_download_id: i32,
+        client_id: i32,
+        target_indexer_id: i32,
+        target_hash: &str,
+        target_title: &str,
+        obligation: &SeedObligation,
+        state: &str,
+    ) -> i32 {
+        db::cross_seeds::insert_checked(
+            &self.state.db,
+            db::cross_seeds::NewCrossSeed {
+                download_client_id: Some(client_id),
+                source_download_id: Some(source_download_id),
+                source_indexer_id: None,
+                target_indexer_id: Some(target_indexer_id),
+                source_hash: HASH.into(),
+                source_release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                target_indexer_name: "Target".into(),
+                target_guid: format!("guid-{target_hash}"),
+                target_release_title: target_title.into(),
+                target_info_hash: Some(target_hash.into()),
+                target_save_path: None,
+                match_kind: Some("exact".into()),
+                state: state.into(),
+                reason: None,
+                seed_obligation: Some(obligation.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the cross-seed row")
+        .id
+    }
+
     async fn add_target(&self, hook_url: &str) {
         let (status, reply) = self
             .owner(
@@ -315,10 +375,17 @@ async fn mount_qb_login(server: &MockServer) {
         .await;
 }
 
-fn torrent(state: &str, ratio: f64, seeding_time: i64) -> Value {
-    json!([{
-        "hash": HASH,
-        "name": "The.Matrix.1999.1080p.BluRay",
+fn torrent_entry(
+    hash: &str,
+    name: &str,
+    state: &str,
+    ratio: f64,
+    seeding_time: i64,
+    content_path: &str,
+) -> Value {
+    json!({
+        "hash": hash,
+        "name": name,
         "category": CATEGORY,
         "state": state,
         "progress": 1.0,
@@ -330,13 +397,31 @@ fn torrent(state: &str, ratio: f64, seeding_time: i64) -> Value {
         "seeding_time": seeding_time,
         "ratio_limit": -1.0,
         "seeding_time_limit": -1,
-    }])
+        "save_path": "/downloads",
+        "content_path": content_path,
+    })
+}
+
+fn torrent(state: &str, ratio: f64, seeding_time: i64) -> Value {
+    json!([torrent_entry(
+        HASH,
+        "The.Matrix.1999.1080p.BluRay",
+        state,
+        ratio,
+        seeding_time,
+        "/downloads/The.Matrix.1999.1080p.BluRay",
+    )])
 }
 
 async fn mount_torrents(server: &MockServer, body: Value) {
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
         .and(query_param("category", CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(server)
         .await;
@@ -1027,5 +1112,230 @@ async fn queue_removal_of_a_shared_item_does_not_alert_the_seeding_page() {
     let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!([]));
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn seeding_page_shows_a_cross_seeded_torrent_with_its_own_details() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let movie_id = app.seed_movie().await;
+    let source_indexer = app.create_indexer("Source").await;
+    let target_indexer = app.create_indexer("Target").await;
+    let client_id = app.qb_client(&server.uri()).await;
+    let source_id = app
+        .source_download(movie_id, client_id, source_indexer)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    app.cross_seed(
+        source_id,
+        client_id,
+        target_indexer,
+        TARGET_HASH,
+        "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+        &obligation,
+        "seeding",
+    )
+    .await;
+    mount_torrents(
+        &server,
+        json!([torrent_entry(
+            TARGET_HASH,
+            "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+            "uploading",
+            0.5,
+            1800,
+            "/downloads/The.Matrix.1999.1080p.BluRay",
+        )]),
+    )
+    .await;
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().expect("a list of seeding items");
+    assert_eq!(items.len(), 1, "{body}");
+    let item = &items[0];
+    assert_eq!(item["torrentHash"], json!(TARGET_HASH));
+    assert_eq!(
+        item["releaseTitle"],
+        json!("The.Matrix.1999.2160p.BluRay.x265-TARGET")
+    );
+    assert_eq!(item["movieId"], json!(movie_id));
+    assert_eq!(item["indexerId"], json!(target_indexer));
+    assert_eq!(item["indexerName"], json!("Target"));
+    assert_eq!(item["status"], json!("open"));
+    assert_eq!(item["minimumRatio"], json!(1.5));
+    assert_eq!(item["remainingRatio"], json!(1.0));
+    assert_eq!(item["seedingTimeSeconds"], json!(1800));
+}
+
+#[tokio::test]
+async fn a_cross_seed_still_adding_does_not_show_or_alert() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let movie_id = app.seed_movie().await;
+    let source_indexer = app.create_indexer("Source").await;
+    let target_indexer = app.create_indexer("Target").await;
+    let client_id = app.qb_client(&server.uri()).await;
+    let source_id = app
+        .source_download(movie_id, client_id, source_indexer)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    app.cross_seed(
+        source_id,
+        client_id,
+        target_indexer,
+        TARGET_HASH,
+        "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+        &obligation,
+        "adding",
+    )
+    .await;
+    // The target torrent is still stopped while its recheck runs.
+    mount_torrents(
+        &server,
+        json!([torrent_entry(
+            TARGET_HASH,
+            "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+            "pausedUP",
+            0.0,
+            0,
+            "/downloads/The.Matrix.1999.1080p.BluRay",
+        )]),
+    )
+    .await;
+
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a torrent still being added raises no false alert"
+    );
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
+    hook.verify().await;
+}
+
+#[tokio::test]
+async fn sweep_keeps_a_cross_seed_target_and_raises_no_alert_for_the_source() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let movie_id = app.seed_movie().await;
+    let source_indexer = app.create_indexer("Source").await;
+    let target_indexer = app.create_indexer("Target").await;
+    let client_id = app
+        .qb_client_with_remove_completed(&server.uri(), true)
+        .await;
+    let source_obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let source_id = app
+        .download(movie_id, client_id, source_indexer, &source_obligation)
+        .await;
+    let target_obligation =
+        SeedObligation::new(Some(2.0), Some(7200), SeedRule::Both).expect("obligation");
+    app.cross_seed(
+        source_id,
+        client_id,
+        target_indexer,
+        TARGET_HASH,
+        "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+        &target_obligation,
+        "seeding",
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains(HASH))
+        .and(body_string_contains("deleteFiles=false"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut source_torrent = torrent_entry(
+        HASH,
+        "The.Matrix.1999.1080p.BluRay",
+        "stoppedUP",
+        1.5,
+        7200,
+        "/downloads/Shared",
+    );
+    source_torrent["ratio_limit"] = json!(1.0);
+    mount_torrents(
+        &server,
+        json!([
+            source_torrent,
+            torrent_entry(
+                TARGET_HASH,
+                "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+                "uploading",
+                0.5,
+                1800,
+                "/downloads/Shared",
+            ),
+        ]),
+    )
+    .await;
+
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "removing the met source raises no alert"
+    );
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_torrents(
+        &server,
+        json!([torrent_entry(
+            TARGET_HASH,
+            "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+            "uploading",
+            0.5,
+            1800,
+            "/downloads/Shared",
+        )]),
+    )
+    .await;
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().expect("a list of seeding items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["torrentHash"], json!(TARGET_HASH));
+    assert_eq!(
+        items[0]["releaseTitle"],
+        json!("The.Matrix.1999.2160p.BluRay.x265-TARGET")
+    );
+    assert_eq!(items[0]["indexerName"], json!("Target"));
+    assert_eq!(items[0]["status"], json!("open"));
     hook.verify().await;
 }

@@ -318,7 +318,10 @@ Rules:
   later run can check it.
 - The target release's seeding obligation is stored on the cross-seed row and
   the target indexer's share limits are sent to qBittorrent. The obligation
-  uses the same feed, definition and indexer rules as a normal grab.
+  uses the same feed, definition and indexer rules as a normal grab. The
+  target appears on the seeding page with its own release title, indexer and
+  hash once its state is `seeding`, and its alert state is recorded on the
+  cross-seed row.
 
 ## TV (M7)
 

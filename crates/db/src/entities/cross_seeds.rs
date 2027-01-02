@@ -26,6 +26,11 @@ pub struct Model {
     pub reason: Option<String>,
     /// Seeding obligation of the target torrent, stored at add time.
     pub seed_obligation: Option<Json>,
+    /// Seeding alert state of the target torrent (issue #739), as for a
+    /// download row.
+    pub seeding_alert: Option<String>,
+    pub seeding_seen: bool,
+    pub seeding_met: bool,
     pub created_at: String,
     pub updated_at: String,
 }

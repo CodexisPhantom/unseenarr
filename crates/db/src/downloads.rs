@@ -796,6 +796,8 @@ pub struct SeedingDownload {
     pub year: i32,
     pub root_folder_id: i32,
     pub indexer_name: Option<String>,
+    /// True for a cross-seeded target whose row lives in `cross_seeds`.
+    pub cross_seed: bool,
 }
 
 /// Every imported download with a stored seeding obligation for the given
@@ -823,7 +825,7 @@ pub async fn list_seeding_for_clients(
         .all(db)
         .await?;
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return crate::cross_seeds::list_seeding_for_clients(db, client_ids).await;
     }
     let item_key = |row: &downloads::Model| {
         let key = match row
@@ -849,7 +851,7 @@ pub async fn list_seeding_for_clients(
         .filter(|row| !in_use.contains(&item_key(row)))
         .collect();
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return crate::cross_seeds::list_seeding_for_clients(db, client_ids).await;
     }
 
     let movie_ids: Vec<i32> = rows.iter().filter_map(|row| row.movie_id).collect();
@@ -909,6 +911,7 @@ pub async fn list_seeding_for_clients(
                     year: movie.year,
                     root_folder_id: movie.root_folder_id,
                     indexer_name,
+                    cross_seed: false,
                 });
             }
             let show = show_map.get(&download.show_id?)?;
@@ -921,8 +924,10 @@ pub async fn list_seeding_for_clients(
                 year: show.year,
                 root_folder_id: show.root_folder_id,
                 indexer_name,
+                cross_seed: false,
             })
         })
+        .chain(crate::cross_seeds::list_seeding_for_clients(db, client_ids).await?)
         .collect())
 }
 
