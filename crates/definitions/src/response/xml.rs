@@ -403,7 +403,7 @@ pub(super) fn error_engine(state: &ParseState<'_>, text: &str) -> Result<XmlEngi
 
 pub(super) fn error(
     state: &mut ParseState<'_>,
-    mut engine: &mut XmlEngine,
+    engine: &mut XmlEngine,
     block: &crate::model::ErrorBlock,
 ) -> Result<Option<String>, ResponseError> {
     let base = state.base.clone();
@@ -430,7 +430,7 @@ pub(super) fn error(
     };
     if let Some(message_block) = &block.message {
         let value = eval_xml_block(
-            &mut engine,
+            engine,
             state,
             root_id,
             message_block,

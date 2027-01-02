@@ -250,7 +250,7 @@ pub(super) fn error_engine(
 
 pub(super) fn error(
     state: &mut ParseState<'_>,
-    mut engine: &mut HtmlEngine,
+    engine: &mut HtmlEngine,
     block: &crate::model::ErrorBlock,
 ) -> Result<Option<String>, ResponseError> {
     let base = state.base.clone();
@@ -270,7 +270,7 @@ pub(super) fn error(
     let root_node = engine.doc.tree.root().id();
     if let Some(message_block) = &block.message {
         let value = eval_html_block(
-            &mut engine,
+            engine,
             state,
             root_node,
             message_block,
