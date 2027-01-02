@@ -7,7 +7,7 @@ use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{role_permissions, roles, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Builder, Secret};
 use tower::ServiceExt;
 
 const HOST: &str = "unseenarr.test";
@@ -221,18 +221,12 @@ fn totp_code(uri: &str) -> String {
         .split('&')
         .next()
         .unwrap();
-    TOTP::new(
-        Algorithm::SHA1,
-        6,
-        1,
-        30,
-        Secret::Encoded(secret.to_owned()).to_bytes().unwrap(),
-        None,
-        String::new(),
-    )
-    .unwrap()
-    .generate_current()
-    .unwrap()
+    Builder::new()
+        .with_secret(Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap()
+        .generate_current()
+        .to_string()
 }
 
 fn actions(log: &Value) -> Vec<&str> {

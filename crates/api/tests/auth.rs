@@ -6,7 +6,7 @@ use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, Q
 use db::auth_schema::{account, passkey, session, two_factor, user};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Builder, Secret};
 use tower::ServiceExt;
 
 const HOST: &str = "unseenarr.test";
@@ -189,17 +189,11 @@ impl App {
             .split('&')
             .next()
             .unwrap();
-        let totp = TOTP::new(
-            Algorithm::SHA1,
-            6,
-            1,
-            30,
-            Secret::Encoded(secret.to_owned()).to_bytes().unwrap(),
-            None,
-            String::new(),
-        )
-        .unwrap();
-        let code = totp.generate_current().unwrap();
+        let totp = Builder::new()
+            .with_secret(Secret::try_from_base32(secret).unwrap())
+            .build()
+            .unwrap();
+        let code = totp.generate_current().to_string();
         let reply = self
             .post(
                 "/api/auth/two-factor/verify-totp",
