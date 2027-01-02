@@ -1025,8 +1025,9 @@ stored them. Sonarr gets TV categories in `categories` and 5070 in
 Torznab feeds, not on Newznab. Apps mask `apiKey` as `********` on GET; the
 sync treats that as equal to the stored key. A 400 validation error on a
 write is retried once with `forceSave=true`, except a name validation error.
-Tests use the recorded answers in `fixtures/indexer_sync/` and a fake app
-that masks keys and drops unknown fields, never a real app.
+Tests use the indexer list fixtures in `fixtures/indexer_sync/`, shaped from
+the Radarr and Sonarr recorded fixtures, and a fake app that masks keys and
+drops unknown fields, never a real app.
 [14-compatibility.md](14-compatibility.md) section F describes the
 ownership, takeover preview and idempotence rules.
 
