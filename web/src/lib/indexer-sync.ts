@@ -8,9 +8,17 @@ export type SyncReport = components['schemas']['SyncReport'];
 export type BulkSyncReport = components['schemas']['BulkSyncReport'];
 export type TakeoverPreview = components['schemas']['TakeoverPreview'];
 export type TakeoverCandidate = components['schemas']['TakeoverCandidate'];
+export type TakeoverRequest = components['schemas']['TakeoverRequest'];
 export type TakeoverReport = components['schemas']['TakeoverReport'];
 
-export type AppKind = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
+export type AppKind =
+  | 'radarr'
+  | 'sonarr'
+  | 'lidarr'
+  | 'readarr'
+  | 'whisparr'
+  | 'mylar3'
+  | 'lazylibrarian';
 export type SyncLevel = 'off' | 'add_remove' | 'full';
 
 export const APP_KINDS: readonly { value: AppKind; label: string; defaultCategories: number[] }[] = [
@@ -38,6 +46,16 @@ export const APP_KINDS: readonly { value: AppKind; label: string; defaultCategor
     value: 'whisparr',
     label: 'Whisparr',
     defaultCategories: [6000, 6010, 6020, 6030, 6040, 6045, 6050, 6070, 6080, 6090]
+  },
+  {
+    value: 'mylar3',
+    label: 'Mylar3',
+    defaultCategories: [7030]
+  },
+  {
+    value: 'lazylibrarian',
+    label: 'LazyLibrarian',
+    defaultCategories: [3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060]
   }
 ];
 
@@ -249,6 +267,26 @@ export function bulkSyncResults(report: BulkSyncReport): SyncResultRow[] {
       ? syncReportText(app.report)
       : app.error ?? 'The sync failed.'
   }));
+}
+
+/** A stable selection id for a takeover candidate in any app kind. */
+export function takeoverCandidateId(candidate: TakeoverCandidate): string {
+  return candidate.appIndexerKey ?? String(candidate.appIndexerId);
+}
+
+/** The takeover request body for the selected candidate ids. */
+export function takeoverRequestBody(
+  candidates: readonly TakeoverCandidate[],
+  selected: readonly string[]
+): TakeoverRequest {
+  const chosen = candidates.filter((candidate) =>
+    selected.includes(takeoverCandidateId(candidate))
+  );
+  const keys = chosen
+    .map((candidate) => candidate.appIndexerKey)
+    .filter((key): key is string => Boolean(key));
+  if (keys.length > 0) return { appIndexerKeys: keys };
+  return { appIndexerIds: chosen.map((candidate) => candidate.appIndexerId) };
 }
 
 /** One line after a takeover. */

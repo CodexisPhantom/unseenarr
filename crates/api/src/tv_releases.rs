@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use chrono::Utc;
-use db::secret::decrypt;
 use serde::Serialize;
 use tokio::task::JoinSet;
 use unseenarr_core::custom_format::{
@@ -762,7 +761,7 @@ pub(crate) async fn search_tv(
                 ordered_errors.push((order, IndexerSearchError::backed_off(model, message)));
                 continue;
             }
-            let api_key = match decrypt(&state.secrets, &model.api_key) {
+            let api_key = match crate::indexer_factory::api_key(&state, model) {
                 Ok(key) => key,
                 Err(_) => {
                     let message = "The stored API key cannot be read; enter it again";

@@ -419,7 +419,8 @@ describe('events', () => {
 				eta: 90,
 				state: 'downloading',
 				error: null,
-				grabbedAt: '2026-11-26T00:00:00.000Z'
+				grabbedAt: '2026-11-26T00:00:00.000Z',
+				relatedCrossSeeds: []
 			}
 		];
 		let cached = queue;

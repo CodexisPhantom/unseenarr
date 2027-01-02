@@ -253,6 +253,21 @@ pub async fn list_all(db: &DatabaseConnection) -> Result<Vec<cross_seeds::Model>
         .await
 }
 
+/// Every cross-seed row of the given source downloads, oldest first.
+pub async fn list_for_source_downloads(
+    db: &DatabaseConnection,
+    source_download_ids: &[i32],
+) -> Result<Vec<cross_seeds::Model>, DbErr> {
+    if source_download_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    cross_seeds::Entity::find()
+        .filter(cross_seeds::Column::SourceDownloadId.is_in(source_download_ids.iter().copied()))
+        .order_by_asc(cross_seeds::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Cross-seeded torrents in the client with a stored seeding obligation, in
 /// the form the seeding page and its alert sweep use.
 pub async fn list_seeding_for_clients(
@@ -368,6 +383,8 @@ pub async fn list_seeding_for_clients(
                 root_folder_id,
                 indexer_name: Some(row.target_indexer_name),
                 cross_seed: true,
+                source_download_id: row.source_download_id,
+                source_hash: row.source_hash.to_ascii_lowercase(),
             })
         })
         .collect())

@@ -83,7 +83,7 @@ fn check(name: &str) -> Result<(), DbErr> {
 }
 
 async fn upsert(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     name: &str,
     value: serde_json::Value,
 ) -> Result<(), DbErr> {
@@ -153,7 +153,7 @@ pub async fn get_string(db: &DatabaseConnection, name: &str) -> Result<Option<St
 
 /// Stores a plain text setting, replacing the previous value. A secret key
 /// is refused: [`set_secret`] writes those.
-pub async fn set_string(db: &DatabaseConnection, name: &str, value: &str) -> Result<(), DbErr> {
+pub async fn set_string(db: &impl ConnectionTrait, name: &str, value: &str) -> Result<(), DbErr> {
     refuse_secret(name)?;
     upsert(db, name, serde_json::Value::String(value.to_owned())).await
 }
@@ -165,7 +165,7 @@ pub async fn get_bool(db: &DatabaseConnection, name: &str) -> Result<Option<bool
 }
 
 /// Stores a yes/no setting, replacing the previous value.
-pub async fn set_bool(db: &DatabaseConnection, name: &str, value: bool) -> Result<(), DbErr> {
+pub async fn set_bool(db: &impl ConnectionTrait, name: &str, value: bool) -> Result<(), DbErr> {
     refuse_secret(name)?;
     upsert(db, name, serde_json::Value::Bool(value)).await
 }
@@ -177,7 +177,7 @@ pub async fn get_i64(db: &impl ConnectionTrait, name: &str) -> Result<Option<i64
 }
 
 /// Stores a whole-number setting, replacing the previous value.
-pub async fn set_i64(db: &DatabaseConnection, name: &str, value: i64) -> Result<(), DbErr> {
+pub async fn set_i64(db: &impl ConnectionTrait, name: &str, value: i64) -> Result<(), DbErr> {
     refuse_secret(name)?;
     upsert(db, name, serde_json::Value::from(value)).await
 }

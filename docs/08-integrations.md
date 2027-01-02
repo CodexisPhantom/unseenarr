@@ -455,7 +455,45 @@ an entry and pass the outbound URL check; a proxy does not bypass either.
 Error text and logs scrub secret settings, secret query parameters from the
 request and answer URLs, and values of custom headers whose name is secret.
 Other custom header values are not scrubbed. A definition with a login block
-is refused until issue #716, and resolving download pages is issue #711.
+is refused until issue #716.
+
+Download pages resolve at grab time, not during search (issue #711). When a
+definition has a `download` block, the release's download link is the page URL.
+The engine sets `.DownloadUri` from that URL and renders download headers with
+those variables. A `before` request runs first, with a path template or a
+`pathselector` read from the download page, its own method, inputs and
+`queryseparator`. `download.infohash` reads a hash and title from the before
+response when `usebeforeresponse` is set, otherwise from the download page, and
+builds a magnet link. `download.selectors` are tried in order on the download
+page, and the first matching link resolves against the page URL. A missing
+selector fails the grab with a message that names the indexer. Every request,
+resolved link and redirect passes the host allowlist and outbound URL check.
+Definitions whose links already point to the file need no `download` block.
+
+## Saved definition indexers (issue #713)
+
+A Cardigann indexer row carries a `definition_id`, a base URL and a JSON
+`settings` object. The setup routes validate the settings against the stored
+definition before saving or testing: every key must be an input field, text
+and password fields without a default are required, select values must be
+one of the definition's options and checkbox values are boolean. A missing
+required value answers 422 and names `settings.<name>`. The settings a user
+supplies are stored; defaults stay in the definition.
+
+Secret settings are password fields and names that look like secrets
+(`password`, `apikey`, `token`, `cookie`, `secret` and similar). Their values
+are encrypted at rest with the ADR 0011 key and never appear in a response,
+audit row, log line or `Debug` output. A response lists only non-secret
+settings. Omitting a secret on update keeps its stored ciphertext. The
+engine and the test route decrypt the stored settings before building the
+definition indexer.
+
+If a supplied or stored base URL matches one of the definition's
+`legacylinks`, creating or updating the indexer moves it to the current
+first link in `links`; the engine also resolves a legacy base URL when it
+builds the client. A backup is a copy of the database and holds the
+encrypted settings, so a restore with the same `UNSEENARR_SECRET` keeps
+definition indexers working.
 
 ## Prowlarr per-indexer feeds (issue #731)
 
@@ -712,7 +750,14 @@ Rules of the client in `core` (`qbittorrent.rs`):
 Completed torrents added by Unseenarr are matched on the other enabled
 indexers with `enable_cross_seed` on, using their search results when a
 download completes, RSS results for older downloads, and the slow scheduled
-scan `cross_seed.scan` (every six hours, up to five source torrents per run).
+scan `cross_seed.scan` (every six hours, up to five source torrents per run;
+the interval is `tasks.cross_seed_scan_interval_hours`). The global
+`cross_seed.enabled` switch gates all of them; turning it off leaves existing
+torrents and rows unchanged. `cross_seed.categories`, when set, replaces the
+target indexer's categories in cross-seed searches. The web UI shows the
+settings, the match list with each reason, and a scan action for one source or
+every source.
+
 The download poll and RSS sync only queue the work for one background worker
 and return at once. The worker stops with shutdown. The completion search
 covers only source downloads whose `completed_at` is at or after the target
@@ -728,7 +773,8 @@ tolerated because the file match and the recheck still decide.
 
 Only an `exact` or `renamed` match continues. The torrent is uploaded stopped
 with `add_existing_stopped` on top of the existing files with `contentLayout`
-`NoSubfolder` and the `cross-seed` tag. An `exact` match uses the source
+`NoSubfolder` and the configured `cross_seed.tag` (default `cross-seed`). An
+`exact` match uses the source
 content folder (the parent folder for a single-file torrent); a `renamed`
 match is hardlinked into `.cross-seed/<info hash>` and that folder is the save
 path. For a folder source the link folder sits beside the source folder; for
@@ -1034,25 +1080,30 @@ The page is `/import/prowlarr`: saved sources with preview and run, the
 `POST /import-sources/test` accepts a `kind` of `prowlarr` for these
 sources.
 
-## Companion app indexer sync (issue #733)
+## Companion app indexer sync (issues #733, #734)
 
 | App | Indexer endpoints |
 |---|---|
 | Radarr, Sonarr, Whisparr | `GET/POST /api/v3/indexer`, `PUT/DELETE /api/v3/indexer/{id}` |
 | Lidarr, Readarr | `GET/POST /api/v1/indexer`, `PUT/DELETE /api/v1/indexer/{id}` |
+| Mylar3 | `GET /api?cmd=listProviders`, `addProvider`, `changeProvider`, `delProvider` |
+| LazyLibrarian | `GET /api?cmd=listNabProviders`, `addProvider`, `changeProvider`, `delProvider` |
 
-Auth is the app's `X-Api-Key` header. The sync writes only those endpoints
-and sends `Unseenarr/<version>` as the User-Agent. It adds feeds at
-`<base>/prowlarr/{id}/` with `apiPath` `/api` and the per-app feed API key,
-and updates only the fields it manages; all other fields stay as the app
+The arr apps use the app's `X-Api-Key` header. Mylar3 and LazyLibrarian pass
+the app key as `apikey` and provider fields as query parameters on `GET
+/api`. The sync writes only those endpoints and commands and sends
+`Unseenarr/<version>` as the User-Agent. It adds arr feeds at
+`<base>/prowlarr/{id}/` with `apiPath` `/api`, and Mylar3 or LazyLibrarian
+providers with host `<base>/prowlarr/{id}/api`, using the per-app feed API
+key. It updates only the fields it manages; all other fields stay as the app
 stored them. Sonarr gets TV categories in `categories` and 5070 in
 `animeCategories`, never movie categories. `minimumSeeders` is sent only on
-Torznab feeds, not on Newznab. Apps mask `apiKey` as `********` on GET; the
-sync treats that as equal to the stored key. A 400 validation error on a
-write is retried once with `forceSave=true`, except a name validation error.
-Tests use the indexer list fixtures in `fixtures/indexer_sync/`, shaped from
-the Radarr and Sonarr recorded fixtures, and a fake app that masks keys and
-drops unknown fields, never a real app.
+Torznab feeds of arr apps, not on Newznab. Arr apps mask `apiKey` as `********`
+on GET; the sync treats that as equal to the stored key. A 400 validation
+error on an arr write is retried once with `forceSave=true`, except a name
+validation error. Tests use the indexer list fixtures in
+`fixtures/indexer_sync/`, shaped from recorded answers, and fake apps that
+mirror how the real apps answer, never a real app.
 [14-compatibility.md](14-compatibility.md) section F describes the
 ownership, takeover preview and idempotence rules.
 

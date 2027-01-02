@@ -954,6 +954,16 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/settings/tasks",
                 Permission::SettingsManage
             ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/cross-seed",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/cross-seed",
+                Permission::SettingsManage
+            ),
             profiles(Method::GET, "/api/v1/settings/ai", Permission::SettingsRead),
             profiles(
                 Method::PUT,
@@ -1303,6 +1313,17 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(Method::GET, "/api/v1/queue", Permission::QueueRead),
             profiles(Method::GET, "/api/v1/seeding", Permission::QueueRead),
+            profiles(Method::GET, "/api/v1/cross-seeds", Permission::QueueRead),
+            profiles(
+                Method::GET,
+                "/api/v1/cross-seeds/sources",
+                Permission::QueueRead
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/cross-seeds/scan",
+                Permission::SystemTasks
+            ),
             profiles(Method::GET, "/api/v1/history", Permission::QueueRead),
             profiles(
                 Method::DELETE,

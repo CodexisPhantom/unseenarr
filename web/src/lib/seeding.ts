@@ -111,3 +111,33 @@ export function remainingText(item: SeedingItem): string {
   }
   return parts.length > 0 ? parts.join(', ') : '—';
 }
+
+/** Stable key for one seeding row: a cross-seed row can share an id with a download row. */
+export function seedingItemKey(item: SeedingItem): string {
+  return `${item.crossSeed ? 'cross' : 'download'}-${item.id}`;
+}
+
+export interface SeedingGroup {
+  key: string;
+  items: SeedingItem[];
+}
+
+/**
+ * Groups a source torrent with its cross-seeded targets so related torrents
+ * render together. The source comes first; targets follow by id.
+ */
+export function groupSeedingItems(items: readonly SeedingItem[]): SeedingGroup[] {
+  const groups = new Map<string, SeedingItem[]>();
+  for (const item of items) {
+    const key = `${item.downloadClientId}:${item.sourceHash}`;
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(item);
+    else groups.set(key, [item]);
+  }
+  return [...groups.entries()].map(([key, group]) => ({
+    key,
+    items: [...group].sort(
+      (left, right) => Number(left.crossSeed) - Number(right.crossSeed) || left.id - right.id
+    )
+  }));
+}

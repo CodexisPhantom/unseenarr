@@ -260,6 +260,49 @@ describe('IndexerSyncPage', () => {
 		expect(await screen.findByText('Took over 1 feed. Example Tracker.')).toBeTruthy();
 	});
 
+	it('takes over a book app feed by its provider key', async () => {
+		const mylar = { ...app, kind: 'mylar3', name: 'Mylar3', categories: [7030] };
+		mockGets({ '/api/v1/indexer-apps': [mylar] });
+		const preview: TakeoverPreview = {
+			candidates: [
+				{
+					appIndexerId: 0,
+					appIndexerKey: 'torznab:Book Tracker',
+					name: 'Book Tracker',
+					implementation: 'Torznab',
+					protocol: 'torrent',
+					baseUrl: 'http://prowlarr:9696/1/api',
+					localIndexerId: 1,
+					localIndexerName: 'Book Tracker',
+					canTakeOver: true
+				}
+			],
+			notes: []
+		};
+		const taken: TakeoverReport = { takenOver: 1, names: ['Book Tracker'], notes: [], errors: [] };
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/indexer-apps') return { data: [mylar], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/settings/indexer-sync') return { data: settings, error: undefined };
+			if (path === '/api/v1/indexer-apps/{id}/takeover-preview') {
+				return { data: preview, error: undefined };
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		post.mockResolvedValue({ data: taken, error: undefined } as never);
+		render(IndexerSyncPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Mylar3');
+		await fireEvent.click(screen.getByRole('button', { name: 'Take over' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Take over selected' }));
+		await waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/indexer-apps/{id}/takeover', {
+				params: { path: { id: 1 } },
+				body: { appIndexerKeys: ['torznab:Book Tracker'] }
+			})
+		);
+	});
+
 	it('saves the sync profile', async () => {
 		mockGets();
 		put.mockResolvedValue({

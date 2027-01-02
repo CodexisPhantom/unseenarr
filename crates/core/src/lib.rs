@@ -21,6 +21,7 @@ pub mod root_folder;
 pub mod sabnzbd;
 pub mod scoring;
 pub mod search;
+pub mod secret;
 pub mod seed_obligation;
 pub mod subtitle;
 pub mod subtitle_provider;

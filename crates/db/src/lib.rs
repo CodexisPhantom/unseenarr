@@ -3902,8 +3902,15 @@ mod tests {
         let columns = table_columns(&db, "indexers").await;
         assert!(columns.contains(&"enable_cross_seed".to_owned()));
         assert!(columns.contains(&"cross_seed_enabled_at".to_owned()));
-        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
-        assert!(!model.enable_cross_seed);
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT enable_cross_seed FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.try_get::<bool>("", "enable_cross_seed").unwrap());
         let names = tables(&db).await;
         assert!(names.iter().any(|name| name == "cross_seeds"));
         assert!(names.iter().any(|name| name == "cross_seed_sources"));
@@ -3942,5 +3949,133 @@ mod tests {
         let names = tables(&db).await;
         assert!(!names.iter().any(|name| name == "cross_seeds"));
         assert!(!names.iter().any(|name| name == "cross_seed_sources"));
+    }
+
+    #[tokio::test]
+    async fn m0077_indexer_settings_keeps_existing_torznab_and_newznab_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0077_indexer_settings")
+            .expect("the indexer settings migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        for sql in [
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, tv_categories, enabled, created_at) \
+             VALUES (1, 'Torznab', 'torznab', 'http://torznab.test/api', 'v1:a:b', '[2000]', '[5000]', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, tv_categories, enabled, created_at) \
+             VALUES (2, 'Newznab', 'newznab', 'https://newznab.test/api', 'v1:c:d', '[2000]', '[]', 0, '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap();
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "indexers")
+                .await
+                .contains(&"settings".to_owned())
+        );
+        let torznab = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
+        assert_eq!(torznab.name, "Torznab");
+        assert_eq!(torznab.kind, "torznab");
+        assert_eq!(torznab.url, "http://torznab.test/api");
+        assert_eq!(torznab.api_key, "v1:a:b");
+        assert_eq!(torznab.categories, serde_json::json!([2000]));
+        assert_eq!(torznab.tv_categories, serde_json::json!([5000]));
+        assert!(torznab.enabled);
+        assert_eq!(torznab.definition_id, None);
+        assert_eq!(torznab.settings, serde_json::json!({}));
+
+        let newznab = crate::indexers::find(&db, 2).await.unwrap().unwrap().model;
+        assert_eq!(newznab.name, "Newznab");
+        assert_eq!(newznab.kind, "newznab");
+        assert_eq!(newznab.url, "https://newznab.test/api");
+        assert_eq!(newznab.api_key, "v1:c:d");
+        assert!(!newznab.enabled);
+        assert_eq!(newznab.definition_id, None);
+        assert_eq!(newznab.settings, serde_json::json!({}));
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "indexers")
+                .await
+                .contains(&"settings".to_owned())
+        );
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT url, api_key FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get::<String>("", "url").unwrap(),
+            "http://torznab.test/api"
+        );
+        assert_eq!(row.try_get::<String>("", "api_key").unwrap(), "v1:a:b");
+    }
+
+    #[tokio::test]
+    async fn m0078_indexer_sync_book_keys_rebuilds_links_and_keeps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0078_indexer_sync_book_keys")
+            .expect("the book app link key migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO indexer_apps (id, kind, name, url, api_key, categories, sync_level, \
+             feed_api_key, created_at, updated_at) \
+             VALUES (1, 'radarr', 'Radarr', 'http://radarr:7878', 'v1:a:b', '[]', \
+             'off', 'v1:c:d', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO indexer_app_links (app_id, app_indexer_id, indexer_id, \
+             local_indexer_id, local_name, source, created_at, updated_at) \
+             VALUES (1, 7, NULL, 5, 'Tracker', 'created', \
+             '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let links = crate::indexer_apps::links_for(&db, 1).await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].app_indexer_id, 7);
+        assert_eq!(links[0].app_provider_type, "");
+        assert_eq!(links[0].app_indexer_name, "");
+        crate::indexer_apps::link_put(
+            &db,
+            1,
+            &crate::indexer_apps::RemoteRef::named("torznab", "Book Tracker"),
+            None,
+            6,
+            "Book Tracker",
+            crate::indexer_apps::LINK_CREATED,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::indexer_apps::links_for(&db, 1).await.unwrap().len(),
+            2
+        );
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT app_indexer_id FROM indexer_app_links WHERE app_id = 1",
+            ))
+            .await
+            .unwrap()
+            .expect("the arr link is still there");
+        assert_eq!(row.try_get::<i32>("", "app_indexer_id").unwrap(), 7);
     }
 }

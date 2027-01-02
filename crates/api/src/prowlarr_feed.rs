@@ -1053,7 +1053,7 @@ async fn feed_indexer_error(
     error: IndexerError,
 ) -> FeedError {
     let failure = IndexerFailure::from_indexer(&error);
-    let api_key = decrypt(&state.secrets, &model.api_key)
+    let api_key = crate::indexer_factory::api_key(state, model)
         .map(|secret| secret.expose().to_owned())
         .unwrap_or_default();
     let safe_message = scrub_upstream_text(model, &api_key, &failure.message);
@@ -1115,7 +1115,7 @@ async fn ready_client(
             skipped_message(model, now).unwrap_or_else(|| "Temporarily backed off".to_owned());
         return Err(FeedError::too_many(message, seconds_until(until, now)));
     }
-    let api_key_secret = decrypt(&state.secrets, &model.api_key)
+    let api_key_secret = crate::indexer_factory::api_key(state, model)
         .map_err(|_| FeedError::conflict("The stored API key cannot be read; enter it again"))?;
     if let Err(error) = IndexerFactory::check_kind(&model.kind) {
         return Err(FeedError::new(

@@ -24,6 +24,7 @@ export const navEntries = [
 	{ title: 'Import', path: 'import', anyOf: ['import:run'] },
 	{ title: 'Activity', path: 'activity', anyOf: ['queue:read'] },
 	{ title: 'Seeding', path: 'seeding', anyOf: ['queue:read'] },
+	{ title: 'Cross-seed', path: 'cross-seed', anyOf: ['queue:read', 'settings:manage'] },
 	{
 		title: 'Settings',
 		path: 'settings',
@@ -65,7 +66,7 @@ export function entryFor(relativePath: string): NavEntry | undefined {
 /** Sidebar sections, in display order. Each entry belongs to exactly one. */
 export const navGroups: readonly { title: string; paths: readonly string[] }[] = [
 	{ title: 'Media', paths: ['library', 'shows', 'calendar', 'collections', 'wanted', 'search', 'add', 'import'] },
-	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'approvals', 'my-requests', 'requests', 'activity', 'seeding'] },
+	{ title: 'Requests and activity', paths: ['assistant', 'automations', 'approvals', 'my-requests', 'requests', 'activity', 'seeding', 'cross-seed'] },
 	{
 		title: 'Configuration',
 		paths: [

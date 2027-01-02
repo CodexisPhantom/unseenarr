@@ -1,11 +1,14 @@
 //! Indexers (docs/04-database.md, docs/08-integrations.md). The API key is
 //! write-only: no response and no audit entry carries it.
 
+use std::collections::{BTreeMap, HashMap};
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use db::entities::indexers as indexer_rows;
 use db::indexers::{Indexer as Stored, IndexerError, Values};
-use db::secret::{Secret, decrypt, encrypt};
+use db::secret::{Secret, encrypt};
 use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -17,6 +20,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 use crate::access::{IndexersManage, IndexersRead, Require};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
+use crate::definition_indexers;
 use crate::error::Problem;
 use crate::indexer_backoff::{IndexerFailure, record_failure, record_success};
 use crate::indexer_factory::{BuildError, IndexerFactory, is_supported_kind};
@@ -28,9 +32,14 @@ const DEFAULT_PRIORITY: i32 = 25;
 pub struct Indexer {
     id: i32,
     name: String,
-    /// `torznab` or `newznab`.
+    /// `torznab`, `newznab` or `cardigann`.
     kind: String,
     url: String,
+    /// The stored definition a Cardigann indexer runs. Null for other kinds.
+    definition_id: Option<String>,
+    /// The non-secret definition setting values. Null for other kinds; secret
+    /// settings are never returned.
+    settings: Option<BTreeMap<String, String>>,
     /// The key itself is never returned.
     has_api_key: bool,
     /// A key is stored but cannot be decrypted: enter it again.
@@ -124,12 +133,20 @@ fn default_seed_rule() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct NewIndexer {
     name: String,
-    /// `torznab` or `newznab`. Defaults to `torznab`.
+    /// `torznab`, `newznab` or `cardigann`. Defaults to `torznab`.
     #[serde(default = "default_kind")]
     kind: String,
     url: String,
-    /// Stored encrypted and never returned.
+    /// Stored encrypted and never returned. Not used by a `cardigann` indexer.
+    #[serde(default)]
     api_key: String,
+    /// The stored definition a `cardigann` indexer runs.
+    #[serde(default)]
+    definition_id: Option<String>,
+    /// Definition setting values by name. Secret values are write-only; an
+    /// absent secret on update keeps the stored one.
+    #[serde(default)]
+    settings: Option<HashMap<String, String>>,
     #[serde(default)]
     categories: Vec<i32>,
     #[serde(default)]
@@ -205,6 +222,11 @@ pub struct IndexerPatch {
     url: Option<String>,
     /// Absent keeps the stored key.
     api_key: Option<String>,
+    /// Absent keeps the stored definition.
+    definition_id: Option<String>,
+    /// Replaces the definition settings. An absent secret keeps the stored
+    /// one; an absent `settings` field keeps every stored setting.
+    settings: Option<HashMap<String, String>>,
     categories: Option<Vec<i32>>,
     tv_categories: Option<Vec<i32>>,
     priority: Option<i32>,
@@ -333,6 +355,8 @@ fn indexer_changes(before: &Indexer, after: &Indexer) -> Changes {
     Changes::new()
         .field("name", &before.name, &after.name)
         .field("url", &before.url, &after.url)
+        .field("definitionId", &before.definition_id, &after.definition_id)
+        .field("settings", &before.settings, &after.settings)
         .field("categories", &before.categories, &after.categories)
         .field("tvCategories", &before.tv_categories, &after.tv_categories)
         .field("priority", before.priority, after.priority)
@@ -416,16 +440,29 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
+fn response_with_definition(
+    state: &AppState,
+    stored: Stored,
+    definition: Option<&definitions::Definition>,
+) -> Result<Indexer, Problem> {
     let model = stored.model;
-    let readable = decrypt(&state.secrets, &model.api_key).is_ok();
+    let definition_settings = if model.kind == indexer::CARDIGANN {
+        definition
+            .map(|definition| definition_indexers::public_settings(definition, &model.settings))
+    } else {
+        None
+    };
+    let readable =
+        model.kind != indexer::CARDIGANN && crate::indexer_factory::api_key(state, &model).is_ok();
     Ok(Indexer {
         id: model.id,
         name: model.name,
-        kind: model.kind,
+        kind: model.kind.clone(),
         url: model.url,
+        definition_id: model.definition_id,
+        settings: definition_settings,
         has_api_key: readable,
-        api_key_must_be_reentered: !readable,
+        api_key_must_be_reentered: model.kind != indexer::CARDIGANN && !readable,
         categories: serde_json::from_value(model.categories).map_err(failed)?,
         tv_categories: serde_json::from_value(model.tv_categories).map_err(failed)?,
         priority: model.priority,
@@ -454,6 +491,25 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
     })
 }
 
+async fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
+    let definition = if stored.model.kind == indexer::CARDIGANN {
+        match stored.model.definition_id.as_deref() {
+            Some(id) => match db::definitions::find(&state.db, id).await {
+                Ok(Some(row)) => definition_indexers::parse_definition_row(&row).ok(),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(%error, "indexer definition lookup");
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    response_with_definition(state, stored, definition.as_ref())
+}
+
 async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
     db::indexers::find(db, id)
         .await
@@ -461,7 +517,7 @@ async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
         .ok_or_else(Problem::not_found)
 }
 
-const CREATABLE_KINDS: &[&str] = &[indexer::TORZNAB, indexer::NEWZNAB];
+const CREATABLE_KINDS: &[&str] = &[indexer::TORZNAB, indexer::NEWZNAB, indexer::CARDIGANN];
 
 fn supported_kinds() -> String {
     let kinds: Vec<String> = CREATABLE_KINDS
@@ -476,7 +532,13 @@ fn supported_kinds() -> String {
 }
 
 /// The rules for a whole indexer; `api_key` is already encrypted.
-fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
+async fn checked(
+    state: &AppState,
+    db: &impl ConnectionTrait,
+    new: NewIndexer,
+    api_key: String,
+    previous: Option<&indexer_rows::Model>,
+) -> Result<Values, Problem> {
     let name = new.name.trim().to_owned();
     if name.is_empty() {
         return Err(Problem::validation("name", "must not be empty"));
@@ -484,10 +546,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     if !is_supported_kind(&new.kind) || !CREATABLE_KINDS.contains(&new.kind.as_str()) {
         return Err(Problem::validation("kind", &supported_kinds()));
     }
-    let url = new.url.trim().to_owned();
-    if let Err(error) = check_url_text(&url) {
-        return Err(Problem::validation("url", &error.to_string()));
-    }
+    let raw_url = new.url.trim().to_owned();
     if !(1..=50).contains(&new.priority) {
         return Err(Problem::validation("priority", "must be from 1 to 50"));
     }
@@ -570,6 +629,89 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     if SeedRule::parse(&new.seed_rule).is_none() {
         return Err(Problem::validation("seedRule", "must be either or both"));
     }
+    let (url, definition_id, settings) = if new.kind == indexer::CARDIGANN {
+        let definition_id = new
+            .definition_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Problem::validation("definitionId", "must be set for a cardigann indexer")
+            })?
+            .to_owned();
+        let metadata_only = previous.filter(|model| {
+            model.kind == indexer::CARDIGANN
+                && model.definition_id.as_deref() == Some(definition_id.as_str())
+                && new.settings.is_none()
+                && new.url.trim() == model.url.trim()
+        });
+        if let Some(model) = metadata_only {
+            (
+                model.url.clone(),
+                Some(definition_id),
+                model.settings.clone(),
+            )
+        } else {
+            let definition = definition_indexers::require_definition(db, &definition_id).await?;
+            let url = definition_indexers::resolve_base_url(&definition, &raw_url)
+                .map_err(|message| Problem::validation("url", &message))?;
+            if let Err(error) = check_url_text(&url) {
+                return Err(Problem::validation("url", &error.to_string()));
+            }
+            let same_definition = previous.filter(|model| {
+                model.kind == indexer::CARDIGANN
+                    && model.definition_id.as_deref() == Some(definition_id.as_str())
+            });
+            let settings = match &new.settings {
+                Some(input) => {
+                    let existing = same_definition
+                        .map(|model| model.settings.clone())
+                        .unwrap_or_else(|| json!({}));
+                    definition_indexers::validate_and_store_settings(
+                        &definition,
+                        input,
+                        &existing,
+                        &state.secrets,
+                    )?
+                }
+                None => match same_definition {
+                    Some(model) => model.settings.clone(),
+                    None => definition_indexers::validate_and_store_settings(
+                        &definition,
+                        &HashMap::new(),
+                        &json!({}),
+                        &state.secrets,
+                    )?,
+                },
+            };
+            (url, Some(definition_id), settings)
+        }
+    } else {
+        if new
+            .definition_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(Problem::validation(
+                "definitionId",
+                "is only valid for a cardigann indexer",
+            ));
+        }
+        if new
+            .settings
+            .as_ref()
+            .is_some_and(|settings| !settings.is_empty())
+        {
+            return Err(Problem::validation(
+                "settings",
+                "is only valid for a cardigann indexer",
+            ));
+        }
+        if let Err(error) = check_url_text(&raw_url) {
+            return Err(Problem::validation("url", &error.to_string()));
+        }
+        (raw_url, None, json!({}))
+    };
     Ok(Values {
         name,
         kind: new.kind,
@@ -591,6 +733,8 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         season_pack_seed_time_minutes: new.season_pack_seed_time_minutes,
         seed_rule: new.seed_rule,
         prefer_magnet: new.prefer_magnet,
+        definition_id,
+        settings,
         enabled: new.enabled,
         enable_rss: new.enable_rss,
         enable_automatic_search: new.enable_automatic_search,
@@ -623,11 +767,33 @@ pub async fn list_indexers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Indexer>>, Problem> {
     let stored = db::indexers::list(&state.db).await.map_err(failed)?;
-    stored
+    let rows = db::definitions::list(&state.db).await.map_err(failed)?;
+    let rows_by_id: HashMap<String, db::entities::definitions::Model> = rows
         .into_iter()
-        .map(|stored| response(&state, stored))
-        .collect::<Result<_, _>>()
-        .map(Json)
+        .map(|row| (row.definition_id.clone(), row))
+        .collect();
+    let mut parsed: HashMap<String, Option<definitions::Definition>> = HashMap::new();
+    let mut items = Vec::with_capacity(stored.len());
+    for stored in stored {
+        let definition = if stored.model.kind == indexer::CARDIGANN {
+            match stored.model.definition_id.as_deref() {
+                Some(id) => {
+                    if !parsed.contains_key(id) {
+                        let parsed_definition = rows_by_id
+                            .get(id)
+                            .and_then(|row| definition_indexers::parse_definition_row(row).ok());
+                        parsed.insert(id.to_owned(), parsed_definition);
+                    }
+                    parsed.get(id).and_then(|entry| entry.as_ref())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        items.push(response_with_definition(&state, stored, definition)?);
+    }
+    Ok(Json(items))
 }
 
 /// One indexer.
@@ -647,7 +813,8 @@ pub async fn get_indexer(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<Indexer>, Problem> {
-    response(&state, load(&state.db, id).await?).map(Json)
+    let stored = load(&state.db, id).await?;
+    response(&state, stored).await.map(Json)
 }
 
 /// Adds an indexer. The key is stored encrypted.
@@ -669,15 +836,31 @@ pub async fn create_indexer(
     ip: ClientIp,
     Json(body): Json<NewIndexer>,
 ) -> Result<(StatusCode, Json<Indexer>), Problem> {
-    let api_key = encrypted(&state, &body.api_key, "apiKey")?;
-    let created = db::indexers::create(&state.db, checked(body, api_key)?)
+    let api_key = if body.kind == indexer::CARDIGANN {
+        if !body.api_key.trim().is_empty() {
+            return Err(Problem::validation(
+                "apiKey",
+                "is not used by a cardigann indexer",
+            ));
+        }
+        String::new()
+    } else {
+        encrypted(&state, &body.api_key, "apiKey")?
+    };
+    let values = checked(&state, &state.db, body, api_key, None).await?;
+    let created = db::indexers::create(&state.db, values)
         .await
         .map_err(indexer_error)?;
     let event = Event::new("indexer.created")
         .target("indexer", created.model.id)
-        .data(json!({ "name": created.model.name, "kind": created.model.kind }));
+        .data(json!({
+            "name": created.model.name,
+            "kind": created.model.kind,
+            "definitionId": created.model.definition_id,
+        }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    Ok((StatusCode::CREATED, Json(response(&state, created)?)))
+    let body = response(&state, created).await?;
+    Ok((StatusCode::CREATED, Json(body)))
 }
 
 /// Changes an indexer. A request without `apiKey` keeps the stored key.
@@ -702,16 +885,21 @@ pub async fn update_indexer(
     Path(id): Path<i32>,
     Json(body): Json<IndexerPatch>,
 ) -> Result<Json<Indexer>, Problem> {
-    let key_changed = body.api_key.is_some();
-    let new_api_key = match &body.api_key {
-        Some(key) => Some(encrypted(&state, key, "apiKey")?),
-        None => None,
-    };
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
-    let result: Result<(Stored, Stored), Problem> = async {
+    let result: Result<(Stored, Stored, bool), Problem> = async {
         let current = load(&txn, id).await?;
-        let api_key = match new_api_key {
-            Some(key) => key,
+        let key_changed = body.api_key.is_some() && current.model.kind != indexer::CARDIGANN;
+        let api_key = match &body.api_key {
+            Some(key) if current.model.kind == indexer::CARDIGANN => {
+                if !key.trim().is_empty() {
+                    return Err(Problem::validation(
+                        "apiKey",
+                        "is not used by a cardigann indexer",
+                    ));
+                }
+                current.model.api_key.clone()
+            }
+            Some(key) => encrypted(&state, key, "apiKey")?,
             None => current.model.api_key.clone(),
         };
         let categories = match body.categories {
@@ -732,6 +920,11 @@ pub async fn update_indexer(
             kind: current.model.kind.clone(),
             url: body.url.unwrap_or_else(|| current.model.url.clone()),
             api_key: String::new(),
+            definition_id: match body.definition_id {
+                Some(definition_id) => Some(definition_id),
+                None => current.model.definition_id.clone(),
+            },
+            settings: body.settings.clone(),
             categories,
             tv_categories,
             priority: body.priority.unwrap_or(current.model.priority),
@@ -775,13 +968,14 @@ pub async fn update_indexer(
                 .unwrap_or(current.model.enable_cross_seed),
             tags: body.tags.unwrap_or_else(|| current.tags.clone()),
         };
-        let updated = db::indexers::update_in(&txn, id, checked(merged, api_key)?)
+        let values = checked(&state, &txn, merged, api_key, Some(&current.model)).await?;
+        let updated = db::indexers::update_in(&txn, id, values)
             .await
             .map_err(indexer_error)?;
-        Ok((current, updated))
+        Ok((current, updated, key_changed))
     }
     .await;
-    let (current, updated) = match result {
+    let (current, updated, key_changed) = match result {
         Ok(pair) => {
             txn.commit().await.map_err(failed)?;
             pair
@@ -796,6 +990,8 @@ pub async fn update_indexer(
     if current.model.url != updated.model.url
         || current.model.kind != updated.model.kind
         || key_changed
+        || current.model.definition_id != updated.model.definition_id
+        || current.model.settings != updated.model.settings
     {
         state.indexer_caps.invalidate(id);
     }
@@ -815,11 +1011,19 @@ pub async fn update_indexer(
             .await
             .map_err(failed)?;
     }
-    let before = response(&state, current)?;
-    let after = response(&state, updated)?;
+    let before = response(&state, current.clone()).await?;
+    let after = response(&state, updated.clone()).await?;
     let mut changes = indexer_changes(&before, &after);
     if key_changed {
         changes = changes.secret("apiKey");
+    }
+    if definition_indexers::secret_settings_changed(
+        &current.model.settings,
+        &updated.model.settings,
+        before.settings.as_ref(),
+        after.settings.as_ref(),
+    ) {
+        changes = changes.secret("secretSettings");
     }
     let event = Event::new("indexer.updated")
         .target("indexer", id)
@@ -944,6 +1148,8 @@ pub async fn bulk_update_indexers(
                 kind: current.model.kind.clone(),
                 url: current.model.url.clone(),
                 api_key: String::new(),
+                definition_id: current.model.definition_id.clone(),
+                settings: None,
                 categories: serde_json::from_value(current.model.categories.clone())
                     .map_err(failed)?,
                 tv_categories: serde_json::from_value(current.model.tv_categories.clone())
@@ -991,10 +1197,17 @@ pub async fn bulk_update_indexers(
                     .unwrap_or(current.model.enable_cross_seed),
                 tags,
             };
-            let updated =
-                db::indexers::update_in(&txn, *id, checked(merged, current.model.api_key.clone())?)
-                    .await
-                    .map_err(indexer_error)?;
+            let values = checked(
+                &state,
+                &txn,
+                merged,
+                current.model.api_key.clone(),
+                Some(&current.model),
+            )
+            .await?;
+            let updated = db::indexers::update_in(&txn, *id, values)
+                .await
+                .map_err(indexer_error)?;
             pairs.push((current, updated));
         }
         Ok(pairs)
@@ -1015,6 +1228,12 @@ pub async fn bulk_update_indexers(
     let actor = Actor::of(&state, &caller).await;
     let mut changed = Vec::with_capacity(pairs.len());
     for (current, updated) in pairs {
+        if current.model.url != updated.model.url
+            || current.model.definition_id != updated.model.definition_id
+            || current.model.settings != updated.model.settings
+        {
+            state.indexer_caps.invalidate(updated.model.id);
+        }
         if current.model.query_limit_period != updated.model.query_limit_period {
             state
                 .indexer_limits
@@ -1031,8 +1250,8 @@ pub async fn bulk_update_indexers(
                 .await
                 .map_err(failed)?;
         }
-        let before = response(&state, current)?;
-        let after = response(&state, updated)?;
+        let before = response(&state, current).await?;
+        let after = response(&state, updated).await?;
         let data = indexer_changes(&before, &after).into_data();
         if data.as_object().is_some_and(|object| object.is_empty()) {
             changed.push(after);
@@ -1201,15 +1420,31 @@ pub async fn test_indexer(
 
 async fn run_test(state: &AppState, id: i32) -> Result<IndexerTestResult, Problem> {
     let model = load(&state.db, id).await?.model;
-    let key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
-        Problem::conflict(
-            "indexer_api_key_unreadable",
-            "The stored API key cannot be read; enter it again",
-        )
-    })?;
+    let key = if model.kind == indexer::CARDIGANN {
+        let definition_id = model.definition_id.as_deref().ok_or_else(|| {
+            Problem::validation("definitionId", "must be set for a cardigann indexer")
+        })?;
+        let definition = definition_indexers::require_definition(&state.db, definition_id).await?;
+        definition_indexers::validate_stored_settings(
+            &definition,
+            &model.settings,
+            &state.secrets,
+        )?;
+        String::new()
+    } else {
+        crate::indexer_factory::api_key(state, &model)
+            .map_err(|_| {
+                Problem::conflict(
+                    "indexer_api_key_unreadable",
+                    "The stored API key cannot be read; enter it again",
+                )
+            })?
+            .expose()
+            .to_owned()
+    };
     let indexer_id = model.id;
     let factory = IndexerFactory::new(state, &[&model]).await;
-    let client = match factory.build(state, &model, key.expose()) {
+    let client = match factory.build(state, &model, &key) {
         Ok(client) => client,
         Err(BuildError::Proxy(problem)) => return Err(problem),
         Err(error) => {

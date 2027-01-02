@@ -19,6 +19,41 @@ pub const SYNC_FULL: &str = "full";
 pub const LINK_CREATED: &str = "created";
 pub const LINK_TAKEN_OVER: &str = "taken_over";
 
+/// A remote provider in a companion app. Arrs use a numeric id; Mylar3 and
+/// LazyLibrarian use the provider type and display name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemoteRef {
+    pub id: i32,
+    pub provider_type: String,
+    pub name: String,
+}
+
+impl RemoteRef {
+    pub fn numeric(id: i32) -> Self {
+        Self {
+            id,
+            provider_type: String::new(),
+            name: String::new(),
+        }
+    }
+
+    pub fn named(provider_type: &str, name: &str) -> Self {
+        Self {
+            id: 0,
+            provider_type: provider_type.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    pub fn of_link(link: &indexer_app_links::Model) -> Self {
+        Self {
+            id: link.app_indexer_id,
+            provider_type: link.app_provider_type.clone(),
+            name: link.app_indexer_name.clone(),
+        }
+    }
+}
+
 /// One app entry with the ids of its tags, sorted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
@@ -286,16 +321,18 @@ pub async fn links_for(
     indexer_app_links::Entity::find()
         .filter(indexer_app_links::Column::AppId.eq(app_id))
         .order_by_asc(indexer_app_links::Column::AppIndexerId)
+        .order_by_asc(indexer_app_links::Column::AppProviderType)
+        .order_by_asc(indexer_app_links::Column::AppIndexerName)
         .all(db)
         .await
 }
 
-/// Inserts or updates the link that says Unseenarr owns `app_indexer_id`
-/// in `app_id` for the local indexer `local_indexer_id` named `local_name`.
+/// Inserts or updates the link that says Unseenarr owns `remote` in `app_id`
+/// for the local indexer `local_indexer_id` named `local_name`.
 pub async fn link_put(
     db: &DatabaseConnection,
     app_id: i32,
-    app_indexer_id: i32,
+    remote: &RemoteRef,
     indexer_id: Option<i32>,
     local_indexer_id: i32,
     local_name: &str,
@@ -303,21 +340,24 @@ pub async fn link_put(
 ) -> Result<(), DbErr> {
     let now = crate::now();
     let txn = db.begin().await?;
-    // A local indexer has one feed per app; replace an old remote id.
+    // A local indexer has one feed per app; replace an old remote identity.
     indexer_app_links::Entity::delete_many()
         .filter(indexer_app_links::Column::AppId.eq(app_id))
         .filter(indexer_app_links::Column::LocalIndexerId.eq(local_indexer_id))
-        .filter(indexer_app_links::Column::AppIndexerId.ne(app_indexer_id))
         .exec(&txn)
         .await?;
     indexer_app_links::Entity::delete_many()
         .filter(indexer_app_links::Column::AppId.eq(app_id))
-        .filter(indexer_app_links::Column::AppIndexerId.eq(app_indexer_id))
+        .filter(indexer_app_links::Column::AppIndexerId.eq(remote.id))
+        .filter(indexer_app_links::Column::AppProviderType.eq(&remote.provider_type))
+        .filter(indexer_app_links::Column::AppIndexerName.eq(&remote.name))
         .exec(&txn)
         .await?;
     indexer_app_links::ActiveModel {
         app_id: Set(app_id),
-        app_indexer_id: Set(app_indexer_id),
+        app_indexer_id: Set(remote.id),
+        app_provider_type: Set(remote.provider_type.clone()),
+        app_indexer_name: Set(remote.name.clone()),
         indexer_id: Set(indexer_id),
         local_indexer_id: Set(local_indexer_id),
         local_name: Set(local_name.to_owned()),
@@ -344,11 +384,13 @@ pub async fn clear_links(db: &DatabaseConnection, app_id: i32) -> Result<(), DbE
 pub async fn link_delete(
     db: &DatabaseConnection,
     app_id: i32,
-    app_indexer_id: i32,
+    remote: &RemoteRef,
 ) -> Result<(), DbErr> {
     indexer_app_links::Entity::delete_many()
         .filter(indexer_app_links::Column::AppId.eq(app_id))
-        .filter(indexer_app_links::Column::AppIndexerId.eq(app_indexer_id))
+        .filter(indexer_app_links::Column::AppIndexerId.eq(remote.id))
+        .filter(indexer_app_links::Column::AppProviderType.eq(&remote.provider_type))
+        .filter(indexer_app_links::Column::AppIndexerName.eq(&remote.name))
         .exec(db)
         .await?;
     Ok(())
@@ -426,9 +468,17 @@ mod tests {
         )
         .await
         .unwrap();
-        link_put(&db, app.model.id, 11, Some(5), 5, "Tracker", LINK_CREATED)
-            .await
-            .unwrap();
+        link_put(
+            &db,
+            app.model.id,
+            &RemoteRef::numeric(11),
+            Some(5),
+            5,
+            "Tracker",
+            LINK_CREATED,
+        )
+        .await
+        .unwrap();
 
         let mut invalid = values("http://radarr:7879");
         invalid.name = "Changed".to_owned();
@@ -474,16 +524,79 @@ mod tests {
         )
         .await
         .unwrap();
-        link_put(&db, app.model.id, 11, Some(5), 5, "Tracker", LINK_CREATED)
-            .await
-            .unwrap();
-        link_put(&db, app.model.id, 22, Some(5), 5, "Tracker", LINK_CREATED)
-            .await
-            .unwrap();
+        link_put(
+            &db,
+            app.model.id,
+            &RemoteRef::numeric(11),
+            Some(5),
+            5,
+            "Tracker",
+            LINK_CREATED,
+        )
+        .await
+        .unwrap();
+        link_put(
+            &db,
+            app.model.id,
+            &RemoteRef::numeric(22),
+            Some(5),
+            5,
+            "Tracker",
+            LINK_CREATED,
+        )
+        .await
+        .unwrap();
         let links = links_for(&db, app.model.id).await.unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].app_indexer_id, 22);
-        link_delete(&db, app.model.id, 22).await.unwrap();
+        link_delete(&db, app.model.id, &RemoteRef::numeric(22))
+            .await
+            .unwrap();
+        assert!(links_for(&db, app.model.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn named_links_use_the_provider_type_and_name_as_their_key() {
+        let (db, _dir) = temp_db().await;
+        let app = create(&db, values("http://lazy:5299")).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES (5, 'Tracker', 'torznab', 'http://tracker.example', '', '[]', 1, '2026-12-28T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        link_put(
+            &db,
+            app.model.id,
+            &RemoteRef::named("torznab", "Tracker"),
+            Some(5),
+            5,
+            "Tracker",
+            LINK_CREATED,
+        )
+        .await
+        .unwrap();
+        link_put(
+            &db,
+            app.model.id,
+            &RemoteRef::named("newznab", "Tracker"),
+            Some(5),
+            5,
+            "Tracker",
+            LINK_CREATED,
+        )
+        .await
+        .unwrap();
+        let links = links_for(&db, app.model.id).await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].app_provider_type, "newznab");
+        link_delete(&db, app.model.id, &RemoteRef::named("torznab", "Tracker"))
+            .await
+            .unwrap();
+        assert_eq!(links_for(&db, app.model.id).await.unwrap().len(), 1);
+        link_delete(&db, app.model.id, &RemoteRef::named("newznab", "Tracker"))
+            .await
+            .unwrap();
         assert!(links_for(&db, app.model.id).await.unwrap().is_empty());
     }
 }

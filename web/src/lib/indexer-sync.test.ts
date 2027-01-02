@@ -19,11 +19,14 @@ import {
   profileErrors,
   syncLevelLabel,
   syncReportText,
+  takeoverCandidateId,
+  takeoverRequestBody,
   takeoverText,
   type BulkSyncReport,
   type IndexerApp,
   type IndexerSyncSettings,
   type SyncReport,
+  type TakeoverCandidate,
   type TakeoverReport
 } from './indexer-sync.js';
 
@@ -53,19 +56,27 @@ const settings: IndexerSyncSettings = {
 };
 
 describe('indexer sync kinds and levels', () => {
-  it('lists all five app kinds with defaults and labels', () => {
+  it('lists all seven app kinds with defaults and labels', () => {
     expect(APP_KINDS.map((kind) => kind.value)).toEqual([
       'radarr',
       'sonarr',
       'lidarr',
       'readarr',
-      'whisparr'
+      'whisparr',
+      'mylar3',
+      'lazylibrarian'
     ]);
     expect(isAppKind('sonarr')).toBe(true);
     expect(isAppKind('bazarr')).toBe(false);
     expect(appKindLabel('lidarr')).toBe('Lidarr');
+    expect(appKindLabel('mylar3')).toBe('Mylar3');
+    expect(appKindLabel('lazylibrarian')).toBe('LazyLibrarian');
     expect(appKindLabel('other')).toBe('other');
     expect(defaultCategories('sonarr')).toEqual([5000, 5010, 5020, 5030, 5040, 5045, 5050, 5070, 5090]);
+    expect(defaultCategories('mylar3')).toEqual([7030]);
+    expect(defaultCategories('lazylibrarian')).toEqual([
+      3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060
+    ]);
     expect(defaultCategories('sonarr')).not.toBe(defaultCategories('sonarr'));
   });
 
@@ -239,6 +250,36 @@ describe('sync results', () => {
       { appId: 1, ok: true, text: '1 added, 2 updated, 4 unchanged. Added Tracker.' },
       { appId: 2, ok: false, text: 'offline' }
     ]);
+  });
+
+  it('identifies takeover candidates by id or provider key', () => {
+    const arr: TakeoverCandidate = {
+      appIndexerId: 7,
+      name: 'Tracker',
+      implementation: 'Torznab',
+      protocol: 'torrent',
+      baseUrl: 'http://prowlarr:9696/1/',
+      localIndexerId: 1,
+      localIndexerName: 'Tracker',
+      canTakeOver: true
+    };
+    const book: TakeoverCandidate = {
+      appIndexerId: 0,
+      appIndexerKey: 'torznab:Book Tracker',
+      name: 'Book Tracker',
+      implementation: 'Torznab',
+      protocol: 'torrent',
+      baseUrl: 'http://prowlarr:9696/1/api',
+      localIndexerId: 2,
+      localIndexerName: 'Book Tracker',
+      canTakeOver: true
+    };
+    expect(takeoverCandidateId(arr)).toBe('7');
+    expect(takeoverCandidateId(book)).toBe('torznab:Book Tracker');
+    expect(takeoverRequestBody([arr, book], ['7'])).toEqual({ appIndexerIds: [7] });
+    expect(takeoverRequestBody([arr, book], ['torznab:Book Tracker'])).toEqual({
+      appIndexerKeys: ['torznab:Book Tracker']
+    });
   });
 
   it('formats a takeover report', () => {

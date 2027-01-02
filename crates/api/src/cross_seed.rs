@@ -15,7 +15,6 @@ use std::time::Instant;
 
 use chrono::Utc;
 use db::entities::{download_clients, downloads};
-use db::secret::decrypt;
 use unseenarr_core::indexer::{DownloadedRelease, IndexerRelease, MovieQuery, TvQuery};
 use unseenarr_core::naming::normalize_title;
 use unseenarr_core::qbittorrent::{
@@ -36,11 +35,10 @@ use crate::indexer_factory::IndexerFactory;
 
 /// Scheduled task that slowly scans existing torrents for cross-seeds.
 pub const TASK_NAME: &str = "cross_seed.scan";
-/// How often the slow scan runs: every six hours.
-pub const SCAN_INTERVAL_SECONDS: u64 = 6 * 3600;
 /// How many source torrents one scheduled scan visits.
 const SCAN_BATCH: usize = 5;
-/// The tag put on a torrent added as a cross-seed.
+/// The default tag put on a torrent added as a cross-seed. The configured
+/// tag is `cross_seed.tag`.
 pub const CROSS_SEED_TAG: &str = "cross-seed";
 /// The lock key shared by every cross-seed run and resume.
 const RUN_LOCK: &str = "cross_seed";
@@ -65,12 +63,18 @@ struct TriggerInner {
 #[derive(Default)]
 struct Pending {
     poll: bool,
+    scan_all: bool,
     rss: Vec<(i32, String, Vec<IndexerRelease>)>,
 }
 
 impl Trigger {
     fn poll(&self) {
         self.lock().poll = true;
+        self.inner.notify.notify_one();
+    }
+
+    fn scan_all(&self) {
+        self.lock().scan_all = true;
         self.inner.notify.notify_one();
     }
 
@@ -104,7 +108,7 @@ impl Trigger {
 
     fn take(&self) -> Option<Pending> {
         let mut pending = self.lock();
-        if !pending.poll && pending.rss.is_empty() {
+        if !pending.poll && !pending.scan_all && pending.rss.is_empty() {
             return None;
         }
         Some(std::mem::take(&mut *pending))
@@ -116,10 +120,21 @@ pub fn trigger_poll(state: &AppState) {
     state.cross_seed_trigger.poll();
 }
 
+/// Queues a full cross-seed scan in the background. Returns at once.
+pub fn trigger_scan_all(state: &AppState) {
+    state.cross_seed_trigger.scan_all();
+}
+
 /// Queues RSS results for cross-seed matching. Returns at once. Does nothing
 /// when no indexer has cross-seeding on.
 pub async fn trigger_rss(state: &AppState, feeds: Vec<(i32, String, Vec<IndexerRelease>)>) {
     if feeds.is_empty() {
+        return;
+    }
+    if !crate::cross_seed_settings::enabled(state)
+        .await
+        .unwrap_or(false)
+    {
         return;
     }
     let targets: HashSet<i32> = match db::indexers::list(&state.db).await {
@@ -179,6 +194,11 @@ async fn process_pending(state: &AppState, pending: Pending) {
     {
         tracing::warn!(%error, "cross-seed completion job failed");
     }
+    if pending.scan_all
+        && let Err(error) = scan_all(state).await
+    {
+        tracing::warn!(%error, "cross-seed full scan failed");
+    }
     for feed in pending.rss {
         if let Err(error) = on_rss(state, &[feed]).await {
             tracing::warn!(%error, "cross-seed RSS job failed");
@@ -210,10 +230,13 @@ enum CandidateOutcome {
 /// [`SCAN_BATCH`] per run, so the scan stays gentle and inside indexer limits.
 pub async fn run(state: &AppState) -> Result<(), String> {
     let _guard = state.grabs.acquire(RUN_LOCK).await;
-    resume_adding(state).await?;
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(());
+    }
     if crate::automation::paused(state).await {
         return Ok(());
     }
+    resume_adding(state).await?;
     let targets = target_indexers(state).await?;
     if targets.is_empty() {
         return Ok(());
@@ -234,7 +257,9 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     });
     let now = db::now();
     for source in sources.into_iter().take(SCAN_BATCH) {
-        let _ = search_source(state, &source, &targets).await;
+        if !search_source(state, &source, &targets).await {
+            continue;
+        }
         if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
         {
             tracing::warn!(
@@ -247,12 +272,84 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// Scans one source download now. Returns false when the feature is off,
+/// automation is paused, no target indexer is available, or the download has
+/// no completed torrent in its client.
+pub async fn scan_download(state: &AppState, download_id: i32) -> Result<bool, String> {
+    let _guard = state.grabs.acquire(RUN_LOCK).await;
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(false);
+    }
+    if crate::automation::paused(state).await {
+        return Ok(false);
+    }
+    let targets = target_indexers(state).await?;
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    let sources = load_sources_for(state, Some(download_id)).await;
+    let now = db::now();
+    let mut scanned = false;
+    for source in sources {
+        if !search_source(state, &source, &targets).await {
+            continue;
+        }
+        if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
+        {
+            tracing::warn!(
+                download_id = source.download.id,
+                %error,
+                "could not record the cross-seed scan"
+            );
+        }
+        scanned = true;
+    }
+    Ok(scanned)
+}
+
+/// Scans every source download now without the scheduled batch limit.
+pub async fn scan_all(state: &AppState) -> Result<usize, String> {
+    let _guard = state.grabs.acquire(RUN_LOCK).await;
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(0);
+    }
+    if crate::automation::paused(state).await {
+        return Ok(0);
+    }
+    let targets = target_indexers(state).await?;
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    resume_adding(state).await?;
+    let sources = load_sources(state).await;
+    let now = db::now();
+    let mut scanned = 0;
+    for source in sources {
+        if !search_source(state, &source, &targets).await {
+            continue;
+        }
+        if let Err(error) = db::cross_seeds::mark_scanned(&state.db, source.download.id, &now).await
+        {
+            tracing::warn!(
+                download_id = source.download.id,
+                %error,
+                "could not record the cross-seed scan"
+            );
+        }
+        scanned += 1;
+    }
+    Ok(scanned)
+}
+
 /// Resumes cross-seed adds interrupted between the stopped add and the
 /// recheck. Rows already in `adding` are settled with a fresh recheck; an
 /// incomplete torrent stays stopped. Public so a caller can run the recovery
 /// directly.
 pub async fn resume_pending(state: &AppState) -> Result<(), String> {
     let _guard = state.grabs.acquire(RUN_LOCK).await;
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(());
+    }
     resume_adding(state).await
 }
 
@@ -614,10 +711,13 @@ async fn mark_row(state: &AppState, id: i32, state_str: &str, reason: Option<&st
 /// cross-seed indexers.
 pub async fn after_poll(state: &AppState) -> Result<(), String> {
     let _guard = state.grabs.acquire(RUN_LOCK).await;
-    resume_adding(state).await?;
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(());
+    }
     if crate::automation::paused(state).await {
         return Ok(());
     }
+    resume_adding(state).await?;
     let targets = target_indexers(state).await?;
     if targets.is_empty() {
         return Ok(());
@@ -678,6 +778,9 @@ pub async fn on_rss(
     feeds: &[(i32, String, Vec<IndexerRelease>)],
 ) -> Result<(), String> {
     let _guard = state.grabs.acquire(RUN_LOCK).await;
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(());
+    }
     if crate::automation::paused(state).await {
         return Ok(());
     }
@@ -728,6 +831,9 @@ pub async fn on_rss(
 }
 
 async fn target_indexers(state: &AppState) -> Result<Vec<db::indexers::Indexer>, String> {
+    if !crate::cross_seed_settings::enabled(state).await? {
+        return Ok(Vec::new());
+    }
     Ok(db::indexers::list(&state.db)
         .await
         .map_err(|error| error.to_string())?
@@ -744,12 +850,20 @@ async fn target_indexers(state: &AppState) -> Result<Vec<db::indexers::Indexer>,
 }
 
 async fn load_sources(state: &AppState) -> Vec<SourceSnapshot> {
+    load_sources_for(state, None).await
+}
+
+async fn load_sources_for(state: &AppState, only_download: Option<i32>) -> Vec<SourceSnapshot> {
     let rows = match db::cross_seeds::list_source_downloads(&state.db).await {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "cross-seed could not list source downloads");
             return Vec::new();
         }
+    };
+    let rows: Vec<downloads::Model> = match only_download {
+        Some(id) => rows.into_iter().filter(|row| row.id == id).collect(),
+        None => rows,
     };
     if rows.is_empty() {
         return Vec::new();
@@ -854,6 +968,9 @@ async fn search_source(
     source: &SourceSnapshot,
     targets: &[db::indexers::Indexer],
 ) -> bool {
+    let configured_categories = crate::cross_seed_settings::categories(state)
+        .await
+        .unwrap_or_default();
     let mut ran_query = false;
     for indexer in targets {
         let model = &indexer.model;
@@ -867,7 +984,7 @@ async fn search_source(
         if IndexerFactory::check_kind(&model.kind).is_err() {
             continue;
         }
-        let api_key = match decrypt(&state.secrets, &model.api_key) {
+        let api_key = match crate::indexer_factory::api_key(state, model) {
             Ok(key) => key,
             Err(_) => continue,
         };
@@ -913,7 +1030,16 @@ async fn search_source(
                 continue;
             }
         };
-        let result = match search_query(state, source, model, &caps, client.as_ref()).await {
+        let result = match search_query(
+            state,
+            source,
+            model,
+            &caps,
+            client.as_ref(),
+            &configured_categories,
+        )
+        .await
+        {
             Ok(result) => result,
             Err(failure) => {
                 record_failure(state, model.id, &failure).await;
@@ -941,16 +1067,20 @@ async fn search_query(
     model: &db::entities::indexers::Model,
     caps: &unseenarr_core::indexer::Caps,
     client: &dyn unseenarr_core::indexer::Indexer,
+    configured_categories: &[i32],
 ) -> Result<Vec<IndexerRelease>, IndexerFailure> {
     if let Some(movie_id) = source.download.movie_id {
         let movie = db::movies::find(&state.db, movie_id)
             .await
             .map_err(|error| IndexerFailure::not_retryable(error.to_string()))?
             .ok_or_else(|| IndexerFailure::not_retryable("the movie no longer exists"))?;
-        let categories: Vec<i32> =
+        let categories: Vec<i32> = if configured_categories.is_empty() {
             serde_json::from_value(model.categories.clone()).map_err(|_| {
                 IndexerFailure::not_retryable("the stored categories could not be read")
-            })?;
+            })?
+        } else {
+            configured_categories.to_vec()
+        };
         let query = MovieQuery {
             tmdb_id: Some(movie.model.tmdb_id),
             imdb_id: movie.model.imdb_id.clone(),
@@ -976,14 +1106,18 @@ async fn search_query(
             parsed.release_type,
             tv_release::TvReleaseType::SeasonPack | tv_release::TvReleaseType::MultiSeasonPack
         );
-        let category_json = if model.tv_categories == serde_json::json!([]) {
-            model.categories.clone()
+        let categories: Vec<i32> = if configured_categories.is_empty() {
+            let category_json = if model.tv_categories == serde_json::json!([]) {
+                model.categories.clone()
+            } else {
+                model.tv_categories.clone()
+            };
+            serde_json::from_value(category_json).map_err(|_| {
+                IndexerFailure::not_retryable("the stored categories could not be read")
+            })?
         } else {
-            model.tv_categories.clone()
+            configured_categories.to_vec()
         };
-        let categories: Vec<i32> = serde_json::from_value(category_json).map_err(|_| {
-            IndexerFailure::not_retryable("the stored categories could not be read")
-        })?;
         let query = TvQuery {
             tvdb_id: show.tvdb_id,
             tmdb_id: show.tmdb_id,
@@ -1145,7 +1279,7 @@ async fn process_candidate(
         .await;
         return CandidateOutcome::Checked;
     }
-    let api_key = match decrypt(&state.secrets, &model.api_key) {
+    let api_key = match crate::indexer_factory::api_key(state, model) {
         Ok(key) => key,
         Err(_) => return CandidateOutcome::Checked,
     };
@@ -1459,7 +1593,10 @@ async fn process_candidate(
             return CandidateOutcome::Checked;
         }
     };
-    let tags = [CROSS_SEED_TAG.to_owned()];
+    let tag = crate::cross_seed_settings::tag(state)
+        .await
+        .unwrap_or_else(|_| CROSS_SEED_TAG.to_owned());
+    let tags = [tag];
     let existing = ExistingTorrent {
         save_path: &save_path_remote,
         category: &source.client.category,
@@ -1737,6 +1874,8 @@ mod tests {
                 season_pack_seed_time_minutes: None,
                 seed_rule: "both".into(),
                 prefer_magnet: true,
+                definition_id: None,
+                settings: serde_json::json!({}),
                 tags: Vec::new(),
             },
         )
@@ -1788,6 +1927,27 @@ mod tests {
         let state = AppState::new(db, "test secret", None).await.unwrap();
         trigger_rss(&state, vec![feed(1)]).await;
         assert!(state.cross_seed_trigger.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn trigger_rss_skips_when_cross_seeding_is_disabled() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let indexer_id = add_indexer(&state, "target", true).await;
+        db::settings::set_bool(&state.db, crate::cross_seed_settings::ENABLED_KEY, false)
+            .await
+            .unwrap();
+        trigger_rss(&state, vec![feed(indexer_id)]).await;
+        assert!(state.cross_seed_trigger.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn trigger_scan_all_queues_a_full_scan() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        trigger_scan_all(&state);
+        let pending = state.cross_seed_trigger.take().expect("queued scan");
+        assert!(pending.scan_all);
     }
 
     #[test]

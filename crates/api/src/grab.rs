@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use db::secret::decrypt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
@@ -1726,7 +1725,7 @@ async fn fetch_delivery(
     };
     let indexer =
         indexer.ok_or_else(|| release_download_problem("the indexer is no longer configured"))?;
-    let api_key = decrypt(&state.secrets, &indexer.model.api_key).map_err(|_| {
+    let api_key = crate::indexer_factory::api_key(state, &indexer.model).map_err(|_| {
         release_download_problem("the stored API key cannot be read; enter it again")
     })?;
     let factory = IndexerFactory::new(state, &[&indexer.model]).await;

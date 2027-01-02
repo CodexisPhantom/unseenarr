@@ -582,6 +582,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cross-seeds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every checked cross-seed match visible to the caller, newest first. */
+        get: operations["list_cross_seeds"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cross-seeds/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scans one source download or every source download now. A disabled feature
+         *     or a paused automation scans nothing.
+         */
+        post: operations["scan_cross_seeds"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cross-seeds/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every finished source download visible to the caller, with scan markers
+         *     and match counts. Used to scan one download and to show the list.
+         */
+        get: operations["list_cross_seed_sources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/custom-formats": {
         parameters: {
             query?: never;
@@ -2843,6 +2900,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/cross-seed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The cross-seed settings. */
+        get: operations["get_cross_seed_settings"];
+        /**
+         * Changes the cross-seed settings. A changed interval wakes the running
+         *     scheduler so the next scan waits the new length. Turning the master switch
+         *     off or clearing the target indexers leaves existing torrents alone.
+         */
+        put: operations["update_cross_seed_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/definitions": {
         parameters: {
             query?: never;
@@ -4584,6 +4663,155 @@ export interface components {
             /** @description The key. This is the only response that carries it. */
             key: string;
         };
+        /** @description One torrent-capable indexer that can be a cross-seed target. */
+        CrossSeedIndexer: {
+            /** @description False when the indexer itself is disabled. */
+            enabled: boolean;
+            /** Format: int32 */
+            id: number;
+            /** @description `torznab` or `cardigann`. */
+            kind: string;
+            name: string;
+            /** @description True when the indexer is a cross-seed target. */
+            selected: boolean;
+        };
+        /** @description One checked target release with the source download it was matched from. */
+        CrossSeedItem: {
+            createdAt: string;
+            /** Format: int32 */
+            downloadClientId?: number | null;
+            downloadClientName?: string | null;
+            /** Format: int32 */
+            id: number;
+            /** @description `exact`, `renamed`, `partial` or `no match`, when the files were compared. */
+            matchKind?: string | null;
+            /**
+             * Format: int32
+             * @description Set for a movie source, `null` otherwise.
+             */
+            movieId?: number | null;
+            movieTitle?: string | null;
+            /** Format: int32 */
+            movieYear?: number | null;
+            /** @description Why the match was rejected or failed, otherwise null. */
+            reason?: string | null;
+            /**
+             * Format: int32
+             * @description Set for a show source, `null` otherwise.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
+            /** Format: int32 */
+            showYear?: number | null;
+            /**
+             * Format: int32
+             * @description The source download row, null when that row was deleted.
+             */
+            sourceDownloadId?: number | null;
+            sourceHash: string;
+            /** Format: int32 */
+            sourceIndexerId?: number | null;
+            sourceIndexerName?: string | null;
+            sourceReleaseTitle: string;
+            /** @description `adding`, `seeding`, `incomplete`, `rejected` or `failed`. */
+            state: string;
+            targetGuid: string;
+            /** Format: int32 */
+            targetIndexerId?: number | null;
+            targetIndexerName: string;
+            targetInfoHash?: string | null;
+            targetReleaseTitle: string;
+            targetSavePath?: string | null;
+            updatedAt: string;
+        };
+        /**
+         * @description The scan to start: one source download, or every source when `downloadId`
+         *     is absent.
+         */
+        CrossSeedScanRequest: {
+            /**
+             * Format: int32
+             * @description Source download to scan. Absent scans every source download.
+             */
+            downloadId?: number | null;
+        };
+        /** @description What a scan did: the number of source downloads visited. */
+        CrossSeedScanResult: {
+            /** Format: int64 */
+            scanned: number;
+        };
+        /** @description The cross-seed settings. */
+        CrossSeedSettings: {
+            /**
+             * @description Torznab or Newznab category ids cross-seed searches request. Empty
+             *     uses each target indexer's categories.
+             */
+            categories: number[];
+            /**
+             * @description Master switch. While off no searches or scans start, and existing
+             *     torrents stay untouched.
+             */
+            enabled: boolean;
+            /** @description Ids of the indexers selected as cross-seed targets. */
+            indexerIds: number[];
+            /** @description Torrent-capable indexers, by name. */
+            indexers: components["schemas"]["CrossSeedIndexer"][];
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /**
+             * Format: int64
+             * @description Hours between scheduled cross-seed scans.
+             */
+            scanIntervalHours: number;
+            /** @description Tag applied to torrents added as cross-seeds. */
+            tag: string;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        CrossSeedSettingsPatch: {
+            categories?: number[] | null;
+            enabled?: boolean | null;
+            indexerIds?: number[] | null;
+            /** Format: int64 */
+            scanIntervalHours?: number | null;
+            tag?: string | null;
+        };
+        /** @description One finished download that may be cross-seeded, with its scan markers. */
+        CrossSeedSource: {
+            /** Format: int32 */
+            downloadClientId?: number | null;
+            downloadClientName?: string | null;
+            /** Format: int32 */
+            downloadId: number;
+            /**
+             * Format: int64
+             * @description Number of target releases checked for this source.
+             */
+            matchCount: number;
+            /** Format: int32 */
+            movieId?: number | null;
+            movieTitle?: string | null;
+            /** Format: int32 */
+            movieYear?: number | null;
+            /**
+             * Format: int64
+             * @description Number of those releases rejected.
+             */
+            rejectedCount: number;
+            releaseTitle: string;
+            /** @description When a scan last visited this source. */
+            scannedAt?: string | null;
+            /** @description When the completion-triggered search last ran for this source. */
+            searchedAt?: string | null;
+            /** Format: int32 */
+            showId?: number | null;
+            showTitle?: string | null;
+            /** Format: int32 */
+            showYear?: number | null;
+            sourceHash: string;
+        };
         CustomFormat: {
             createdAt: string;
             /** Format: int32 */
@@ -4653,6 +4881,8 @@ export interface components {
              * @description The schema version the stored file was parsed with (11 or 12).
              */
             schemaVersion: number;
+            /** @description Setting fields in file order, or absent when the stored file cannot be parsed. */
+            settings?: components["schemas"]["DefinitionSetting"][] | null;
             /** @description True when a custom definition shadows a downloaded definition with the same id. */
             shadowsDownloaded: boolean;
             /**
@@ -4671,6 +4901,30 @@ export interface components {
             definitions: components["schemas"]["DefinitionItem"][];
             errors: components["schemas"]["DefinitionErrorItem"][];
             lastSyncAt?: string | null;
+        };
+        /** @description One setting field of a stored definition. */
+        DefinitionSetting: {
+            default?: string | null;
+            /** @description Other accepted default values. */
+            defaults: string[];
+            label?: string | null;
+            name: string;
+            /** @description Select options in file order. */
+            options: components["schemas"]["DefinitionSettingOption"][];
+            /** @description True when a missing value fails validation. */
+            required: boolean;
+            /** @description True when the value is stored encrypted and never returned. */
+            secret: boolean;
+            /**
+             * @description The field type from the definition, for example `text`, `password`,
+             *     `checkbox`, `select` or an `info_*` hint.
+             */
+            type: string;
+        };
+        /** @description One select option of a setting field. */
+        DefinitionSettingOption: {
+            label: string;
+            value: string;
         };
         /** @description The definition source settings. */
         DefinitionSettings: {
@@ -5197,6 +5451,8 @@ export interface components {
              */
             consecutiveFailures: number;
             createdAt: string;
+            /** @description The stored definition a Cardigann indexer runs. Null for other kinds. */
+            definitionId?: string | null;
             /**
              * @description Use this indexer for automatic searches: missing search, search on
              *     add and failed-download retry (issue #722).
@@ -5223,7 +5479,7 @@ export interface components {
             hasApiKey: boolean;
             /** Format: int32 */
             id: number;
-            /** @description `torznab` or `newznab`. */
+            /** @description `torznab`, `newznab` or `cardigann`. */
             kind: string;
             /**
              * Format: int32
@@ -5288,6 +5544,13 @@ export interface components {
              *     keeps the client's global rule.
              */
             seedTimeMinutes?: number | null;
+            /**
+             * @description The non-secret definition setting values. Null for other kinds; secret
+             *     settings are never returned.
+             */
+            settings?: {
+                [key: string]: string;
+            } | null;
             /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
@@ -5446,6 +5709,8 @@ export interface components {
             /** @description Absent keeps the stored key. */
             apiKey?: string | null;
             categories?: number[] | null;
+            /** @description Absent keeps the stored definition. */
+            definitionId?: string | null;
             enableAutomaticSearch?: boolean | null;
             /** @description Use this indexer as a target for cross-seeding (issue #746). */
             enableCrossSeed?: boolean | null;
@@ -5493,6 +5758,13 @@ export interface components {
              * @description Absent keeps the stored seed time; `null` clears it.
              */
             seedTimeMinutes?: number | null;
+            /**
+             * @description Replaces the definition settings. An absent secret keeps the stored
+             *     one; an absent `settings` field keeps every stored setting.
+             */
+            settings?: {
+                [key: string]: string;
+            } | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
@@ -6384,9 +6656,11 @@ export interface components {
             username?: string | null;
         };
         NewIndexer: {
-            /** @description Stored encrypted and never returned. */
-            apiKey: string;
+            /** @description Stored encrypted and never returned. Not used by a `cardigann` indexer. */
+            apiKey?: string;
             categories?: number[];
+            /** @description The stored definition a `cardigann` indexer runs. */
+            definitionId?: string | null;
             enableAutomaticSearch?: boolean;
             /**
              * @description Use this indexer as a target for cross-seeding (issue #746).
@@ -6403,7 +6677,7 @@ export interface components {
             grabLimit?: number;
             /** @description `hour` or `day`. Defaults to `day` (issue #724). */
             grabLimitPeriod?: string;
-            /** @description `torznab` or `newznab`. Defaults to `torznab`. */
+            /** @description `torznab`, `newznab` or `cardigann`. Defaults to `torznab`. */
             kind?: string;
             /**
              * Format: int32
@@ -6466,6 +6740,13 @@ export interface components {
              *     keeps the client's global rule.
              */
             seedTimeMinutes?: number | null;
+            /**
+             * @description Definition setting values by name. Secret values are write-only; an
+             *     absent secret on update keeps the stored one.
+             */
+            settings?: {
+                [key: string]: string;
+            } | null;
             tags?: number[];
             tvCategories?: number[];
             url: string;
@@ -6482,7 +6763,10 @@ export interface components {
              *     filter, except that a new app starts with its kind's defaults.
              */
             categories?: number[] | null;
-            /** @description `radarr`, `sonarr`, `lidarr`, `readarr` or `whisparr`. */
+            /**
+             * @description `radarr`, `sonarr`, `lidarr`, `readarr`, `whisparr`, `mylar3` or
+             *     `lazylibrarian`.
+             */
             kind: string;
             name: string;
             /** @description `off`, `add_remove` or `full`. Defaults to `off`. */
@@ -7097,6 +7381,8 @@ export interface components {
             progress: number;
             /** Format: int32 */
             qualityId: number;
+            /** @description Cross-seeded torrents matched from this download, in insertion order. */
+            relatedCrossSeeds: components["schemas"]["QueueRelatedCrossSeed"][];
             releaseTitle: string;
             /**
              * Format: int32
@@ -7119,6 +7405,23 @@ export interface components {
             episodeIds: number[];
             /** @description Video file path relative to the download's content folder. */
             path: string;
+        };
+        /** @description A cross-seeded target torrent related to an active download. */
+        QueueRelatedCrossSeed: {
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            indexerId?: number | null;
+            indexerName: string;
+            matchKind?: string | null;
+            reason?: string | null;
+            releaseTitle: string;
+            savePath?: string | null;
+            /** Format: int32 */
+            sourceDownloadId?: number | null;
+            /** @description `adding`, `seeding`, `incomplete`, `rejected` or `failed`. */
+            state: string;
+            torrentHash?: string | null;
         };
         /** @description Custom format in Radarr's import/export JSON shape (without database ids). */
         RadarrCustomFormat: {
@@ -7718,6 +8021,8 @@ export interface components {
         };
         /** @description One torrent Unseenarr added that still has a seeding obligation. */
         SeedingItem: {
+            /** @description True for a cross-seeded target torrent. */
+            crossSeed: boolean;
             /** Format: int32 */
             downloadClientId: number;
             downloadClientName: string;
@@ -7772,6 +8077,17 @@ export interface components {
              */
             showId?: number | null;
             showTitle?: string | null;
+            /**
+             * Format: int32
+             * @description The source download row this torrent belongs to: itself for a source
+             *     download, or the source of a cross-seeded target.
+             */
+            sourceDownloadId?: number | null;
+            /**
+             * @description Source torrent hash, shared by a source download and its cross-seeded
+             *     targets so the page can show related torrents together.
+             */
+            sourceHash: string;
             /** @description `open`, `met`, `atRisk` or `unknown`. */
             status: string;
             torrentHash: string;
@@ -8229,6 +8545,8 @@ export interface components {
         TakeoverCandidate: {
             /** Format: int32 */
             appIndexerId: number;
+            /** @description The provider type and name for apps without numeric provider ids. */
+            appIndexerKey?: string | null;
             baseUrl?: string | null;
             canTakeOver: boolean;
             implementation: string;
@@ -8254,7 +8572,12 @@ export interface components {
         };
         TakeoverRequest: {
             /** @description The app indexer ids to take over, from the preview. */
-            appIndexerIds: number[];
+            appIndexerIds?: number[] | null;
+            /**
+             * @description The provider keys to take over for Mylar3 and LazyLibrarian, from the
+             *     preview.
+             */
+            appIndexerKeys?: string[] | null;
         };
         TaskCounts: {
             /**
@@ -10638,6 +10961,132 @@ export interface operations {
             };
             /** @description No such address */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_cross_seeds: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Only rows in this state: `adding`, `seeding`, `incomplete`, `rejected`
+                 *     or `failed`.
+                 */
+                state?: string;
+                /** @description Only rows of this source download. */
+                downloadId?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked cross-seed matches */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrossSeedItem"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    scan_cross_seeds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CrossSeedScanRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description The scan finished */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrossSeedScanResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source download */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Malformed request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_cross_seed_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cross-seed source downloads */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrossSeedSource"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17697,6 +18146,86 @@ export interface operations {
                 };
             };
             /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_cross_seed_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrossSeedSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_cross_seed_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CrossSeedSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrossSeedSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
             422: {
                 headers: {
                     [name: string]: unknown;

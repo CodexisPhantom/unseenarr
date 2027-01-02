@@ -273,9 +273,15 @@ stateDiagram-v2
 ```
 
 Rules:
-- The feature is off by default and turned on per target indexer. The source
-  indexer is never a target. `indexers.cross_seed_enabled_at` records when the
-  switch was last turned on.
+
+- The feature is off by default and turned on per target indexer. The global
+  `cross_seed.enabled` switch defaults to true but starts no work until an
+  indexer is a target. Turning it off or clearing the target indexers leaves
+  existing rows and client torrents alone. The source indexer is never a
+  target. `indexers.cross_seed_enabled_at` records when the switch was last
+  turned on. The tag and cross-seed search categories are configured in
+  `cross_seed.tag` and `cross_seed.categories`; empty categories fall back to
+  each target indexer's categories.
 - A completion search runs after a download poll reports a completed torrent,
   for source downloads whose `completed_at` is at or after the target
   indexer's `cross_seed_enabled_at`. Older torrents are left to the slow
@@ -283,8 +289,11 @@ Rules:
   whole history at once.
 - RSS results also match older completed downloads, and the slow scheduled
   task `cross_seed.scan` visits up to five existing source torrents every six
-  hours. Starting it by hand uses `POST /api/v1/tasks/cross_seed.scan/run`
-  with `system:tasks`.
+  hours by default (`tasks.cross_seed_scan_interval_hours`). Starting it by
+  hand uses `POST /api/v1/tasks/cross_seed.scan/run` with `system:tasks`.
+  `POST /api/v1/cross-seeds/scan` scans one source download or every source
+  download now and also needs `system:tasks`. A disabled feature or paused
+  automation scans nothing.
 - The download poll and RSS sync only queue work for one background worker,
   which stops with shutdown. They return without waiting for a search, file
   fetch or recheck.

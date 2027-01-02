@@ -87,6 +87,10 @@ Settings. A missing row means the default below.
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
 | `compat.refresh_interval_seconds` | `5`; minimum seconds between compat-triggered download client polls (`RefreshMonitoredDownloads`) and how long compat `/queue`, `/queue/status` and `/queue/details` reads reuse live client status, from 0 to 86400. `0` turns both bounds off. A value outside that range uses the default | `settings:manage` |
 | `automation.paused` | `false`; while `true`, automatic searches (the missing-search task, RSS sync, search on add, failed-download retry, cross-seed searches and compat search commands) are skipped. Manual search still runs. Stored in the database, so the pause survives a restart | `settings:manage` |
+| `cross_seed.enabled` | `true`; master switch for cross-seeding. While `false` no search, RSS match or scan starts, and existing torrents and rows stay unchanged | `settings:manage` |
+| `cross_seed.categories` | none; comma-separated Torznab or Newznab category ids used by cross-seed searches. Empty uses each target indexer's categories | `settings:manage` |
+| `cross_seed.tag` | `cross-seed`; qBittorrent tag put on torrents added as cross-seeds | `settings:manage` |
+| `tasks.cross_seed_scan_interval_hours` | `6`; hours between scheduled cross-seed scans (1 to 8760) | `settings:manage` |
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
@@ -159,7 +163,9 @@ profiles, quality definitions, custom formats, definitions, indexers, proxies, d
 (including "remove completed downloads"), import sources, import lists
 (design, ADR 0014), users, roles, API keys. Indexers also carry the switch
 `enable_cross_seed` (issue #746), off by default, which makes the indexer a
-target for cross-seeding. One indexer field belongs here
+target for cross-seeding. The cross-seed settings page changes the same flag
+through `PUT /api/v1/settings/cross-seed` with `settings:manage`. One indexer
+field belongs here
 in spirit: `minimumDelaySeconds` on the indexer (0 to 86400, default 0)
 is the minimum spacing between requests to that indexer and floors how
 long the indexer is backed off after a failure before it is used again

@@ -54,6 +54,9 @@ pub struct Model {
     /// The stored Cardigann definition this indexer runs (issue #712). Null
     /// for Torznab, Newznab and coded tracker indexers.
     pub definition_id: Option<String>,
+    /// Definition settings as a JSON object (issue #713). Secret values hold
+    /// `v1:...` ciphertext; the whole object is redacted in `Debug`.
+    pub settings: Json,
     /// Maximum queries per `query_limit_period` (issue #724). Zero: no limit.
     pub query_limit: i32,
     /// The window of `query_limit`: `hour` or `day` (issue #724).
@@ -111,6 +114,7 @@ impl fmt::Debug for Model {
             .field("backoff_until", &self.backoff_until)
             .field("minimum_delay_seconds", &self.minimum_delay_seconds)
             .field("definition_id", &self.definition_id)
+            .field("settings", &REDACTED)
             .field("query_limit", &self.query_limit)
             .field("query_limit_period", &self.query_limit_period)
             .field("grab_limit", &self.grab_limit)

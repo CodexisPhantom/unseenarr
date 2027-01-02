@@ -78,6 +78,12 @@ pub struct Values {
     /// Add a magnet link when the release has both a magnet and a torrent
     /// file (issue #725).
     pub prefer_magnet: bool,
+    /// The stored Cardigann definition this indexer runs (issue #713). Null
+    /// for Torznab, Newznab and coded tracker indexers.
+    pub definition_id: Option<String>,
+    /// Definition settings as a JSON object. Secret values are `v1:...`
+    /// ciphertext; the repository refuses values that are not strings.
+    pub settings: serde_json::Value,
     pub tags: Vec<i32>,
 }
 
@@ -113,6 +119,8 @@ impl fmt::Debug for Values {
             )
             .field("seed_rule", &self.seed_rule)
             .field("prefer_magnet", &self.prefer_magnet)
+            .field("definition_id", &self.definition_id)
+            .field("settings", &crate::secret::REDACTED)
             .field("tags", &self.tags)
             .finish()
     }
@@ -241,8 +249,35 @@ fn check_api_key(api_key: &str) -> Result<(), DbErr> {
     }
 }
 
+/// Settings are a JSON object whose values are strings. Secret values are
+/// ciphertext by the time they reach this module (ADR 0011).
+fn check_settings(settings: &serde_json::Value) -> Result<(), DbErr> {
+    let Some(map) = settings.as_object() else {
+        return Err(DbErr::Custom(
+            "indexer settings must be a JSON object of strings".into(),
+        ));
+    };
+    for (name, value) in map {
+        let Some(value) = value.as_str() else {
+            return Err(DbErr::Custom(
+                "indexer settings must be a JSON object of strings".into(),
+            ));
+        };
+        if unseenarr_core::secret::is_secret_name(name)
+            && !value.is_empty()
+            && !crate::secret::is_ciphertext(value)
+        {
+            return Err(DbErr::Custom(format!(
+                "indexer setting `{name}` is not encrypted"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, IndexerError> {
     check_api_key(&values.api_key)?;
+    check_settings(&values.settings)?;
     let txn = db.begin().await?;
     let model = indexers::ActiveModel {
         name: Set(values.name),
@@ -271,6 +306,8 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         season_pack_seed_time_minutes: Set(values.season_pack_seed_time_minutes),
         seed_rule: Set(checked_seed_rule(&values.seed_rule)),
         prefer_magnet: Set(values.prefer_magnet),
+        definition_id: Set(values.definition_id),
+        settings: Set(values.settings),
         created_at: Set(crate::now()),
         ..Default::default()
     }
@@ -301,6 +338,7 @@ pub async fn update_in(
     values: Values,
 ) -> Result<Indexer, IndexerError> {
     check_api_key(&values.api_key)?;
+    check_settings(&values.settings)?;
     let stored = indexers::Entity::find_by_id(id)
         .one(db)
         .await?
@@ -308,8 +346,11 @@ pub async fn update_in(
     // Pointing the indexer somewhere else (or at last giving it a usable
     // key) makes an old back-off meaningless: the next search tries the
     // new endpoint at once instead of waiting out the old one's failure.
-    let identity_changed =
-        stored.url != values.url || stored.kind != values.kind || stored.api_key != values.api_key;
+    let identity_changed = stored.url != values.url
+        || stored.kind != values.kind
+        || stored.api_key != values.api_key
+        || stored.definition_id != values.definition_id
+        || stored.settings != values.settings;
     let cross_seed_enabled_at = if !stored.enable_cross_seed && values.enable_cross_seed {
         Some(crate::now())
     } else if !values.enable_cross_seed {
@@ -344,6 +385,8 @@ pub async fn update_in(
     indexer.season_pack_seed_time_minutes = Set(values.season_pack_seed_time_minutes);
     indexer.seed_rule = Set(checked_seed_rule(&values.seed_rule));
     indexer.prefer_magnet = Set(values.prefer_magnet);
+    indexer.definition_id = Set(values.definition_id);
+    indexer.settings = Set(values.settings);
     if identity_changed {
         indexer.consecutive_failures = Set(0);
         indexer.backoff_until = Set(None);
@@ -351,6 +394,38 @@ pub async fn update_in(
     indexer.update(db).await.map_err(write_error)?;
     set_tags(db, id, &values.tags).await?;
     find(db, id).await?.ok_or(IndexerError::NotFound)
+}
+
+/// Selects the cross-seed target indexers in one transaction. Turning a
+/// target on records when it was enabled; turning it off clears the stamp.
+pub async fn set_cross_seed_targets(
+    db: &DatabaseConnection,
+    target_ids: &[i32],
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    set_cross_seed_targets_in(&txn, target_ids).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// [`set_cross_seed_targets`] on an existing transaction. The caller commits
+/// or rolls back.
+pub async fn set_cross_seed_targets_in(
+    db: &impl ConnectionTrait,
+    target_ids: &[i32],
+) -> Result<(), DbErr> {
+    let now = crate::now();
+    for model in indexers::Entity::find().all(db).await? {
+        let selected = target_ids.contains(&model.id);
+        if model.enable_cross_seed == selected {
+            continue;
+        }
+        let mut active: indexers::ActiveModel = model.into();
+        active.enable_cross_seed = Set(selected);
+        active.cross_seed_enabled_at = Set(selected.then(|| now.clone()));
+        active.update(db).await?;
+    }
+    Ok(())
 }
 
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), IndexerError> {
@@ -606,6 +681,8 @@ mod tests {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: json!({}),
             tags: vec![],
         }
     }
@@ -773,7 +850,8 @@ mod tests {
             consecutive_failures: 0,
             backoff_until: None,
             minimum_delay_seconds: values.minimum_delay_seconds,
-            definition_id: None,
+            definition_id: values.definition_id,
+            settings: values.settings,
             query_limit: values.query_limit,
             query_limit_period: values.query_limit_period,
             grab_limit: values.grab_limit,
@@ -963,5 +1041,64 @@ mod tests {
         updated.await.unwrap().unwrap();
         assert!(find(&db, id).await.unwrap().is_none());
         set_rss_last_seen(&db, 999, "guid", None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_round_trip_and_debug_redacts_them() {
+        let (db, _dir) = temp_db().await;
+        let mut definition = values("Definition");
+        definition.kind = "cardigann".into();
+        definition.api_key = String::new();
+        definition.definition_id = Some("tracker".into());
+        definition.settings = json!({
+            "username": "alice",
+            "password": "v1:needle-1234:y",
+        });
+        let debug_values = format!("{definition:?}");
+        assert!(!debug_values.contains("needle-1234"), "{debug_values}");
+        assert!(!debug_values.contains("alice"), "{debug_values}");
+        assert!(
+            debug_values.contains(crate::secret::REDACTED),
+            "{debug_values}"
+        );
+
+        let created = create(&db, definition).await.unwrap();
+        assert_eq!(created.model.definition_id.as_deref(), Some("tracker"));
+        assert_eq!(created.model.settings["username"], "alice");
+        let debug_model = format!("{:?}", created.model);
+        assert!(!debug_model.contains("needle-1234"), "{debug_model}");
+        assert!(!debug_model.contains("alice"), "{debug_model}");
+        assert!(
+            debug_model.contains(crate::secret::REDACTED),
+            "{debug_model}"
+        );
+
+        let mut changed = values("Definition");
+        changed.kind = "cardigann".into();
+        changed.api_key = String::new();
+        changed.definition_id = Some("tracker".into());
+        changed.settings = json!({ "username": "bob" });
+        let updated = update(&db, created.model.id, changed).await.unwrap();
+        assert_eq!(updated.model.settings, json!({ "username": "bob" }));
+
+        let mut bad = values("Bad settings");
+        bad.settings = json!({ "password": 123 });
+        assert!(create(&db, bad).await.is_err());
+        assert_eq!(
+            list(&db)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.model.name == "Bad settings")
+                .count(),
+            0
+        );
+
+        let mut plaintext = values("Plain secret");
+        plaintext.settings = json!({ "username": "alice", "password": "hunter2" });
+        assert!(create(&db, plaintext).await.is_err());
+        let mut empty_secret = values("Empty secret");
+        empty_secret.settings = json!({ "password": "" });
+        assert!(create(&db, empty_secret).await.is_ok());
     }
 }

@@ -29,20 +29,21 @@ This document explains the conventions. The compat APIs are in
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history`, `/indexers/statistics` | M3, #729 |
-| Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
+| Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712, #713 |
 | Indexer sync apps | `/indexer-apps`, `/indexer-apps/{id}`, `/indexer-apps/{id}/sync`, `/indexer-apps/sync`, `/indexer-apps/{id}/takeover-preview`, `/indexer-apps/{id}/takeover` | #733 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
 | Seeding | `/seeding` | #739 |
+| Cross-seed | `/cross-seeds`, `/cross-seeds/sources`, `/cross-seeds/scan` | #747 |
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Calendar | `/calendar` | #685 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions`, `/settings/indexer-sync` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/search`, `/settings/downloads`, `/settings/tasks`, `/settings/cross-seed`, `/settings/ai`, `/settings/requests`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention`, `/settings/definitions`, `/settings/indexer-sync` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -535,8 +536,8 @@ already made. `DELETE /api/v1/import-sources/{id}` removes the source and its
 ## Indexer sync apps (#733)
 
 `GET /api/v1/indexer-apps` (`indexers:manage`) lists the companion app
-entries. Each carries `id`, `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`
-or `whisparr`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
+entries. Each carries `id`, `kind` (`radarr`, `sonarr`, `lidarr`, `readarr`,
+`whisparr`, `mylar3` or `lazylibrarian`), `name`, `url`, `hasApiKey`, `apiKeyMustBeReentered`,
 `feedKeyMustBeReentered`, `categories`, `tags`, `syncLevel` (`off`,
 `add_remove` or `full`), `lastSyncAt`, `lastSyncStatus`, `lastSyncError` and
 `createdAt`. Neither key is ever returned.
@@ -562,7 +563,8 @@ outcome per app; a failed app carries `error` and does not stop the others.
 Syncing an `off` app contacts no app. Sync and takeover runs are serialized.
 `GET /api/v1/indexer-apps/{id}/takeover-preview` lists Prowlarr-created feeds
 matched to local indexers without writing. `POST
-/api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` from that preview,
+/api/v1/indexer-apps/{id}/takeover` takes `appIndexerIds` for the five arr
+apps or `appIndexerKeys` for Mylar3 and LazyLibrarian from that preview,
 turns those feeds into this server's feeds and links them. Its report has
 `takenOver`, `names`, `notes` and `errors`; a partial run returns the feeds
 taken over and the failed ones in `errors`, while all failing answers `502
@@ -799,13 +801,17 @@ and the parse errors of the last update: `{ definitions, errors, lastSyncAt }`.
 Each definition carries `id`, `name`, `description`, `schemaVersion`,
 `source` (`custom`, `downloaded` or `imported`), `status` (`active`,
 `removed` or `replaced`), `replacedBy`, `contentHash`, `sourceCommit`,
-`updatedAt`, `canRollback` and `indexers` (the id and name of every indexer
-that names it). A custom definition with the same id as a downloaded one
-wins and reports `source: "custom"`. A definition that disappeared from its
-source keeps its stored copy and reports `removed`; one listed in another
-definition's `replaces` reports `replaced` with `replacedBy`. Both list the
-indexers that still use them. Each error carries `source`, `file`,
-`definitionId` (null when the id is unknown), `message` and `createdAt`.
+`updatedAt`, `canRollback`, `indexers` (the id and name of every indexer
+that names it) and `settings` (its setting fields in file order, absent when
+the stored file cannot be parsed). Each setting field carries `name`,
+`label`, `type`, `default`, `options` (`value` and `label` pairs in file
+order), `defaults`, `secret` and `required`. A custom definition with the
+same id as a downloaded one wins and reports `source: "custom"`. A definition
+that disappeared from its source keeps its stored copy and reports `removed`;
+one listed in another definition's `replaces` reports `replaced` with
+`replacedBy`. Both list the indexers that still use them. Each error carries
+`source`, `file`, `definitionId` (null when the id is unknown), `message` and
+`createdAt`.
 
 `POST /api/v1/definitions/sync` (`indexers:manage`) runs one update now: the
 custom folder when one is set, then the remote archive when the source is
@@ -826,6 +832,30 @@ previous version answers 409 `no_previous_version`.
 `PUT /api/v1/settings/definitions` (`settings:manage`) read and change
 `remoteEnabled`, `commitsUrl`, `archiveUrl`, `customFolder` and
 `syncIntervalHours`. See [10-configuration.md](10-configuration.md).
+
+## Definition indexers (#713)
+
+`POST /api/v1/indexers` accepts `kind: "cardigann"` with `definitionId`,
+`url`, optional `settings` and no `apiKey`. A non-empty `apiKey` answers 422.
+Each key in `settings` must name an input setting of the stored definition.
+A missing required setting answers 422 and names `settings.<name>`; unknown
+fields, info fields, a select value outside its options and an invalid
+checkbox value answer 422 with the same field name. Text and password
+settings without a default are required. Only supplied values are stored;
+definition defaults apply when a value is absent.
+
+Secret settings are password fields and names that may carry a secret, such
+as `password`, `apikey` or `token`. They are stored encrypted and never
+returned, logged or audited. A response carries `definitionId` and
+`settings` with the non-secret values only. `PATCH /api/v1/indexers/{id}`
+accepts `definitionId` and `settings`; an absent `settings` field keeps all
+stored settings, and an absent secret in a supplied object keeps its stored
+ciphertext. `POST /api/v1/indexers/{id}/test` validates the stored settings
+against the definition before it contacts the tracker, and a stored secret
+that cannot be decrypted answers 409 `indexer_settings_unreadable`. A stored
+base URL in the definition's `legacylinks` moves to the definition's current
+first link when the indexer is created or updated.
+
 ## Indexer limits (#724)
 
 Indexer responses carry `queryLimit`, `queryLimitPeriod` (`hour` or `day`),
@@ -845,12 +875,45 @@ limits and [04-database.md](04-database.md) for the stored counters.
 
 ## Cross-seeding
 
-There is no cross-seed resource route in this issue. Indexer responses and
-the create, patch and bulk-edit bodies carry `enableCrossSeed`, off by default,
-which turns the indexer into a cross-seed target (issue #746).
-`POST /api/v1/tasks/cross_seed.scan/run` starts the slow scan and requires
-`system:tasks`, like every task run. The task exists in `GET /api/v1/tasks`
-with the name `cross_seed.scan`.
+`GET /api/v1/settings/cross-seed` and `PUT /api/v1/settings/cross-seed` need
+`settings:manage` (issue #747). The resource carries `enabled` (the master
+switch), `indexerIds`, `indexers`, `categories`, `tag`, `scanIntervalHours` and
+`overridden`. `indexers` lists the Torznab and Cardigann indexers with their
+`selected` flag. `PUT` changes present fields only; an unknown or non-torrent
+indexer, a negative or oversized category, an empty or comma-bearing tag, or a
+scan interval outside 1 to 8760 hours answers 422. Environment overrides
+answer 409 `setting_overridden`.
+
+Target indexers stay in `indexers.enable_cross_seed`, so indexer responses and
+the create, patch and bulk-edit bodies keep `enableCrossSeed`, off by default.
+The `cross_seed.enabled` switch defaults to true, but no indexer is a target
+until one is selected. While the switch is off no completion search, RSS
+matching or scan starts, and existing `cross_seeds` rows and client torrents
+stay unchanged. `categories` replaces each target indexer's categories for
+cross-seed searches when non-empty. `tag` is put on added torrents in place of
+`cross-seed`. `tasks.cross_seed_scan_interval_hours` sets the interval of the
+`cross_seed.scan` task.
+
+`GET /api/v1/cross-seeds` (`queue:read`) lists checked matches newest first,
+scoped to the caller's libraries. `?state=` accepts `adding`, `seeding`,
+`incomplete`, `rejected` or `failed`; `?downloadId=` limits rows to one source
+download. Each item carries the source download and release, target tracker
+and release, match kind, state and reason. `GET /api/v1/cross-seeds/sources`
+(`queue:read`) lists finished source downloads with `searchedAt`, `scannedAt`,
+`matchCount` and `rejectedCount`.
+
+`POST /api/v1/cross-seeds/scan` (`system:tasks`) takes an optional
+`downloadId`. With an id it scans that source download and answers
+`{ "scanned": n }`. Without an id it queues a full scan in the background
+worker and answers `{ "scanned": 0 }` at once. An unknown id answers 404. A
+disabled feature or paused automation scans nothing. The existing
+`POST /api/v1/tasks/cross_seed.scan/run` still starts the scheduled batch task
+with `system:tasks`. The task exists in `GET /api/v1/tasks` with the name
+`cross_seed.scan`.
+
+`GET /api/v1/queue` items carry `relatedCrossSeeds`, and `GET /api/v1/seeding`
+items carry `crossSeed`, `sourceDownloadId` and `sourceHash`, so the queue and
+seeding pages show a source torrent and its cross-seeded targets together.
 
 ## Indexer statistics
 

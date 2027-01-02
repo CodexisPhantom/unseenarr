@@ -27,6 +27,7 @@
 	import ServerIcon from '@lucide/svelte/icons/server';
 	import SettingsIcon from '@lucide/svelte/icons/settings';
 	import SproutIcon from '@lucide/svelte/icons/sprout';
+	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import CableIcon from '@lucide/svelte/icons/cable';
 	import WorkflowIcon from '@lucide/svelte/icons/workflow';
 	import { afterNavigate } from '$app/navigation';
@@ -55,6 +56,7 @@
 		import: ImportIcon,
 		activity: ActivityIcon,
 		seeding: SproutIcon,
+		'cross-seed': RefreshCwIcon,
 		settings: SettingsIcon,
 		'settings/profiles': SlidersIcon,
 		'settings/quality-sizes': RulerIcon,
@@ -90,6 +92,7 @@
 		'import': resolve('import'),
 		'activity': resolve('activity'),
 		'seeding': resolve('seeding'),
+		'cross-seed': resolve('cross-seed'),
 		'settings': resolve('settings'),
 		'settings/profiles': resolve('settings/profiles'),
 		'settings/quality-sizes': resolve('settings/quality-sizes'),

@@ -52,10 +52,10 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
   (with the other dashboard reads and the ICS feed, inventoried like
   Radarr's).
 - `fixtures/indexer_sync`: recorded indexer list answers for Radarr, Sonarr,
-  Lidarr, Readarr and Whisparr, shaped from the Radarr and Sonarr recorded
-  fixtures until real recordings replace them. `crates/api/tests/indexer_sync.rs`
-  serves them from a fake app that masks keys and drops unknown fields like the
-  real apps, so no test contacts a real app.
+  Lidarr, Readarr, Whisparr, Mylar3 and LazyLibrarian, shaped from recorded
+  answers and the app API shapes until real recordings replace them.
+  `crates/api/tests/indexer_sync.rs` serves them from fake apps that mirror
+  how the real apps answer, so no test contacts a real app.
 - `fixtures/prowlarr`: v1 GET /api/v1/indexer and GET /api/v1/system/status
   answers, shaped from the API schema, and the pinned Prowlarr OpenAPI
   document `openapi-3.2.1.5871.json`. The contract test in
@@ -175,7 +175,7 @@ definition with its unsupported features and reasons. A definition is
 supported when it parses and uses no feature the engine reports as unsupported.
 The report currently covers encoding, selector and template compilation,
 missing search paths, a missing or empty rows selector, JSON `rows.remove`,
-login, CAPTCHA, download resolution and forbidden request headers.
+login, CAPTCHA and forbidden request headers.
 `fixtures/definition_support.json` stores the allowed unsupported features for
 the pinned Prowlarr/Indexers commit. The `Definition support` CI
 job downloads that archive, verifies its SHA-256 and runs:

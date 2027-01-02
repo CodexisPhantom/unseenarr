@@ -1,6 +1,7 @@
-//! Indexer sync clients for Sonarr, Radarr, Lidarr, Readarr and Whisparr
-//! (ADR 0016, issue #733). Only the indexer endpoints are written; every
-//! other request stays a GET that the import clients own.
+//! Indexer sync clients for Sonarr, Radarr, Lidarr, Readarr, Whisparr,
+//! Mylar3 and LazyLibrarian (ADR 0016, issues #733 and #734). Only the
+//! indexer endpoints are written; every other request stays a GET that the
+//! import clients own.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,17 +20,29 @@ const AGENT: &str = concat!("Unseenarr/", env!("CARGO_PKG_VERSION"));
 const API_KEY_HEADER: &str = "X-Api-Key";
 
 /// The companion apps indexer sync can write to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppKind {
     Radarr,
     Sonarr,
     Lidarr,
     Readarr,
     Whisparr,
+    Mylar3,
+    LazyLibrarian,
 }
 
 impl AppKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
+        Self::Radarr,
+        Self::Sonarr,
+        Self::Lidarr,
+        Self::Readarr,
+        Self::Whisparr,
+        Self::Mylar3,
+        Self::LazyLibrarian,
+    ];
+
+    pub const ARR: [Self; 5] = [
         Self::Radarr,
         Self::Sonarr,
         Self::Lidarr,
@@ -44,6 +57,8 @@ impl AppKind {
             "lidarr" => Some(Self::Lidarr),
             "readarr" => Some(Self::Readarr),
             "whisparr" => Some(Self::Whisparr),
+            "mylar3" => Some(Self::Mylar3),
+            "lazylibrarian" => Some(Self::LazyLibrarian),
             _ => None,
         }
     }
@@ -55,6 +70,8 @@ impl AppKind {
             Self::Lidarr => "lidarr",
             Self::Readarr => "readarr",
             Self::Whisparr => "whisparr",
+            Self::Mylar3 => "mylar3",
+            Self::LazyLibrarian => "lazylibrarian",
         }
     }
 
@@ -65,7 +82,15 @@ impl AppKind {
             Self::Lidarr => "Lidarr",
             Self::Readarr => "Readarr",
             Self::Whisparr => "Whisparr",
+            Self::Mylar3 => "Mylar3",
+            Self::LazyLibrarian => "LazyLibrarian",
         }
+    }
+
+    /// Mylar3 and LazyLibrarian serve their provider commands from `/api` with
+    /// query parameters, not from a versioned indexer endpoint.
+    pub const fn is_book(self) -> bool {
+        matches!(self, Self::Mylar3 | Self::LazyLibrarian)
     }
 
     /// The API version of the indexer endpoints. Lidarr and Readarr serve v1.
@@ -73,6 +98,7 @@ impl AppKind {
         match self {
             Self::Lidarr | Self::Readarr => "v1",
             Self::Radarr | Self::Sonarr | Self::Whisparr => "v3",
+            Self::Mylar3 | Self::LazyLibrarian => "",
         }
     }
 
@@ -86,6 +112,8 @@ impl AppKind {
             Self::Lidarr => &[3000, 3010, 3030, 3040, 3050, 3060],
             Self::Readarr => &[3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060],
             Self::Whisparr => &[6000, 6010, 6020, 6030, 6040, 6045, 6050, 6070, 6080, 6090],
+            Self::Mylar3 => &[7030],
+            Self::LazyLibrarian => &[3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060],
         }
     }
 }
@@ -101,6 +129,11 @@ pub enum SyncError {
     Status {
         status: u16,
         detail: String,
+    },
+    /// The app answered its own JSON error envelope.
+    Api {
+        code: i32,
+        message: String,
     },
     InvalidResponse(String),
     Unavailable(String),
@@ -130,6 +163,12 @@ impl fmt::Display for SyncError {
             }
             Self::Status { status, detail } => {
                 write!(f, "The app answered HTTP {status}: {detail}")
+            }
+            Self::Api { code, message } if message.is_empty() => {
+                write!(f, "The app answered error {code}")
+            }
+            Self::Api { code, message } => {
+                write!(f, "The app answered error {code}: {message}")
             }
             Self::InvalidResponse(reason) => write!(f, "unexpected app answer: {reason}"),
             Self::Unavailable(reason) => write!(f, "The app is not available: {reason}"),
@@ -395,7 +434,7 @@ pub fn category_value(ids: &[i32]) -> Value {
 
 /// Normalises a user-entered app URL to `<origin>[<urlBase>]`, dropping an
 /// `api`, `api/v1` or `api/v3` suffix, after the outbound URL check.
-fn base(base_url: &str) -> Result<Url, UrlError> {
+pub(crate) fn base(base_url: &str) -> Result<Url, UrlError> {
     let mut url = Url::parse(base_url.trim()).map_err(|_| UrlError::Invalid)?;
     check_url(&url)?;
     url.set_query(None);
@@ -666,6 +705,9 @@ mod tests {
             AppKind::Lidarr => LIDARR,
             AppKind::Readarr => READARR,
             AppKind::Whisparr => WHISPARR,
+            AppKind::Mylar3 | AppKind::LazyLibrarian => {
+                panic!("book apps have their own fixtures")
+            }
         }
     }
 
@@ -688,6 +730,19 @@ mod tests {
         assert_eq!(AppKind::Whisparr.api_version(), "v3");
         assert_eq!(AppKind::Lidarr.api_version(), "v1");
         assert_eq!(AppKind::Readarr.api_version(), "v1");
+        assert!(AppKind::Mylar3.is_book());
+        assert!(AppKind::LazyLibrarian.is_book());
+        assert!(!AppKind::Radarr.is_book());
+        assert_eq!(AppKind::parse("mylar3"), Some(AppKind::Mylar3));
+        assert_eq!(
+            AppKind::parse("lazylibrarian"),
+            Some(AppKind::LazyLibrarian)
+        );
+        assert_eq!(AppKind::Mylar3.default_categories(), &[7030]);
+        assert_eq!(
+            AppKind::LazyLibrarian.default_categories(),
+            &[3030, 7000, 7010, 7020, 7030, 7040, 7050, 7060]
+        );
         assert_eq!(AppKind::parse("other"), None);
     }
 
@@ -714,7 +769,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_app_lists_its_recorded_indexers() {
-        for kind in AppKind::ALL {
+        for kind in AppKind::ARR {
             let server = MockServer::start().await;
             let expected = format!("/api/{}/indexer", kind.api_version());
             Mock::given(method("GET"))

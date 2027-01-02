@@ -1034,3 +1034,18 @@ async fn a_failed_task_emits_a_task_failed_event() {
     }
     scheduler.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_cross_seed_scan_interval_setting_controls_the_task_interval() {
+    let (state, _dir) = temp_state().await;
+    db::settings::set_i64(&state.db, "tasks.cross_seed_scan_interval_hours", 12)
+        .await
+        .unwrap();
+    let scheduler = Scheduler::new(state.clone()).await.unwrap();
+    assert!(scheduler.names().contains(&"cross_seed.scan"));
+    let row = db::tasks::find(&state.db, "cross_seed.scan")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.interval_seconds, 12 * 3600);
+}
