@@ -480,4 +480,36 @@ describe('IndexersPage bulk actions', () => {
 		await screen.findByText('Tracker');
 		expect(screen.queryByRole('button', { name: 'Bulk edit' })).toBeNull();
 	});
+
+	it('hides the cross-seed badge for newznab indexers', async () => {
+		const newznab = { ...indexer, id: 2, name: 'Usenet', kind: 'newznab', enableCrossSeed: true };
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/indexers') return { data: [newznab], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/definitions')
+				return { data: { definitions: [], errors: [], lastSyncAt: null }, error: undefined };
+			if (path === '/api/v1/indexers/statistics')
+				return { data: statistics, error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Usenet');
+		expect(screen.queryByText('Cross-seed')).toBeNull();
+	});
+
+	it('shows the cross-seed badge for torznab indexers', async () => {
+		const torznab = { ...indexer, enableCrossSeed: true };
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/indexers') return { data: [torznab], error: undefined };
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/definitions')
+				return { data: { definitions: [], errors: [], lastSyncAt: null }, error: undefined };
+			if (path === '/api/v1/indexers/statistics')
+				return { data: statistics, error: undefined };
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(IndexersPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Tracker');
+		expect(screen.getByText('Cross-seed')).toBeTruthy();
+	});
 });

@@ -161,7 +161,7 @@ export function draftOf(indexer: Indexer | null): Draft {
     enableRss: indexer?.enableRss ?? true,
     enableAutomaticSearch: indexer?.enableAutomaticSearch ?? true,
     enableInteractiveSearch: indexer?.enableInteractiveSearch ?? true,
-    enableCrossSeed: indexer?.enableCrossSeed ?? false
+    enableCrossSeed: indexer?.kind === 'newznab' ? false : (indexer?.enableCrossSeed ?? false)
   };
 }
 

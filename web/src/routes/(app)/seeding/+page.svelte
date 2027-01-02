@@ -7,7 +7,6 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import {
 		SEEDING_FILTERS,
-		formatSeedTime,
 		ratioProgress,
 		remainingText,
 		seedTimeProgress,

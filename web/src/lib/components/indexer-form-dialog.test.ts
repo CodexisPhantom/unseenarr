@@ -359,4 +359,20 @@ describe('indexer-form-dialog', () => {
 		expect(save.disabled).toBe(true);
 		expect((await screen.findByRole('alert')).textContent).toContain('Minimum seeders');
 	});
+
+	it('hides the cross-seed switch for newznab indexers', async () => {
+		render(
+			IndexerFormDialog,
+			{ props: { open: true, indexer: { ...existing, kind: 'newznab' } } },
+			{ wrapper: QueryWrapper }
+		);
+		await screen.findByLabelText('Name');
+		expect(screen.queryByLabelText('Cross-seed')).toBeNull();
+	});
+
+	it('shows the cross-seed switch for torznab indexers', async () => {
+		render(IndexerFormDialog, { props: { open: true, indexer: existing } }, { wrapper: QueryWrapper });
+		await screen.findByLabelText('Name');
+		expect(screen.getByLabelText('Cross-seed')).toBeTruthy();
+	});
 });

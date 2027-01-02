@@ -159,14 +159,21 @@ describe('SeedingPage', () => {
 
   it('shows a loading state and an error message', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    get.mockResolvedValueOnce({
-      data: undefined,
-      error: { detail: 'The seeding list is unavailable.' },
-      response: { status: 500 }
-    } as never);
+    let resolve!: (value: unknown) => void;
+    get.mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }) as never
+    );
 
     render(SeedingPageView, {}, { wrapper: QueryWrapper, wrapperProps: { client } });
 
+    expect(screen.getByText('Loading…')).toBeTruthy();
+    resolve({
+      data: undefined,
+      error: { detail: 'The seeding list is unavailable.' },
+      response: { status: 500 }
+    });
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toBe('The seeding list is unavailable.');
   });
