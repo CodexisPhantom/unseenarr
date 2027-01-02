@@ -6482,7 +6482,10 @@ export interface components {
              *     filter, except that a new app starts with its kind's defaults.
              */
             categories?: number[] | null;
-            /** @description `radarr`, `sonarr`, `lidarr`, `readarr` or `whisparr`. */
+            /**
+             * @description `radarr`, `sonarr`, `lidarr`, `readarr`, `whisparr`, `mylar3` or
+             *     `lazylibrarian`.
+             */
             kind: string;
             name: string;
             /** @description `off`, `add_remove` or `full`. Defaults to `off`. */
@@ -8229,6 +8232,8 @@ export interface components {
         TakeoverCandidate: {
             /** Format: int32 */
             appIndexerId: number;
+            /** @description The provider type and name for apps without numeric provider ids. */
+            appIndexerKey?: string | null;
             baseUrl?: string | null;
             canTakeOver: boolean;
             implementation: string;
@@ -8254,7 +8259,12 @@ export interface components {
         };
         TakeoverRequest: {
             /** @description The app indexer ids to take over, from the preview. */
-            appIndexerIds: number[];
+            appIndexerIds?: number[] | null;
+            /**
+             * @description The provider keys to take over for Mylar3 and LazyLibrarian, from the
+             *     preview.
+             */
+            appIndexerKeys?: string[] | null;
         };
         TaskCounts: {
             /**

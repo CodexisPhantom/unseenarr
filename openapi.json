@@ -23104,7 +23104,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`radarr`, `sonarr`, `lidarr`, `readarr` or `whisparr`."
+            "description": "`radarr`, `sonarr`, `lidarr`, `readarr`, `whisparr`, `mylar3` or\n`lazylibrarian`."
           },
           "name": {
             "type": "string"
@@ -27538,6 +27538,13 @@
             "type": "integer",
             "format": "int32"
           },
+          "appIndexerKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider type and name for apps without numeric provider ids."
+          },
           "baseUrl": {
             "type": [
               "string",
@@ -27631,17 +27638,27 @@
       },
       "TakeoverRequest": {
         "type": "object",
-        "required": [
-          "appIndexerIds"
-        ],
         "properties": {
           "appIndexerIds": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "type": "integer",
               "format": "int32"
             },
             "description": "The app indexer ids to take over, from the preview."
+          },
+          "appIndexerKeys": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The provider keys to take over for Mylar3 and LazyLibrarian, from the\npreview."
           }
         }
       },

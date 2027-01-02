@@ -33,12 +33,15 @@
 		profileErrors,
 		syncLevelLabel,
 		syncReportText,
+		takeoverCandidateId,
+		takeoverRequestBody,
 		takeoverText,
 		type AppDraft,
 		type IndexerApp,
 		type IndexerSyncSettings,
 		type ProfileDraft,
 		type SyncReport,
+		type TakeoverCandidate,
 		type TakeoverPreview
 	} from '#lib/indexer-sync.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
@@ -269,7 +272,7 @@
 	let previewOpen = $state(false);
 	let previewApp = $state<IndexerApp | null>(null);
 	let preview = $state<TakeoverPreview | null>(null);
-	let previewSelected = $state<number[]>([]);
+	let previewSelected = $state<string[]>([]);
 	let previewFailure = $state('');
 	let previewLoading = $state(false);
 
@@ -287,7 +290,7 @@
 			preview = data;
 			previewSelected = data.candidates
 				.filter((candidate) => candidate.canTakeOver)
-				.map((candidate) => candidate.appIndexerId);
+				.map(takeoverCandidateId);
 		},
 		onError: (error, app) => {
 			if (!previewOpen || previewApp?.id !== app.id) return;
@@ -308,17 +311,25 @@
 		loadPreview.mutate(app);
 	}
 
-	function togglePreview(id: number, on: boolean) {
+	function togglePreview(id: string, on: boolean) {
 		previewSelected = on
 			? [...previewSelected.filter((candidate) => candidate !== id), id]
 			: previewSelected.filter((candidate) => candidate !== id);
 	}
 
 	const takeover = createMutation(() => ({
-		mutationFn: async ({ app, ids }: { app: IndexerApp; ids: number[] }) => {
+		mutationFn: async ({
+			app,
+			candidates,
+			ids
+		}: {
+			app: IndexerApp;
+			candidates: TakeoverCandidate[];
+			ids: string[];
+		}) => {
 			const { data, error } = await api.POST('/api/v1/indexer-apps/{id}/takeover', {
 				params: { path: { id: app.id } },
-				body: { appIndexerIds: [...ids] }
+				body: takeoverRequestBody(candidates, ids)
 			});
 			if (!data) throw problemError(error, 'The takeover failed.');
 			return data;
@@ -356,9 +367,9 @@
 		<div>
 			<h1 class="text-2xl font-semibold">Indexer sync</h1>
 			<p class="mt-1 max-w-3xl text-sm text-muted-foreground">
-				Push the feeds of this server to Sonarr, Radarr, Lidarr, Readarr and Whisparr. The sync
-				only changes feeds it created or that you took over after a preview; every other setting
-				in the app stays as it is.
+				Push the feeds of this server to Sonarr, Radarr, Lidarr, Readarr, Whisparr, Mylar3 and
+				LazyLibrarian. The sync only changes feeds it created or that you took over after a
+				preview; every other setting in the app stays as it is.
 			</p>
 		</div>
 		<Button disabled={syncAll.isPending || apps.isPending} onclick={() => syncAll.mutate()}>
@@ -765,14 +776,14 @@
 						</Table.Row>
 					</Table.Header>
 					<Table.Body>
-						{#each preview.candidates as candidate (candidate.appIndexerId)}
+						{#each preview.candidates as candidate (takeoverCandidateId(candidate))}
 							<Table.Row>
 								<Table.Cell>
 									<Checkbox
-										checked={previewSelected.includes(candidate.appIndexerId)}
+										checked={previewSelected.includes(takeoverCandidateId(candidate))}
 										disabled={!candidate.canTakeOver}
 										onCheckedChange={(on) =>
-											togglePreview(candidate.appIndexerId, on === true)}
+											togglePreview(takeoverCandidateId(candidate), on === true)}
 										aria-label={`Select ${candidate.name}`}
 									/>
 								</Table.Cell>
@@ -805,7 +816,13 @@
 						loadPreview.isPending
 					}
 					onclick={() => {
-						if (previewApp) takeover.mutate({ app: previewApp, ids: previewSelected });
+						if (previewApp) {
+							takeover.mutate({
+								app: previewApp,
+								candidates: preview?.candidates ?? [],
+								ids: previewSelected
+							});
+						}
 					}}
 				>
 					{takeover.isPending ? 'Taking over…' : 'Take over selected'}

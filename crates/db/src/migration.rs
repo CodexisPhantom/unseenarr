@@ -86,6 +86,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0074IndexerSync),
             Box::new(M0075SeedingAlerts),
             Box::new(M0076CrossSeeding),
+            Box::new(M0077IndexerSyncBookKeys),
         ]
     }
 }
@@ -5182,5 +5183,104 @@ CREATE INDEX IF NOT EXISTS cross_seeds_source_idx
         .await?;
         drop_column_if_exists(manager, "indexers", "cross_seed_enabled_at").await?;
         drop_column_if_exists(manager, "indexers", "enable_cross_seed").await
+    }
+}
+
+struct M0077IndexerSyncBookKeys;
+
+impl MigrationName for M0077IndexerSyncBookKeys {
+    fn name(&self) -> &str {
+        "m0077_indexer_sync_book_keys"
+    }
+}
+
+/// Mylar3 and LazyLibrarian identify a provider by its type and display name,
+/// not by a numeric id (issue #734, docs/04-database.md, "Indexer sync apps").
+/// The link table therefore carries the provider type and name in its key too.
+const M0077_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS indexer_app_links_new;
+CREATE TABLE indexer_app_links_new (
+    app_id integer NOT NULL REFERENCES indexer_apps (id) ON DELETE CASCADE,
+    app_indexer_id integer NOT NULL DEFAULT 0,
+    app_provider_type text NOT NULL DEFAULT '',
+    app_indexer_name text NOT NULL DEFAULT '',
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    local_indexer_id integer NOT NULL,
+    local_name text NOT NULL,
+    source text NOT NULL CHECK (source IN ('created', 'taken_over')),
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (app_id, app_indexer_id, app_provider_type, app_indexer_name),
+    UNIQUE (app_id, local_indexer_id)
+);
+INSERT INTO indexer_app_links_new (
+    app_id, app_indexer_id, app_provider_type, app_indexer_name,
+    indexer_id, local_indexer_id, local_name, source, created_at, updated_at
+)
+SELECT app_id, app_indexer_id, '', '',
+    indexer_id, local_indexer_id, local_name, source, created_at, updated_at
+FROM indexer_app_links;
+DROP TABLE indexer_app_links;
+ALTER TABLE indexer_app_links_new RENAME TO indexer_app_links;
+CREATE INDEX IF NOT EXISTS indexer_app_links_indexer_id_idx
+    ON indexer_app_links (indexer_id);
+CREATE INDEX IF NOT EXISTS indexer_app_links_local_indexer_id_idx
+    ON indexer_app_links (local_indexer_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0077_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS indexer_app_links_old;
+CREATE TABLE indexer_app_links_old (
+    app_id integer NOT NULL REFERENCES indexer_apps (id) ON DELETE CASCADE,
+    app_indexer_id integer NOT NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    local_indexer_id integer NOT NULL,
+    local_name text NOT NULL,
+    source text NOT NULL CHECK (source IN ('created', 'taken_over')),
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (app_id, app_indexer_id),
+    UNIQUE (app_id, local_indexer_id)
+);
+INSERT INTO indexer_app_links_old (
+    app_id, app_indexer_id, indexer_id, local_indexer_id, local_name, source,
+    created_at, updated_at
+)
+SELECT app_id, app_indexer_id, indexer_id, local_indexer_id, local_name, source,
+    created_at, updated_at
+FROM indexer_app_links
+WHERE app_provider_type = '' AND app_indexer_name = '';
+DROP TABLE indexer_app_links;
+ALTER TABLE indexer_app_links_old RENAME TO indexer_app_links;
+CREATE INDEX IF NOT EXISTS indexer_app_links_indexer_id_idx
+    ON indexer_app_links (indexer_id);
+CREATE INDEX IF NOT EXISTS indexer_app_links_local_indexer_id_idx
+    ON indexer_app_links (local_indexer_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0077IndexerSyncBookKeys {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0077_UP, "m0077_indexer_sync_book_keys").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0077_DOWN, "m0077_indexer_sync_book_keys").await
     }
 }

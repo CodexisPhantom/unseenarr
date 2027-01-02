@@ -295,24 +295,29 @@ set or both are null.
 
 ## Indexer sync apps
 
-Created by migration `m0074_indexer_sync` (issue #733).
+Created by migration `m0074_indexer_sync` (issue #733). Migration
+`m0077_indexer_sync_book_keys` (issue #734) adds the provider type and name to
+`indexer_app_links` for the two book apps, whose providers have no stable
+numeric id.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `indexer_apps` | `id` int PK, `kind` text, `name` text, `url` text, `api_key` text (secret), `categories` json default `[]`, `sync_level` text (`off`, `add_remove`, `full`) default `off`, `feed_api_key` text (secret), `feed_api_key_id` int null FK set null `api_keys`, `last_sync_at` text null, `last_sync_status` text null, `last_sync_error` text null, `created_at`, `updated_at` | unique(`name`); check `sync_level in ('off', 'add_remove', 'full')` |
 | `indexer_app_tags` | `app_id` FK cascade `indexer_apps`, `tag_id` FK cascade `tags` | PK(`app_id`, `tag_id`); index(`tag_id`) |
-| `indexer_app_links` | `app_id` FK cascade `indexer_apps`, `app_indexer_id` int, `indexer_id` int null FK set null `indexers`, `local_indexer_id` int, `local_name` text, `source` text (`created`, `taken_over`), `created_at`, `updated_at` | PK(`app_id`, `app_indexer_id`); unique(`app_id`, `local_indexer_id`); index(`indexer_id`); index(`local_indexer_id`); check `source in ('created', 'taken_over')` |
+| `indexer_app_links` | `app_id` FK cascade `indexer_apps`, `app_indexer_id` int default 0, `app_provider_type` text default `''`, `app_indexer_name` text default `''`, `indexer_id` int null FK set null `indexers`, `local_indexer_id` int, `local_name` text, `source` text (`created`, `taken_over`), `created_at`, `updated_at` | PK(`app_id`, `app_indexer_id`, `app_provider_type`, `app_indexer_name`); unique(`app_id`, `local_indexer_id`); index(`indexer_id`); index(`local_indexer_id`); check `source in ('created', 'taken_over')` |
 
 One `indexer_apps` row is one companion app entry. Both `api_key` and
 `feed_api_key` are encrypted (ADR 0011). The generated feed key is a real
 API key row with `search:run` and `release:grab`; deleting the app entry
 revokes it. `indexer_app_tags` limits which local indexers sync to the app;
 no tag means every enabled indexer. `indexer_app_links` records the feeds
-Unseenarr owns in the app, so the sync changes no other indexer.
+Unseenarr owns in the app, so the sync changes no other indexer. Arr links
+key on the app's numeric `app_indexer_id`; Mylar3 and LazyLibrarian links
+key on `app_provider_type` and `app_indexer_name` with `app_indexer_id` 0.
 `local_indexer_id` keeps the local id after a local indexer is deleted, so the
-next sync can check the remote `baseUrl` path before removing the feed and
-then delete the link. Changing an app entry's URL to another app instance
-clears its links.
+next sync can check the remote `baseUrl` or host path before removing the
+feed and then delete the link. Changing an app entry's URL to another app
+instance clears its links.
 
 ## Indexer history
 
