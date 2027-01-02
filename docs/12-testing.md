@@ -140,15 +140,17 @@ field engine gains a tracker shape that needs a recording:
    `DEFINITION_USERNAME` and `DEFINITION_PASSKEY`. It sends one request,
    stores the response body under `fixtures/definition_fixtures/<name>` and
    writes `definition.yml` and `fixture.json`. Before writing, it removes API
-   keys, cookies, user names and passkeys from the request URL, request
-   headers, request body and response body, and it refuses to write a file
-   that still contains a given secret. `--dry-run` prints the plan without
-   sending the request.
+   keys, cookies, user names, passkeys and URL credentials from the request
+   URL, request headers, request body and response body, in UTF-8 and in the
+   response charset, and it refuses to write a file that still contains a
+   given secret. `--dry-run` prints the plan without sending the request and
+   scrubs environment secrets.
 2. Fill or update the `expected` section. Run
    `cargo run --locked -p definitions --bin definition-support -- fixtures fixtures/definition_fixtures/<name> --write-expected`
-   and review the diff. The section lists each release's field map in file
-   order, skipped rows, dropped rows, the reported total count, or an expected
-   error with its field, filter and reason.
+   and review the diff. The section lists each release's field map, skipped
+   rows, dropped rows, the reported total count, or an expected error with its
+   field, filter and reason. Field maps are compared without regard to key
+   order.
 3. Run `cargo nextest run -p definitions` or
    `definition-support fixtures fixtures/definition_fixtures`. The fixture
    test compares the releases from `ResponseReader` with the expected value
@@ -171,10 +173,11 @@ cargo run --locked -p definitions --bin definition-support -- report <definition
 The text output lists the summary, the unsupported feature counts and each
 definition with its unsupported features and reasons. A definition is
 supported when it parses and uses no feature the engine reports as unsupported.
-The report currently covers encoding, selector and template compilation, JSON
-`rows.remove`, login, CAPTCHA, download resolution and forbidden request
-headers. `fixtures/definition_support.json` stores the allowed unsupported
-features for the pinned Prowlarr/Indexers commit. The `Definition support` CI
+The report currently covers encoding, selector and template compilation,
+missing search paths, a missing or empty rows selector, JSON `rows.remove`,
+login, CAPTCHA, download resolution and forbidden request headers.
+`fixtures/definition_support.json` stores the allowed unsupported features for
+the pinned Prowlarr/Indexers commit. The `Definition support` CI
 job downloads that archive, verifies its SHA-256 and runs:
 
 ```
@@ -201,7 +204,7 @@ push to `main`:
 | OpenAPI drift | `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. A content change in the TypeScript client fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (Oxlint through `vp lint`), `bun run test` (Vitest with coverage), `bunx playwright install --with-deps chromium` then `bun run test:e2e` (Playwright, API stubbed), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core --locked` |
-| Workflows | `actionlint` over both workflow files, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (checkout before the version check, version check before the build, both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, build pushed by digest with `APT_REFRESH`, build before resolve, no other step tags or pushes before the scans, scans before tags, the Tags step lists both registries, scans and signing addressed by platform digest) and its version-check, resolve, tag and digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
+| Workflows | `actionlint` over both workflow files, `python3 scripts/test_record_definition_fixture.py` against a local HTTP server, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (checkout before the version check, version check before the build, both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, build pushed by digest with `APT_REFRESH`, build before resolve, no other step tags or pushes before the scans, scans before tags, the Tags step lists both registries, scans and signing addressed by platform digest) and its version-check, resolve, tag and digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
 
 Cache. The Rust jobs and the Windows job use `Swatinem/rust-cache`, and the Docker job
