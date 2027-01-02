@@ -11,7 +11,6 @@
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
@@ -80,11 +79,11 @@
 	let failure = $state('');
 	let notice = $state('');
 	let results = $state<Record<number, { ok: boolean; text: string }>>({});
-	let syncingId = $state<number | null>(null);
+	let syncingIds = $state<number[]>([]);
 
 	const syncOne = createMutation(() => ({
 		mutationFn: async (app: IndexerApp) => {
-			syncingId = app.id;
+			syncingIds = [...new Set([...syncingIds, app.id])];
 			const { data, error } = await api.POST('/api/v1/indexer-apps/{id}/sync', {
 				params: { path: { id: app.id } }
 			});
@@ -102,8 +101,8 @@
 				[app.id]: { ok: false, text: error.message || 'The sync failed.' }
 			};
 		},
-		onSettled: async () => {
-			syncingId = null;
+		onSettled: async (_data, _error, app) => {
+			syncingIds = syncingIds.filter((id) => id !== app.id);
 			await queryClient.invalidateQueries({ queryKey: ['indexer-apps'] });
 		}
 	}));
@@ -139,16 +138,31 @@
 	let draft = $state<AppDraft>(appDraftOf(null));
 	let formFailure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
+	let touched = $state<Record<string, boolean>>({});
+	let submitTried = $state(false);
 
 	function openForm(app: IndexerApp | null) {
 		editing = app;
 		draft = appDraftOf(app);
 		formFailure = '';
 		fieldErrors = {};
+		touched = {};
+		submitTried = false;
 		formOpen = true;
 	}
 
+	function touch(field: string) {
+		touched = { ...touched, [field]: true };
+	}
+
+	function appFieldError(field: string): string | undefined {
+		if (fieldErrors[field]) return fieldErrors[field];
+		if (submitTried || touched[field]) return draftErrors[field];
+		return undefined;
+	}
+
 	function toggleDraftTag(id: number, on: boolean) {
+		touch('tags');
 		draft.tags = on
 			? [...draft.tags.filter((tagId) => tagId !== id), id]
 			: draft.tags.filter((tagId) => tagId !== id);
@@ -188,10 +202,12 @@
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
-		onSuccess: () => {
+		onSuccess: (_data, app) => {
 			failure = '';
 			notice = '';
-			results = {};
+			const next = { ...results };
+			delete next[app.id];
+			results = next;
 		},
 		onError: (error) => (failure = error.message),
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['indexer-apps'] })
@@ -266,14 +282,21 @@
 			if (!data) throw problemError(error, 'The takeover preview failed.');
 			return data;
 		},
-		onSuccess: (data) => {
+		onSuccess: (data, app) => {
+			if (!previewOpen || previewApp?.id !== app.id) return;
 			preview = data;
 			previewSelected = data.candidates
 				.filter((candidate) => candidate.canTakeOver)
 				.map((candidate) => candidate.appIndexerId);
 		},
-		onError: (error) => (previewFailure = error.message || 'The takeover preview failed.'),
-		onSettled: () => (previewLoading = false)
+		onError: (error, app) => {
+			if (!previewOpen || previewApp?.id !== app.id) return;
+			previewFailure = error.message || 'The takeover preview failed.';
+		},
+		onSettled: (_data, _error, app) => {
+			if (!previewOpen || previewApp?.id !== app.id) return;
+			previewLoading = false;
+		}
 	}));
 
 	function openTakeover(app: IndexerApp) {
@@ -426,14 +449,14 @@
 								<span class="text-muted-foreground">Never</span>
 							{/if}
 						</Table.Cell>
-						<Table.Cell class="space-x-2 whitespace-nowrap text-end">
+						<Table.Cell class="flex justify-end gap-2 whitespace-nowrap">
 							<Button
 								variant="outline"
 								size="sm"
-								disabled={syncingId === app.id || syncAll.isPending}
+								disabled={syncingIds.includes(app.id) || syncAll.isPending}
 								onclick={() => syncOne.mutate(app)}
 							>
-								{syncingId === app.id ? 'Syncing…' : 'Sync'}
+								{syncingIds.includes(app.id) ? 'Syncing…' : 'Sync'}
 							</Button>
 							<Button variant="outline" size="sm" onclick={() => openTakeover(app)}>
 								Take over
@@ -461,72 +484,85 @@
 		{:else}
 			{@const current = settings.data}
 			<form
-				class="mt-4 grid max-w-2xl gap-4"
+				class="mt-4 max-w-2xl"
 				onsubmit={(event) => {
 					event.preventDefault();
 					if (!profileDirty || hasProfileProblem || saveProfile.isPending) return;
 					saveProfile.mutate(profileBody);
 				}}
 			>
-				<div class="grid gap-2">
-					<div class="flex items-center gap-2">
+				<Field.FieldGroup class="gap-4">
+					<Field.Field orientation="horizontal" class="items-start">
 						<Switch
 							id="sync-enable-rss"
 							disabled={current.overridden.includes('enableRss')}
 							bind:checked={profileDraft.enableRss}
 						/>
-						<Label for="sync-enable-rss">RSS</Label>
-						{#if current.overridden.includes('enableRss')}
-							<Badge variant="secondary">Set by an environment variable</Badge>
-						{/if}
-					</div>
-					<div class="flex items-center gap-2">
+						<Field.Content>
+							<Field.FieldLabel for="sync-enable-rss">RSS</Field.FieldLabel>
+							{#if current.overridden.includes('enableRss')}
+								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+							{/if}
+						</Field.Content>
+					</Field.Field>
+					<Field.Field orientation="horizontal" class="items-start">
 						<Switch
 							id="sync-enable-automatic"
 							disabled={current.overridden.includes('enableAutomaticSearch')}
 							bind:checked={profileDraft.enableAutomaticSearch}
 						/>
-						<Label for="sync-enable-automatic">Automatic search</Label>
-						{#if current.overridden.includes('enableAutomaticSearch')}
-							<Badge variant="secondary">Set by an environment variable</Badge>
-						{/if}
-					</div>
-					<div class="flex items-center gap-2">
+						<Field.Content>
+							<Field.FieldLabel for="sync-enable-automatic">Automatic search</Field.FieldLabel>
+							{#if current.overridden.includes('enableAutomaticSearch')}
+								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+							{/if}
+						</Field.Content>
+					</Field.Field>
+					<Field.Field orientation="horizontal" class="items-start">
 						<Switch
 							id="sync-enable-interactive"
 							disabled={current.overridden.includes('enableInteractiveSearch')}
 							bind:checked={profileDraft.enableInteractiveSearch}
 						/>
-						<Label for="sync-enable-interactive">Interactive search</Label>
-						{#if current.overridden.includes('enableInteractiveSearch')}
-							<Badge variant="secondary">Set by an environment variable</Badge>
+						<Field.Content>
+							<Field.FieldLabel for="sync-enable-interactive">Interactive search</Field.FieldLabel>
+							{#if current.overridden.includes('enableInteractiveSearch')}
+								<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+							{/if}
+						</Field.Content>
+					</Field.Field>
+					<Field.Field
+						data-invalid={Boolean(
+							profileFieldErrors.minimumSeeders ?? profileProblem.minimumSeeders
+						)}
+						class="max-w-xs"
+					>
+						<Field.FieldLabel for="sync-minimum-seeders">Minimum seeders</Field.FieldLabel>
+						<Input
+							id="sync-minimum-seeders"
+							type="number"
+							min="0"
+							max="1000000"
+							step="1"
+							placeholder="App default"
+							class="w-32 tabular-nums"
+							disabled={current.overridden.includes('minimumSeeders')}
+							bind:value={profileDraft.minimumSeeders}
+						/>
+						<FieldError
+							message={profileFieldErrors.minimumSeeders ?? profileProblem.minimumSeeders}
+						/>
+						{#if current.overridden.includes('minimumSeeders')}
+							<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
 						{/if}
-					</div>
-				</div>
-				<div class="grid max-w-xs gap-2">
-					<Label for="sync-minimum-seeders">Minimum seeders</Label>
-					<Input
-						id="sync-minimum-seeders"
-						type="number"
-						min="0"
-						max="1000000"
-						step="1"
-						placeholder="App default"
-						class="w-32 tabular-nums"
-						disabled={current.overridden.includes('minimumSeeders')}
-						bind:value={profileDraft.minimumSeeders}
-					/>
-					<FieldError message={profileFieldErrors.minimumSeeders ?? profileProblem.minimumSeeders} />
-					{#if current.overridden.includes('minimumSeeders')}
-						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-					{/if}
-				</div>
+					</Field.Field>
+				</Field.FieldGroup>
 				{#if profileFailure}
-					<p role="alert" class="text-sm text-destructive">{profileFailure}</p>
+					<p role="alert" class="mt-4 text-sm text-destructive">{profileFailure}</p>
 				{/if}
 				<Button
 					type="submit"
-					class="w-fit"
+					class="mt-4 w-fit"
 					disabled={!profileDirty || hasProfileProblem || saveProfile.isPending}
 				>
 					Save sync profile
@@ -548,6 +584,7 @@
 				class="grid gap-4"
 				onsubmit={(event) => {
 					event.preventDefault();
+					submitTried = true;
 					if (appProblem) return;
 					saveApp.mutate({
 						app: editing,
@@ -556,12 +593,16 @@
 				}}
 			>
 				<Field.FieldGroup class="gap-4">
-					<Field.Field data-invalid={Boolean(fieldErrors.name)}>
+					<Field.Field data-invalid={Boolean(appFieldError('name'))}>
 						<Field.FieldLabel for="indexer-app-name">Name</Field.FieldLabel>
-						<Input id="indexer-app-name" bind:value={draft.name} />
-						<FieldError message={fieldErrors.name ?? draftErrors.name} />
+						<Input
+							id="indexer-app-name"
+							bind:value={draft.name}
+							oninput={() => touch('name')}
+						/>
+						<FieldError message={appFieldError('name')} />
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.kind)}>
+					<Field.Field data-invalid={Boolean(appFieldError('kind'))}>
 						<Field.FieldLabel for="indexer-app-kind">Kind</Field.FieldLabel>
 						{#if editing}
 							<Input id="indexer-app-kind" value={appKindLabel(editing.kind)} disabled />
@@ -570,6 +611,7 @@
 								type="single"
 								value={draft.kind}
 								onValueChange={(value) => {
+									touch('kind');
 									if (isAppKind(value)) {
 										draft.kind = value;
 										draft.categories = formatCategories(defaultCategories(value));
@@ -586,14 +628,19 @@
 								</Select.Content>
 							</Select.Root>
 						{/if}
-						<FieldError message={fieldErrors.kind ?? draftErrors.kind} />
+						<FieldError message={appFieldError('kind')} />
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.url)}>
+					<Field.Field data-invalid={Boolean(appFieldError('url'))}>
 						<Field.FieldLabel for="indexer-app-url">URL</Field.FieldLabel>
-						<Input id="indexer-app-url" placeholder="http://radarr:7878" bind:value={draft.url} />
-						<FieldError message={fieldErrors.url ?? draftErrors.url} />
+						<Input
+							id="indexer-app-url"
+							placeholder="http://radarr:7878"
+							bind:value={draft.url}
+							oninput={() => touch('url')}
+						/>
+						<FieldError message={appFieldError('url')} />
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.apiKey)}>
+					<Field.Field data-invalid={Boolean(appFieldError('apiKey'))}>
 						<Field.FieldLabel for="indexer-app-api-key">API key</Field.FieldLabel>
 						<Input
 							id="indexer-app-api-key"
@@ -602,33 +649,36 @@
 							class="font-mono"
 							placeholder={editing ? 'Leave empty to keep the stored key' : 'Enter the API key'}
 							bind:value={draft.apiKey}
+							oninput={() => touch('apiKey')}
 						/>
-						<FieldError message={fieldErrors.apiKey ?? draftErrors.apiKey} />
+						<FieldError message={appFieldError('apiKey')} />
 						{#if editing && draft.url.trim() !== editing.url.trim()}
 							<p class="text-xs text-muted-foreground">
 								Changing the URL needs the API key again.
 							</p>
 						{/if}
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.categories)}>
+					<Field.Field data-invalid={Boolean(appFieldError('categories'))}>
 						<Field.FieldLabel for="indexer-app-categories">Categories</Field.FieldLabel>
 						<Input
 							id="indexer-app-categories"
 							placeholder="2000, 2040"
 							class="font-mono"
 							bind:value={draft.categories}
+							oninput={() => touch('categories')}
 						/>
-						<FieldError message={fieldErrors.categories ?? draftErrors.categories} />
+						<FieldError message={appFieldError('categories')} />
 						<p class="text-xs text-muted-foreground">
 							Category ids to send. Empty syncs every category of an enabled indexer.
 						</p>
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.syncLevel)}>
+					<Field.Field data-invalid={Boolean(appFieldError('syncLevel'))}>
 						<Field.FieldLabel for="indexer-app-sync-level">Sync level</Field.FieldLabel>
 						<Select.Root
 							type="single"
 							value={draft.syncLevel}
 							onValueChange={(value) => {
+								touch('syncLevel');
 								if (isSyncLevel(value)) draft.syncLevel = value;
 							}}
 						>
@@ -641,14 +691,14 @@
 								{/each}
 							</Select.Content>
 						</Select.Root>
-						<FieldError message={fieldErrors.syncLevel ?? draftErrors.syncLevel} />
+						<FieldError message={appFieldError('syncLevel')} />
 						<p class="text-xs text-muted-foreground">
 							Off changes nothing. Add and remove only adds missing feeds and removes stale ones.
 							Full also updates the fields Unseenarr manages.
 						</p>
 					</Field.Field>
-					<Field.Field data-invalid={Boolean(fieldErrors.tags)}>
-						<Field.FieldLabel>Tags</Field.FieldLabel>
+					<Field.FieldSet data-invalid={Boolean(appFieldError('tags'))}>
+						<Field.FieldLegend variant="label">Tags</Field.FieldLegend>
 						{#if (tags.data ?? []).length === 0}
 							<p class="text-xs text-muted-foreground">No tags yet.</p>
 						{:else}
@@ -665,11 +715,11 @@
 								{/each}
 							</div>
 						{/if}
-						<FieldError message={fieldErrors.tags ?? draftErrors.tags} />
-						<p class="text-xs text-muted-foreground">
+						<FieldError message={appFieldError('tags')} />
+						<Field.Description>
 							No tag syncs every enabled indexer. With tags, only indexers sharing one sync.
-						</p>
-					</Field.Field>
+						</Field.Description>
+					</Field.FieldSet>
 				</Field.FieldGroup>
 				{#if formFailure}
 					<p role="alert" class="text-sm text-destructive">{formFailure}</p>

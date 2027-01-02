@@ -6,8 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use arr_compat::sync::{AppKind, IndexerSyncClient, RemoteIndexer, SyncError, category_value};
 use axum::Json;
-use axum::extract::{Path as UrlPath, State};
-use axum::http::header::HOST;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path as UrlPath, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use db::entities::indexer_app_links;
 use db::indexer_apps::{self as store, App};
@@ -315,27 +318,36 @@ async fn create_feed_key(
     Ok((encrypted, created.id))
 }
 
+/// The socket peer of the request, when one is attached. Router tests do not
+/// attach a socket, so it is never trusted there.
+pub struct RequestPeer(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestPeer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(address)| *address);
+        Ok(Self(peer))
+    }
+}
+
 /// The public base URL derived from a request, using `UNSEENARR_BASE_URL`
-/// when configured and the `Host` header otherwise.
-fn base_from_request(state: &AppState, headers: &HeaderMap, uri: &Uri) -> String {
-    let origin = match &state.base_origin {
-        Some(origin) => origin.clone(),
-        None => {
-            let host = headers
-                .get(HOST)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| crate::prowlarr_feed::valid_host(value))
-                .or_else(|| {
-                    uri.authority()
-                        .map(|authority| authority.as_str())
-                        .filter(|value| crate::prowlarr_feed::valid_host(value))
-                })
-                .unwrap_or("localhost");
-            format!("http://{host}")
-        }
-    };
-    format!("{origin}{}", state.base_path)
+/// when configured and the request otherwise. It shares the trusted proxy
+/// and `X-Forwarded-Proto` rules of the per-indexer feeds.
+fn base_from_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    peer: RequestPeer,
+) -> String {
+    let trusted = crate::prowlarr_feed::peer_address_is_trusted(
+        peer.0.map(|address| address.ip()),
+        &state.trusted_proxies,
+    );
+    crate::prowlarr_feed::base_url_from_parts(state, headers, uri, trusted)
         .trim_end_matches('/')
         .to_owned()
 }
@@ -482,6 +494,7 @@ pub async fn update_app(
     let categories = patch_value("categories", body.categories)?;
     let tags = patch_value("tags", body.tags)?;
     let sync_level = patch_value("syncLevel", body.sync_level)?;
+    let _guard = state.indexer_sync_lock.lock().await;
     let current = load(&state, id).await?;
     let new_api_key = api_key
         .as_deref()
@@ -525,12 +538,12 @@ pub async fn update_app(
         feed_api_key_id: current.model.feed_api_key_id,
         tags,
     };
-    let updated = store::update(&state.db, id, values)
-        .await
-        .map_err(store_error)?;
-    if instance_changed {
-        store::clear_links(&state.db, id).await.map_err(failed)?;
+    let updated = if instance_changed {
+        store::update_and_clear_links(&state.db, id, values).await
+    } else {
+        store::update(&state.db, id, values).await
     }
+    .map_err(store_error)?;
     let before = response(&state, current)?;
     let after = response(&state, updated)?;
     let mut changes = Changes::new()
@@ -570,13 +583,11 @@ pub async fn delete_app(
     ip: ClientIp,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<StatusCode, Problem> {
+    let _guard = state.indexer_sync_lock.lock().await;
     let app = load(&state, id).await?;
-    store::delete(&state.db, id).await.map_err(store_error)?;
-    if let Some(key_id) = app.model.feed_api_key_id
-        && let Err(error) = db::api_keys::revoke(&state.db, key_id).await
-    {
-        tracing::warn!(%error, key = key_id, "revoke indexer sync key");
-    }
+    store::delete_and_revoke(&state.db, id, app.model.feed_api_key_id)
+        .await
+        .map_err(store_error)?;
     let event = Event::new("indexer_app.deleted")
         .target("indexer_app", id)
         .data(json!({ "name": &app.model.name, "kind": &app.model.kind }));
@@ -1346,11 +1357,12 @@ pub async fn sync_one(
     ip: ClientIp,
     headers: HeaderMap,
     uri: Uri,
+    peer: RequestPeer,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<Json<SyncReport>, Problem> {
-    let app = load(&state, id).await?;
     let _guard = state.indexer_sync_lock.lock().await;
-    let base = base_from_request(&state, &headers, &uri);
+    let app = load(&state, id).await?;
+    let base = base_from_request(&state, &headers, &uri, peer);
     remember_base(&state, &base).await?;
     let report = match sync_app(&state, &app, Some(&base)).await {
         Ok(report) => {
@@ -1392,9 +1404,10 @@ pub async fn sync_all(
     ip: ClientIp,
     headers: HeaderMap,
     uri: Uri,
+    peer: RequestPeer,
 ) -> Result<Json<BulkSyncReport>, Problem> {
     let _guard = state.indexer_sync_lock.lock().await;
-    let base = base_from_request(&state, &headers, &uri);
+    let base = base_from_request(&state, &headers, &uri, peer);
     remember_base(&state, &base).await?;
     let report = sync_many(&state, Some(&base)).await?;
     let bodies: Vec<Value> = report
@@ -1433,11 +1446,13 @@ fn prowlarr_remote_id(prowlarr_url: &str, remote_base: &str) -> Option<i32> {
     }
     let remote_path = remote.path().trim_end_matches('/');
     let rest = if source_path.is_empty() || source_path == "/" {
-        remote_path.trim_start_matches('/')
+        remote_path.trim_start_matches('/').to_owned()
     } else {
-        remote_path
-            .strip_prefix(&source_path)?
-            .trim_start_matches('/')
+        let rest = remote_path.strip_prefix(&source_path)?;
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return None;
+        }
+        rest.trim_start_matches('/').to_owned()
     };
     let first = rest.split('/').next()?;
     first.parse::<i32>().ok().filter(|id| *id > 0)
@@ -1539,14 +1554,66 @@ pub async fn takeover_preview(
     let links = store::links_for(&state.db, app.model.id)
         .await
         .map_err(failed)?;
+    let local = db::indexers::list(&state.db).await.map_err(failed)?;
+    let local_by_id: HashMap<i32, &LocalIndexer> =
+        local.iter().map(|row| (row.model.id, row)).collect();
+    let app_categories: Vec<i32> =
+        serde_json::from_value(app.model.categories.clone()).map_err(failed)?;
+    let linked_local: HashSet<i32> = links.iter().map(|link| link.local_indexer_id).collect();
     let feeds = prowlarr_feeds(&state, &remote, &links).await?;
+    let mut names_by_local: HashMap<i32, Vec<String>> = HashMap::new();
+    for (item, feed) in &feeds {
+        if let Some(local_id) = feed.local_id {
+            names_by_local
+                .entry(local_id)
+                .or_default()
+                .push(item.name.clone());
+        }
+    }
     let mut notes = Vec::new();
+    let mut duplicate_noted: HashSet<i32> = HashSet::new();
     let candidates: Vec<TakeoverCandidate> = feeds
         .into_iter()
         .map(|(item, feed)| {
             let base_url = item.field_text("baseUrl").map(str::to_owned);
-            let can_take_over = feed.local_id.is_some();
-            if !can_take_over {
+            let mut can_take_over = feed.local_id.is_some();
+            let local_name = feed.local_name.clone().unwrap_or_default();
+            if let Some(local_id) = feed.local_id {
+                if linked_local.contains(&local_id) {
+                    can_take_over = false;
+                    notes.push(format!(
+                        "Feed \"{}\" maps to local indexer \"{local_name}\", which is already synced to this app, and cannot be taken over.",
+                        item.name
+                    ));
+                } else if let Some(local_indexer) = local_by_id.get(&local_id).copied() {
+                    if desired_feed(local_indexer, &app, &app_categories).is_none() {
+                        can_take_over = false;
+                        notes.push(format!(
+                            "Feed \"{}\" maps to local indexer \"{local_name}\", which is not selected for this app entry, and cannot be taken over.",
+                            item.name
+                        ));
+                    }
+                } else {
+                    can_take_over = false;
+                    notes.push(format!(
+                        "Feed \"{}\" maps to a local indexer that no longer exists and cannot be taken over.",
+                        item.name
+                    ));
+                }
+                if names_by_local
+                    .get(&local_id)
+                    .is_some_and(|names| names.len() > 1)
+                    && duplicate_noted.insert(local_id)
+                {
+                    let names = names_by_local
+                        .get(&local_id)
+                        .map(|names| names.join(", "))
+                        .unwrap_or_default();
+                    notes.push(format!(
+                        "Feeds {names} map to local indexer \"{local_name}\". Choose one of them."
+                    ));
+                }
+            } else {
                 notes.push(format!(
                     "Feed \"{}\" has no matching local indexer and cannot be taken over. Run the Prowlarr import first.",
                     item.name
@@ -1594,6 +1661,7 @@ pub async fn takeover(
     ip: ClientIp,
     headers: HeaderMap,
     uri: Uri,
+    peer: RequestPeer,
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<TakeoverRequest>,
 ) -> Result<Json<TakeoverReport>, Problem> {
@@ -1606,8 +1674,8 @@ pub async fn takeover(
             "must name at least one feed",
         ));
     }
-    let app = load(&state, id).await?;
     let _guard = state.indexer_sync_lock.lock().await;
+    let app = load(&state, id).await?;
     let kind = AppKind::parse(&app.model.kind).ok_or_else(|| {
         Problem::conflict(
             "indexer_app_invalid_kind",
@@ -1618,7 +1686,7 @@ pub async fn takeover(
         .map_err(|_| key_unreadable("API key"))?;
     let feed_key = db::secret::decrypt(&state.secrets, &app.model.feed_api_key)
         .map_err(|_| key_unreadable("feed API key"))?;
-    let base = base_from_request(&state, &headers, &uri);
+    let base = base_from_request(&state, &headers, &uri, peer);
     remember_base(&state, &base).await?;
     let client = client_for(&state, &app, api_key.expose())?;
     let remote = client.indexers().await.map_err(app_error)?;
@@ -1627,6 +1695,7 @@ pub async fn takeover(
         .map_err(failed)?;
     let feeds = prowlarr_feeds(&state, &remote, &links).await?;
     let mut chosen = Vec::new();
+    let mut chosen_local: HashSet<i32> = HashSet::new();
     for app_indexer_id in &selected {
         let Some((item, feed)) = feeds.iter().find(|(item, _)| item.id == *app_indexer_id) else {
             return Err(Problem::validation(
@@ -1644,6 +1713,12 @@ pub async fn takeover(
             return Err(Problem::validation(
                 "appIndexerIds",
                 "must not name a feed whose local indexer is already synced to this app",
+            ));
+        }
+        if !chosen_local.insert(local_id) {
+            return Err(Problem::validation(
+                "appIndexerIds",
+                "must not name two feeds that map to the same local indexer",
             ));
         }
         chosen.push((item.clone(), local_id));
@@ -1792,5 +1867,53 @@ pub(crate) async fn run_scheduled(state: &AppState) -> Result<(), String> {
             failures.len(),
             failures.join("; ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prowlarr_remote_id_requires_a_slash_boundary_after_the_source_path() {
+        assert_eq!(
+            prowlarr_remote_id(
+                "http://prowlarr:9696/prowlarr",
+                "http://prowlarr:9696/prowlarr/5/"
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            prowlarr_remote_id(
+                "http://prowlarr:9696/prowlarr/api/v1",
+                "http://prowlarr:9696/prowlarr/5/"
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            prowlarr_remote_id("http://prowlarr:9696", "http://prowlarr:9696/5/"),
+            Some(5)
+        );
+        assert_eq!(
+            prowlarr_remote_id(
+                "http://prowlarr:9696/prowlarr",
+                "http://prowlarr:9696/prowlarr2/5/"
+            ),
+            None
+        );
+        assert_eq!(
+            prowlarr_remote_id(
+                "http://prowlarr:9696/prowlarr",
+                "http://prowlarr:9696/prowlarr-old/5/"
+            ),
+            None
+        );
+        assert_eq!(
+            prowlarr_remote_id(
+                "http://prowlarr:9696/prowlarr",
+                "http://other:9696/prowlarr/5/"
+            ),
+            None
+        );
     }
 }

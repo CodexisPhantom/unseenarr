@@ -497,12 +497,18 @@ impl IndexerSyncClient {
         self
     }
 
-    fn scrub(&self, text: String) -> String {
-        if self.api_key.is_empty() {
-            text
-        } else {
-            text.replace(&self.api_key, "[redacted]")
+    fn scrub(&self, text: &str, body: Option<&RemoteIndexer>) -> String {
+        let mut text = text.to_owned();
+        let feed_key = body.and_then(|resource| resource.field_text("apiKey"));
+        for key in [Some(self.api_key.as_str()), feed_key]
+            .into_iter()
+            .flatten()
+        {
+            if !key.is_empty() {
+                text = text.replace(key, "[redacted]");
+            }
         }
+        text
     }
 
     async fn send(
@@ -544,13 +550,14 @@ impl IndexerSyncClient {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
             StatusCode::NOT_FOUND => Err(SyncError::NotFound(endpoint.to_owned())),
             status => {
-                let body = response.text().await.unwrap_or_default();
-                if status == StatusCode::BAD_REQUEST && is_name_validation(&body) {
+                let text = response.text().await.unwrap_or_default();
+                if status == StatusCode::BAD_REQUEST && is_name_validation(&text) {
                     return Err(SyncError::NameTaken);
                 }
+                let scrubbed = self.scrub(&text, body);
                 Err(SyncError::Status {
                     status: status.as_u16(),
-                    detail: self.scrub(snippet(&body)),
+                    detail: snippet(&scrubbed),
                 })
             }
         }
@@ -843,5 +850,37 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("[redacted]"), "{text}");
         assert!(!text.contains(KEY), "{text}");
+    }
+
+    #[tokio::test]
+    async fn errors_scrub_keys_before_truncating_and_hide_the_feed_key() {
+        let feed_key = "feed-secret-key-abcdefghijklmnop";
+        let mut resource = RemoteIndexer::new(
+            AppKind::Radarr,
+            "Tracker",
+            "Torznab",
+            "torrent",
+            true,
+            true,
+            true,
+        );
+        resource.id = 12;
+        resource.set_field("apiKey", Value::from(feed_key));
+        let server = MockServer::start().await;
+        let body = format!("{} {KEY} {feed_key} tail", "x".repeat(60));
+        Mock::given(method("PUT"))
+            .and(path("/api/v3/indexer/12"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .mount(&server)
+            .await;
+        let error = client(&server, AppKind::Radarr)
+            .update_indexer(&resource)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains(KEY), "{text}");
+        assert!(!text.contains("feed-secret"), "{text}");
+        assert!(!text.contains("abcdef"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
     }
 }

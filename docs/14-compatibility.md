@@ -965,9 +965,9 @@ value is `********`, the value Prowlarr's `SchemaBuilder` uses for privacy
 levels `apiKey` and `password`; the encrypted column value never leaves the
 server. An indexer with no key stores an empty value.
 
-Other mapped properties are `id`, `name`, `implementationName` and
-`configContract` (`Torznab` with `TorznabSettings`, `Newznab` with
-`NewznabSettings`, `Cardigann` with `CardigannSettings`), `infoLink`, `tags`,
+Other mapped properties are `id`, `name`, `implementationName` (`Torznab`,
+`Newznab` or `Cardigann`) and `configContract` (`TorznabSettings`,
+`NewznabSettings` or `CardigannSettings`), `infoLink`, `tags`,
 `definitionName` (the stored definition id, else the lowercase kind),
 `enable` from the enabled switch, `protocol` (`torrent` for Torznab and
 Cardigann, `usenet` for Newznab), `privacy` (the definition's `type` for
@@ -976,7 +976,12 @@ Cardigann mapped to Prowlarr values, otherwise `private`), `priority`,
 `sortName` as the normalized name, `indexerUrls` with the stored URL,
 `supportsRss: true`, `supportsSearch: true`, `supportsPagination: true`,
 `redirect` and `supportsRedirect` true for Newznab, and `capabilities` with
-the standard category tree built from the stored categories. A Cardigann
+the standard category tree built from the stored categories. The limits,
+search parameter lists and `supportsRawSearch` of `capabilities` come from
+the cached capabilities of the indexer, or from the definition for a
+Cardigann indexer. Without cached capabilities they stay empty and
+`supportsRawSearch` is false; listing indexers never contacts an indexer for
+them. A Cardigann
 indexer also carries the definition's `description`, `language` and
 `encoding`, its `definitionFile` field and an advanced `minimumSeeders`
 field. `message` and `status` are `null`; `presets` and `legacyUrls` are
@@ -998,13 +1003,16 @@ Usenet indexer and `-2` every enabled Torrent indexer, alone or with ids.
 With no `indexerIds` every enabled indexer is searched. A list that selects
 no enabled indexer answers `400` with `Search failed due to all selected
 indexers being unavailable`. `categories` holds positive Newznab category ids;
-an empty list searches every category. `limit` and `offset` are non-negative
-and go to each indexer page; a requested `limit` is clamped to the indexer's
-advertised maximum and a `limit` of `0` returns an empty list without a
-request.
+an empty list searches every category. `limit` and `offset` are non-negative.
+`offset` goes to the indexer only when a `limit` is given or the caps
+advertise a page size; without either the indexer receives neither. A
+requested `limit` is clamped to the indexer's advertised maximum and a
+`limit` of `0` returns an empty list without a request.
 
-Indexers are searched in parallel. Duplicate upstream guids keep the source
-with the higher priority, which is the lower `priority` number. A failing,
+Indexers are searched in parallel. Releases without a non-blank download or
+magnet URL are dropped before duplicates are chosen. Duplicate upstream guids
+keep the source with the higher priority, which is the lower `priority`
+number. A failing,
 backed-off or over-limit indexer contributes no rows and does not fail the
 response, which keeps whatever other indexers found. Search requests count in
 the indexer limits and write indexer history with the calling app parsed
@@ -1075,9 +1083,12 @@ The feed URL of local indexer `{id}` is `<base>/prowlarr/{id}/`, with
 `apiPath` `/api` on every app, including Sonarr. `<base>` comes from
 `UNSEENARR_BASE_URL` including its sub-path; without it, a manual sync or
 takeover takes the request origin and stores it so the scheduled task can use
-the same base. The `indexer_sync.sync` task runs every hour. Sync and
-takeover runs are serialized by one lock shared by the task and the
-endpoints, so two runs cannot create the same feed twice.
+the same base. The origin follows the same `Host` and trusted-proxy
+`X-Forwarded-Proto` rules as the per-indexer feeds. The `indexer_sync.sync`
+task runs every hour. Sync, takeover, and app entry update and delete runs are
+serialized by one lock shared by the task and the endpoints, so two runs
+cannot create the same feed twice or change an app entry in the middle of a
+sync.
 
 The sync profile holds the three search switches and an optional minimum
 seeders value. Every synced feed gets `enableRss`, `enableAutomaticSearch`
@@ -1101,9 +1112,9 @@ Ownership is stored per app in `indexer_app_links`: each row records the app
 indexer id and the local indexer id, kept after a local indexer is deleted.
 A feed is linked only after Unseenarr created it or after the user took it
 over, so the app never changes an indexer it did not create or take over.
-Changing an app entry's URL to another app instance clears its links, and
-before any update or delete the remote `baseUrl` path must end in
-`/prowlarr/<local indexer id>/`. A linked id that now belongs to a user's own
+Changing an app entry's URL to another app instance clears its links in the
+same transaction as the update, and before any update or delete the remote
+`baseUrl` path must end in `/prowlarr/<local indexer id>/`. A linked id that now belongs to a user's own
 indexer drops its link, changes nothing and records a note. An app sync:
 
 - `off` makes no request and changes nothing.
@@ -1135,11 +1146,16 @@ decrypted answers `409 indexer_app_key_unreadable`.
 
 Takeover lists feeds in the app that Prowlarr created. A feed is recognized
 when its `baseUrl` belongs to a configured Prowlarr import source and points
-at a positive indexer id path. The local indexer comes from that source's
-`import_map`, with the local indexer name as a fallback. The preview
+at a positive indexer id path with a slash boundary after the source path.
+The local indexer comes from that source's `import_map`, with the local
+indexer name as a fallback. The preview
 (`GET /api/v1/indexer-apps/{id}/takeover-preview`) changes nothing and marks
-feeds without a matching local indexer as not takeable. The
-takeover (`POST /api/v1/indexer-apps/{id}/takeover`) changes only the selected
+as not takeable feeds without a matching local indexer, feeds whose local
+indexer is already synced to the app, and feeds whose local indexer is not
+selected for the app entry. When two feeds map to the same local indexer, the
+preview adds a note that the user may choose one of them. The
+takeover (`POST /api/v1/indexer-apps/{id}/takeover`) rejects two selected
+feeds with the same local indexer before any write, changes only the selected
 feeds, turns each into this server's feed, and links it as taken over. Feeds
 not selected and feeds the user created stay unchanged. When one feed fails,
 the response reports the feeds taken over and the errors, and the audit event
@@ -1147,9 +1163,10 @@ records what changed. All feeds failing answer `502 indexer_app_failed`.
 
 The page is `/settings/indexer-sync`, with the app entries, the sync profile
 and the takeover preview. Its endpoints and the sync profile settings need
-`indexers:manage`. Tests use recorded indexer answers for each of the five
-apps and a fake app that masks keys and drops unknown fields like the real
-apps; no test contacts a real app.
+`indexers:manage`. Tests use the indexer list fixtures in
+`fixtures/indexer_sync/` for each of the five apps, shaped from the Radarr
+and Sonarr recorded fixtures, and a fake app that masks keys and drops unknown
+fields like the real apps; no test contacts a real app.
 
 ## Known differences
 

@@ -180,7 +180,12 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<App, AppE
         .ok_or_else(|| AppError::Db(DbErr::RecordNotFound("indexer app".into())))
 }
 
-pub async fn update(db: &DatabaseConnection, id: i32, values: Values) -> Result<App, AppError> {
+async fn update_in(
+    db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+    clear_links: bool,
+) -> Result<App, AppError> {
     check_secrets(&values)?;
     let txn = db.begin().await?;
     let current = indexer_apps::Entity::find_by_id(id)
@@ -199,17 +204,51 @@ pub async fn update(db: &DatabaseConnection, id: i32, values: Values) -> Result<
     row.updated_at = Set(crate::now());
     row.update(&txn).await.map_err(AppError::from)?;
     set_tags(&txn, id, &values.tags).await?;
+    if clear_links {
+        indexer_app_links::Entity::delete_many()
+            .filter(indexer_app_links::Column::AppId.eq(id))
+            .exec(&txn)
+            .await?;
+    }
     txn.commit().await?;
     find(db, id)
         .await?
         .ok_or_else(|| AppError::Db(DbErr::RecordNotFound("indexer app".into())))
 }
 
+pub async fn update(db: &DatabaseConnection, id: i32, values: Values) -> Result<App, AppError> {
+    update_in(db, id, values, false).await
+}
+
+/// Updates the app and clears its links in the same transaction, for a URL
+/// change to another app instance.
+pub async fn update_and_clear_links(
+    db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+) -> Result<App, AppError> {
+    update_in(db, id, values, true).await
+}
+
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), AppError> {
-    let result = indexer_apps::Entity::delete_by_id(id).exec(db).await?;
+    delete_and_revoke(db, id, None).await
+}
+
+/// Deletes the app and revokes its feed API key in one transaction.
+pub async fn delete_and_revoke(
+    db: &DatabaseConnection,
+    id: i32,
+    feed_api_key_id: Option<i32>,
+) -> Result<(), AppError> {
+    let txn = db.begin().await?;
+    if let Some(key_id) = feed_api_key_id {
+        crate::api_keys::revoke_in(&txn, key_id).await?;
+    }
+    let result = indexer_apps::Entity::delete_by_id(id).exec(&txn).await?;
     if result.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    txn.commit().await?;
     Ok(())
 }
 
@@ -356,6 +395,69 @@ mod tests {
             delete(&db, app.model.id).await,
             Err(AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn clearing_links_and_revoking_the_feed_key_share_the_transaction() {
+        let (db, _dir) = temp_db().await;
+        crate::testing::insert_user(&db, "u1").await;
+        let key = crate::api_keys::create(
+            &db,
+            "u1",
+            "Indexer sync: Radarr",
+            "hash-feed",
+            "feed",
+            &std::collections::BTreeSet::from(["search:run".to_owned()]),
+        )
+        .await
+        .unwrap();
+        let app = create(
+            &db,
+            Values {
+                feed_api_key_id: Some(key.id),
+                ..values("http://radarr:7878")
+            },
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES (5, 'Tracker', 'torznab', 'http://tracker.example', '', '[]', 1, '2026-12-28T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        link_put(&db, app.model.id, 11, Some(5), 5, "Tracker", LINK_CREATED)
+            .await
+            .unwrap();
+
+        let mut invalid = values("http://radarr:7879");
+        invalid.name = "Changed".to_owned();
+        invalid.tags = vec![9999];
+        assert!(matches!(
+            update_and_clear_links(&db, app.model.id, invalid).await,
+            Err(AppError::UnknownTag)
+        ));
+        assert_eq!(links_for(&db, app.model.id).await.unwrap().len(), 1);
+        let stored = find(&db, app.model.id).await.unwrap().unwrap();
+        assert_eq!(stored.model.name, "Radarr");
+
+        let updated = update_and_clear_links(&db, app.model.id, values("http://radarr:7879"))
+            .await
+            .unwrap();
+        assert_eq!(updated.model.url, "http://radarr:7879");
+        assert!(links_for(&db, app.model.id).await.unwrap().is_empty());
+
+        assert!(matches!(
+            delete_and_revoke(&db, 999_999, Some(key.id)).await,
+            Err(AppError::NotFound)
+        ));
+        assert!(crate::api_keys::find(&db, key.id).await.unwrap().is_some());
+
+        delete_and_revoke(&db, app.model.id, Some(key.id))
+            .await
+            .unwrap();
+        assert!(find(&db, app.model.id).await.unwrap().is_none());
+        assert!(crate::api_keys::find(&db, key.id).await.unwrap().is_none());
     }
 
     #[tokio::test]
