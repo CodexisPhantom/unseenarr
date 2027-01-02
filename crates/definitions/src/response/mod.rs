@@ -21,6 +21,7 @@ use unseenarr_core::http::MAX_RESPONSE_BYTES;
 use crate::filters::{FilterEngine, FilterError, RowFilterInput, TemplateExpander};
 use crate::model::{
     Definition, ErrorBlock, Field, Filter, ResponseType, SearchPath, SearchResponse, SelectorBlock,
+    SelectorField,
 };
 use crate::template::{Template, TemplateContext, Value};
 
@@ -198,6 +199,39 @@ impl<'a> ResponseReader<'a> {
     /// Reads one response in the given format.
     pub fn read(&self, format: PageFormat, body: &[u8]) -> Result<ReadResponse, ResponseError> {
         self.read_with_response(format, None, body)
+    }
+
+    /// Reads a single HTML value with a selector block, for download links
+    /// and download-page fields. Returns `None` when the selector matches
+    /// nothing.
+    pub fn select_html_block(
+        &self,
+        block: &SelectorBlock,
+        body: &[u8],
+        label: &str,
+    ) -> Result<Option<String>, ResponseError> {
+        let (text, mut state) = self.decode_body(body)?;
+        html::select_block(&mut state, &text, block, label)
+    }
+
+    /// Reads a single HTML value with a `SelectorField`.
+    pub fn select_html_field(
+        &self,
+        field: &SelectorField,
+        body: &[u8],
+        label: &str,
+    ) -> Result<Option<String>, ResponseError> {
+        let block = SelectorBlock {
+            selector: field.selector.clone(),
+            attribute: field.attribute.clone(),
+            optional: false,
+            default: None,
+            case: IndexMap::new(),
+            remove: None,
+            text: None,
+            filters: field.filters.clone(),
+        };
+        self.select_html_block(&block, body, label)
     }
 
     /// Reads one search path's response, including its `noResultsMessage`.

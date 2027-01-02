@@ -455,7 +455,20 @@ an entry and pass the outbound URL check; a proxy does not bypass either.
 Error text and logs scrub secret settings, secret query parameters from the
 request and answer URLs, and values of custom headers whose name is secret.
 Other custom header values are not scrubbed. A definition with a login block
-is refused until issue #716, and resolving download pages is issue #711.
+is refused until issue #716.
+
+Download pages resolve at grab time, not during search (issue #711). When a
+definition has a `download` block, the release's download link is the page URL.
+The engine sets `.DownloadUri` from that URL and renders download headers with
+those variables. A `before` request runs first, with a path template or a
+`pathselector` read from the download page, its own method, inputs and
+`queryseparator`. `download.infohash` reads a hash and title from the before
+response when `usebeforeresponse` is set, otherwise from the download page, and
+builds a magnet link. `download.selectors` are tried in order on the download
+page, and the first matching link resolves against the page URL. A missing
+selector fails the grab with a message that names the indexer. Every request,
+resolved link and redirect passes the host allowlist and outbound URL check.
+Definitions whose links already point to the file need no `download` block.
 
 ## Prowlarr per-indexer feeds (issue #731)
 

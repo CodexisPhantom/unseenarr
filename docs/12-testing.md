@@ -175,7 +175,7 @@ definition with its unsupported features and reasons. A definition is
 supported when it parses and uses no feature the engine reports as unsupported.
 The report currently covers encoding, selector and template compilation,
 missing search paths, a missing or empty rows selector, JSON `rows.remove`,
-login, CAPTCHA, download resolution and forbidden request headers.
+login, CAPTCHA and forbidden request headers.
 `fixtures/definition_support.json` stores the allowed unsupported features for
 the pinned Prowlarr/Indexers commit. The `Definition support` CI
 job downloads that archive, verifies its SHA-256 and runs:

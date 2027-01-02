@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use unseenarr_core::http::{OutboundClient, RequestPacer};
-use unseenarr_core::indexer::{Indexer, IndexerError, MovieQuery, TvQuery};
+use unseenarr_core::indexer::{
+    DownloadedRelease, Indexer, IndexerError, IndexerRelease, MovieQuery, TvQuery,
+};
+use unseenarr_core::scoring::Protocol;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1677,4 +1680,456 @@ search:
     let message = error.to_string();
     assert!(message.contains("[redacted]"), "{message}");
     assert!(!message.contains("urltok123"), "{message}");
+}
+
+const DOWNLOAD_SELECTOR_PAGE: &str =
+    include_str!("../../../fixtures/definition_pages/download_selector.html");
+const DOWNLOAD_BEFORE_PAGE: &str =
+    include_str!("../../../fixtures/definition_pages/download_before.html");
+const DOWNLOAD_INFOHASH_PAGE: &str =
+    include_str!("../../../fixtures/definition_pages/download_infohash.html");
+const V1_TORRENT: &[u8] = include_bytes!("../../../fixtures/torrent/v1.torrent");
+
+fn release_with_download_url(url: &str) -> IndexerRelease {
+    IndexerRelease {
+        protocol: Protocol::Torrent,
+        title: "Release".to_owned(),
+        guid: "guid".to_owned(),
+        size: None,
+        download_url: Some(url.to_owned()),
+        magnet_url: None,
+        info_hash: None,
+        seeders: None,
+        peers: None,
+        published: None,
+        usenet_date: None,
+        categories: Vec::new(),
+        grabs: None,
+        imdb_id: None,
+        tmdb_id: None,
+        files: None,
+        poster: None,
+        group: None,
+        password_protected: None,
+        indexer_flags: Vec::new(),
+        minimum_ratio: None,
+        minimum_seed_time_seconds: None,
+    }
+}
+
+#[tokio::test]
+async fn download_resolves_before_and_selectors_at_grab_time() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<table><tr>
+<td class="title">Release</td>
+<td class="category">1</td>
+<td class="size">1 GB</td>
+<td class="seeders">5</td>
+<td><a class="download" href="/details/1?id=42">Details</a></td>
+</tr></table>"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/thanks.php"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DOWNLOAD_BEFORE_PAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/details/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DOWNLOAD_SELECTOR_PAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/files/release.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(V1_TORRENT.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: selector
+name: Selector Tracker
+description: Selector fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings:
+  - name: token
+    type: text
+    default: abc
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: td.title
+    category:
+      selector: td.category
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+download:
+  method: post
+  headers:
+    X-Download:
+      - "{{ .DownloadUri.Query.id }}"
+  before:
+    path: thanks.php
+    method: post
+    inputs:
+      id: "{{ .DownloadUri.Query.id }}"
+      token: "{{ .Config.token }}"
+  selectors:
+    - selector: a.missing
+      attribute: href
+    - selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let caps = engine.caps().await.expect("caps");
+    let releases = engine
+        .search_text(&caps, "matrix", &[2000])
+        .await
+        .expect("search");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(
+        releases[0].download_url.as_deref(),
+        Some(format!("{}/details/1?id=42", server.uri()).as_str())
+    );
+    let mut requests = server.received_requests().await.expect("requests");
+    assert_eq!(
+        requests.len(),
+        1,
+        "search must not resolve the download page"
+    );
+
+    let result = engine
+        .download_release(&releases[0])
+        .await
+        .expect("download resolves");
+    assert_eq!(result, DownloadedRelease::File(V1_TORRENT.to_vec()));
+
+    requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 4);
+    let before = &requests[1];
+    assert_eq!(before.method, "POST");
+    assert_eq!(before.url.path(), "/thanks.php");
+    assert_eq!(before.url.query(), None);
+    assert_eq!(before.body.as_slice(), b"id=42&token=abc");
+    assert_eq!(
+        before
+            .headers
+            .get("x-download")
+            .and_then(|value| value.to_str().ok()),
+        Some("42")
+    );
+    let referer = before
+        .headers
+        .get("referer")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(referer.starts_with(&server.uri()), "{referer}");
+    let page = &requests[2];
+    assert_eq!(page.method, "GET");
+    assert_eq!(page.url.path(), "/details/1");
+    let final_request = &requests[3];
+    assert_eq!(final_request.method, "POST");
+    assert_eq!(final_request.url.path(), "/files/release.torrent");
+    assert_eq!(final_request.url.query(), Some("key=ONE"));
+    assert_eq!(
+        final_request
+            .headers
+            .get("x-download")
+            .and_then(|value| value.to_str().ok()),
+        Some("42")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn download_infohash_builds_a_magnet_from_the_before_response() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DOWNLOAD_INFOHASH_PAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: hash
+name: Hash Tracker
+description: Infohash fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: td.title
+    category:
+      text: "1"
+    size:
+      text: "1 GB"
+    seeders:
+      text: "5"
+    download:
+      selector: a.download
+      attribute: href
+download:
+  before:
+    path: api/info
+    inputs:
+      id: "{{ .DownloadUri.Query.id }}"
+  infohash:
+    usebeforeresponse: true
+    hash:
+      selector: li.hash
+      filters:
+        - name: regexp
+          args: "([a-f0-9]{40})"
+    title:
+      selector: div.title
+      filters:
+        - name: trim
+"#;
+    let engine = make_engine(&server, yaml);
+    let release = release_with_download_url(&format!("{}/info/1?id=7", server.uri()));
+    let result = engine
+        .download_release(&release)
+        .await
+        .expect("infohash resolves");
+    assert_eq!(
+        result,
+        DownloadedRelease::Magnet(
+            "magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223333&dn=Example.Release.1080p"
+                .to_owned()
+        )
+    );
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1, "the before response is reused");
+    assert_eq!(requests[0].url.path(), "/api/info");
+    assert_eq!(requests[0].url.query(), Some("id=7"));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn download_before_pathselector_selects_the_request_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/details/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<a class="thanks" href="/thanks/42">Thanks</a><a class="download" href="/files/release.torrent">Download</a>"#,
+        ))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/thanks/42"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DOWNLOAD_BEFORE_PAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/release.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(V1_TORRENT.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: pathselector
+name: Path Selector
+description: Before path selector fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: td.title
+    category:
+      text: "1"
+    size:
+      text: "1 GB"
+    seeders:
+      text: "5"
+    download:
+      selector: a.download
+      attribute: href
+download:
+  before:
+    pathselector:
+      selector: a.thanks
+      attribute: href
+  selectors:
+    - selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let release = release_with_download_url(&format!("{}/details/1", server.uri()));
+    let result = engine
+        .download_release(&release)
+        .await
+        .expect("pathselector resolves");
+    assert!(matches!(result, DownloadedRelease::File(_)));
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].url.path(), "/details/1");
+    assert_eq!(requests[1].url.path(), "/thanks/42");
+    assert_eq!(requests[2].url.path(), "/details/1");
+    assert_eq!(requests[3].url.path(), "/files/release.torrent");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_missing_download_selector_fails_with_the_indexer_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/details/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DOWNLOAD_SELECTOR_PAGE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: missing
+name: Missing Selector Indexer
+description: Missing selector fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: td.title
+    category:
+      text: "1"
+    size:
+      text: "1 GB"
+    seeders:
+      text: "5"
+    download:
+      selector: a.download
+      attribute: href
+download:
+  selectors:
+    - selector: a.none
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let release = release_with_download_url(&format!("{}/details/1", server.uri()));
+    let error = engine
+        .download_release(&release)
+        .await
+        .expect_err("no selector matches");
+    assert!(matches!(error, IndexerError::Definition(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("Missing Selector Indexer"), "{message}");
+    assert!(message.contains("download selector"), "{message}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_resolved_download_link_must_pass_the_allowlist() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/details/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<a class="download" href="http://localhost:9/escape.torrent">Download</a>"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: escape
+name: Escape Tracker
+description: Escape fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    "1": Movies
+  modes:
+    search: [q]
+settings: []
+search:
+  path: search
+  rows:
+    selector: "table tr"
+  fields:
+    title:
+      selector: td.title
+    category:
+      text: "1"
+    size:
+      text: "1 GB"
+    seeders:
+      text: "5"
+    download:
+      selector: a.download
+      attribute: href
+download:
+  selectors:
+    - selector: a.download
+      attribute: href
+"#;
+    let engine = make_engine(&server, yaml);
+    let release = release_with_download_url(&format!("{}/details/1", server.uri()));
+    let error = engine
+        .download_release(&release)
+        .await
+        .expect_err("escaped link is refused");
+    let message = error.to_string();
+    assert!(message.contains("Escape Tracker"), "{message}");
+    assert!(message.contains("not allowed"), "{message}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
 }
