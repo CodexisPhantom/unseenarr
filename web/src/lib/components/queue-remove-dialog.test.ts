@@ -30,6 +30,7 @@ function queueItem(overrides: Partial<QueueItem> = {}): QueueItem {
 		movieYear: 1999,
 		progress: 0.5,
 		qualityId: 7,
+		relatedCrossSeeds: [],
 		releaseTitle: 'The.Matrix.1999.1080p',
 		showId: null,
 		showTitle: null,

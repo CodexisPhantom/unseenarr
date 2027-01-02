@@ -60,6 +60,25 @@ pub struct QueueItem {
     /// `collision`, `noVideo` or `other`. Null unless the import failed.
     pub failure_reason: Option<String>,
     pub grabbed_at: String,
+    /// Cross-seeded torrents matched from this download, in insertion order.
+    pub related_cross_seeds: Vec<QueueRelatedCrossSeed>,
+}
+
+/// A cross-seeded target torrent related to an active download.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueRelatedCrossSeed {
+    pub id: i32,
+    pub source_download_id: Option<i32>,
+    pub release_title: String,
+    pub indexer_id: Option<i32>,
+    pub indexer_name: String,
+    /// `adding`, `seeding`, `incomplete`, `rejected` or `failed`.
+    pub state: String,
+    pub reason: Option<String>,
+    pub match_kind: Option<String>,
+    pub torrent_hash: Option<String>,
+    pub save_path: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -354,6 +373,36 @@ async fn active_queue_items_with(
         }
     }
 
+    let source_ids: Vec<i32> = rows.iter().map(|row| row.download.id).collect();
+    let related = match db::cross_seeds::list_for_source_downloads(&state.db, &source_ids).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "queue could not list related cross-seeds");
+            Vec::new()
+        }
+    };
+    let mut related_by_source: HashMap<i32, Vec<QueueRelatedCrossSeed>> = HashMap::new();
+    for row in related {
+        let Some(source_id) = row.source_download_id else {
+            continue;
+        };
+        related_by_source
+            .entry(source_id)
+            .or_default()
+            .push(QueueRelatedCrossSeed {
+                id: row.id,
+                source_download_id: row.source_download_id,
+                release_title: row.target_release_title,
+                indexer_id: row.target_indexer_id,
+                indexer_name: row.target_indexer_name,
+                state: row.state,
+                reason: row.reason,
+                match_kind: row.match_kind,
+                torrent_hash: row.target_info_hash,
+                save_path: row.target_save_path,
+            });
+    }
+
     let ttl = if cache_statuses {
         crate::downloads::compat_refresh_interval(state).await
     } else {
@@ -372,6 +421,7 @@ async fn active_queue_items_with(
     rows.into_iter()
         .map(|row| {
             let dl = row.download;
+            let related_cross_seeds = related_by_source.remove(&dl.id).unwrap_or_default();
             let live = dl.download_client_id.and_then(|client_id| {
                 let client = row.client.as_ref()?;
                 let key = db::downloads::client_item_key(&client.kind, &dl.client_download_id);
@@ -437,6 +487,7 @@ async fn active_queue_items_with(
                 error,
                 failure_reason,
                 grabbed_at: dl.grabbed_at,
+                related_cross_seeds,
             }
         })
         .collect()

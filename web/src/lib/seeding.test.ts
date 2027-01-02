@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
   formatRatio,
   formatSeedTime,
+  groupSeedingItems,
   ratioProgress,
   remainingText,
   seedTimeProgress,
+  seedingItemKey,
   seedingItemTitle,
   seedingReasonLabel,
   seedingStatusBadgeVariant,
@@ -26,6 +28,9 @@ function sampleItem(overrides: Partial<SeedingItem> = {}): SeedingItem {
     indexerId: 2,
     indexerName: 'Alpha',
     torrentHash: 'abc',
+    crossSeed: false,
+    sourceDownloadId: 1,
+    sourceHash: 'abc',
     status: 'open',
     reason: null,
     torrentState: 'uploading',
@@ -114,5 +119,31 @@ describe('seeding helpers', () => {
       seedTimeProgress(sampleItem({ seedingTimeSeconds: null, minimumSeedTimeSeconds: 60 }))
     ).toBe('— / 1m');
     expect(seedTimeProgress(sampleItem({ minimumSeedTimeSeconds: null }))).toBe('30m');
+  });
+
+  it('keys rows by origin and groups a source with its cross-seed targets', () => {
+    const source = sampleItem({ id: 4, torrentHash: 'source', sourceHash: 'source' });
+    const target = sampleItem({
+      id: 1,
+      crossSeed: true,
+      torrentHash: 'target',
+      sourceHash: 'source',
+      releaseTitle: 'The.Matrix.1999.2160p.BluRay.x265-TARGET',
+      indexerName: 'Target'
+    });
+    const other = sampleItem({
+      id: 2,
+      crossSeed: false,
+      torrentHash: 'other',
+      sourceHash: 'other',
+      movieId: 43,
+      movieTitle: 'The Matrix Reloaded'
+    });
+
+    expect(seedingItemKey(source)).toBe('download-4');
+    expect(seedingItemKey(target)).toBe('cross-1');
+    const groups = groupSeedingItems([target, other, source]);
+    expect(groups.map((group) => group.key)).toEqual(['1:source', '1:other']);
+    expect(groups[0].items.map((item) => item.id)).toEqual([4, 1]);
   });
 });

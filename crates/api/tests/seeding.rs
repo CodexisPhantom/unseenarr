@@ -1719,3 +1719,384 @@ async fn met_row_imported_under_the_lock_does_not_alert_on_the_next_poll() {
     );
     hook.verify().await;
 }
+
+#[tokio::test]
+async fn cross_seed_settings_require_settings_manage_and_save_fields() {
+    let app = App::new().await;
+    let first = app.create_indexer("Alpha").await;
+    let second = app.create_indexer("Beta").await;
+
+    let reader = app.member("reader@example.com", &["settings:read"]).await;
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            "/api/v1/settings/cross-seed",
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let manage = app
+        .member("manager@example.com", &["settings:manage"])
+        .await;
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            "/api/v1/settings/cross-seed",
+            Some(&manage),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["indexerIds"], json!([]));
+    assert_eq!(body["categories"], json!([]));
+    assert_eq!(body["tag"], "cross-seed");
+    assert_eq!(body["scanIntervalHours"], 6);
+    let indexers = body["indexers"].as_array().unwrap();
+    assert_eq!(indexers.len(), 2, "{body}");
+    assert!(
+        indexers
+            .iter()
+            .all(|indexer| indexer["kind"] == "torznab" && indexer["selected"] == false)
+    );
+
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/cross-seed",
+            Some(&manage),
+            Some(json!({
+                "enabled": false,
+                "indexerIds": [first],
+                "categories": [5000, 2000, 5000],
+                "tag": " seeded ",
+                "scanIntervalHours": 12,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["indexerIds"], json!([first]));
+    assert_eq!(body["categories"], json!([5000, 2000]));
+    assert_eq!(body["tag"], "seeded");
+    assert_eq!(body["scanIntervalHours"], 12);
+    let stored_first = db::indexers::find(&app.state.db, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert!(stored_first.enable_cross_seed);
+    assert!(stored_first.cross_seed_enabled_at.is_some());
+    let stored_second = db::indexers::find(&app.state.db, second)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert!(!stored_second.enable_cross_seed);
+    assert!(stored_second.cross_seed_enabled_at.is_none());
+
+    for (patch, field) in [
+        (json!({ "categories": [-1] }), "categories"),
+        (json!({ "tag": "" }), "tag"),
+        (json!({ "tag": "one,two" }), "tag"),
+        (json!({ "scanIntervalHours": 0 }), "scanIntervalHours"),
+        (json!({ "indexerIds": [9999] }), "indexerIds"),
+    ] {
+        let (status, _, body) = app
+            .send(
+                Method::PUT,
+                "/api/v1/settings/cross-seed",
+                Some(&manage),
+                Some(patch),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["errors"][0]["field"], field, "{body}");
+    }
+
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/cross-seed",
+            Some(&reader),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn cross_seed_results_show_reasons_and_sources_and_scan_needs_system_tasks() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let source_indexer = app.create_indexer("Source").await;
+    let target_indexer = app.create_indexer("Target").await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let client_id = app.qb_client(&server.uri()).await;
+    let source_id = app
+        .source_download(movie_id, client_id, source_indexer)
+        .await;
+    let obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let reason = "the torrent is already in the client";
+    db::cross_seeds::insert_checked(
+        &app.state.db,
+        db::cross_seeds::NewCrossSeed {
+            download_client_id: Some(client_id),
+            source_download_id: Some(source_id),
+            source_indexer_id: Some(source_indexer),
+            target_indexer_id: Some(target_indexer),
+            source_hash: HASH.into(),
+            source_release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            target_indexer_name: "Target".into(),
+            target_guid: "target-guid-rejected".into(),
+            target_release_title: "The.Matrix.1999.1080p.BluRay.x264-TARGET".into(),
+            target_info_hash: Some(TARGET_HASH.into()),
+            target_save_path: None,
+            match_kind: Some("exact".into()),
+            state: "rejected".into(),
+            reason: Some(reason.into()),
+            seed_obligation: Some(obligation),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("the rejected row");
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/cross-seeds", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{body}");
+    let item = &items[0];
+    assert_eq!(item["sourceDownloadId"], source_id);
+    assert_eq!(item["sourceReleaseTitle"], "The.Matrix.1999.1080p.BluRay");
+    assert_eq!(item["sourceHash"], HASH);
+    assert_eq!(item["sourceIndexerName"], "Source");
+    assert_eq!(item["movieId"], movie_id);
+    assert_eq!(item["movieTitle"], "The Matrix");
+    assert_eq!(item["downloadClientName"], "qBit");
+    assert_eq!(item["targetIndexerId"], target_indexer);
+    assert_eq!(item["targetIndexerName"], "Target");
+    assert_eq!(item["state"], "rejected");
+    assert_eq!(item["reason"], reason);
+    assert_eq!(item["matchKind"], "exact");
+
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/cross-seeds?state=rejected", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/cross-seeds?state=adding", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/cross-seeds?state=bogus", None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/cross-seeds/sources", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sources = body.as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{body}");
+    assert_eq!(sources[0]["downloadId"], source_id);
+    assert_eq!(sources[0]["releaseTitle"], "The.Matrix.1999.1080p.BluRay");
+    assert_eq!(sources[0]["sourceHash"], HASH);
+    assert_eq!(sources[0]["matchCount"], 1);
+    assert_eq!(sources[0]["rejectedCount"], 1);
+    assert_eq!(sources[0]["scannedAt"], Value::Null);
+
+    let reader = app.member("queue@example.com", &["queue:read"]).await;
+    let (status, _, body) = app
+        .send(Method::GET, "/api/v1/cross-seeds", Some(&reader), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let denied = app.member("library@example.com", &["library:read"]).await;
+    let (status, _, body) = app
+        .send(Method::GET, "/api/v1/cross-seeds", Some(&denied), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = app
+        .send(
+            Method::GET,
+            "/api/v1/cross-seeds/sources",
+            Some(&denied),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            "/api/v1/cross-seeds/scan",
+            Some(&reader),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let tasks = app.member("tasks@example.com", &["system:tasks"]).await;
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            "/api/v1/cross-seeds/scan",
+            Some(&tasks),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scanned"], 0);
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            "/api/v1/cross-seeds/scan",
+            Some(&tasks),
+            Some(json!({ "downloadId": source_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scanned"], 0);
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            "/api/v1/cross-seeds/scan",
+            Some(&tasks),
+            Some(json!({ "downloadId": 99999 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn related_torrents_share_source_details_on_seeding_and_queue() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let movie_id = app.seed_movie().await;
+    let source_indexer = app.create_indexer("Source").await;
+    let target_indexer = app.create_indexer("Target").await;
+    let client_id = app.qb_client(&server.uri()).await;
+    let source_obligation =
+        SeedObligation::new(Some(1.5), Some(7200), SeedRule::Both).expect("obligation");
+    let source_id = app
+        .download(movie_id, client_id, source_indexer, &source_obligation)
+        .await;
+    let target_obligation =
+        SeedObligation::new(Some(2.0), Some(3600), SeedRule::Both).expect("obligation");
+    app.cross_seed(
+        source_id,
+        client_id,
+        target_indexer,
+        TARGET_HASH,
+        "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+        &target_obligation,
+        "seeding",
+    )
+    .await;
+    mount_torrents(
+        &server,
+        json!([
+            torrent_entry(
+                HASH,
+                "The.Matrix.1999.1080p.BluRay",
+                "uploading",
+                0.5,
+                1800,
+                "/downloads/The.Matrix.1999.1080p.BluRay",
+            ),
+            torrent_entry(
+                TARGET_HASH,
+                "The.Matrix.1999.2160p.BluRay.x265-TARGET",
+                "uploading",
+                0.5,
+                1800,
+                "/downloads/The.Matrix.1999.1080p.BluRay",
+            ),
+        ]),
+    )
+    .await;
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/seeding", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    let source = items
+        .iter()
+        .find(|item| item["torrentHash"] == HASH)
+        .expect("the source item");
+    assert_eq!(source["crossSeed"], false);
+    assert_eq!(source["sourceDownloadId"], source_id);
+    assert_eq!(source["sourceHash"], HASH);
+    let target = items
+        .iter()
+        .find(|item| item["torrentHash"] == TARGET_HASH)
+        .expect("the cross-seed item");
+    assert_eq!(target["crossSeed"], true);
+    assert_eq!(target["sourceDownloadId"], source_id);
+    assert_eq!(target["sourceHash"], HASH);
+
+    let active_hash = "3333333333333333333333333333333333333333";
+    let active = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: Some(source_indexer),
+            download_client_id: Some(client_id),
+            client_download_id: active_hash.into(),
+            release_title: "The.Matrix.1999.2160p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::cross_seeds::insert_checked(
+        &app.state.db,
+        db::cross_seeds::NewCrossSeed {
+            download_client_id: Some(client_id),
+            source_download_id: Some(active.id),
+            source_indexer_id: Some(source_indexer),
+            target_indexer_id: Some(target_indexer),
+            source_hash: active_hash.into(),
+            source_release_title: "The.Matrix.1999.2160p.BluRay".into(),
+            target_indexer_name: "Target".into(),
+            target_guid: "active-target-guid".into(),
+            target_release_title: "The.Matrix.1999.2160p.BluRay.x265-TARGET".into(),
+            target_info_hash: Some(TARGET_HASH.into()),
+            target_save_path: None,
+            match_kind: Some("exact".into()),
+            state: "seeding".into(),
+            reason: None,
+            seed_obligation: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("the active related row");
+
+    let (status, body) = app.owner(Method::GET, "/api/v1/queue", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let queue = body.as_array().unwrap();
+    let active_item = queue
+        .iter()
+        .find(|item| item["id"] == active.id)
+        .expect("the active download");
+    let related = active_item["relatedCrossSeeds"].as_array().unwrap();
+    assert_eq!(related.len(), 1, "{body}");
+    assert_eq!(
+        related[0]["releaseTitle"],
+        "The.Matrix.1999.2160p.BluRay.x265-TARGET"
+    );
+    assert_eq!(related[0]["indexerName"], "Target");
+    assert_eq!(related[0]["state"], "seeding");
+}

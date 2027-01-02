@@ -750,7 +750,14 @@ Rules of the client in `core` (`qbittorrent.rs`):
 Completed torrents added by Unseenarr are matched on the other enabled
 indexers with `enable_cross_seed` on, using their search results when a
 download completes, RSS results for older downloads, and the slow scheduled
-scan `cross_seed.scan` (every six hours, up to five source torrents per run).
+scan `cross_seed.scan` (every six hours, up to five source torrents per run;
+the interval is `tasks.cross_seed_scan_interval_hours`). The global
+`cross_seed.enabled` switch gates all of them; turning it off leaves existing
+torrents and rows unchanged. `cross_seed.categories`, when set, replaces the
+target indexer's categories in cross-seed searches. The web UI shows the
+settings, the match list with each reason, and a scan action for one source or
+every source.
+
 The download poll and RSS sync only queue the work for one background worker
 and return at once. The worker stops with shutdown. The completion search
 covers only source downloads whose `completed_at` is at or after the target
@@ -766,7 +773,8 @@ tolerated because the file match and the recheck still decide.
 
 Only an `exact` or `renamed` match continues. The torrent is uploaded stopped
 with `add_existing_stopped` on top of the existing files with `contentLayout`
-`NoSubfolder` and the `cross-seed` tag. An `exact` match uses the source
+`NoSubfolder` and the configured `cross_seed.tag` (default `cross-seed`). An
+`exact` match uses the source
 content folder (the parent folder for a single-file torrent); a `renamed`
 match is hardlinked into `.cross-seed/<info hash>` and that folder is the save
 path. For a folder source the link folder sits beside the source folder; for

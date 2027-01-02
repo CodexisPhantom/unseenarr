@@ -72,9 +72,13 @@ src/routes/
                             runs and approval thread links (ai:manage)
     approvals/              pending AI tool approvals from chats and rules
                             (ai:manage); the thread owner decides with ai:chat
-    activity/               queue, history and blocklist
+    activity/               queue, history and blocklist; related cross-seed
+                            torrents nest under their download
     seeding/                seeding torrents with indexer, ratio, seed time,
-                            what is left, and open/met/at-risk/unknown filter
+                            what is left, open/met/at-risk/unknown filter, and
+                            source torrents grouped with cross-seed targets
+    cross-seed/             cross-seed settings (settings:manage), results
+                            (queue:read), scan one source or all (system:tasks)
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers (with
                             definitions), indexer sync (app entries, sync

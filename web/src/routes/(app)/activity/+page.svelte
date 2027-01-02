@@ -33,6 +33,11 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
+	import {
+		crossSeedReason,
+		crossSeedStateBadgeVariant,
+		crossSeedStateLabel
+	} from '#lib/cross-seed.js';
 	import { qualityName } from '#lib/profiles.js';
 	import {
 		canMatchToMovie,
@@ -294,6 +299,31 @@
 							</Table.Cell>
 						{/if}
 					</Table.Row>
+					{#if item.relatedCrossSeeds.length > 0}
+						<Table.Row class="bg-muted/30">
+							<Table.Cell colspan={manage ? 8 : 7}>
+								<div class="flex flex-col gap-1 ps-4">
+									<span class="text-xs font-medium text-muted-foreground">
+										Related cross-seeds
+									</span>
+									{#each item.relatedCrossSeeds as related (`cross-${related.id}`)}
+										<div class="flex flex-wrap items-center gap-2 text-xs">
+											<span class="font-medium">{related.releaseTitle}</span>
+											<span class="text-muted-foreground">{related.indexerName}</span>
+											<Badge variant={crossSeedStateBadgeVariant(related.state)}>
+												{crossSeedStateLabel(related.state)}
+											</Badge>
+											{#if related.reason}
+												<span class="text-muted-foreground">
+													{crossSeedReason({ state: related.state, reason: related.reason })}
+												</span>
+											{/if}
+										</div>
+									{/each}
+								</div>
+							</Table.Cell>
+						</Table.Row>
+					{/if}
 				{/each}
 			</Table.Body>
 		</Table.Root>
