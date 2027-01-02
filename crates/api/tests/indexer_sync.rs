@@ -1,11 +1,13 @@
 //! Indexer sync to Sonarr, Radarr, Lidarr, Readarr and Whisparr (issue #733).
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use api::{AppState, router};
+use api::{AppState, audit, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::indexers;
@@ -290,8 +292,15 @@ struct App {
 
 impl App {
     async fn new() -> Self {
+        Self::with_trusted_proxies(None).await
+    }
+
+    async fn with_trusted_proxies(trusted_proxies: Option<&str>) -> Self {
         let (db, dir) = db::testing::temp_db().await;
-        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let state = AppState::new(db, "test secret", None)
+            .await
+            .unwrap()
+            .with_trusted_proxies(audit::parse_trusted_proxies(trusted_proxies).unwrap());
         let mut app = Self {
             router: router(state.clone()),
             state,
@@ -305,6 +314,32 @@ impl App {
         assert_eq!(status, StatusCode::CREATED, "{reply}");
         app.owner = cookie.unwrap();
         app
+    }
+
+    async fn post_with_peer(
+        &self,
+        path: &str,
+        peer: SocketAddr,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, &self.owner);
+        for (name, value) in extra {
+            request = request.header(*name, *value);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     async fn with_overrides(vars: &[(&str, &str)]) -> Self {
@@ -2268,4 +2303,250 @@ async fn takeover_preview_lists_prowlarr_feeds_and_takeover_links_them() {
     assert_eq!(report["updated"], 0, "{report}");
     let writes_after = fake.lock().unwrap().writes();
     assert_eq!(writes_after.len(), writes_before, "{writes_after:?}");
+}
+
+fn prowlarr_feed_fixture(id: i32, name: &str, base: &str, categories: Value) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "fields": [
+            { "order": 0, "name": "baseUrl", "label": "URL", "value": base, "type": "textbox", "advanced": false, "privacy": "normal", "isFloat": false },
+            { "order": 1, "name": "apiPath", "label": "API Path", "value": "/api", "type": "textbox", "advanced": true, "privacy": "normal", "isFloat": false },
+            { "order": 2, "name": "apiKey", "label": "API Key", "value": "********", "type": "textbox", "advanced": false, "privacy": "apiKey", "isFloat": false },
+            { "order": 3, "name": "categories", "label": "Categories", "value": categories, "type": "select", "advanced": false, "privacy": "normal", "isFloat": false }
+        ],
+        "implementationName": "Torznab",
+        "implementation": "Torznab",
+        "configContract": "TorznabSettings",
+        "infoLink": "https://wiki.servarr.com/radarr/supported#torznab",
+        "tags": [],
+        "enableRss": true,
+        "enableAutomaticSearch": true,
+        "enableInteractiveSearch": true,
+        "supportsRss": true,
+        "supportsSearch": true,
+        "protocol": "torrent",
+        "priority": 25,
+        "downloadClientId": 0
+    })
+}
+
+#[tokio::test]
+async fn takeover_preview_marks_unavailable_feeds_and_rejects_duplicate_local_ids() {
+    let app = App::new().await;
+    let prowlarr_url = "http://prowlarr.example:9696";
+    let (status, source) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import-sources",
+            Some(json!({
+                "kind": "prowlarr",
+                "name": "Prowlarr",
+                "url": prowlarr_url,
+                "apiKey": "prowlarr-key",
+                "resources": ["indexers"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let local_id = app
+        .add_indexer(
+            "Example Tracker",
+            "torznab",
+            "http://tracker.example/api",
+            json!([2000]),
+        )
+        .await;
+    let base = format!("{prowlarr_url}/1/");
+    let server = MockServer::start().await;
+    let fake = FakeApp::new(
+        "radarr",
+        vec![
+            prowlarr_feed_fixture(7, "Example Tracker", &base, json!([2000])),
+            prowlarr_feed_fixture(9, "Example Tracker", &base, json!([2000])),
+        ],
+    );
+    mount_fake(&server, fake.clone()).await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+
+    let (status, preview) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/indexer-apps/{app_id}/takeover-preview"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let candidates = preview["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{preview}");
+    for candidate in candidates {
+        assert_eq!(candidate["localIndexerId"], json!(local_id));
+        assert_eq!(candidate["canTakeOver"], json!(true));
+    }
+    assert!(
+        preview["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("Choose one of them")),
+        "{preview}"
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/takeover"),
+            Some(json!({ "appIndexerIds": [7, 9] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(fake.lock().unwrap().writes().is_empty());
+
+    let (status, taken) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/takeover"),
+            Some(json!({ "appIndexerIds": [7] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{taken}");
+    assert_eq!(taken["takenOver"], 1);
+
+    let (status, preview) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/indexer-apps/{app_id}/takeover-preview"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let candidates = preview["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{preview}");
+    assert_eq!(candidates[0]["appIndexerId"], json!(9));
+    assert_eq!(candidates[0]["canTakeOver"], json!(false));
+    assert!(
+        preview["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("already synced")),
+        "{preview}"
+    );
+}
+
+#[tokio::test]
+async fn takeover_preview_marks_a_feed_not_selected_for_the_app() {
+    let app = App::new().await;
+    let prowlarr_url = "http://prowlarr.example:9696";
+    let (status, source) = app
+        .owner(
+            Method::POST,
+            "/api/v1/import-sources",
+            Some(json!({
+                "kind": "prowlarr",
+                "name": "Prowlarr",
+                "url": prowlarr_url,
+                "apiKey": "prowlarr-key",
+                "resources": ["indexers"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    app.add_indexer(
+        "Example Tracker",
+        "torznab",
+        "http://tracker.example/api",
+        json!([2000]),
+    )
+    .await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new(
+        "radarr",
+        vec![prowlarr_feed_fixture(
+            7,
+            "Example Tracker",
+            &format!("{prowlarr_url}/1/"),
+            json!([2000]),
+        )],
+    );
+    mount_fake(&server, fake.clone()).await;
+    let mut body = app_body("radarr", "Radarr", &server.uri(), "full");
+    body["categories"] = json!([6000]);
+    let entry = app.create_app(body).await;
+    let app_id = entry["id"].as_i64().unwrap();
+
+    let (status, preview) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/indexer-apps/{app_id}/takeover-preview"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let candidates = preview["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{preview}");
+    assert_eq!(candidates[0]["canTakeOver"], json!(false));
+    assert!(
+        preview["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("not selected")),
+        "{preview}"
+    );
+}
+
+#[tokio::test]
+async fn sync_base_url_uses_forwarded_proto_only_from_a_trusted_proxy() {
+    async fn run(app: App) -> String {
+        let server = MockServer::start().await;
+        let fake = FakeApp::new("radarr", vec![]);
+        mount_fake(&server, fake.clone()).await;
+        let local_id = app
+            .add_indexer(
+                "Tracker",
+                "torznab",
+                "http://tracker.example/api",
+                json!([2000]),
+            )
+            .await;
+        let entry = app
+            .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+            .await;
+        let app_id = entry["id"].as_i64().unwrap();
+        let (status, report) = app
+            .post_with_peer(
+                &format!("/api/v1/indexer-apps/{app_id}/sync"),
+                SocketAddr::from(([127, 0, 0, 1], 1234)),
+                &[("x-forwarded-proto", "https")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let body = fake.lock().unwrap().writes()[0].2.clone().unwrap();
+        let base_url = body["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["name"] == json!("baseUrl"))
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            base_url.contains(&format!("/prowlarr/{local_id}/")),
+            "{base_url}"
+        );
+        base_url
+    }
+
+    let trusted = App::with_trusted_proxies(Some("127.0.0.1/32")).await;
+    let base = run(trusted).await;
+    assert!(base.starts_with(&format!("https://{HOST}/")), "{base}");
+
+    let untrusted = App::with_trusted_proxies(None).await;
+    let base = run(untrusted).await;
+    assert!(base.starts_with(&format!("http://{HOST}/")), "{base}");
 }
