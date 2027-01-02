@@ -1,0 +1,69 @@
+{
+  "context": {
+    "config": {
+      "apikey": "<redacted>",
+      "sitelink": "https://tracker.test/"
+    },
+    "keywords": "example",
+    "query": {
+      "Keywords": "example"
+    }
+  },
+  "description": "JSON tracker search response with row attribute, multiple rows, count and nested paths.",
+  "expected": {
+    "droppedRows": 0,
+    "rows": [
+      {
+        "_free": "free",
+        "_genres": "Action,Sci-Fi",
+        "_poster": "https://img.test/1.jpg",
+        "_ref": "tt1234567",
+        "category": "44",
+        "date": "1767323045",
+        "details": "https://tracker.test/movie/1",
+        "download": "https://tracker.test/dl/1",
+        "files": "movie.one.1080p.mkv",
+        "infohash": "ABC123",
+        "leechers": "2",
+        "seeders": "10",
+        "size": "1500000000",
+        "title": "Movie One (2026)",
+        "title_default": "Movie One (2026)",
+        "year": "2026"
+      },
+      {
+        "_free": "normal",
+        "_genres": "Comedy",
+        "category": "45",
+        "date": "1767236645",
+        "details": "https://tracker.test/movie/2",
+        "download": "https://tracker.test/dl/2",
+        "files": "movie.two.720p.mkv",
+        "infohash": "DEF456",
+        "leechers": "1",
+        "seeders": "5",
+        "size": "700000000",
+        "title": "Movie Two Extended",
+        "title_default": "Movie Two (2025)",
+        "year": "2025"
+      }
+    ],
+    "skippedRows": [],
+    "totalCount": 2
+  },
+  "path": 0,
+  "request": {
+    "body": null,
+    "headers": {
+      "Accept": "application/json"
+    },
+    "method": "GET",
+    "url": "https://tracker.test/api/search?q=example&apikey=%3Credacted%3E"
+  },
+  "response": {
+    "contentType": "application/json",
+    "file": "response.json",
+    "status": 200
+  },
+  "schemaVersion": 11
+}

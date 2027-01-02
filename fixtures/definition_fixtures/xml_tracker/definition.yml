@@ -1,0 +1,61 @@
+id: xmlfixture
+name: XML Fixture
+description: XML tracker fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '2000': Movies
+  modes:
+    search: [q]
+search:
+  paths:
+    - path: api
+      response:
+        type: xml
+  rows:
+    selector: rss > channel > item
+  fields:
+    category_parent:
+      selector: "[name=category]"
+      attribute: value
+    category_sub:
+      selector: >-
+        [name=category]:nth-of-type(2):not([value^="100"]):not([value="5070"])
+      attribute: value
+      optional: true
+    category:
+      text: >-
+        {{ if .Result.category_sub }}{{ .Result.category_sub }}{{ else }}{{ .Result.category_parent }}{{ end }}
+    category|append:
+      selector: >-
+        [name=category][value="5070"]
+      attribute: value
+      optional: true
+    title:
+      selector: title
+    details:
+      selector: comments
+    download:
+      selector: enclosure
+      attribute: url
+    infohash:
+      selector: "[name=infohash]"
+      attribute: value
+    size:
+      selector: "[name=size]"
+      attribute: value
+    seeders:
+      selector: "[name=seeders]"
+      attribute: value
+    leechers:
+      selector: "[name=peers]"
+      attribute: value
+    date:
+      selector: pubDate
+    _promo:
+      selector: "free_button:contains(Only Upload)"
+      optional: true

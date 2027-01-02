@@ -1,0 +1,54 @@
+{
+  "context": {
+    "config": {
+      "sitelink": "https://tracker.test/"
+    },
+    "keywords": "example",
+    "query": {
+      "Keywords": "example"
+    }
+  },
+  "description": "A row with a missing required field is skipped and counted.",
+  "expected": {
+    "droppedRows": 0,
+    "rows": [
+      {
+        "category": "14",
+        "download": "details.php?id=1",
+        "seeders": "2",
+        "size": "1 GB",
+        "title": "Good Release"
+      },
+      {
+        "category": "14",
+        "download": "details.php?id=3",
+        "seeders": "4",
+        "size": "3 GB",
+        "title": "Other Release"
+      }
+    ],
+    "skippedRows": [
+      {
+        "field": "title",
+        "reason": "missing required field `title`",
+        "rowIndex": 1
+      }
+    ],
+    "totalCount": null
+  },
+  "path": 0,
+  "request": {
+    "body": null,
+    "headers": {
+      "Accept": "text/html"
+    },
+    "method": "GET",
+    "url": "https://tracker.test/search?q=example"
+  },
+  "response": {
+    "contentType": "text/html; charset=UTF-8",
+    "file": "response.html",
+    "status": 200
+  },
+  "schemaVersion": 11
+}

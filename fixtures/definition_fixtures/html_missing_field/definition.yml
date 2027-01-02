@@ -1,0 +1,33 @@
+id: skipfixture
+name: Skip Fixture
+description: Missing field fixture
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '14': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      selector: td.cat a
+      attribute: href
+      filters:
+        - name: querystring
+          args: cat
+    title:
+      selector: td.name a
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: td.name a
+      attribute: href

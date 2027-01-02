@@ -1,0 +1,61 @@
+{
+  "context": {
+    "config": {
+      "sitelink": "https://tracker.test/"
+    },
+    "keywords": "example",
+    "query": {
+      "Keywords": "example"
+    }
+  },
+  "description": "XML tracker search response through the XML search path.",
+  "expected": {
+    "droppedRows": 0,
+    "rows": [
+      {
+        "_promo": "Only Upload",
+        "category": "2040",
+        "category_parent": "2000",
+        "category_sub": "2040",
+        "date": "Fri, 02 Jan 2026 03:04:05 +0000",
+        "details": "https://tracker.test/comments/1",
+        "download": "https://tracker.test/download/1.torrent",
+        "infohash": "ABC123",
+        "leechers": "7",
+        "seeders": "25",
+        "size": "1500000000",
+        "title": "XML Release One"
+      },
+      {
+        "category": "2000",
+        "category_parent": "2000",
+        "category|append": "5070",
+        "date": "Sat, 03 Jan 2026 04:05:06 +0000",
+        "details": "https://tracker.test/comments/2",
+        "download": "https://tracker.test/download/2.torrent",
+        "infohash": "DEF456",
+        "leechers": "1",
+        "seeders": "5",
+        "size": "700000000",
+        "title": "XML Release Two"
+      }
+    ],
+    "skippedRows": [],
+    "totalCount": null
+  },
+  "path": 0,
+  "request": {
+    "body": null,
+    "headers": {
+      "Accept": "application/xml"
+    },
+    "method": "GET",
+    "url": "https://tracker.test/api?t=search&q=example"
+  },
+  "response": {
+    "contentType": "application/xml",
+    "file": "response.xml",
+    "status": 200
+  },
+  "schemaVersion": 11
+}

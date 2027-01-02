@@ -1,0 +1,28 @@
+id: hostiletemplate
+name: Hostile Template
+description: A template that hits the range iteration limit
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      text: "1"
+    title:
+      text: "{{ range .Categories }}{{ . }}{{ end }}"
+    size:
+      text: "1"
+    seeders:
+      text: "1"
+    download:
+      text: "download"

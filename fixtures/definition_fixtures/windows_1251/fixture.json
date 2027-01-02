@@ -1,0 +1,49 @@
+{
+  "context": {
+    "config": {
+      "passkey": "<redacted>",
+      "sitelink": "https://tracker.test/"
+    },
+    "keywords": "example",
+    "query": {
+      "Keywords": "example"
+    }
+  },
+  "description": "windows-1251 response decoded before selectors read Cyrillic titles.",
+  "expected": {
+    "droppedRows": 0,
+    "rows": [
+      {
+        "category": "1",
+        "download": "details.php?id=1",
+        "seeders": "5",
+        "size": "1 ГБ",
+        "title": "Привет Мир 1080p"
+      },
+      {
+        "category": "1",
+        "download": "details.php?id=2",
+        "seeders": "7",
+        "size": "2 ГБ",
+        "title": "Второй Релиз"
+      }
+    ],
+    "skippedRows": [],
+    "totalCount": null
+  },
+  "path": 0,
+  "request": {
+    "body": null,
+    "headers": {
+      "Accept": "text/html"
+    },
+    "method": "GET",
+    "url": "https://tracker.test/search?q=example&passkey=%3Credacted%3E"
+  },
+  "response": {
+    "contentType": "text/html; charset=windows-1251",
+    "file": "response.html",
+    "status": 200
+  },
+  "schemaVersion": 11
+}

@@ -1,0 +1,31 @@
+id: hostilebacktrack
+name: Hostile Backtrack
+description: A regex filter that hits the backtrack limit
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - https://tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+search:
+  path: search
+  rows:
+    selector: tr.row
+  fields:
+    category:
+      text: "1"
+    title:
+      selector: td.name
+      filters:
+        - name: regexp
+          args: '^(a+)+\1$'
+    size:
+      text: "1"
+    seeders:
+      text: "1"
+    download:
+      text: "download"
