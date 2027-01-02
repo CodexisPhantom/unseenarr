@@ -847,9 +847,9 @@ the API to its profiles and files:
 
 ## E. Torznab and Newznab feeds
 
-Each saved Torznab or Newznab indexer is served as a Prowlarr-compatible
-per-indexer feed at `/prowlarr/{id}/api`. The feed takes the API key in
-`?apikey=` or `X-Api-Key` and needs `search:run` on that key. Feeds support
+Each saved Torznab, Newznab or Cardigann indexer is served as a
+Prowlarr-compatible per-indexer feed at `/prowlarr/{id}/api`. The feed takes
+the API key in `?apikey=` or `X-Api-Key` and needs `search:run` on that key. Feeds support
 `t=caps`, `t=search`, `t=tvsearch`, `t=movie`, `t=music` and `t=book`. Music
 and book searches use the indexer's text search after checking that the
 indexer advertises that mode. A request without a query or id returns the
@@ -966,16 +966,21 @@ levels `apiKey` and `password`; the encrypted column value never leaves the
 server. An indexer with no key stores an empty value.
 
 Other mapped properties are `id`, `name`, `implementationName` and
-`configContract` (`Torznab`, `Newznab`), `infoLink`, `tags`,
+`configContract` (`Torznab` with `TorznabSettings`, `Newznab` with
+`NewznabSettings`, `Cardigann` with `CardigannSettings`), `infoLink`, `tags`,
 `definitionName` (the stored definition id, else the lowercase kind),
-`enable` from the enabled switch, `protocol` (`torrent` for Torznab,
-`usenet` for Newznab), `privacy: "private"`, `priority`, `downloadClientId:
-0`, `appProfileId: 1`, `added` from `created_at`, `sortName` as the
-normalized name, `indexerUrls` with the stored URL, `supportsRss: true`,
-`supportsSearch: true`, `supportsPagination: true`, `redirect` and
-`supportsRedirect` true for Newznab, and `capabilities` with the standard
-category tree built from the stored categories. `message` and `status` are
-`null`; `presets` and `legacyUrls` are empty.
+`enable` from the enabled switch, `protocol` (`torrent` for Torznab and
+Cardigann, `usenet` for Newznab), `privacy` (the definition's `type` for
+Cardigann mapped to Prowlarr values, otherwise `private`), `priority`,
+`downloadClientId: 0`, `appProfileId: 1`, `added` from `created_at`,
+`sortName` as the normalized name, `indexerUrls` with the stored URL,
+`supportsRss: true`, `supportsSearch: true`, `supportsPagination: true`,
+`redirect` and `supportsRedirect` true for Newznab, and `capabilities` with
+the standard category tree built from the stored categories. A Cardigann
+indexer also carries the definition's `description`, `language` and
+`encoding`, its `definitionFile` field and an advanced `minimumSeeders`
+field. `message` and `status` are `null`; `presets` and `legacyUrls` are
+empty.
 
 ### Search
 
@@ -1046,9 +1051,10 @@ key nor the tracker passkey. Fetching the returned `downloadUrl` returned
 tests cover the endpoints and parameters these four tools use.
 ## G. Indexer sync
 
-Each saved Torznab or Newznab indexer is served at `/prowlarr/{id}/api`.
-Issue #733 adds its feed to Sonarr, Radarr, Lidarr, Readarr and Whisparr
-through the indexer endpoints of each app, and only those endpoints:
+Each saved Torznab, Newznab or Cardigann indexer is served at
+`/prowlarr/{id}/api`. A Cardigann indexer is synced as a Torznab torrent
+feed. Issue #733 adds its feed to Sonarr, Radarr, Lidarr, Readarr and
+Whisparr through the indexer endpoints of each app, and only those endpoints:
 Sonarr, Radarr and Whisparr use `GET/POST /api/v3/indexer` and
 `PUT/DELETE /api/v3/indexer/{id}`; Lidarr and Readarr use `GET/POST
 /api/v1/indexer` and `PUT/DELETE /api/v1/indexer/{id}`. Every request carries
