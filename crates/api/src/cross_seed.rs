@@ -481,7 +481,10 @@ async fn target_indexers(state: &AppState) -> Result<Vec<db::indexers::Indexer>,
         .filter(|indexer| {
             indexer.model.enabled
                 && indexer.model.enable_cross_seed
-                && indexer.model.kind == unseenarr_core::indexer::TORZNAB
+                && matches!(
+                    indexer.model.kind.as_str(),
+                    unseenarr_core::indexer::TORZNAB | unseenarr_core::indexer::CARDIGANN
+                )
         })
         .collect())
 }

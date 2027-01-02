@@ -7,7 +7,7 @@ use api::AppState;
 use api::downloads::Poller;
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
-use db::entities::{movie_files, quality_profiles, root_folders};
+use db::entities::{indexers, movie_files, quality_profiles, root_folders};
 use db::movies::{Metadata, NewMovie};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -195,6 +195,52 @@ impl Fixture {
             active.update(&self.state.db).await.unwrap();
         }
         row.id
+    }
+
+    async fn add_definition_indexer(
+        &self,
+        server: &MockServer,
+        name: &str,
+        definition_id: &str,
+    ) -> i32 {
+        let created = db::indexers::create(
+            &self.state.db,
+            db::indexers::Values {
+                name: name.into(),
+                kind: "cardigann".into(),
+                url: server.uri(),
+                api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("")),
+                categories: json!([2000]),
+                tv_categories: json!([]),
+                priority: 25,
+                proxy_id: None,
+                minimum_delay_seconds: 0,
+                query_limit: 0,
+                query_limit_period: "day".into(),
+                grab_limit: 0,
+                grab_limit_period: "day".into(),
+                request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
+                prefer_magnet: true,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                enable_cross_seed: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = created.model.id;
+        let mut active: indexers::ActiveModel = created.model.into();
+        active.definition_id = Set(Some(definition_id.to_owned()));
+        active.update(&self.state.db).await.unwrap();
+        id
     }
 
     async fn add_indexer(&self, uri: &str, name: &str, enable_cross_seed: bool) -> i32 {
@@ -742,6 +788,57 @@ async fn a_restart_between_added_stopped_and_recheck_only_starts_a_complete_torr
         assert_eq!(start_calls, starts as usize, "{progress}");
         qb.verify().await;
     }
+}
+
+#[tokio::test]
+async fn a_definition_indexer_that_serves_torrents_is_a_cross_seed_target() {
+    let fixture = Fixture::new().await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    mount_qb_add(&qb).await;
+    mount_qb_start(&qb, 1).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    crate::definition_support::store_definition(
+        &fixture.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    let indexer_id = fixture
+        .add_definition_indexer(&tracker, "Definition Target", "tracker")
+        .await;
+    fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    let title = "The.Matrix.1999.1080p.BluRay.x264-GRP";
+    crate::definition_support::mount_tracker(
+        &tracker,
+        crate::definition_support::html_feed(title, "1", "12.3 KB", "5", "2026-11-22T18:30:00Z"),
+    )
+    .await;
+    qb_info_responses(
+        &qb,
+        &[
+            fixture.source_torrent(1.0),
+            fixture.source_torrent(1.0),
+            source_and_target("pausedUP", 1.0),
+            source_and_target("pausedUP", 1.0),
+            source_and_target("checkingUP", 0.0),
+            source_and_target("pausedUP", 1.0),
+        ],
+    )
+    .await;
+
+    api::cross_seed::run(&fixture.state).await.unwrap();
+
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "seeding", "{rows:?}");
+    assert_eq!(rows[0].target_indexer_id, Some(indexer_id));
+    assert_eq!(rows[0].target_info_hash.as_deref(), Some(TARGET_HASH));
+    tracker.verify().await;
+    qb.verify().await;
 }
 
 #[tokio::test]
