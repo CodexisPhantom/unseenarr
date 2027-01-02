@@ -265,7 +265,7 @@ pub(crate) fn app_source(headers: &HeaderMap) -> Source {
     }
 }
 
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     if host.is_empty()
         || host.bytes().any(|byte| {
             byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\' | b'@' | b'?' | b'#')

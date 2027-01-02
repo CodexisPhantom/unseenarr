@@ -15,6 +15,11 @@ describe('entryFor', () => {
 		expect(entry?.anyOf).toEqual(['indexers:read']);
 	});
 
+	it('lists the indexer sync page for indexers:manage only', () => {
+		const entry = navEntries.find((candidate) => candidate.path === 'settings/indexer-sync');
+		expect(entry?.anyOf).toEqual(['indexers:manage']);
+	});
+
 	it('lists the notifications page for settings:read only', () => {
 		const entry = navEntries.find((candidate) => candidate.path === 'settings/notifications');
 		expect(entry?.anyOf).toEqual(['settings:read']);

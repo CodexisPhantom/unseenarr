@@ -2,6 +2,7 @@ pub mod prowlarr;
 pub mod radarr;
 pub mod sonarr;
 mod stream;
+pub mod sync;
 
 use serde::{Deserialize, Deserializer};
 

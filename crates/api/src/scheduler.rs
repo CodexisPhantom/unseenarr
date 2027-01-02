@@ -483,6 +483,16 @@ impl Scheduler {
             })
         });
 
+        let indexer_sync_state = state.clone();
+        let indexer_sync_task: TaskHandler = Arc::new(move || {
+            let state = indexer_sync_state.clone();
+            Box::pin(async move {
+                crate::indexer_sync::run_scheduled(&state)
+                    .await
+                    .map(|()| None)
+            })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -568,6 +578,11 @@ impl Scheduler {
                         max_seconds: None,
                     },
                     definitions_update,
+                ),
+                Task::new(
+                    crate::indexer_sync::TASK_NAME,
+                    Interval::Fixed(crate::indexer_sync::INTERVAL_SECONDS),
+                    indexer_sync_task,
                 ),
                 Task::new(
                     crate::recycle_bin::CLEANUP_TASK,

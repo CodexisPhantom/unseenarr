@@ -26,13 +26,14 @@ export const navEntries: readonly NavEntry[] = [
 	{
 		title: 'Settings',
 		path: 'settings',
-		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'clients:read', 'library:read', 'ai:manage']
+		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'indexers:manage', 'clients:read', 'library:read', 'ai:manage']
 	},
 	{ title: 'Profiles', path: 'settings/profiles', anyOf: ['profiles:read'] },
 	{ title: 'Quality sizes', path: 'settings/quality-sizes', anyOf: ['profiles:read'] },
 	{ title: 'Custom formats', path: 'settings/custom-formats', anyOf: ['profiles:read'] },
 	{ title: 'TRaSH guides', path: 'settings/trash-guides', anyOf: ['profiles:read'] },
 	{ title: 'Indexers', path: 'settings/indexers', anyOf: ['indexers:read'] },
+	{ title: 'Indexer sync', path: 'settings/indexer-sync', anyOf: ['indexers:manage'] },
 	{ title: 'Notifications', path: 'settings/notifications', anyOf: ['settings:read'] },
 	{ title: 'Language profiles', path: 'settings/language-profiles', anyOf: ['library:read'] },
 	{ title: 'Server addresses', path: 'settings/server-addresses', anyOf: ['settings:manage'] },
@@ -71,6 +72,7 @@ export const navGroups: readonly { title: string; paths: readonly string[] }[] =
 			'settings/custom-formats',
 			'settings/trash-guides',
 			'settings/indexers',
+			'settings/indexer-sync',
 			'settings/notifications',
 			'settings/language-profiles',
 			'settings/server-addresses',

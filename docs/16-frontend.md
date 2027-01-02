@@ -75,7 +75,8 @@ src/routes/
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers (with
-                            definitions), clients,
+                            definitions), indexer sync (app entries, sync
+                            profile, takeover preview), clients,
                             notifications, language profiles, subtitles, tags,
                             AI limits, AI providers, import lists (design,
                             ADR 0014)

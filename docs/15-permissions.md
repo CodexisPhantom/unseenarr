@@ -32,7 +32,7 @@ in `crates/core` compares this table with the enum.
 | `import:run` | Adopt a library folder; import files from a folder on the server (a download client's local path only with `import:run` in every library); run an import from Radarr/Sonarr/Prowlarr. An import adds new root folders only with `settings:manage` |
 | `subtitles:manage` | Create, edit and delete language profiles; set the language profile of a movie and the default profile; scan for, search, download and delete subtitles (M10) |
 | `indexers:read` | See indexers without secrets |
-| `indexers:manage` | Create, edit, delete and test indexers, including seeding rules |
+| `indexers:manage` | Create, edit, delete and test indexers, including seeding rules; manage indexer sync to companion apps |
 | `clients:read` | See download clients without secrets |
 | `clients:manage` | Create, edit, delete and test download clients |
 | `profiles:read` | See quality profiles, qualities, quality definitions, custom formats and the TRaSH guide browser |
@@ -303,7 +303,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `POST /proxies`, `PATCH /proxies/{id}`, `DELETE /proxies/{id}`, `POST /proxies/{id}/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/search`, `PUT /settings/downloads`, `PUT /settings/tasks`, `PUT /settings/ai`, `PUT /settings/requests`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention`, `PUT /settings/definitions` | `settings:manage` |
 | `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `POST /import/manual/scan`, `POST /import/manual`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}`, `GET /indexers/history`, `GET /indexers/statistics`, `GET /definitions` | `indexers:read` |
-| `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test`, `POST /indexers/bulk-edit`, `POST /indexers/bulk-delete`, `POST /indexers/test` (including assigning a proxy with `proxyId`), `POST /definitions/sync`, `POST /definitions/{id}/rollback` | `indexers:manage` |
+| `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test`, `POST /indexers/bulk-edit`, `POST /indexers/bulk-delete`, `POST /indexers/test` (including assigning a proxy with `proxyId`), `POST /definitions/sync`, `POST /definitions/{id}/rollback`, `GET/POST /indexer-apps`, `PATCH/DELETE /indexer-apps/{id}`, `POST /indexer-apps/{id}/sync`, `POST /indexer-apps/sync`, `GET /indexer-apps/{id}/takeover-preview`, `POST /indexer-apps/{id}/takeover`, `GET/PUT /settings/indexer-sync` | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search`, `POST /wanted/search`, `GET /releases/search`, `GET /releases/search/options` | `search:run` |
 | `POST /releases/grab` | `release:grab`; a grab without a library match also needs `queue:manage` |
 | `GET /download-clients` | `clients:read` |

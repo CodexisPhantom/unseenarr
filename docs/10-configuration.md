@@ -120,6 +120,11 @@ Settings. A missing row means the default below.
 | `definitions.archive_url` | `https://codeload.github.com/Prowlarr/Indexers/zip`; the archive base, fetched at `{archiveUrl}/{commit}`. An https URL, or empty for the default | `settings:manage` |
 | `definitions.custom_folder` | none; absolute path to a user-supplied folder of definition files. Its definitions take priority over downloaded ones | `settings:manage` |
 | `definitions.sync_interval_hours` | `24`; hours between scheduled definition updates (1 to 8760) | `settings:manage` |
+| `indexer_sync.enable_rss` | `true`; `enableRss` of every feed the sync writes | `indexers:manage` |
+| `indexer_sync.enable_automatic_search` | `true`; `enableAutomaticSearch` of every synced feed | `indexers:manage` |
+| `indexer_sync.enable_interactive_search` | `true`; `enableInteractiveSearch` of every synced feed | `indexers:manage` |
+| `indexer_sync.minimum_seeders` | none; `minimumSeeders` of a synced feed from 0 to 1000000. Empty leaves the field of an existing feed alone and gives a new feed 0 | `indexers:manage` |
+| `indexer_sync.public_url` | none; written by a manual sync or takeover when `UNSEENARR_BASE_URL` is not set, so the hourly `indexer_sync.sync` task uses the same base. Internal state, not an operator setting | not editable |
 
 ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
 setting exists yet.

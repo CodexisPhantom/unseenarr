@@ -34,6 +34,7 @@ pub mod events;
 pub mod history;
 pub mod import_exclusions;
 pub mod import_sources;
+pub mod indexer_apps;
 pub mod indexer_history;
 pub mod indexer_ranking;
 pub mod indexer_usage;

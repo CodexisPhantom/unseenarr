@@ -949,6 +949,27 @@ The page is `/import/prowlarr`: saved sources with preview and run, the
 `POST /import-sources/test` accepts a `kind` of `prowlarr` for these
 sources.
 
+## Companion app indexer sync (issue #733)
+
+| App | Indexer endpoints |
+|---|---|
+| Radarr, Sonarr, Whisparr | `GET/POST /api/v3/indexer`, `PUT/DELETE /api/v3/indexer/{id}` |
+| Lidarr, Readarr | `GET/POST /api/v1/indexer`, `PUT/DELETE /api/v1/indexer/{id}` |
+
+Auth is the app's `X-Api-Key` header. The sync writes only those endpoints
+and sends `Unseenarr/<version>` as the User-Agent. It adds feeds at
+`<base>/prowlarr/{id}/` with `apiPath` `/api` and the per-app feed API key,
+and updates only the fields it manages; all other fields stay as the app
+stored them. Sonarr gets TV categories in `categories` and 5070 in
+`animeCategories`, never movie categories. `minimumSeeders` is sent only on
+Torznab feeds, not on Newznab. Apps mask `apiKey` as `********` on GET; the
+sync treats that as equal to the stored key. A 400 validation error on a
+write is retried once with `forceSave=true`, except a name validation error.
+Tests use the recorded answers in `fixtures/indexer_sync/` and a fake app
+that masks keys and drops unknown fields, never a real app.
+[14-compatibility.md](14-compatibility.md) section F describes the
+ownership, takeover preview and idempotence rules.
+
 ## Notifications (M11)
 
 Target kinds are decided (#109): exactly the four below, with Discord as
