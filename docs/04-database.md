@@ -143,7 +143,7 @@ missing movie.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `seed_rule` text default `both`, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`, `newznab`, `cardigann`), `url`, `api_key` text (secret), `definition_id` text null index, `settings` json default `{}`, `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `proxy_id` int null FK restrict `proxies`, `minimum_delay_seconds` int default 0, `query_limit` int default 0, `query_limit_period` text default `day`, `grab_limit` int default 0, `grab_limit_period` text default `day`, `request_timeout_seconds` int default 30, `minimum_seeders` int null, `seed_ratio` real null, `seed_time_minutes` int null, `season_pack_seed_time_minutes` int null, `seed_rule` text default `both`, `prefer_magnet` bool default true, `consecutive_failures` int default 0, `backoff_until` text null, `rss_last_seen_guid` text null, `rss_last_seen_at` text null, `enabled` bool, `enable_rss` bool default true, `enable_automatic_search` bool default true, `enable_interactive_search` bool default true, `created_at` | unique(`name`) |
 | `proxies` | `id` int PK, `name`, `url` text (secret), `bypass_local` bool default true, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
@@ -381,10 +381,15 @@ disappears from a refreshed source keeps its stored copy and is marked
 marked `replaced` with `replaced_by`. Both are reported with the indexers
 that use them.
 
-`indexers.definition_id` (text null, index) names the definition a Cardigann
-indexer runs; issue #713 fills it. `definition_errors` keeps the last parse
-errors of each refreshed source so the list endpoint can report a file that
-failed to parse.
+`indexers.definition_id` names the definition a Cardigann indexer runs.
+`indexers.settings` holds its setting values as a JSON object; a secret
+setting value holds `v1:...` ciphertext and the response, audit log and
+`Debug` output never carry it. Migration `m0077_indexer_settings` adds the
+column with `{}` for every existing Torznab and Newznab row; their other
+columns are unchanged. `definition_errors` keeps the last parse errors of
+each refreshed source so the list endpoint can report a file that failed to
+parse.
+
 ## Indexer limits
 
 `query_limit`, `query_limit_period`, `grab_limit`, `grab_limit_period` and

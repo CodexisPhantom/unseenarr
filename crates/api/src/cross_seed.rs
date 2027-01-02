@@ -15,7 +15,6 @@ use std::time::Instant;
 
 use chrono::Utc;
 use db::entities::{download_clients, downloads};
-use db::secret::decrypt;
 use unseenarr_core::indexer::{DownloadedRelease, IndexerRelease, MovieQuery, TvQuery};
 use unseenarr_core::naming::normalize_title;
 use unseenarr_core::qbittorrent::{
@@ -867,7 +866,7 @@ async fn search_source(
         if IndexerFactory::check_kind(&model.kind).is_err() {
             continue;
         }
-        let api_key = match decrypt(&state.secrets, &model.api_key) {
+        let api_key = match crate::indexer_factory::api_key(state, model) {
             Ok(key) => key,
             Err(_) => continue,
         };
@@ -1145,7 +1144,7 @@ async fn process_candidate(
         .await;
         return CandidateOutcome::Checked;
     }
-    let api_key = match decrypt(&state.secrets, &model.api_key) {
+    let api_key = match crate::indexer_factory::api_key(state, model) {
         Ok(key) => key,
         Err(_) => return CandidateOutcome::Checked,
     };
@@ -1737,6 +1736,8 @@ mod tests {
                 season_pack_seed_time_minutes: None,
                 seed_rule: "both".into(),
                 prefer_magnet: true,
+                definition_id: None,
+                settings: serde_json::json!({}),
                 tags: Vec::new(),
             },
         )

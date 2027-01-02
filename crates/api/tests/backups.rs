@@ -13,6 +13,8 @@ use db::settings::{Overrides, get_string, set_i64, set_string};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use wiremock::matchers::{method as match_method, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
@@ -707,4 +709,170 @@ async fn prune_keeps_the_staged_restore_and_removes_stale_partials() {
     assert!(marker.contains(&newer));
     let (_, list) = app.owner(Method::GET, "/api/v1/backups", None).await;
     assert_eq!(list["pendingRestore"], newer);
+}
+
+#[tokio::test]
+async fn a_backup_and_restore_keeps_definition_indexers_working() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(match_method("GET"))
+        .and(query_param("key", "restored-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<table></table>"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml = r#"id: tracker
+name: Tracker
+description: A cardigann test definition
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - __LINK__
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+settings:
+  - name: username
+    type: text
+  - name: password
+    type: password
+search:
+  path: search
+  inputs:
+    key: "{{ .Config.password }}"
+  rows:
+    selector: "table tr"
+  fields:
+    category:
+      selector: a.cat
+    title:
+      selector: a.title
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#
+    .replace("__LINK__", &server.uri());
+    db::definitions::sync(
+        &app.state.db,
+        Some(db::definitions::SourceInput {
+            values: vec![db::definitions::Values {
+                definition_id: "tracker".to_owned(),
+                name: "Tracker".to_owned(),
+                description: "A cardigann test definition".to_owned(),
+                schema_version: 11,
+                source: db::definitions::CUSTOM.to_owned(),
+                content: yaml,
+                content_hash: "hash-tracker".to_owned(),
+                source_commit: None,
+                replaces: Vec::new(),
+            }],
+            errors: Vec::new(),
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            Some(json!({
+                "name": "Tracker",
+                "kind": "cardigann",
+                "url": server.uri(),
+                "definitionId": "tracker",
+                "settings": {
+                    "username": "alice",
+                    "password": "restored-key"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let backup_id = app.backup().await;
+
+    let (status, changed) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/indexers/{id}"),
+            Some(json!({
+                "settings": { "username": "bob", "password": "changed-key" }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["settings"], json!({ "username": "bob" }));
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/backups/{backup_id}/restore"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    app.state.db.clone().close().await.unwrap();
+    api::backups::apply_pending_restore(app.dir.path())
+        .await
+        .unwrap();
+
+    let restored = db::connect(app.dir.path()).await.unwrap();
+    let stored = db::indexers::find(&restored, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.definition_id.as_deref(), Some("tracker"));
+    assert_eq!(stored.settings["username"], "alice");
+    assert_eq!(
+        db::secret::decrypt(
+            &db::secret::SecretKey::derive("test secret"),
+            stored.settings["password"].as_str().unwrap()
+        )
+        .unwrap()
+        .expose(),
+        "restored-key"
+    );
+    assert!(
+        db::definitions::find(&restored, "tracker")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let state = AppState::new(restored, "test secret", None)
+        .await
+        .unwrap()
+        .with_backups_dir(app.backups_dir.clone());
+    let (status, _, indexer, _) = send(
+        &router(state.clone()),
+        Method::GET,
+        &format!("/api/v1/indexers/{id}"),
+        Some(&app.owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{indexer}");
+    assert_eq!(indexer["definitionId"], "tracker");
+    assert_eq!(indexer["settings"], json!({ "username": "alice" }));
+    assert!(!indexer.to_string().contains("restored-key"));
+
+    let (status, _, test, _) = send(
+        &router(state),
+        Method::POST,
+        &format!("/api/v1/indexers/{id}/test"),
+        Some(&app.owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{test}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

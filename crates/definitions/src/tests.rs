@@ -1437,3 +1437,54 @@ fn a_static_field_prefers_an_exact_name_over_a_prefixed_one() {
     assert_eq!(definition.static_field("minimumratio"), Some("1.0"));
     assert_eq!(definition.static_field("minimumratio_freeleech"), Some("0"));
 }
+
+#[test]
+fn setting_fields_classify_secrets_required_and_value_rules() {
+    let yaml = minimal().replace(
+        "settings: []",
+        r#"settings:
+  - name: username
+    type: text
+  - name: password
+    type: password
+  - name: apikey
+    type: text
+    default: none
+  - name: freeleech
+    type: checkbox
+    default: "false"
+  - name: sort
+    type: select
+    options:
+      created: Created
+      seeded: Seeders
+  - name: hint
+    type: info"#,
+    );
+    let definition = parse_ok(&yaml);
+    let fields: Vec<_> = definition
+        .settings
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    assert!(fields[0].1.is_input());
+    assert!(fields[0].1.is_required());
+    assert!(!fields[0].1.is_secret());
+    assert!(fields[1].1.is_required());
+    assert!(fields[1].1.is_secret());
+    assert!(!fields[2].1.is_required());
+    assert!(fields[2].1.is_secret());
+    assert!(!fields[3].1.is_required());
+    assert!(!fields[3].1.is_secret());
+    assert!(!fields[4].1.is_required());
+    assert!(!fields[5].1.is_input());
+    assert!(!fields[5].1.is_secret());
+    assert!(fields[0].1.validate_value("anything").is_ok());
+    assert!(fields[3].1.validate_value("true").is_ok());
+    assert!(fields[3].1.validate_value("false").is_ok());
+    assert!(fields[3].1.validate_value("maybe").is_err());
+    assert!(fields[4].1.validate_value("created").is_ok());
+    assert!(fields[4].1.validate_value("seeded").is_ok());
+    assert!(fields[4].1.validate_value("nope").is_err());
+    assert!(fields[5].1.validate_value("x").is_err());
+}

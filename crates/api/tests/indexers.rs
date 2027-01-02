@@ -1599,3 +1599,448 @@ async fn bulk_test_spaces_requests_by_the_minimum_delay() {
         started.elapsed()
     );
 }
+
+const CARDIGANN_YAML: &str = r#"id: tracker
+name: Tracker
+description: A cardigann test definition
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - __LINK__
+legacylinks:
+  - https://old.tracker.test/
+caps:
+  categories:
+    '1': Movies
+  modes:
+    search: [q]
+settings:
+  - name: username
+    label: Username
+    type: text
+  - name: password
+    type: password
+  - name: apikey
+    type: text
+  - name: sort
+    type: select
+    default: created
+    options:
+      created: Created
+      seeded: Seeders
+  - name: freeleech
+    type: checkbox
+    default: "false"
+  - name: note
+    type: text
+    default: ""
+  - name: hint
+    type: info
+search:
+  path: search
+  inputs:
+    key: "{{ .Config.apikey }}"
+  rows:
+    selector: "table tr"
+  fields:
+    category:
+      selector: a.cat
+    title:
+      selector: a.title
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeders
+    download:
+      selector: a.download
+      attribute: href
+"#;
+
+fn cardigann_yaml(link: &str) -> String {
+    CARDIGANN_YAML.replace("__LINK__", link)
+}
+
+async fn add_definition(app: &App, id: &str, yaml: &str) {
+    let counts = db::definitions::sync(
+        &app.state.db,
+        Some(db::definitions::SourceInput {
+            values: vec![db::definitions::Values {
+                definition_id: id.to_owned(),
+                name: "Tracker".to_owned(),
+                description: "A test tracker".to_owned(),
+                schema_version: 11,
+                source: db::definitions::CUSTOM.to_owned(),
+                content: yaml.to_owned(),
+                content_hash: format!("hash-{id}"),
+                source_commit: None,
+                replaces: Vec::new(),
+            }],
+            errors: Vec::new(),
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts.added, 1);
+}
+
+fn cardigann_body(url: &str) -> Value {
+    json!({
+        "name": "Tracker",
+        "kind": "cardigann",
+        "url": url,
+        "definitionId": "tracker",
+        "settings": {
+            "username": "alice",
+            "password": "s3cr3t-pass",
+            "apikey": "s3cr3t-key"
+        }
+    })
+}
+
+#[tokio::test]
+async fn cardigann_create_stores_secret_settings_encrypted_and_returns_only_public_ones() {
+    let app = App::new().await;
+    add_definition(
+        &app,
+        "tracker",
+        &cardigann_yaml("https://new.tracker.test/"),
+    )
+    .await;
+    let mut body = cardigann_body("https://old.tracker.test/");
+    body["settings"]["sort"] = json!("seeded");
+    body["settings"]["freeleech"] = json!("true");
+    body["settings"]["note"] = json!("quirky");
+    let (status, reply) = app.owner(Method::POST, PATH, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["kind"], "cardigann");
+    assert_eq!(reply["definitionId"], "tracker");
+    assert_eq!(reply["url"], "https://new.tracker.test/");
+    assert_eq!(reply["hasApiKey"], false);
+    assert_eq!(reply["apiKeyMustBeReentered"], false);
+    assert_eq!(
+        reply["settings"],
+        json!({
+            "username": "alice",
+            "sort": "seeded",
+            "freeleech": "true",
+            "note": "quirky"
+        })
+    );
+    let text = reply.to_string();
+    assert!(!text.contains("s3cr3t-pass"), "{text}");
+    assert!(!text.contains("s3cr3t-key"), "{text}");
+    assert!(!text.contains("password\""), "{text}");
+
+    let id = reply["id"].as_i64().unwrap() as i32;
+    let stored = db::indexers::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.settings["username"], "alice");
+    let password = stored.settings["password"].as_str().unwrap();
+    let apikey = stored.settings["apikey"].as_str().unwrap();
+    assert!(db::secret::is_ciphertext(password));
+    assert!(db::secret::is_ciphertext(apikey));
+    assert_eq!(
+        db::secret::decrypt(&app.state.secrets, password)
+            .unwrap()
+            .expose(),
+        "s3cr3t-pass"
+    );
+    assert_eq!(
+        db::secret::decrypt(&app.state.secrets, apikey)
+            .unwrap()
+            .expose(),
+        "s3cr3t-key"
+    );
+    let debug = format!("{stored:?}");
+    assert!(!debug.contains("s3cr3t-pass"), "{debug}");
+    assert!(!debug.contains("s3cr3t-key"), "{debug}");
+    assert!(debug.contains(db::secret::REDACTED), "{debug}");
+
+    let (status, one) = app.owner(Method::GET, &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["settings"], reply["settings"]);
+    let (_, list) = app.owner(Method::GET, PATH, None).await;
+    let (_, audit) = app.owner(Method::GET, "/api/v1/audit-log", None).await;
+    for text in [one.to_string(), list.to_string(), audit.to_string()] {
+        assert!(!text.contains("s3cr3t-pass"), "{text}");
+        assert!(!text.contains("s3cr3t-key"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn cardigann_settings_are_validated_against_the_definition() {
+    let app = App::new().await;
+    add_definition(
+        &app,
+        "tracker",
+        &cardigann_yaml("https://new.tracker.test/"),
+    )
+    .await;
+
+    let valid = cardigann_body("https://new.tracker.test/");
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut missing = valid.clone();
+    missing["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("username");
+    cases.push(("settings.username", missing));
+    let mut missing = valid.clone();
+    missing["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("password");
+    cases.push(("settings.password", missing));
+    let mut missing = valid.clone();
+    missing["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("apikey");
+    cases.push(("settings.apikey", missing));
+    let mut empty = valid.clone();
+    empty["settings"]["username"] = json!("  ");
+    cases.push(("settings.username", empty));
+    let mut unknown = valid.clone();
+    unknown["settings"]["bogus"] = json!("x");
+    cases.push(("settings.bogus", unknown));
+    let mut info = valid.clone();
+    info["settings"]["hint"] = json!("x");
+    cases.push(("settings.hint", info));
+    let mut bad_select = valid.clone();
+    bad_select["settings"]["sort"] = json!("nope");
+    cases.push(("settings.sort", bad_select));
+    let mut bad_checkbox = valid.clone();
+    bad_checkbox["settings"]["freeleech"] = json!("maybe");
+    cases.push(("settings.freeleech", bad_checkbox));
+    let mut no_definition = valid.clone();
+    no_definition
+        .as_object_mut()
+        .unwrap()
+        .remove("definitionId");
+    cases.push(("definitionId", no_definition));
+    let mut unknown_definition = valid.clone();
+    unknown_definition["definitionId"] = json!("missing");
+    cases.push(("definitionId", unknown_definition));
+    let mut with_api_key = valid.clone();
+    with_api_key["apiKey"] = json!("not-used");
+    cases.push(("apiKey", with_api_key));
+
+    for (field, request) in cases {
+        let (status, reply) = app.owner(Method::POST, PATH, Some(request.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{field}: {reply}");
+        let text = reply.to_string();
+        assert!(!text.contains("s3cr3t-pass"), "{text}");
+        assert!(!text.contains("s3cr3t-key"), "{text}");
+    }
+
+    let (_, list) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 0, "{list}");
+}
+
+#[tokio::test]
+async fn cardigann_update_keeps_omitted_secrets_and_audits_no_secret_value() {
+    let app = App::new().await;
+    add_definition(
+        &app,
+        "tracker",
+        &cardigann_yaml("https://new.tracker.test/"),
+    )
+    .await;
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(cardigann_body("https://new.tracker.test/")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+    let stored_before = db::indexers::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    let password_before = stored_before.settings["password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let apikey_before = stored_before.settings["apikey"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A rename keeps every stored setting and its ciphertext.
+    let (status, renamed) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": "Renamed" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "Renamed");
+    assert_eq!(renamed["settings"], created["settings"]);
+    let stored = db::indexers::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.settings, stored_before.settings);
+
+    // Omitting secrets keeps them; changing one replaces only that ciphertext.
+    let (status, updated) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "settings": { "username": "bob", "password": "new-secret-pass", "apikey": "" }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["settings"], json!({ "username": "bob" }));
+    let text = updated.to_string();
+    assert!(!text.contains("new-secret-pass"), "{text}");
+    assert!(!text.contains("s3cr3t-pass"), "{text}");
+    assert!(!text.contains("s3cr3t-key"), "{text}");
+
+    let stored = db::indexers::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.settings["username"], "bob");
+    let password_after = stored.settings["password"].as_str().unwrap();
+    let apikey_after = stored.settings["apikey"].as_str().unwrap();
+    assert_ne!(password_after, password_before);
+    assert_eq!(apikey_after, apikey_before);
+    assert_eq!(
+        db::secret::decrypt(&app.state.secrets, password_after)
+            .unwrap()
+            .expose(),
+        "new-secret-pass"
+    );
+    assert_eq!(
+        db::secret::decrypt(&app.state.secrets, apikey_after)
+            .unwrap()
+            .expose(),
+        "s3cr3t-key"
+    );
+
+    let (_, audit) = app.owner(Method::GET, "/api/v1/audit-log", None).await;
+    let text = audit.to_string();
+    for secret in ["new-secret-pass", "s3cr3t-pass", "s3cr3t-key"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    assert!(text.contains("secretSettings"), "{text}");
+
+    // A missing required non-secret field refuses the change and keeps the row.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "settings": { "password": "another-secret" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "settings.username");
+    let stored = db::indexers::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    assert_eq!(stored.settings["password"], password_after);
+
+    // A legacy base URL moves to the definition's current link.
+    let (status, moved) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "url": "https://old.tracker.test/" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["url"], "https://new.tracker.test/");
+    assert_eq!(moved["settings"], json!({ "username": "bob" }));
+}
+
+#[tokio::test]
+async fn cardigann_test_validates_settings_and_uses_decrypted_secrets() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("key", "s3cr3t-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<table></table>"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    add_definition(&app, "tracker", &cardigann_yaml(&server.uri())).await;
+    let (status, created) = app
+        .owner(Method::POST, PATH, Some(cardigann_body(&server.uri())))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["movieSearch"], false);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!reply.to_string().contains("s3cr3t-key"));
+
+    // Stored settings that no longer satisfy the definition answer 422 and
+    // send no request.
+    let stored = db::indexers::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    let mut settings = stored.settings.as_object().unwrap().clone();
+    settings.remove("password");
+    let mut active: db::entities::indexers::ActiveModel = stored.into();
+    active.settings = Set(Value::Object(settings));
+    active.update(&app.state.db).await.unwrap();
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "settings.password");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // A secret that cannot be decrypted names the field, never the value.
+    let stored = db::indexers::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap()
+        .model;
+    let mut settings = stored.settings.as_object().unwrap().clone();
+    let other = db::secret::SecretKey::derive("another root secret");
+    settings.insert(
+        "password".to_owned(),
+        Value::String(db::secret::encrypt(
+            &other,
+            &db::secret::Secret::new("other"),
+        )),
+    );
+    let mut active: db::entities::indexers::ActiveModel = stored.into();
+    active.settings = Set(Value::Object(settings));
+    active.update(&app.state.db).await.unwrap();
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "indexer_settings_unreadable");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("settings.password")
+            || reply["detail"].as_str().unwrap().contains("password"),
+        "{reply}"
+    );
+    assert!(!reply.to_string().contains("other"));
+}

@@ -95,6 +95,37 @@ pub struct DefinitionItem {
     /// Indexers that use this definition. A removed or replaced definition
     /// reports the indexers still pointing at it.
     indexers: Vec<DefinitionIndexer>,
+    /// Setting fields in file order, or absent when the stored file cannot be parsed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<Vec<DefinitionSetting>>,
+}
+
+/// One setting field of a stored definition.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionSetting {
+    name: String,
+    label: Option<String>,
+    /// The field type from the definition, for example `text`, `password`,
+    /// `checkbox`, `select` or an `info_*` hint.
+    #[serde(rename = "type")]
+    setting_type: String,
+    default: Option<String>,
+    /// Select options in file order.
+    options: Vec<DefinitionSettingOption>,
+    /// Other accepted default values.
+    defaults: Vec<String>,
+    /// True when the value is stored encrypted and never returned.
+    secret: bool,
+    /// True when a missing value fails validation.
+    required: bool,
+}
+
+/// One select option of a setting field.
+#[derive(Serialize, ToSchema)]
+pub struct DefinitionSettingOption {
+    value: String,
+    label: String,
 }
 
 /// An indexer that names a definition.
@@ -278,10 +309,37 @@ async fn current_settings(state: &AppState) -> Result<DefinitionSettings, Proble
     })
 }
 
+fn settings_of(definition: &definitions::Definition) -> Vec<DefinitionSetting> {
+    definition
+        .settings
+        .iter()
+        .map(|field| DefinitionSetting {
+            name: field.name.clone(),
+            label: field.label.clone(),
+            setting_type: field.setting_type.as_str().to_owned(),
+            default: field.default.clone(),
+            options: field
+                .options
+                .iter()
+                .map(|(value, label)| DefinitionSettingOption {
+                    value: value.clone(),
+                    label: label.clone(),
+                })
+                .collect(),
+            defaults: field.defaults.clone(),
+            secret: field.is_secret(),
+            required: field.is_required(),
+        })
+        .collect()
+}
+
 fn item_of(
     row: &definition_rows::Model,
     users: &HashMap<String, Vec<(i32, String)>>,
 ) -> DefinitionItem {
+    let settings = crate::definition_indexers::parse_definition_row(row)
+        .ok()
+        .map(|definition| settings_of(&definition));
     DefinitionItem {
         id: row.definition_id.clone(),
         name: row.name.clone(),
@@ -307,6 +365,7 @@ fn item_of(
                     .collect()
             })
             .unwrap_or_default(),
+        settings,
     }
 }
 

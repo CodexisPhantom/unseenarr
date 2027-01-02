@@ -1024,6 +1024,8 @@ mod tests {
                 season_pack_seed_time_minutes: None,
                 seed_rule: "both".into(),
                 prefer_magnet: true,
+                definition_id: None,
+                settings: serde_json::json!({}),
                 tags: Vec::new(),
             },
         )

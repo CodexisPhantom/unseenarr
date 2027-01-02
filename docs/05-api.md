@@ -29,7 +29,7 @@ This document explains the conventions. The compat APIs are in
 | Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Manual file import | `/import/manual/scan`, `/import/manual` | #686 |
 | Indexers | `/indexers`, `/indexers/{id}/test`, `/indexers/bulk-edit`, `/indexers/bulk-delete`, `/indexers/test`, `/indexers/history`, `/indexers/statistics` | M3, #729 |
-| Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712 |
+| Indexer definitions | `/definitions`, `/definitions/sync`, `/definitions/{id}/rollback` | #712, #713 |
 | Indexer sync apps | `/indexer-apps`, `/indexer-apps/{id}`, `/indexer-apps/{id}/sync`, `/indexer-apps/sync`, `/indexer-apps/{id}/takeover-preview`, `/indexer-apps/{id}/takeover` | #733 |
 | Proxies | `/proxies`, `/proxies/{id}`, `/proxies/{id}/test` | #719 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/search`, `/releases/search/options`, `/releases/grab` | M3, M4, M7, #730 |
@@ -799,13 +799,17 @@ and the parse errors of the last update: `{ definitions, errors, lastSyncAt }`.
 Each definition carries `id`, `name`, `description`, `schemaVersion`,
 `source` (`custom`, `downloaded` or `imported`), `status` (`active`,
 `removed` or `replaced`), `replacedBy`, `contentHash`, `sourceCommit`,
-`updatedAt`, `canRollback` and `indexers` (the id and name of every indexer
-that names it). A custom definition with the same id as a downloaded one
-wins and reports `source: "custom"`. A definition that disappeared from its
-source keeps its stored copy and reports `removed`; one listed in another
-definition's `replaces` reports `replaced` with `replacedBy`. Both list the
-indexers that still use them. Each error carries `source`, `file`,
-`definitionId` (null when the id is unknown), `message` and `createdAt`.
+`updatedAt`, `canRollback`, `indexers` (the id and name of every indexer
+that names it) and `settings` (its setting fields in file order, absent when
+the stored file cannot be parsed). Each setting field carries `name`,
+`label`, `type`, `default`, `options` (`value` and `label` pairs in file
+order), `defaults`, `secret` and `required`. A custom definition with the
+same id as a downloaded one wins and reports `source: "custom"`. A definition
+that disappeared from its source keeps its stored copy and reports `removed`;
+one listed in another definition's `replaces` reports `replaced` with
+`replacedBy`. Both list the indexers that still use them. Each error carries
+`source`, `file`, `definitionId` (null when the id is unknown), `message` and
+`createdAt`.
 
 `POST /api/v1/definitions/sync` (`indexers:manage`) runs one update now: the
 custom folder when one is set, then the remote archive when the source is
@@ -826,6 +830,30 @@ previous version answers 409 `no_previous_version`.
 `PUT /api/v1/settings/definitions` (`settings:manage`) read and change
 `remoteEnabled`, `commitsUrl`, `archiveUrl`, `customFolder` and
 `syncIntervalHours`. See [10-configuration.md](10-configuration.md).
+
+## Definition indexers (#713)
+
+`POST /api/v1/indexers` accepts `kind: "cardigann"` with `definitionId`,
+`url`, optional `settings` and no `apiKey`. A non-empty `apiKey` answers 422.
+Each key in `settings` must name an input setting of the stored definition.
+A missing required setting answers 422 and names `settings.<name>`; unknown
+fields, info fields, a select value outside its options and an invalid
+checkbox value answer 422 with the same field name. Text and password
+settings without a default are required. Only supplied values are stored;
+definition defaults apply when a value is absent.
+
+Secret settings are password fields and names that may carry a secret, such
+as `password`, `apikey` or `token`. They are stored encrypted and never
+returned, logged or audited. A response carries `definitionId` and
+`settings` with the non-secret values only. `PATCH /api/v1/indexers/{id}`
+accepts `definitionId` and `settings`; an absent `settings` field keeps all
+stored settings, and an absent secret in a supplied object keeps its stored
+ciphertext. `POST /api/v1/indexers/{id}/test` validates the stored settings
+against the definition before it contacts the tracker, and a stored secret
+that cannot be decrypted answers 409 `indexer_settings_unreadable`. A stored
+base URL in the definition's `legacylinks` moves to the definition's current
+first link when the indexer is created or updated.
+
 ## Indexer limits (#724)
 
 Indexer responses carry `queryLimit`, `queryLimitPeriod` (`hour` or `day`),

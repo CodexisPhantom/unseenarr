@@ -37,7 +37,7 @@ use crate::categories::{CategoryMap, build_caps};
 use crate::filters::{FilterEngine, TemplateExpander, url_encode_encoded};
 use crate::model::{
     Before, Definition, Download, Filter, IndexerType, InfoHash, SearchPath, SettingField,
-    SettingType,
+    SettingType, is_secret_name,
 };
 use crate::response::{PageFormat, ParsedRow, ReadResponse, ResponseError, ResponseReader};
 use crate::template::{DownloadUri, Escape, Template, TemplateContext, Today, Value, url_encode};
@@ -65,20 +65,6 @@ const FLAG_DOUBLE_UPLOAD: i32 = 4;
 const FLAG_INTERNAL: i32 = 32;
 const FLAG_FREELEECH_75: i32 = 256;
 const FLAG_FREELEECH_25: i32 = 512;
-
-/// True when a setting name may carry a secret that error text must hide.
-fn is_secret_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "password", "passwd", "passkey", "apikey", "api_key", "api-key", "rsskey", "token",
-        "cookie", "secret", "auth", "session",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-        || lower == "key"
-        || lower.ends_with("_key")
-        || lower.ends_with("-key")
-}
 
 /// One allowed scheme, host and port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,10 +240,7 @@ fn build_context(
             }
             SettingType::Select => select_setting(field, settings),
         };
-        if (field.setting_type == SettingType::Password || is_secret_name(&field.name))
-            && !value.is_empty()
-            && !secrets.contains(&value)
-        {
+        if field.is_secret() && !value.is_empty() && !secrets.contains(&value) {
             secrets.push(value.clone());
         }
         context.set_config(field.name.clone(), value);

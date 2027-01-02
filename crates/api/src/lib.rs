@@ -23,6 +23,7 @@ mod compat_addresses;
 pub mod cross_seed;
 mod custom_formats;
 mod dashboard;
+mod definition_indexers;
 pub mod definitions;
 mod download_clients;
 pub mod downloads;

@@ -223,6 +223,8 @@ async fn seed_tool_indexer(state: &AppState, url: &str) -> i32 {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: serde_json::json!({}),
             tags: Vec::new(),
         },
     )
@@ -822,6 +824,8 @@ async fn remaining_read_tools_return_data_and_respect_permissions() {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: serde_json::json!({}),
             tags: Vec::new(),
         },
     )
@@ -1281,6 +1285,8 @@ async fn search_and_grab_tools_work_with_grouped_release_sources() {
                 season_pack_seed_time_minutes: None,
                 seed_rule: "both".into(),
                 prefer_magnet: true,
+                definition_id: None,
+                settings: serde_json::json!({}),
                 tags: Vec::new(),
             },
         )
@@ -2463,6 +2469,8 @@ async fn indexer_client_and_notification_tools_omit_secrets_urls_and_paths() {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: serde_json::json!({}),
             tags: Vec::new(),
         },
     )
@@ -2734,6 +2742,8 @@ async fn update_indexer_accepts_the_search_switches() {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: serde_json::json!({}),
             tags: Vec::new(),
         },
     )

@@ -4653,6 +4653,8 @@ export interface components {
              * @description The schema version the stored file was parsed with (11 or 12).
              */
             schemaVersion: number;
+            /** @description Setting fields in file order, or absent when the stored file cannot be parsed. */
+            settings?: components["schemas"]["DefinitionSetting"][] | null;
             /** @description True when a custom definition shadows a downloaded definition with the same id. */
             shadowsDownloaded: boolean;
             /**
@@ -4671,6 +4673,30 @@ export interface components {
             definitions: components["schemas"]["DefinitionItem"][];
             errors: components["schemas"]["DefinitionErrorItem"][];
             lastSyncAt?: string | null;
+        };
+        /** @description One setting field of a stored definition. */
+        DefinitionSetting: {
+            default?: string | null;
+            /** @description Other accepted default values. */
+            defaults: string[];
+            label?: string | null;
+            name: string;
+            /** @description Select options in file order. */
+            options: components["schemas"]["DefinitionSettingOption"][];
+            /** @description True when a missing value fails validation. */
+            required: boolean;
+            /** @description True when the value is stored encrypted and never returned. */
+            secret: boolean;
+            /**
+             * @description The field type from the definition, for example `text`, `password`,
+             *     `checkbox`, `select` or an `info_*` hint.
+             */
+            type: string;
+        };
+        /** @description One select option of a setting field. */
+        DefinitionSettingOption: {
+            label: string;
+            value: string;
         };
         /** @description The definition source settings. */
         DefinitionSettings: {
@@ -5197,6 +5223,8 @@ export interface components {
              */
             consecutiveFailures: number;
             createdAt: string;
+            /** @description The stored definition a Cardigann indexer runs. Null for other kinds. */
+            definitionId?: string | null;
             /**
              * @description Use this indexer for automatic searches: missing search, search on
              *     add and failed-download retry (issue #722).
@@ -5223,7 +5251,7 @@ export interface components {
             hasApiKey: boolean;
             /** Format: int32 */
             id: number;
-            /** @description `torznab` or `newznab`. */
+            /** @description `torznab`, `newznab` or `cardigann`. */
             kind: string;
             /**
              * Format: int32
@@ -5288,6 +5316,13 @@ export interface components {
              *     keeps the client's global rule.
              */
             seedTimeMinutes?: number | null;
+            /**
+             * @description The non-secret definition setting values. Null for other kinds; secret
+             *     settings are never returned.
+             */
+            settings?: {
+                [key: string]: string;
+            } | null;
             /**
              * @description An indexer without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
@@ -5446,6 +5481,8 @@ export interface components {
             /** @description Absent keeps the stored key. */
             apiKey?: string | null;
             categories?: number[] | null;
+            /** @description Absent keeps the stored definition. */
+            definitionId?: string | null;
             enableAutomaticSearch?: boolean | null;
             /** @description Use this indexer as a target for cross-seeding (issue #746). */
             enableCrossSeed?: boolean | null;
@@ -5493,6 +5530,13 @@ export interface components {
              * @description Absent keeps the stored seed time; `null` clears it.
              */
             seedTimeMinutes?: number | null;
+            /**
+             * @description Replaces the definition settings. An absent secret keeps the stored
+             *     one; an absent `settings` field keeps every stored setting.
+             */
+            settings?: {
+                [key: string]: string;
+            } | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             tvCategories?: number[] | null;
@@ -6384,9 +6428,11 @@ export interface components {
             username?: string | null;
         };
         NewIndexer: {
-            /** @description Stored encrypted and never returned. */
-            apiKey: string;
+            /** @description Stored encrypted and never returned. Not used by a `cardigann` indexer. */
+            apiKey?: string;
             categories?: number[];
+            /** @description The stored definition a `cardigann` indexer runs. */
+            definitionId?: string | null;
             enableAutomaticSearch?: boolean;
             /**
              * @description Use this indexer as a target for cross-seeding (issue #746).
@@ -6403,7 +6449,7 @@ export interface components {
             grabLimit?: number;
             /** @description `hour` or `day`. Defaults to `day` (issue #724). */
             grabLimitPeriod?: string;
-            /** @description `torznab` or `newznab`. Defaults to `torznab`. */
+            /** @description `torznab`, `newznab` or `cardigann`. Defaults to `torznab`. */
             kind?: string;
             /**
              * Format: int32
@@ -6466,6 +6512,13 @@ export interface components {
              *     keeps the client's global rule.
              */
             seedTimeMinutes?: number | null;
+            /**
+             * @description Definition setting values by name. Secret values are write-only; an
+             *     absent secret on update keeps the stored one.
+             */
+            settings?: {
+                [key: string]: string;
+            } | null;
             tags?: number[];
             tvCategories?: number[];
             url: string;

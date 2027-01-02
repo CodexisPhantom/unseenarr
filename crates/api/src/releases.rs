@@ -12,7 +12,6 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use chrono::Utc;
 use db::entities::movie_files;
-use db::secret::decrypt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use unseenarr_core::custom_format::{
@@ -797,7 +796,7 @@ pub(crate) async fn search_movie_profile(
                 ordered_errors.push((order, IndexerSearchError::backed_off(model, message)));
                 continue;
             }
-            let api_key = match decrypt(&state.secrets, &model.api_key) {
+            let api_key = match crate::indexer_factory::api_key(&state, model) {
                 Ok(key) => key,
                 Err(_) => {
                     let message = "The stored API key cannot be read; enter it again";

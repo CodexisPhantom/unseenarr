@@ -1056,6 +1056,8 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: serde_json::json!({}),
             enabled: true,
             enable_rss: true,
             enable_automatic_search: true,

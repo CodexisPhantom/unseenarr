@@ -86,6 +86,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0074IndexerSync),
             Box::new(M0075SeedingAlerts),
             Box::new(M0076CrossSeeding),
+            Box::new(M0077IndexerSettings),
         ]
     }
 }
@@ -5182,5 +5183,37 @@ CREATE INDEX IF NOT EXISTS cross_seeds_source_idx
         .await?;
         drop_column_if_exists(manager, "indexers", "cross_seed_enabled_at").await?;
         drop_column_if_exists(manager, "indexers", "enable_cross_seed").await
+    }
+}
+
+struct M0077IndexerSettings;
+
+impl MigrationName for M0077IndexerSettings {
+    fn name(&self) -> &str {
+        "m0077_indexer_settings"
+    }
+}
+
+/// Settings of a definition indexer as JSON (issue #713, docs/04-database.md).
+/// Secret setting values hold ciphertext. Existing indexers keep an empty
+/// object and every other column unchanged.
+#[async_trait::async_trait]
+impl MigrationTrait for M0077IndexerSettings {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "settings",
+            "ALTER TABLE indexers ADD COLUMN settings json NOT NULL DEFAULT '{}'",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "indexers", "settings").await
     }
 }
