@@ -1742,8 +1742,8 @@ async fn cardigann_create_stores_secret_settings_encrypted_and_returns_only_publ
     assert_eq!(stored.settings["username"], "alice");
     let password = stored.settings["password"].as_str().unwrap();
     let apikey = stored.settings["apikey"].as_str().unwrap();
-    assert!(db::secret::is_ciphertext(password), "{password}");
-    assert!(db::secret::is_ciphertext(apikey), "{apikey}");
+    assert!(db::secret::is_ciphertext(password));
+    assert!(db::secret::is_ciphertext(apikey));
     assert_eq!(
         db::secret::decrypt(&app.state.secrets, password)
             .unwrap()
