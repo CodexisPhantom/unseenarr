@@ -301,8 +301,11 @@ Rules:
   removed when the add fails for good, when the client cannot be used, or
   when recovery deletes a row whose torrent is missing. Cleanup removes only
   regular links that this code created, never follows a symbolic link and
-  removes folders only when they are empty; it leaves the folder alone when
-  the client still lists the torrent or its state is unknown.
+  removes folders only when they are empty and refuses paths outside
+  `.cross-seed/<40-char hash>`. Before cleanup it lists every category of the
+  client; it keeps the folder and the row when the torrent is listed in
+  another category, marking the row `failed`, and keeps the folder when the
+  listing fails.
 - The matched torrent is added stopped on top of the existing files. The
   client lock covers only the stopped upload and the category listing. The
   client then rechecks the torrent without that lock, and only a complete
@@ -317,7 +320,8 @@ Rules:
   recheck leaves the row `adding`. An unavailable client or a recheck timeout
   keeps it `adding`, so a later run settles it. Recovery rechecks the torrent
   in the client once and starts it only when complete, including when its
-  target indexer is disabled or has cross-seeding off. A missing torrent
+  target indexer is disabled or has cross-seeding off, and still applies the
+  target indexer's share limits. A missing torrent
   deletes the row so a later scan or RSS run can try the release again; a
   final refusal marks the row `failed`; a refused release or an upload
   qBittorrent answered `Fails.` to is `rejected`.
@@ -335,8 +339,8 @@ Rules:
   backed-off target indexer too, and a successful torrent download clears its
   back-off. The completion search excludes the source's own indexer and
   records `searched_at` only when at least one query ran. RSS feeds are
-  queued only when an indexer has cross-seeding on, and the queue keeps only
-  a small number of newest feeds. A target release that is not fetched
+  queued only for indexers that are cross-seed targets, keeping at most the
+  four newest waiting feeds of each indexer. A target release that is not fetched
   because of a grab limit is not remembered, so a later run can check it.
 - The target release's seeding obligation is stored on the cross-seed row and
   the target indexer's share limits are sent to qBittorrent. The obligation

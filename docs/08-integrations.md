@@ -758,16 +758,18 @@ A missing torrent after the add deletes the row so a later run can check the
 release again. The renamed link folder is removed when the add fails for
 good, when the client cannot be used, or when recovery deletes a missing
 torrent, but not while the client still lists the torrent or its state is
-unknown. Cleanup removes only regular files that this code hardlinked, never
-follows symbolic links, never touches the source files and removes only empty
-folders. A renamed target outside the client's mapped `remote_path` is
+unknown. Cleanup checks all categories of the client first, refuses paths
+outside `.cross-seed/<40-char hash>`, removes only regular files that this
+code hardlinked, never follows symbolic links, never touches the source files
+and removes only empty folders. A torrent found in another category is marked
+`failed` and keeps its row and links; a failed listing also keeps the links. A renamed target outside the client's mapped `remote_path` is
 rejected; `remote_parent` returns `None` for a UNC share root. RSS skips a
 backed-off target indexer and queues feeds only when an indexer has
 cross-seeding on, up to a small newest-first maximum. A successful torrent
 download clears the indexer back-off. The completion search excludes the
 source indexer and records it as searched only after at least one query ran.
 Recovery settles `adding` rows even when the target indexer is disabled or has
-its cross-seed switch off.
+its cross-seed switch off, and still applies that indexer's share limits.
 
 Deleting torrents with their files goes through
 `QbClient::delete_keeping_shared_files`. It lists all torrents of the client,
