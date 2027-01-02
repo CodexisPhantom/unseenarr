@@ -9,12 +9,8 @@
     "0daykiev": [
       "login @ login"
     ],
-    "0magnet": [
-      "download_resolution @ download"
-    ],
-    "1337x": [
-      "download_resolution @ download"
-    ],
+    "0magnet": [],
+    "1337x": [],
     "13city": [
       "login @ login"
     ],
@@ -108,7 +104,6 @@
       "login @ login"
     ],
     "arabafenice": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "arabicsource-api": [
@@ -119,11 +114,9 @@
       "login @ login"
     ],
     "arabscene": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "arabtorrents": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "asiancinema": [
@@ -204,9 +197,7 @@
     "bluebirdhd": [
       "login @ login"
     ],
-    "blueroms": [
-      "download_resolution @ download"
-    ],
+    "blueroms": [],
     "bluetorrents": [
       "login @ login"
     ],
@@ -231,7 +222,6 @@
       "login @ login"
     ],
     "boxingtorrents": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "brasiltracker": [
@@ -255,9 +245,7 @@
     "byrbt": [
       "login @ login"
     ],
-    "byrutor": [
-      "download_resolution @ download"
-    ],
+    "byrutor": [],
     "c411": [
       "login @ login"
     ],
@@ -278,9 +266,7 @@
     "cathoderaytube": [
       "login @ login"
     ],
-    "catorrent": [
-      "download_resolution @ download"
-    ],
+    "catorrent": [],
     "ceskeforum": [
       "login @ login"
     ],
@@ -289,7 +275,6 @@
     ],
     "chdbits": [
       "captcha @ login.captcha",
-      "download_resolution @ download",
       "login @ login"
     ],
     "cinemageddon": [
@@ -324,9 +309,7 @@
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
     ],
-    "crackingpatching": [
-      "download_resolution @ download"
-    ],
+    "crackingpatching": [],
     "crazyspirits-api": [
       "login @ login"
     ],
@@ -351,15 +334,12 @@
       "login @ login"
     ],
     "cyclingarchiveclub": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "czteam-api": [
       "login @ login"
     ],
-    "damagnet": [
-      "download_resolution @ download"
-    ],
+    "damagnet": [],
     "danishbits-api": [
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
@@ -410,7 +390,6 @@
       "login @ login"
     ],
     "dimeadozen": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "dirtybytes-api": [
@@ -441,7 +420,6 @@
     ],
     "drugari": [
       "captcha @ login.captcha",
-      "download_resolution @ download",
       "login @ login"
     ],
     "ds-reloaded": [
@@ -451,15 +429,10 @@
       "login @ login"
     ],
     "dxp": [
-      "download_resolution @ download",
       "login @ login"
     ],
-    "ebookbay": [
-      "download_resolution @ download"
-    ],
-    "ehentai": [
-      "download_resolution @ download"
-    ],
+    "ebookbay": [],
+    "ehentai": [],
     "electro-torrent": [
       "login @ login"
     ],
@@ -507,11 +480,9 @@
       "login @ login"
     ],
     "fappaizuri": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "fappaizuri2fa": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "femdomcult": [
@@ -541,9 +512,7 @@
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
     ],
-    "freejavtorrent": [
-      "download_resolution @ download"
-    ],
+    "freejavtorrent": [],
     "funfile": [
       "captcha @ login.captcha",
       "login @ login"
@@ -579,7 +548,6 @@
       "login @ login"
     ],
     "girotorrent": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "goldengate": [
@@ -611,7 +579,6 @@
       "login @ login"
     ],
     "hdarea": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "hdbao": [
@@ -662,7 +629,6 @@
       "login @ login"
     ],
     "hdsky": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "hdspace": [
@@ -685,7 +651,6 @@
       "login @ login"
     ],
     "hdturk": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "hdu": [
@@ -709,7 +674,6 @@
     ],
     "hellashut": [
       "captcha @ login.captcha",
-      "download_resolution @ download",
       "login @ login"
     ],
     "hellashut-api": [
@@ -760,7 +724,6 @@
       "login @ login"
     ],
     "infire": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "insanetracker": [
@@ -804,7 +767,6 @@
       "login @ login"
     ],
     "kinozal-magnet": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "korsar": [
@@ -864,15 +826,12 @@
     ],
     "letseed": [
       "captcha @ login.captcha",
-      "download_resolution @ download",
       "login @ login"
     ],
     "libranet": [
       "login @ login"
     ],
-    "limetorrents": [
-      "download_resolution @ download"
-    ],
+    "limetorrents": [],
     "linkomanija": [
       "login @ login"
     ],
@@ -906,9 +865,7 @@
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
     ],
-    "mactorrentsdownload": [
-      "download_resolution @ download"
-    ],
+    "mactorrentsdownload": [],
     "madsrevolution": [
       "login @ login"
     ],
@@ -916,9 +873,7 @@
       "login @ login"
     ],
     "magnetcat": [],
-    "magnetdownload": [
-      "download_resolution @ download"
-    ],
+    "magnetdownload": [],
     "magnetissimo": [],
     "majomparade": [
       "login @ login"
@@ -965,9 +920,7 @@
     "miobt": [
       "login @ login"
     ],
-    "mixtapetorrent": [
-      "download_resolution @ download"
-    ],
+    "mixtapetorrent": [],
     "mma-torrents": [
       "login @ login"
     ],
@@ -1003,9 +956,7 @@
     "mvgroupmain": [
       "login @ login"
     ],
-    "mypornclub": [
-      "download_resolution @ download"
-    ],
+    "mypornclub": [],
     "myspleen": [
       "login @ login"
     ],
@@ -1013,7 +964,6 @@
       "login @ login"
     ],
     "ncore": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "nekobt": [],
@@ -1084,7 +1034,6 @@
       "login @ login"
     ],
     "oldgreektracker": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "oldtoonsworld": [
@@ -1128,9 +1077,7 @@
     "party-tracker": [
       "login @ login"
     ],
-    "pctorrent": [
-      "download_resolution @ download"
-    ],
+    "pctorrent": [],
     "peeratiko": [
       "login @ login"
     ],
@@ -1155,7 +1102,6 @@
       "login @ login"
     ],
     "pier720": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "pixelcove": [
@@ -1167,9 +1113,7 @@
     "playletpt": [
       "login @ login"
     ],
-    "plugintorrent": [
-      "download_resolution @ download"
-    ],
+    "plugintorrent": [],
     "podzemlje": [
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
@@ -1189,12 +1133,8 @@
       "login @ login"
     ],
     "pornotorrent": [],
-    "pornrips": [
-      "download_resolution @ download"
-    ],
-    "pornxlab": [
-      "download_resolution @ download"
-    ],
+    "pornrips": [],
+    "pornxlab": [],
     "portugas-api": [
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
@@ -1209,7 +1149,6 @@
       "login @ login"
     ],
     "proporno": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "ptcafe": [
@@ -1350,9 +1289,7 @@
     "rintor": [
       "login @ login"
     ],
-    "rintornet": [
-      "download_resolution @ download"
-    ],
+    "rintornet": [],
     "riperam": [
       "login @ login"
     ],
@@ -1362,7 +1299,6 @@
     ],
     "romanianmetaltorrents": [
       "captcha @ login.captcha",
-      "download_resolution @ download",
       "login @ login"
     ],
     "rousi-pro": [
@@ -1410,7 +1346,6 @@
       "login @ login"
     ],
     "selezen": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "sewerpt": [
@@ -1439,15 +1374,12 @@
     ],
     "showrss-yml": [],
     "siambit": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "siqi": [
       "login @ login"
     ],
-    "skidrowrepack": [
-      "download_resolution @ download"
-    ],
+    "skidrowrepack": [],
     "skipthecommercials-api": [
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
@@ -1461,9 +1393,7 @@
     "snowpt": [
       "login @ login"
     ],
-    "sosulki": [
-      "download_resolution @ download"
-    ],
+    "sosulki": [],
     "soulvoice": [
       "captcha @ login.captcha",
       "login @ login"
@@ -1535,7 +1465,6 @@
       "login @ login"
     ],
     "thecrazyones": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "theempire": [
@@ -1603,16 +1532,13 @@
       "login @ login"
     ],
     "torrent-heaven": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "torrent-pirat": [],
     "torrent-turk": [
       "login @ login"
     ],
-    "torrent9": [
-      "download_resolution @ download"
-    ],
+    "torrent9": [],
     "torrentbd": [
       "login @ login"
     ],
@@ -1626,15 +1552,10 @@
       "login @ login"
     ],
     "torrentdd": [
-      "download_resolution @ download",
       "login @ login"
     ],
-    "torrentdownload": [
-      "download_resolution @ download"
-    ],
-    "torrentdownloads": [
-      "download_resolution @ download"
-    ],
+    "torrentdownload": [],
+    "torrentdownloads": [],
     "torrenteros-api": [
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
@@ -1656,12 +1577,8 @@
     "torrentmasters": [
       "login @ login"
     ],
-    "torrentsome": [
-      "download_resolution @ download"
-    ],
-    "torrenttip": [
-      "download_resolution @ download"
-    ],
+    "torrentsome": [],
+    "torrenttip": [],
     "torrenttrader": [
       "login @ login"
     ],
@@ -1704,7 +1621,6 @@
       "login @ login"
     ],
     "u2": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "u3c3": [],
@@ -1733,7 +1649,6 @@
     ],
     "unlimitz": [
       "captcha @ login.captcha",
-      "download_resolution @ download",
       "login @ login"
     ],
     "uploadcx": [
@@ -1755,7 +1670,6 @@
       "login @ login"
     ],
     "vault-network": [
-      "download_resolution @ download",
       "login @ login"
     ],
     "vc-lib": [
@@ -1769,15 +1683,9 @@
       "forbidden_header @ search.headers.Authorization",
       "login @ login"
     ],
-    "vsthouse": [
-      "download_resolution @ download"
-    ],
-    "vstorrent": [
-      "download_resolution @ download"
-    ],
-    "vsttorrents": [
-      "download_resolution @ download"
-    ],
+    "vsthouse": [],
+    "vstorrent": [],
+    "vsttorrents": [],
     "vultu": [
       "login @ login"
     ],
@@ -1794,9 +1702,7 @@
     "world-of-tomorrow-api": [
       "login @ login"
     ],
-    "world-torrent": [
-      "download_resolution @ download"
-    ],
+    "world-torrent": [],
     "xdy": [
       "login @ login"
     ],
@@ -1836,9 +1742,7 @@
     "xwtorrents2fa": [
       "login @ login"
     ],
-    "xxxclub": [
-      "download_resolution @ download"
-    ],
+    "xxxclub": [],
     "xxxtor": [],
     "yemapt": [
       "login @ login"

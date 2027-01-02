@@ -424,6 +424,31 @@ pub(super) fn read(state: &mut ParseState<'_>, text: &str) -> Result<ReadRespons
     Ok(response)
 }
 
+pub(super) fn select_block(
+    state: &mut ParseState<'_>,
+    text: &str,
+    block: &SelectorBlock,
+    label: &str,
+) -> Result<Option<String>, ResponseError> {
+    check_html_bounds(text).map_err(|reason| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some(label.to_owned()),
+        filter: None,
+        reason,
+    })?;
+    let document = Html::parse_document(text);
+    check_parsed_document(&document).map_err(|reason| ResponseError {
+        definition: state.definition.id.clone(),
+        field: Some(label.to_owned()),
+        filter: None,
+        reason,
+    })?;
+    let mut engine = HtmlEngine::new(document);
+    let root_node = engine.doc.tree.root().id();
+    let context = state.base.clone();
+    eval_html_block(&mut engine, state, root_node, block, &context, label, None)
+}
+
 fn eval_html_block(
     engine: &mut HtmlEngine,
     state: &mut ParseState<'_>,

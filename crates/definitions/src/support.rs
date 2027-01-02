@@ -26,7 +26,6 @@ const FEATURE_TEMPLATE: &str = "template";
 const FEATURE_ENCODING: &str = "encoding";
 const FEATURE_LOGIN: &str = "login";
 const FEATURE_CAPTCHA: &str = "captcha";
-const FEATURE_DOWNLOAD_RESOLUTION: &str = "download_resolution";
 const FEATURE_ROWS_REMOVE_JSON: &str = "rows_remove_json";
 const FEATURE_FORBIDDEN_HEADER: &str = "forbidden_header";
 const FEATURE_SEARCH_PATHS: &str = "search_paths";
@@ -342,11 +341,6 @@ pub fn check_definition(definition: &Definition) -> Vec<UnsupportedFeature> {
         checker.headers("login.headers", &login.headers);
     }
     if let Some(download) = &definition.download {
-        checker.push(
-            FEATURE_DOWNLOAD_RESOLUTION,
-            "download",
-            "download link resolution is not implemented yet",
-        );
         checker.headers("download.headers", &download.headers);
         for (index, block) in download.selectors.iter().enumerate() {
             checker.block(&format!("download.selectors[{index}]"), block, None);
@@ -657,7 +651,7 @@ search:
     }
 
     #[test]
-    fn report_lists_login_captcha_download_and_forbidden_headers() {
+    fn report_lists_login_captcha_and_forbidden_headers() {
         let extra = r#"login:
   path: login
   captcha:
@@ -681,8 +675,8 @@ download:
             .collect();
         assert!(codes.contains(&FEATURE_LOGIN), "{codes:?}");
         assert!(codes.contains(&FEATURE_CAPTCHA), "{codes:?}");
-        assert!(codes.contains(&FEATURE_DOWNLOAD_RESOLUTION), "{codes:?}");
         assert!(codes.contains(&FEATURE_FORBIDDEN_HEADER), "{codes:?}");
+        assert!(!codes.contains(&"download_resolution"), "{codes:?}");
         assert!(report.summary.by_feature.contains_key(FEATURE_LOGIN));
     }
 

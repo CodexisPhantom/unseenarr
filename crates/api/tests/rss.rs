@@ -2063,3 +2063,58 @@ async fn rss_sync_grabs_a_release_from_a_saved_definition() {
         "The.Matrix.1999.1080p.BluRay.x264-GROUP"
     );
 }
+
+#[tokio::test]
+async fn rss_sync_resolves_a_definition_download_page_when_it_grabs() {
+    let tracker = MockServer::start().await;
+    let feed = crate::definition_support::html_feed(
+        "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+        "1",
+        "10 GB",
+        "50",
+        "2026-11-22T18:30:00Z",
+    )
+    .replace("/torrent/1.torrent", "/details/1");
+    crate::definition_support::mount_tracker(&tracker, feed).await;
+    Mock::given(method("GET"))
+        .and(path("/details/1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<a class="download" href="/torrent/1.torrent">Download</a>"#),
+        )
+        .expect(1)
+        .mount(&tracker)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    let definition = format!(
+        "{}download:\n  selectors:\n    - selector: a.download\n      attribute: href\n",
+        crate::definition_support::DEFINITION
+    );
+    crate::definition_support::store_definition(&fixture.state, "tracker", &definition).await;
+    crate::definition_support::add_indexer(
+        &fixture.state,
+        "Public Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([]),
+    )
+    .await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 1);
+    let paths: Vec<String> = tracker
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert_eq!(paths, ["/search", "/details/1", "/torrent/1.torrent"]);
+}
