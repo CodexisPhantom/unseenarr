@@ -284,36 +284,13 @@ pub(crate) fn valid_host(host: &str) -> bool {
         && url.host_str().is_some()
 }
 
-pub(crate) fn peer_address_is_trusted(
-    peer: Option<std::net::IpAddr>,
-    trusted: &[ipnet::IpNet],
-) -> bool {
-    let Some(peer) = peer else {
-        return false;
-    };
-    let peer = match peer {
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
-        peer => peer,
-    };
-    trusted.iter().any(|net| net.contains(&peer))
-}
-
-/// The public base URL derived from the request headers, URI and whether the
-/// peer is a trusted proxy. `X-Forwarded-Proto` is trusted only for a
-/// `UNSEENARR_TRUSTED_PROXIES` peer.
-pub(crate) fn base_url_from_parts(
-    state: &AppState,
-    headers: &HeaderMap,
-    uri: &Uri,
-    trusted_peer: bool,
-) -> String {
+pub(crate) fn base_url(state: &AppState, parts: &Parts) -> String {
     let origin = match &state.base_origin {
         Some(origin) => origin.clone(),
         None => {
-            let scheme = if trusted_peer {
-                headers
+            let scheme = if crate::audit::peer_is_trusted(parts, &state.trusted_proxies) {
+                parts
+                    .headers
                     .get("x-forwarded-proto")
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.split(',').next())
@@ -323,13 +300,16 @@ pub(crate) fn base_url_from_parts(
             } else {
                 "http"
             };
-            let host = headers
+            let host = parts
+                .headers
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
                 .filter(|value| valid_host(value))
                 .or_else(|| {
-                    uri.authority()
+                    parts
+                        .uri
+                        .authority()
                         .map(|authority| authority.as_str())
                         .filter(|value| valid_host(value))
                 })
@@ -338,11 +318,6 @@ pub(crate) fn base_url_from_parts(
         }
     };
     format!("{origin}{}", state.base_path)
-}
-
-pub(crate) fn base_url(state: &AppState, parts: &Parts) -> String {
-    let trusted = crate::audit::peer_is_trusted(parts, &state.trusted_proxies);
-    base_url_from_parts(state, &parts.headers, &parts.uri, trusted)
 }
 
 fn parse_imdb_id(query: &QueryParams) -> Result<Option<String>, FeedError> {

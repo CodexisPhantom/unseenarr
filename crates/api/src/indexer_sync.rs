@@ -3,15 +3,13 @@
 //! the apps, and only feeds it created or the user took over after a preview.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 
 use arr_compat::sync::{AppKind, IndexerSyncClient, RemoteIndexer, SyncError, category_value};
 use axum::Json;
-use std::convert::Infallible;
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, FromRequestParts, Path as UrlPath, State};
+use axum::extract::{FromRequestParts, Path as UrlPath, State};
+use axum::http::StatusCode;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, Uri};
 use db::entities::indexer_app_links;
 use db::indexer_apps::{self as store, App};
 use db::indexers::Indexer as LocalIndexer;
@@ -318,38 +316,21 @@ async fn create_feed_key(
     Ok((encrypted, created.id))
 }
 
-/// The socket peer of the request, when one is attached. Router tests do not
-/// attach a socket, so it is never trusted there.
-pub struct RequestPeer(Option<SocketAddr>);
+/// The public base URL derived from a request: `UNSEENARR_BASE_URL` when
+/// configured, the request otherwise. It shares the trusted proxy and
+/// `X-Forwarded-Proto` rules of the per-indexer feeds.
+pub struct RequestBase(String);
 
-impl<S: Send + Sync> FromRequestParts<S> for RequestPeer {
+impl FromRequestParts<AppState> for RequestBase {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(address)| *address);
-        Ok(Self(peer))
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let base = crate::prowlarr_feed::base_url(state, parts);
+        Ok(Self(base.trim_end_matches('/').to_owned()))
     }
-}
-
-/// The public base URL derived from a request, using `UNSEENARR_BASE_URL`
-/// when configured and the request otherwise. It shares the trusted proxy
-/// and `X-Forwarded-Proto` rules of the per-indexer feeds.
-fn base_from_request(
-    state: &AppState,
-    headers: &HeaderMap,
-    uri: &Uri,
-    peer: RequestPeer,
-) -> String {
-    let trusted = crate::prowlarr_feed::peer_address_is_trusted(
-        peer.0.map(|address| address.ip()),
-        &state.trusted_proxies,
-    );
-    crate::prowlarr_feed::base_url_from_parts(state, headers, uri, trusted)
-        .trim_end_matches('/')
-        .to_owned()
 }
 
 async fn remember_base(state: &AppState, base: &str) -> Result<(), Problem> {
@@ -1355,14 +1336,11 @@ pub async fn sync_one(
     caller: Require<IndexersManage>,
     State(state): State<AppState>,
     ip: ClientIp,
-    headers: HeaderMap,
-    uri: Uri,
-    peer: RequestPeer,
+    RequestBase(base): RequestBase,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<Json<SyncReport>, Problem> {
     let _guard = state.indexer_sync_lock.lock().await;
     let app = load(&state, id).await?;
-    let base = base_from_request(&state, &headers, &uri, peer);
     remember_base(&state, &base).await?;
     let report = match sync_app(&state, &app, Some(&base)).await {
         Ok(report) => {
@@ -1402,12 +1380,9 @@ pub async fn sync_all(
     caller: Require<IndexersManage>,
     State(state): State<AppState>,
     ip: ClientIp,
-    headers: HeaderMap,
-    uri: Uri,
-    peer: RequestPeer,
+    RequestBase(base): RequestBase,
 ) -> Result<Json<BulkSyncReport>, Problem> {
     let _guard = state.indexer_sync_lock.lock().await;
-    let base = base_from_request(&state, &headers, &uri, peer);
     remember_base(&state, &base).await?;
     let report = sync_many(&state, Some(&base)).await?;
     let bodies: Vec<Value> = report
@@ -1659,9 +1634,7 @@ pub async fn takeover(
     caller: Require<IndexersManage>,
     State(state): State<AppState>,
     ip: ClientIp,
-    headers: HeaderMap,
-    uri: Uri,
-    peer: RequestPeer,
+    RequestBase(base): RequestBase,
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<TakeoverRequest>,
 ) -> Result<Json<TakeoverReport>, Problem> {
@@ -1686,7 +1659,6 @@ pub async fn takeover(
         .map_err(|_| key_unreadable("API key"))?;
     let feed_key = db::secret::decrypt(&state.secrets, &app.model.feed_api_key)
         .map_err(|_| key_unreadable("feed API key"))?;
-    let base = base_from_request(&state, &headers, &uri, peer);
     remember_base(&state, &base).await?;
     let client = client_for(&state, &app, api_key.expose())?;
     let remote = client.indexers().await.map_err(app_error)?;
