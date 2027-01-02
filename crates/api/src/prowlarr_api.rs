@@ -838,11 +838,8 @@ async fn search_inner(
         return Ok(Vec::new());
     }
 
-    let proxy_ids: Vec<_> = selected
-        .iter()
-        .map(|indexer| indexer.model.proxy_id)
-        .collect();
-    let factory = IndexerFactory::new(state, proxy_ids).await;
+    let models: Vec<_> = selected.iter().map(|indexer| &indexer.model).collect();
+    let factory = IndexerFactory::new(state, &models).await;
     let page = PageRequest {
         limit: search.limit,
         offset: search.offset,

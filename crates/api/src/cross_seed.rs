@@ -613,7 +613,7 @@ async fn search_source(
             Ok(key) => key,
             Err(_) => continue,
         };
-        let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+        let factory = IndexerFactory::new(state, &[model]).await;
         let client = match factory.build(state, model, api_key.expose()) {
             Ok(client) => client,
             Err(error) => {
@@ -889,7 +889,7 @@ async fn process_candidate(
         Ok(key) => key,
         Err(_) => return CandidateOutcome::Checked,
     };
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    let factory = IndexerFactory::new(state, &[model]).await;
     let client = match factory.build(state, model, api_key.expose()) {
         Ok(client) => client,
         Err(error) => {
