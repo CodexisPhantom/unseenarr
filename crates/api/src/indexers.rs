@@ -19,7 +19,7 @@ use crate::access::{IndexersManage, IndexersRead, Require};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::indexer_backoff::{IndexerFailure, record_failure, record_success};
-use crate::indexer_factory::{BuildError, IndexerFactory, SUPPORTED_KINDS, is_supported_kind};
+use crate::indexer_factory::{BuildError, IndexerFactory, is_supported_kind};
 
 const DEFAULT_PRIORITY: i32 = 25;
 
@@ -445,8 +445,10 @@ async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
         .ok_or_else(Problem::not_found)
 }
 
+const CREATABLE_KINDS: &[&str] = &[indexer::TORZNAB, indexer::NEWZNAB];
+
 fn supported_kinds() -> String {
-    let kinds: Vec<String> = SUPPORTED_KINDS
+    let kinds: Vec<String> = CREATABLE_KINDS
         .iter()
         .map(|kind| format!("`{kind}`"))
         .collect();
@@ -463,7 +465,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     if name.is_empty() {
         return Err(Problem::validation("name", "must not be empty"));
     }
-    if !is_supported_kind(&new.kind) {
+    if !is_supported_kind(&new.kind) || !CREATABLE_KINDS.contains(&new.kind.as_str()) {
         return Err(Problem::validation("kind", &supported_kinds()));
     }
     let url = new.url.trim().to_owned();
@@ -1139,6 +1141,7 @@ fn test_error(error: CoreIndexerError) -> Problem {
         | CoreIndexerError::Indexer { .. }
         | CoreIndexerError::HttpStatus { .. }
         | CoreIndexerError::Unsupported(_)
+        | CoreIndexerError::Definition(_)
         | CoreIndexerError::Unavailable(_) => {
             ("indexer_unavailable", "The indexer is not available")
         }
@@ -1182,7 +1185,7 @@ async fn run_test(state: &AppState, id: i32) -> Result<IndexerTestResult, Proble
         )
     })?;
     let indexer_id = model.id;
-    let factory = IndexerFactory::new(state, [model.proxy_id]).await;
+    let factory = IndexerFactory::new(state, &[&model]).await;
     let client = match factory.build(state, &model, key.expose()) {
         Ok(client) => client,
         Err(BuildError::Proxy(problem)) => return Err(problem),

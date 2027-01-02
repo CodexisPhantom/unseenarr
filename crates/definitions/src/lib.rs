@@ -17,6 +17,7 @@
 pub mod categories;
 mod filters;
 pub mod fixture;
+pub mod indexer;
 pub mod model;
 mod parse;
 pub mod response;
@@ -28,6 +29,8 @@ pub mod template;
 
 #[cfg(test)]
 mod categories_tests;
+#[cfg(test)]
+mod indexer_tests;
 #[cfg(test)]
 mod response_tests;
 #[cfg(test)]
@@ -41,6 +44,7 @@ pub use categories::{
     CATEGORY_8000_HELP_LINK, Category8000Notice, CategoryMap, STANDARD_CATEGORIES,
     StandardCategory, build_caps, custom_category_id, standard_category, standard_category_by_id,
 };
+pub use indexer::{DefinitionIndexer, HostAllowlist};
 pub use model::*;
 pub use parse::{
     DefinitionError, MAX_DEFINITION_BYTES, parse_definition, parse_definition_bytes,

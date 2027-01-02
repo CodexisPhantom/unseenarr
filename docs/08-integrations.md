@@ -395,6 +395,56 @@ copy and is marked `removed`. A definition named in another definition's
 `replaces` is marked `replaced`. Both report the indexers that still use
 them. The last working version of each definition is kept for rollback.
 
+## Definition search engine (issue #710)
+
+A saved public Cardigann definition runs through the same `Indexer` trait as
+Torznab and Newznab. `caps` comes from the definition's `caps` block, using
+the category mapping and search modes from issue #709. Movie, TV, text and
+latest-release queries build one request per selected `search.paths` entry:
+
+- `keywordsfilters` clean the keywords before templates run. `search.inputs`
+  and path `inputs` are rendered in order; a path that does not inherit top
+  level inputs uses only its own. A `$raw` input is rendered with URL
+  escaping, split on `&` and added to the same query collection, so Prowlarr's
+  second encoding step applies to it too. An empty input is skipped unless
+  `allowEmptyInputs` is set. `queryseparator` joins GET query pairs, and a GET
+  URL already sent in the same search is skipped.
+- Query and POST form values are URL-encoded in the definition's `encoding`;
+  names are sent as the definition writes them, as in Prowlarr. Path
+  templates keep UTF-8 URL encoding. Characters the encoding cannot represent
+  become `?` before the percent encoding. An unknown encoding fails as a `Definition` error.
+- Paths are chosen by mapping the query's Newznab categories to tracker
+  categories, falling back to the definition's default categories. A path's
+  `categories` filter selects or excludes it the way Prowlarr does.
+- `method: post` sends an `application/x-www-form-urlencoded` body; every
+  other method is GET unless it is neither `get` nor `post`, which is refused.
+- `followredirect` is per path. A redirect is followed at most five times,
+  each hop must match the allowlist and the outbound URL check, and an HTTPS
+  URL never redirects to HTTP. Without `followredirect` a 3xx answer fails.
+- `headers` are templated with the same request variables. A `User-Agent`
+  header replaces `Unseenarr/<version>`, except one containing `Prowlarr`,
+  which is refused and replaced by the default. Forbidden headers, a name or
+  value over its limit, or more than 16 headers fail before anything is sent.
+- `search.error` blocks are checked on every answer. A matching block returns
+  the tracker's message as a `Definition` error, never an empty result. On a
+  5xx answer the same message is part of the retryable HTTP failure.
+
+`requestDelay` is capped at 10 seconds between requests and 60 seconds per
+operation, and it is the lower bound of the spacing: the indexer's
+`minimum_delay_seconds` wins when it is larger. Both share the per-indexer
+pacer used by Torznab. One operation makes at most 20 requests, each URL is at
+most 8 KiB, and every response body is capped at 4 MiB.
+
+The engine builds a host allowlist when the indexer is constructed. Entries
+match scheme, host and port and hold the chosen base URL, absolute request
+URLs in the definition and URLs named by user settings. A literal loopback or
+private address in a definition is refused unless it matches the base URL or
+a user setting. Requests, redirect hops and release download URLs must match
+an entry and pass the outbound URL check; a proxy does not bypass either.
+Error text and logs scrub secret settings, secret query parameters and custom
+header values. A definition with a login block is refused until issue #716,
+and resolving download pages is issue #711.
+
 ## Prowlarr per-indexer feeds (issue #731)
 
 Each saved indexer is served at `/prowlarr/{id}/api` with caps, search,

@@ -3335,3 +3335,55 @@ async fn turning_ranking_off_uses_the_whole_capped_query_and_grab_limit() {
         "ranking off lets automatic searches use the whole query limit"
     );
 }
+
+#[tokio::test]
+async fn a_missing_movie_is_searched_and_grabbed_through_a_saved_definition() {
+    let _serial = SERIAL.lock().await;
+    let tracker = MockServer::start().await;
+    crate::definition_support::mount_tracker(
+        &tracker,
+        crate::definition_support::html_feed(
+            "The.Matrix.1999.1080p.BluRay.x264-ALPHA",
+            "1",
+            "10 GB",
+            "50",
+            "2026-11-22T18:30:00Z",
+        ),
+    )
+    .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    crate::definition_support::store_definition(
+        &app.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    crate::definition_support::add_indexer(
+        &app.state,
+        "Public Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+    app.add_client(&client).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(summary.searched, 1);
+    assert_eq!(summary.grabbed, 1);
+    let rows = downloads(&app).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].release_title,
+        "The.Matrix.1999.1080p.BluRay.x264-ALPHA"
+    );
+    assert_eq!(rows[0].state, "queued");
+}
