@@ -1153,9 +1153,13 @@ async fn seeding_obligations_and_share_limits_apply_to_the_cross_seed() {
 
     let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    let obligation = db::cross_seeds::stored_seed_obligation(&rows[0])
-        .unwrap()
-        .expect("the obligation is stored");
+    let obligation: SeedObligation = serde_json::from_value(
+        rows[0]
+            .seed_obligation
+            .clone()
+            .expect("the obligation is stored"),
+    )
+    .expect("the obligation decodes");
     assert_eq!(
         obligation,
         SeedObligation::new(Some(1.5), Some(120 * 60), SeedRule::Either).unwrap()
@@ -2331,11 +2335,28 @@ async fn resume_settles_an_adding_row_when_the_target_indexer_is_off() {
         .expect(1)
         .mount(&qb)
         .await;
+    let share = Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .and(body_string_contains(format!("hashes={TARGET_HASH}")))
+        .and(body_string_contains("ratioLimit=1.5"))
+        .and(body_string_contains("seedingTimeLimit=120"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount_as_scoped(&qb)
+        .await;
     let client_id = fixture.add_client(&qb.uri(), false).await;
     let source_id = fixture
         .add_source_download(client_id, None, "completed")
         .await;
     let target_id = fixture.add_indexer(&tracker.uri(), "Target", false).await;
+    fixture
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE indexers SET seed_ratio = 1.5, seed_time_minutes = 120 WHERE id = {target_id}"
+        ))
+        .await
+        .unwrap();
     db::cross_seeds::insert_checked(
         &fixture.state.db,
         db::cross_seeds::NewCrossSeed {
@@ -2375,6 +2396,7 @@ async fn resume_settles_an_adding_row_when_the_target_indexer_is_off() {
     let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].state, "seeding", "{rows:?}");
+    drop(share);
     qb.verify().await;
 }
 
@@ -2449,4 +2471,80 @@ async fn a_renamed_target_outside_the_mapped_root_is_rejected() {
     );
     assert!(!local_downloads.join(".cross-seed").exists());
     qb.verify().await;
+}
+
+#[tokio::test]
+async fn resume_marks_a_moved_category_torrent_failed_and_keeps_its_links() {
+    let fixture = Fixture::new_with_source("Old.Movie.mkv").await;
+    let tracker = MockServer::start().await;
+    let qb = MockServer::start().await;
+    mount_qb_base(&qb).await;
+    let client_id = fixture.add_client(&qb.uri(), false).await;
+    let source_id = fixture
+        .add_source_download(client_id, None, "completed")
+        .await;
+    let target_id = fixture.add_indexer(&tracker.uri(), "Target", true).await;
+    let link_dir = fixture
+        .source_content
+        .parent()
+        .unwrap()
+        .join(".cross-seed")
+        .join(TARGET_HASH);
+    std::fs::create_dir_all(&link_dir).unwrap();
+    std::fs::hard_link(&fixture.source_content, link_dir.join("Old.Movie.mkv")).unwrap();
+    let mut moved = target_torrent("pausedUP", 1.0);
+    moved[0]["category"] = json!("manual-category");
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param_is_missing("category"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+        .mount(&qb)
+        .await;
+    db::cross_seeds::insert_checked(
+        &fixture.state.db,
+        db::cross_seeds::NewCrossSeed {
+            download_client_id: Some(client_id),
+            source_download_id: Some(source_id),
+            source_indexer_id: None,
+            target_indexer_id: Some(target_id),
+            source_hash: SOURCE_HASH.into(),
+            source_release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
+            target_indexer_name: "Target".into(),
+            target_guid: "target-guid".into(),
+            target_release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
+            target_info_hash: Some(TARGET_HASH.into()),
+            target_save_path: Some(link_dir.to_string_lossy().into_owned()),
+            match_kind: Some("renamed".into()),
+            state: "adding".into(),
+            reason: None,
+            seed_obligation: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    api::cross_seed::resume_pending(&fixture.state)
+        .await
+        .unwrap();
+
+    let rows = db::cross_seeds::list_all(&fixture.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "failed", "{rows:?}");
+    assert!(
+        rows[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another category")),
+        "{:?}",
+        rows[0].reason
+    );
+    assert!(link_dir.join("Old.Movie.mkv").is_file());
+    assert!(fixture.source_content.is_file());
 }

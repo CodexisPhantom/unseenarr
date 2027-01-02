@@ -44,9 +44,9 @@ const SCAN_BATCH: usize = 5;
 pub const CROSS_SEED_TAG: &str = "cross-seed";
 /// The lock key shared by every cross-seed run and resume.
 const RUN_LOCK: &str = "cross_seed";
-/// Most RSS feeds kept waiting for the background worker. Older feeds are
+/// Most waiting feeds kept per indexer. Older feeds of the same indexer are
 /// dropped when more arrive.
-const MAX_PENDING_RSS_FEEDS: usize = 8;
+const MAX_PENDING_RSS_FEEDS_PER_INDEXER: usize = 4;
 
 /// Jobs queued by the download poll and RSS sync. The poll and RSS return
 /// without waiting; the worker processes them one at a time and stops with
@@ -80,10 +80,17 @@ impl Trigger {
         }
         let mut pending = self.lock();
         pending.rss.extend(feeds);
-        let excess = pending.rss.len().saturating_sub(MAX_PENDING_RSS_FEEDS);
-        if excess > 0 {
-            pending.rss.drain(..excess);
+        let mut kept_per_indexer: HashMap<i32, usize> = HashMap::new();
+        let mut kept = Vec::new();
+        for feed in pending.rss.drain(..).rev() {
+            let count = kept_per_indexer.entry(feed.0).or_default();
+            if *count < MAX_PENDING_RSS_FEEDS_PER_INDEXER {
+                *count += 1;
+                kept.push(feed);
+            }
         }
+        kept.reverse();
+        pending.rss = kept;
         drop(pending);
         self.inner.notify.notify_one();
     }
@@ -115,21 +122,32 @@ pub async fn trigger_rss(state: &AppState, feeds: Vec<(i32, String, Vec<IndexerR
     if feeds.is_empty() {
         return;
     }
-    let has_target = match db::indexers::list(&state.db).await {
-        Ok(rows) => rows.iter().any(|indexer| {
-            indexer.model.enabled
-                && indexer.model.enable_cross_seed
-                && matches!(
-                    indexer.model.kind.as_str(),
-                    unseenarr_core::indexer::TORZNAB | unseenarr_core::indexer::CARDIGANN
-                )
-        }),
+    let targets: HashSet<i32> = match db::indexers::list(&state.db).await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|indexer| {
+                indexer.model.enabled
+                    && indexer.model.enable_cross_seed
+                    && matches!(
+                        indexer.model.kind.as_str(),
+                        unseenarr_core::indexer::TORZNAB | unseenarr_core::indexer::CARDIGANN
+                    )
+            })
+            .map(|indexer| indexer.model.id)
+            .collect(),
         Err(error) => {
             tracing::warn!(%error, "cross-seed could not check its targets for RSS");
-            false
+            return;
         }
     };
-    if has_target {
+    if targets.is_empty() {
+        return;
+    }
+    let feeds: Vec<_> = feeds
+        .into_iter()
+        .filter(|(indexer_id, _, _)| targets.contains(indexer_id))
+        .collect();
+    if !feeds.is_empty() {
         state.cross_seed_trigger.rss(feeds);
     }
 }
@@ -282,13 +300,7 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
     }
     let target_indexer = match row.target_indexer_id {
         Some(id) => match db::indexers::find(&state.db, id).await {
-            Ok(Some(indexer)) => {
-                if indexer.model.enabled && indexer.model.enable_cross_seed {
-                    Some(indexer)
-                } else {
-                    None
-                }
-            }
+            Ok(Some(indexer)) => Some(indexer),
             Ok(None) => {
                 mark_row(
                     state,
@@ -335,18 +347,37 @@ async fn resume_row(state: &AppState, row: &db::entities::cross_seeds::Model) {
             let reason = format!("the recheck left the torrent at {:.0}%", progress * 100.0);
             mark_row(state, row.id, "incomplete", Some(&reason)).await;
         }
-        Ok(None) => {
-            cleanup_hardlinked_folder(local_target).await;
-            if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
-                tracing::warn!(
-                    cross_seed_id = row.id,
-                    %error,
-                    "could not delete the cross-seed row whose torrent is missing"
-                );
+        Ok(None) => match cleanup_if_client_lacks(&qb, hash, local_target.as_deref()).await {
+            TorrentPresence::Absent => {
+                if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
+                    tracing::warn!(
+                        cross_seed_id = row.id,
+                        %error,
+                        "could not delete the cross-seed row whose torrent is missing"
+                    );
+                }
             }
-        }
+            TorrentPresence::Elsewhere => {
+                mark_row(
+                    state,
+                    row.id,
+                    "failed",
+                    Some("the torrent is in another category"),
+                )
+                .await;
+            }
+            TorrentPresence::Unknown => {
+                mark_row(
+                    state,
+                    row.id,
+                    "adding",
+                    Some("could not verify the torrent in the client"),
+                )
+                .await;
+            }
+        },
         Err(error) if is_final_release_error(&error) => {
-            cleanup_if_client_lacks(&qb, &client.category, hash, local_target.as_deref()).await;
+            cleanup_if_client_lacks(&qb, hash, local_target.as_deref()).await;
             mark_row(state, row.id, "failed", Some(&error.to_string())).await;
         }
         Err(error) => {
@@ -391,7 +422,27 @@ fn local_target_for_row(
     )))
 }
 
+fn is_cross_seed_hash(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.len() == 40
+            && name
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 fn remove_hardlinked_folder(root: &Path) -> io::Result<()> {
+    let valid_name = root.file_name().is_some_and(is_cross_seed_hash);
+    let valid_parent = root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == ".cross-seed");
+    if !valid_name || !valid_parent {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a .cross-seed/<info hash> folder",
+        ));
+    }
     match std::fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
         Ok(_) => return Ok(()),
@@ -463,21 +514,37 @@ async fn cleanup_hardlinked_folder(path: Option<PathBuf>) {
     }
 }
 
-async fn cleanup_if_client_lacks(qb: &QbClient, category: &str, hash: &str, target: Option<&Path>) {
-    let Some(target) = target else { return };
-    match qb.torrents(category).await {
-        Ok(torrents)
-            if !torrents
+enum TorrentPresence {
+    Absent,
+    Elsewhere,
+    Unknown,
+}
+
+async fn cleanup_if_client_lacks(
+    qb: &QbClient,
+    hash: &str,
+    target: Option<&Path>,
+) -> TorrentPresence {
+    match qb.all_torrents().await {
+        Ok(torrents) => {
+            if torrents
                 .iter()
-                .any(|torrent| torrent.hash.eq_ignore_ascii_case(hash)) =>
-        {
-            cleanup_hardlinked_folder(Some(target.to_path_buf())).await;
+                .any(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
+            {
+                return TorrentPresence::Elsewhere;
+            }
+            if let Some(target) = target {
+                cleanup_hardlinked_folder(Some(target.to_path_buf())).await;
+            }
+            TorrentPresence::Absent
         }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(
-            %error,
-            "cross-seed leaves the renamed links because the client state is unknown"
-        ),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "cross-seed leaves the renamed links because the client state is unknown"
+            );
+            TorrentPresence::Unknown
+        }
     }
 }
 
@@ -1423,13 +1490,7 @@ async fn process_candidate(
     let listed_hash = match upload {
         Ok(hash) => hash,
         Err(error) if is_final_upload_error(&error) => {
-            cleanup_if_client_lacks(
-                &qb,
-                &source.client.category,
-                &target_hash,
-                hardlink_target.as_deref(),
-            )
-            .await;
+            cleanup_if_client_lacks(&qb, &target_hash, hardlink_target.as_deref()).await;
             mark_row(state, row.id, "rejected", Some(&error.to_string())).await;
             return CandidateOutcome::Checked;
         }
@@ -1459,24 +1520,39 @@ async fn process_candidate(
             CandidateOutcome::Checked
         }
         Ok(None) => {
-            cleanup_hardlinked_folder(hardlink_target.clone()).await;
-            if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
-                tracing::warn!(
-                    cross_seed_id = row.id,
-                    %error,
-                    "could not delete the cross-seed row whose torrent is missing"
-                );
+            match cleanup_if_client_lacks(&qb, &target_hash, hardlink_target.as_deref()).await {
+                TorrentPresence::Absent => {
+                    if let Err(error) = db::cross_seeds::delete(&state.db, row.id).await {
+                        tracing::warn!(
+                            cross_seed_id = row.id,
+                            %error,
+                            "could not delete the cross-seed row whose torrent is missing"
+                        );
+                    }
+                }
+                TorrentPresence::Elsewhere => {
+                    mark_row(
+                        state,
+                        row.id,
+                        "failed",
+                        Some("the torrent is in another category"),
+                    )
+                    .await;
+                }
+                TorrentPresence::Unknown => {
+                    mark_row(
+                        state,
+                        row.id,
+                        "adding",
+                        Some("could not verify the torrent in the client"),
+                    )
+                    .await;
+                }
             }
             CandidateOutcome::Checked
         }
         Err(error) if is_final_release_error(&error) => {
-            cleanup_if_client_lacks(
-                &qb,
-                &source.client.category,
-                &target_hash,
-                hardlink_target.as_deref(),
-            )
-            .await;
+            cleanup_if_client_lacks(&qb, &target_hash, hardlink_target.as_deref()).await;
             mark_row(state, row.id, "rejected", Some(&error.to_string())).await;
             CandidateOutcome::Checked
         }
@@ -1632,14 +1708,78 @@ mod tests {
         (indexer_id, format!("Indexer {indexer_id}"), Vec::new())
     }
 
-    #[test]
-    fn rss_queue_keeps_only_the_newest_feeds() {
-        let trigger = Trigger::default();
-        trigger.rss((0..12).map(feed).collect());
-        let pending = trigger.take().expect("queued feeds");
-        assert_eq!(pending.rss.len(), MAX_PENDING_RSS_FEEDS);
-        assert_eq!(pending.rss.first().unwrap().0, 12 - 8);
-        assert_eq!(pending.rss.last().unwrap().0, 11);
+    async fn add_indexer(state: &AppState, name: &str, cross_seed: bool) -> i32 {
+        db::indexers::create(
+            &state.db,
+            db::indexers::Values {
+                name: name.to_owned(),
+                kind: "torznab".to_owned(),
+                url: format!("http://{name}.test/api"),
+                api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+                categories: serde_json::json!([2000]),
+                tv_categories: serde_json::json!([]),
+                priority: 25,
+                proxy_id: None,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                enable_cross_seed: cross_seed,
+                minimum_delay_seconds: 0,
+                query_limit: 0,
+                query_limit_period: "day".to_owned(),
+                grab_limit: 0,
+                grab_limit_period: "day".to_owned(),
+                request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
+                prefer_magnet: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+
+    #[tokio::test]
+    async fn rss_queues_every_target_indexer_in_one_run() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let mut targets = Vec::new();
+        for index in 0..12 {
+            targets.push(add_indexer(&state, &format!("target-{index}"), true).await);
+        }
+        let other = add_indexer(&state, "not-a-target", false).await;
+        let mut feeds: Vec<_> = targets.iter().map(|id| feed(*id)).collect();
+        feeds.push(feed(other));
+
+        trigger_rss(&state, feeds).await;
+
+        let pending = state.cross_seed_trigger.take().expect("queued feeds");
+        assert_eq!(pending.rss.len(), 12);
+        for id in targets {
+            assert!(pending.rss.iter().any(|feed| feed.0 == id), "{id}");
+        }
+        assert!(pending.rss.iter().all(|feed| feed.0 != other));
+    }
+
+    #[tokio::test]
+    async fn rss_keeps_only_the_newest_four_runs_of_one_indexer() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let indexer_id = add_indexer(&state, "target", true).await;
+        for run in 1..=5 {
+            trigger_rss(&state, vec![(indexer_id, format!("run {run}"), Vec::new())]).await;
+        }
+
+        let pending = state.cross_seed_trigger.take().expect("queued feeds");
+        let names: Vec<&str> = pending.rss.iter().map(|feed| feed.1.as_str()).collect();
+        assert_eq!(names, vec!["run 2", "run 3", "run 4", "run 5"]);
     }
 
     #[tokio::test]
@@ -1671,12 +1811,14 @@ mod tests {
         assert!(remote_is_inside("/.cross-seed/x", "/"));
     }
 
+    const HASH: &str = "a805d0e7b651acc7a53443c25e96ca80e1c41e30";
+
     #[test]
     fn cleanup_removes_only_hardlinked_regular_files() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.mkv");
         std::fs::write(&source, b"data").unwrap();
-        let target = dir.path().join(".cross-seed").join("hash");
+        let target = dir.path().join(".cross-seed").join(HASH);
         std::fs::create_dir_all(&target).unwrap();
         let linked = target.join("linked.mkv");
         std::fs::hard_link(&source, &linked).unwrap();
@@ -1696,5 +1838,35 @@ mod tests {
             assert!(!target.exists());
             assert!(source.is_file());
         }
+    }
+
+    #[test]
+    fn cleanup_refuses_paths_outside_cross_seed_hash_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mkv");
+        std::fs::write(&source, b"data").unwrap();
+        let bad_parent = dir.path().join("links").join(HASH);
+        std::fs::create_dir_all(&bad_parent).unwrap();
+        let linked = bad_parent.join("linked.mkv");
+        std::fs::hard_link(&source, &linked).unwrap();
+        assert!(remove_hardlinked_folder(&bad_parent).is_err());
+        assert!(linked.is_file(), "a wrong parent folder is refused");
+
+        let bad_name = dir.path().join(".cross-seed").join("short");
+        std::fs::create_dir_all(&bad_name).unwrap();
+        let linked = bad_name.join("linked.mkv");
+        std::fs::hard_link(&source, &linked).unwrap();
+        assert!(remove_hardlinked_folder(&bad_name).is_err());
+        assert!(linked.is_file(), "a non-hash folder name is refused");
+
+        let uppercase = dir
+            .path()
+            .join(".cross-seed")
+            .join(HASH.to_ascii_uppercase());
+        std::fs::create_dir_all(&uppercase).unwrap();
+        let linked = uppercase.join("linked.mkv");
+        std::fs::hard_link(&source, &linked).unwrap();
+        assert!(remove_hardlinked_folder(&uppercase).is_err());
+        assert!(linked.is_file(), "an uppercase hash is refused");
     }
 }
