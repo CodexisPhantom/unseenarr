@@ -2186,6 +2186,24 @@ async fn settle_insert_failure(
     }
     match added_by_grab {
         AddedByGrab::Yes => {
+            let kind = match connected {
+                ConnectedClient::Qbittorrent(_) => "qbittorrent",
+                ConnectedClient::Sabnzbd(_) => "sabnzbd",
+            };
+            if let Err(error) = db::downloads::close_seeding_for_client_item(
+                &state.db,
+                client_id,
+                kind,
+                client_download_id,
+            )
+            .await
+            {
+                tracing::error!(
+                    %error,
+                    "could not close seeding rows before taking the release back; leaving the item in the client"
+                );
+                return failed(insert_error);
+            }
             let ids = [client_download_id.to_owned()];
             let taken_back = match connected {
                 ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent

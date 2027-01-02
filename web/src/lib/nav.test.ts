@@ -117,6 +117,14 @@ describe('entryFor', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
 	});
 
+	it('guards the seeding page with queue:read', () => {
+		expect(entryFor('seeding')).toEqual({
+			title: 'Seeding',
+			path: 'seeding',
+			anyOf: ['queue:read']
+		});
+	});
+
 	it('lists the tasks page for system:tasks only', () => {
 		const entry = navEntries.find((e) => e.path === 'system/tasks');
 		expect(entry).toBeDefined();

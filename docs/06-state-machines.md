@@ -207,6 +207,27 @@ off, as in Radarr.
 - Upgrading or deleting a library file never removes a torrent. Finished
   download rows keep the torrent in the client, and the library delete and
   upgrade paths do not call the download client.
+- The seeding page lists imported torrents with a stored obligation and
+  their live client values. A paused or stopped torrent with an open
+  obligation, or one missing from a reachable client, is at risk; an
+  unreachable client is unknown. The download poller checks these torrents on
+  every poll and sends one `seeding_stopped` or `seeding_disappeared`
+  notification per event, not on every poll. Seeding again or meeting the
+  obligation clears the stored alert; an unreachable client changes no alert
+  and sends none.
+- When a sweep sees every obligation of a torrent met, it stores that fact on
+  the rows before `remove_completed` can delete the torrent. The page keeps
+  showing it as met while the client still lists it; once it is gone, it
+  leaves the page and never raises a disappeared alert. A torrent Unseenarr
+  removes itself (the completed sweep, a confirmed queue removal or a failed
+  insert rollback) is closed the same way and raises no alert. If storing met
+  fails, the sweep logs it and skips that torrent's removal, so a missing
+  write cannot become a false alarm on a later poll. A later grab of the same
+  hash inserts a new row with no met or seen flag, so a stricter obligation
+  counts as open again. A disappeared alert needs a sweep that saw the
+  torrent in the client before; rows imported before this feature whose
+  torrent is already gone therefore send no burst of notifications on the
+  first poll after the upgrade.
 - A manual removal from the queue of a download with an open seeding
   obligation needs `confirm=true`. A stored obligation that cannot be decoded
   counts as open. Without confirmation the request answers 409

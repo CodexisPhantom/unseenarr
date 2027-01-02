@@ -10,7 +10,9 @@ use sea_orm::{
     sea_query::{Expr, Query},
 };
 
-use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
+use crate::entities::{
+    blocklist, download_clients, download_episodes, downloads, indexers, movies, shows,
+};
 use unseenarr_core::download::{DownloadState, Tracking, transition};
 use unseenarr_core::seed_obligation::SeedObligation;
 
@@ -780,6 +782,216 @@ pub async fn list_imported_for_clients(
             ImportedDownload { download, client }
         })
         .collect())
+}
+
+/// An imported download that still has a seeding obligation, with its target
+/// and indexer name, for the seeding page and the seeding-alert sweep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedingDownload {
+    pub download: downloads::Model,
+    pub client: download_clients::Model,
+    pub movie_id: Option<i32>,
+    pub show_id: Option<i32>,
+    pub title: String,
+    pub year: i32,
+    pub root_folder_id: i32,
+    pub indexer_name: Option<String>,
+}
+
+/// Every imported download with a stored seeding obligation for the given
+/// clients, oldest first. A client item owned by an active row is left out,
+/// as for [`list_imported_for_clients`], so a later grab is not shown twice.
+pub async fn list_seeding_for_clients(
+    db: &DatabaseConnection,
+    client_ids: &[i32],
+) -> Result<Vec<SeedingDownload>, DbErr> {
+    if client_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client_map: HashMap<i32, download_clients::Model> = download_clients::Entity::find()
+        .filter(download_clients::Column::Id.is_in(client_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|client| (client.id, client))
+        .collect();
+    let rows = downloads::Entity::find()
+        .filter(downloads::Column::State.eq("imported"))
+        .filter(downloads::Column::DownloadClientId.is_in(client_ids.iter().copied()))
+        .filter(downloads::Column::SeedObligation.is_not_null())
+        .order_by_asc(downloads::Column::Id)
+        .all(db)
+        .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let item_key = |row: &downloads::Model| {
+        let key = match row
+            .download_client_id
+            .and_then(|id| client_map.get(&id))
+            .map(|client| client.kind.as_str())
+        {
+            Some(kind) => client_item_key(kind, &row.client_download_id),
+            None => row.client_download_id.clone(),
+        };
+        (row.download_client_id, key)
+    };
+    let in_use: HashSet<(Option<i32>, String)> = downloads::Entity::find()
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .filter(downloads::Column::DownloadClientId.is_in(client_ids.iter().copied()))
+        .all(db)
+        .await?
+        .iter()
+        .map(item_key)
+        .collect();
+    let rows: Vec<downloads::Model> = rows
+        .into_iter()
+        .filter(|row| !in_use.contains(&item_key(row)))
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let movie_ids: Vec<i32> = rows.iter().filter_map(|row| row.movie_id).collect();
+    let movie_map: HashMap<i32, movies::Model> = if movie_ids.is_empty() {
+        HashMap::new()
+    } else {
+        movies::Entity::find()
+            .filter(movies::Column::Id.is_in(movie_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|movie| (movie.id, movie))
+            .collect()
+    };
+    let show_ids: Vec<i32> = rows.iter().filter_map(|row| row.show_id).collect();
+    let show_map: HashMap<i32, shows::Model> = if show_ids.is_empty() {
+        HashMap::new()
+    } else {
+        shows::Entity::find()
+            .filter(shows::Column::Id.is_in(show_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|show| (show.id, show))
+            .collect()
+    };
+    let indexer_ids: Vec<i32> = rows.iter().filter_map(|row| row.indexer_id).collect();
+    let indexer_map: HashMap<i32, String> = if indexer_ids.is_empty() {
+        HashMap::new()
+    } else {
+        indexers::Entity::find()
+            .filter(indexers::Column::Id.is_in(indexer_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|indexer| (indexer.id, indexer.name))
+            .collect()
+    };
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|download| {
+            let client = download
+                .download_client_id
+                .and_then(|id| client_map.get(&id).cloned())?;
+            let indexer_name = download
+                .indexer_id
+                .and_then(|id| indexer_map.get(&id).cloned());
+            if let Some(movie_id) = download.movie_id {
+                let movie = movie_map.get(&movie_id)?;
+                return Some(SeedingDownload {
+                    download,
+                    client,
+                    movie_id: Some(movie.id),
+                    show_id: None,
+                    title: movie.title.clone(),
+                    year: movie.year,
+                    root_folder_id: movie.root_folder_id,
+                    indexer_name,
+                });
+            }
+            let show = show_map.get(&download.show_id?)?;
+            Some(SeedingDownload {
+                download,
+                client,
+                movie_id: None,
+                show_id: Some(show.id),
+                title: show.title.clone(),
+                year: show.year,
+                root_folder_id: show.root_folder_id,
+                indexer_name,
+            })
+        })
+        .collect())
+}
+
+/// Stores the seeding alert last sent for a download row, or clears it.
+pub async fn set_seeding_alert(
+    db: &DatabaseConnection,
+    id: i32,
+    alert: Option<&str>,
+) -> Result<(), DbErr> {
+    downloads::Entity::update_many()
+        .col_expr(
+            downloads::Column::SeedingAlert,
+            Expr::value(alert.map(str::to_owned)),
+        )
+        .filter(downloads::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Records that a sweep saw the torrent of these rows in the download client.
+pub async fn mark_seeding_seen(db: &DatabaseConnection, ids: &[i32]) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::SeedingSeen, Expr::value(true))
+        .filter(downloads::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Records that the client reported every obligation of these rows met.
+pub async fn mark_seeding_met(db: &DatabaseConnection, ids: &[i32]) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::SeedingSeen, Expr::value(true))
+        .col_expr(downloads::Column::SeedingMet, Expr::value(true))
+        .filter(downloads::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Closes every seeding row for a client item before Unseenarr removes that
+/// item from the client, so the removal can never raise a seeding alert.
+pub async fn close_seeding_for_client_item(
+    db: &DatabaseConnection,
+    client_id: i32,
+    kind: &str,
+    client_download_id: &str,
+) -> Result<(), DbErr> {
+    let key = client_item_key(kind, client_download_id);
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::SeedingSeen, Expr::value(true))
+        .col_expr(downloads::Column::SeedingMet, Expr::value(true))
+        .col_expr(
+            downloads::Column::SeedingAlert,
+            Expr::value(Option::<String>::None),
+        )
+        .filter(downloads::Column::DownloadClientId.eq(client_id))
+        .filter(downloads::Column::ClientDownloadId.eq(key))
+        .filter(downloads::Column::SeedObligation.is_not_null())
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// Points a download at another movie and one of its profiles. The caller

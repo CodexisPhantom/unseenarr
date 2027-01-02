@@ -1302,6 +1302,7 @@ fn app_router_passes_route_coverage() {
                 Permission::ClientsManage
             ),
             profiles(Method::GET, "/api/v1/queue", Permission::QueueRead),
+            profiles(Method::GET, "/api/v1/seeding", Permission::QueueRead),
             profiles(Method::GET, "/api/v1/history", Permission::QueueRead),
             profiles(
                 Method::DELETE,

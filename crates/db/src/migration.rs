@@ -84,8 +84,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0070SeedObligations),
             Box::new(M0071IndexerRanking),
             Box::new(M0072IndexerHistoryAppSources),
-            // 0073 is reserved for a parallel branch.
             Box::new(M0074IndexerSync),
+            Box::new(M0075SeedingAlerts),
         ]
     }
 }
@@ -5038,5 +5038,53 @@ impl MigrationTrait for M0074IndexerSync {
              DROP TABLE IF EXISTS indexer_apps",
         )
         .await
+    }
+}
+
+struct M0075SeedingAlerts;
+
+impl MigrationName for M0075SeedingAlerts {
+    fn name(&self) -> &str {
+        "m0075_seeding_alerts"
+    }
+}
+
+/// Seeding alert state for a download row (issue #739): the last alert sent,
+/// whether a sweep has seen the torrent in the client, and whether all
+/// obligations were met (or Unseenarr removed the torrent itself).
+#[async_trait::async_trait]
+impl MigrationTrait for M0075SeedingAlerts {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seeding_alert",
+            "ALTER TABLE downloads ADD COLUMN seeding_alert text",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seeding_seen",
+            "ALTER TABLE downloads ADD COLUMN seeding_seen boolean NOT NULL DEFAULT FALSE",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "seeding_met",
+            "ALTER TABLE downloads ADD COLUMN seeding_met boolean NOT NULL DEFAULT FALSE",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "seeding_met").await?;
+        drop_column_if_exists(manager, "downloads", "seeding_seen").await?;
+        drop_column_if_exists(manager, "downloads", "seeding_alert").await
     }
 }

@@ -80,6 +80,7 @@ pub mod rss;
 pub mod scheduler;
 mod scoring_settings;
 mod search_settings;
+mod seeding;
 pub mod setup;
 mod shows;
 pub mod shutdown;
@@ -1212,6 +1213,7 @@ pub fn routes() -> ApiRouter {
             ),
         )
         .require(Permission::QueueRead, routes!(queue::list_queue))
+        .require(Permission::QueueRead, routes!(seeding::list_seeding))
         .require(Permission::QueueRead, routes!(history::list_history))
         .require(
             Permission::QueueManage,

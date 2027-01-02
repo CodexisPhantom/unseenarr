@@ -2765,6 +2765,26 @@ export interface paths {
         patch: operations["update_root_folder"];
         trace?: never;
     };
+    "/api/v1/seeding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every seeding torrent visible to the caller, filtered by `status` when
+         *     given. An unreachable client is reported as `unknown`.
+         */
+        get: operations["list_seeding"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/ai": {
         parameters: {
             query?: never;
@@ -6710,7 +6730,7 @@ export interface components {
          * @description One event a notification target can select.
          * @enum {string}
          */
-        NotificationEvent: "grabbed" | "imported" | "failed" | "request_created" | "request_approved" | "request_denied" | "request_fulfilled";
+        NotificationEvent: "grabbed" | "imported" | "failed" | "request_created" | "request_approved" | "request_denied" | "request_fulfilled" | "seeding_stopped" | "seeding_disappeared";
         NotificationTarget: {
             createdAt: string;
             enabled: boolean;
@@ -7683,6 +7703,71 @@ export interface components {
         };
         SeasonPatch: {
             monitored: boolean;
+        };
+        /** @description One torrent Unseenarr added that still has a seeding obligation. */
+        SeedingItem: {
+            /** Format: int32 */
+            downloadClientId: number;
+            downloadClientName: string;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            indexerId?: number | null;
+            indexerName?: string | null;
+            /** Format: double */
+            minimumRatio?: number | null;
+            /** Format: int64 */
+            minimumSeedTimeSeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a movie download, `null` for a show download.
+             */
+            movieId?: number | null;
+            movieTitle?: string | null;
+            /** Format: int32 */
+            movieYear?: number | null;
+            /**
+             * Format: double
+             * @description Client-reported upload ratio, null when unknown.
+             */
+            ratio?: number | null;
+            /**
+             * @description Why the item is at risk or unknown: `paused`, `stopped`, `missing` or
+             *     `unreachable`. Null otherwise.
+             */
+            reason?: string | null;
+            releaseTitle: string;
+            /**
+             * Format: double
+             * @description Upload ratio still needed, null when unknown or no ratio minimum.
+             */
+            remainingRatio?: number | null;
+            /**
+             * Format: int64
+             * @description Seeding seconds still needed, null when unknown or no time minimum.
+             */
+            remainingSeedTimeSeconds?: number | null;
+            /** @description `either` or `both`. */
+            rule: string;
+            /**
+             * Format: int64
+             * @description Client-reported seeding time in seconds, null when unknown.
+             */
+            seedingTimeSeconds?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a show download, `null` for a movie download.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
+            /** @description `open`, `met`, `atRisk` or `unknown`. */
+            status: string;
+            torrentHash: string;
+            /**
+             * @description Raw qBittorrent state, null when the torrent is missing or the client
+             *     is unreachable.
+             */
+            torrentState?: string | null;
         };
         SetupRequest: {
             email: string;
@@ -17311,6 +17396,47 @@ export interface operations {
             };
             /** @description No such root folder or library */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_seeding: {
+        parameters: {
+            query?: {
+                /** @description Only items with this status: `open`, `met`, `atRisk` or `unknown`. */
+                status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Seeding torrents and their obligations */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedingItem"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
