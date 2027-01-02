@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tower::Service;
 use unseenarr_core::indexer::{
-    self, Caps, FeedMode, IndexerError, IndexerRelease, MovieQuery, PageRequest, TvQuery,
+    self, Caps, Category, FeedMode, IndexerError, IndexerRelease, MovieQuery, PageRequest,
+    SearchMode, TvQuery,
 };
 use unseenarr_core::permission::Permission;
 use unseenarr_core::scoring::{Protocol, normalize_release_title};
@@ -268,12 +269,21 @@ fn category_node(id: i32) -> IndexerCategory {
     }
 }
 
-fn category_tree(ids: &[i32]) -> Vec<IndexerCategory> {
+fn category_tree_from_pairs<I: IntoIterator<Item = (i32, String)>>(
+    entries: I,
+) -> Vec<IndexerCategory> {
     let mut parents: HashMap<i32, IndexerCategory> = HashMap::new();
-    for &id in ids {
+    for (id, name) in entries {
         if id <= 0 {
             continue;
         }
+        let make_node = |id: i32, name: Option<&str>| {
+            let mut node = category_node(id);
+            if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+                node.name = name.to_owned();
+            }
+            node
+        };
         let parent = (id / 1000) * 1000;
         if matches!(
             parent,
@@ -281,16 +291,18 @@ fn category_tree(ids: &[i32]) -> Vec<IndexerCategory> {
         ) && parent != id
         {
             let entry = parents.entry(parent).or_insert_with(|| {
-                let mut node = category_node(parent);
+                let mut node = make_node(parent, None);
                 node.sub_categories = Some(Vec::new());
                 node
             });
             let children = entry.sub_categories.get_or_insert_with(Vec::new);
             if !children.iter().any(|child| child.id == id) {
-                children.push(category_node(id));
+                children.push(make_node(id, Some(&name)));
             }
         } else {
-            parents.entry(id).or_insert_with(|| category_node(id));
+            parents
+                .entry(id)
+                .or_insert_with(|| make_node(id, Some(&name)));
         }
     }
     let mut tree: Vec<IndexerCategory> = parents.into_values().collect();
@@ -301,6 +313,131 @@ fn category_tree(ids: &[i32]) -> Vec<IndexerCategory> {
     }
     tree.sort_by_key(|node| node.id);
     tree
+}
+
+fn category_tree(ids: &[i32]) -> Vec<IndexerCategory> {
+    let mut entries: Vec<(i32, String)> = ids
+        .iter()
+        .map(|&id| {
+            let name = u32::try_from(id)
+                .ok()
+                .map(category_name)
+                .unwrap_or_else(|| format!("Category {id}"));
+            (id, name)
+        })
+        .collect();
+    entries.sort_by_key(|(id, _)| *id);
+    category_tree_from_pairs(entries)
+}
+
+fn category_tree_from_caps(categories: &[Category]) -> Vec<IndexerCategory> {
+    let entries = categories.iter().filter_map(|category| {
+        let id = i32::try_from(category.id).ok()?;
+        Some((id, category.name.clone()))
+    });
+    category_tree_from_pairs(entries)
+}
+
+const SEARCH_PARAMS: &[&str] = &["q"];
+const TV_SEARCH_PARAMS: &[&str] = &[
+    "q", "season", "ep", "imdbId", "tvdbId", "rId", "tvMazeId", "traktId", "tmdbId", "doubanId",
+    "genre", "year",
+];
+const MOVIE_SEARCH_PARAMS: &[&str] = &[
+    "q",
+    "imdbId",
+    "tmdbId",
+    "imdbTitle",
+    "imdbYear",
+    "traktId",
+    "genre",
+    "doubanId",
+    "year",
+];
+const MUSIC_SEARCH_PARAMS: &[&str] = &["q", "album", "artist", "label", "year", "genre", "track"];
+const BOOK_SEARCH_PARAMS: &[&str] = &["q", "title", "author", "publisher", "genre", "year"];
+
+fn prowlarr_param(param: &str) -> Option<&'static str> {
+    match param.to_ascii_lowercase().as_str() {
+        "q" => Some("q"),
+        "season" => Some("season"),
+        "ep" => Some("ep"),
+        "imdbid" => Some("imdbId"),
+        "tvdbid" => Some("tvdbId"),
+        "rid" => Some("rId"),
+        "tvmazeid" => Some("tvMazeId"),
+        "traktid" => Some("traktId"),
+        "tmdbid" => Some("tmdbId"),
+        "doubanid" => Some("doubanId"),
+        "genre" => Some("genre"),
+        "year" => Some("year"),
+        "album" => Some("album"),
+        "artist" => Some("artist"),
+        "label" => Some("label"),
+        "track" => Some("track"),
+        "title" => Some("title"),
+        "author" => Some("author"),
+        "publisher" => Some("publisher"),
+        "imdbtitle" => Some("imdbTitle"),
+        "imdbyear" => Some("imdbYear"),
+        _ => None,
+    }
+}
+
+fn capability_params(mode: Option<&SearchMode>, allowed: &[&str]) -> Vec<String> {
+    let Some(mode) = mode else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    for raw in &mode.params {
+        let Some(mapped) = prowlarr_param(raw) else {
+            continue;
+        };
+        if allowed.contains(&mapped) && !params.iter().any(|param| param == mapped) {
+            params.push(mapped.to_owned());
+        }
+    }
+    params
+}
+
+fn capabilities_from_caps(
+    caps: &Caps,
+    fallback_categories: Vec<IndexerCategory>,
+) -> IndexerCapabilityResource {
+    let categories = if caps.categories.is_empty() {
+        fallback_categories
+    } else {
+        category_tree_from_caps(&caps.categories)
+    };
+    IndexerCapabilityResource {
+        limits_max: caps.limits_max.and_then(|value| i32::try_from(value).ok()),
+        limits_default: caps
+            .limits_default
+            .and_then(|value| i32::try_from(value).ok()),
+        categories,
+        supports_raw_search: caps.search.as_ref().is_some_and(|mode| mode.supports("q")),
+        search_params: capability_params(caps.search.as_ref(), SEARCH_PARAMS),
+        tv_search_params: capability_params(caps.tv_search.as_ref(), TV_SEARCH_PARAMS),
+        movie_search_params: capability_params(caps.movie_search.as_ref(), MOVIE_SEARCH_PARAMS),
+        music_search_params: capability_params(caps.music_search.as_ref(), MUSIC_SEARCH_PARAMS),
+        book_search_params: capability_params(caps.book_search.as_ref(), BOOK_SEARCH_PARAMS),
+        ..IndexerCapabilityResource::default()
+    }
+}
+
+fn empty_capabilities(categories: Vec<IndexerCategory>) -> IndexerCapabilityResource {
+    IndexerCapabilityResource {
+        categories,
+        supports_raw_search: false,
+        search_params: Vec::new(),
+        tv_search_params: Vec::new(),
+        movie_search_params: Vec::new(),
+        music_search_params: Vec::new(),
+        book_search_params: Vec::new(),
+        limits_max: None,
+        limits_default: None,
+        ..IndexerCapabilityResource::default()
+    }
 }
 
 fn indexer_field(
@@ -426,6 +563,15 @@ async fn indexer_resource(state: &AppState, stored: &db::indexers::Indexer) -> I
             implementation_name.to_ascii_lowercase()
         )
     };
+    let stored_tree = category_tree(&category_ids(model));
+    let capabilities = match state
+        .indexer_caps
+        .cached(model.id, &model.url, &model.kind, &model.api_key)
+        .or_else(|| definition.as_ref().map(definitions::build_caps))
+    {
+        Some(caps) => capabilities_from_caps(&caps, stored_tree),
+        None => empty_capabilities(stored_tree),
+    };
     IndexerResource {
         id: model.id,
         name: model.name.clone(),
@@ -458,10 +604,7 @@ async fn indexer_resource(state: &AppState, stored: &db::indexers::Indexer) -> I
         app_profile_id: 1,
         protocol: if usenet { "usenet" } else { "torrent" }.to_owned(),
         privacy,
-        capabilities: IndexerCapabilityResource {
-            categories: category_tree(&category_ids(model)),
-            ..IndexerCapabilityResource::default()
-        },
+        capabilities,
         priority: model.priority,
         download_client_id: 0,
         added: model.created_at.clone(),
@@ -751,12 +894,11 @@ fn release_resource(
 }
 
 struct IndexerSearchTask {
+    state: AppState,
+    model: db::entities::indexers::Model,
     client: Box<dyn unseenarr_core::indexer::Indexer>,
     caps_cache: crate::indexer_caps::IndexerCapsCache,
-    indexer_id: i32,
-    url: String,
-    kind: String,
-    stored_key: String,
+    plain_key: String,
     query: String,
     search_kind: ApiSearchKind,
     categories: Vec<i32>,
@@ -778,22 +920,101 @@ struct RankedRelease {
     release: IndexerRelease,
 }
 
-async fn search_indexer(task: IndexerSearchTask) -> Result<Vec<IndexerRelease>, IndexerError> {
+fn has_usable_link(release: &IndexerRelease) -> bool {
+    let present = |target: &Option<String>| {
+        target
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    present(&release.download_url) || present(&release.magnet_url)
+}
+
+async fn record_search_failure(
+    state: &AppState,
+    model: &db::entities::indexers::Model,
+    plain_key: &str,
+    error: &IndexerError,
+) {
+    let failure = IndexerFailure::from_indexer(error);
+    let safe = prowlarr_feed::scrub_upstream_text(model, plain_key, &failure.message);
+    tracing::warn!(
+        indexer_id = model.id,
+        indexer = %model.name,
+        error = %safe,
+        "prowlarr v1 search indexer failed"
+    );
+    let _ = record_failure(state, model.id, &failure).await;
+}
+
+fn log_limit_skip(model: &db::entities::indexers::Model, message: &str) {
+    tracing::warn!(
+        indexer_id = model.id,
+        indexer = %model.name,
+        message,
+        "prowlarr v1 search skipped indexer"
+    );
+}
+
+async fn search_indexer(task: IndexerSearchTask) -> Vec<IndexerRelease> {
     let IndexerSearchTask {
+        state,
+        model,
         client,
         caps_cache,
-        indexer_id,
-        url,
-        kind,
-        stored_key,
+        plain_key,
         query,
         search_kind,
         categories,
         page,
     } = task;
-    let caps = caps_cache
-        .caps(indexer_id, &url, &kind, &stored_key, client.as_ref())
-        .await?;
+    let indexer_id = model.id;
+    let mut reserved = false;
+    let caps = match caps_cache.cached(indexer_id, &model.url, &model.kind, &model.api_key) {
+        Some(caps) => caps,
+        None => {
+            if let Some(limit) = indexer_limits::reserve_query(&state, &model) {
+                log_limit_skip(&model, &limit.message);
+                return Vec::new();
+            }
+            reserved = true;
+            match caps_cache
+                .caps(
+                    indexer_id,
+                    &model.url,
+                    &model.kind,
+                    &model.api_key,
+                    client.as_ref(),
+                )
+                .await
+            {
+                Ok(caps) => caps,
+                Err(error) => {
+                    if prowlarr_feed::is_local_indexer_error(&error) {
+                        indexer_limits::refund_query(&state, &model);
+                    }
+                    record_search_failure(&state, &model, &plain_key, &error).await;
+                    return Vec::new();
+                }
+            }
+        }
+    };
+    if let ApiSearchKind::Music | ApiSearchKind::Book = search_kind {
+        let mode = if search_kind == ApiSearchKind::Music {
+            FeedMode::Music
+        } else {
+            FeedMode::Book
+        };
+        if !prowlarr_feed::mode_available(&caps, mode) {
+            if reserved {
+                indexer_limits::refund_query(&state, &model);
+            }
+            return Vec::new();
+        }
+    }
+    if !reserved && let Some(limit) = indexer_limits::reserve_query(&state, &model) {
+        log_limit_skip(&model, &limit.message);
+        return Vec::new();
+    }
     let found = match search_kind {
         ApiSearchKind::Search => {
             if query.is_empty() {
@@ -843,9 +1064,6 @@ async fn search_indexer(task: IndexerSearchTask) -> Result<Vec<IndexerRelease>, 
             } else {
                 FeedMode::Book
             };
-            if !prowlarr_feed::mode_available(&caps, mode) {
-                return Ok(Vec::new());
-            }
             if query.is_empty() {
                 client
                     .latest_page(&caps, &categories, page, mode)
@@ -857,8 +1075,20 @@ async fn search_indexer(task: IndexerSearchTask) -> Result<Vec<IndexerRelease>, 
                     .await
             }
         }
-    }?;
-    Ok(truncate_to_limit(found, page.limit, &caps))
+    };
+    match found {
+        Ok(releases) => {
+            record_success(&state, indexer_id).await;
+            truncate_to_limit(releases, page.limit, &caps)
+        }
+        Err(error) => {
+            if prowlarr_feed::is_local_indexer_error(&error) {
+                indexer_limits::refund_query(&state, &model);
+            }
+            record_search_failure(&state, &model, &plain_key, &error).await;
+            Vec::new()
+        }
+    }
 }
 
 fn truncate_to_limit(
@@ -960,15 +1190,6 @@ async fn search_inner(
                 continue;
             }
         };
-        if let Some(limit) = indexer_limits::reserve_query(state, &model) {
-            tracing::warn!(
-                indexer_id = model.id,
-                indexer = %model.name,
-                message = %limit.message,
-                "prowlarr v1 search skipped indexer"
-            );
-            continue;
-        }
         let plain_key = api_key_secret.expose().to_owned();
         let indexer_id = model.id;
         let indexer_name = model.name.clone();
@@ -982,49 +1203,22 @@ async fn search_inner(
         );
         let caps_cache = state.indexer_caps.clone();
         let state_clone = state.clone();
-        let url = model.url.clone();
-        let kind = model.kind.clone();
-        let stored_key = model.api_key.clone();
-        let model_for_log = model;
         let query = search.query.clone();
         let categories = search.categories.clone();
         let search_kind = search.kind;
         join_set.spawn(async move {
-            let result = search_indexer(IndexerSearchTask {
+            let releases = search_indexer(IndexerSearchTask {
+                state: state_clone,
+                model,
                 client,
                 caps_cache,
-                indexer_id,
-                url,
-                kind,
-                stored_key,
+                plain_key,
                 query,
                 search_kind,
                 categories,
                 page,
             })
             .await;
-            let releases = match result {
-                Ok(releases) => {
-                    record_success(&state_clone, indexer_id).await;
-                    releases
-                }
-                Err(error) => {
-                    let failure = IndexerFailure::from_indexer(&error);
-                    let safe = prowlarr_feed::scrub_upstream_text(
-                        &model_for_log,
-                        &plain_key,
-                        &failure.message,
-                    );
-                    tracing::warn!(
-                        indexer_id,
-                        indexer = %model_for_log.name,
-                        error = %safe,
-                        "prowlarr v1 search indexer failed"
-                    );
-                    let _ = record_failure(&state_clone, indexer_id, &failure).await;
-                    Vec::new()
-                }
-            };
             IndexerBatch {
                 order,
                 indexer_id,
@@ -1047,6 +1241,9 @@ async fn search_inner(
     let mut flat = Vec::new();
     for batch in batches {
         for release in batch.releases {
+            if !has_usable_link(&release) {
+                continue;
+            }
             flat.push(RankedRelease {
                 indexer_id: batch.indexer_id,
                 indexer_name: batch.indexer_name.clone(),

@@ -6,6 +6,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -622,6 +623,17 @@ async fn cardigann_indexers_match_the_prowlarr_resource_shape() {
     assert_eq!(field("minimumSeeders")["type"], json!("number"));
     assert_eq!(field("minimumSeeders")["advanced"], json!(true));
 
+    let capabilities = &item["capabilities"];
+    assert_eq!(capabilities["supportsRawSearch"], json!(true));
+    assert_eq!(capabilities["searchParams"], json!(["q"]));
+    assert_eq!(
+        capabilities["movieSearchParams"],
+        json!(["q", "imdbId", "tmdbId"])
+    );
+    assert_eq!(
+        capabilities["tvSearchParams"],
+        json!(["q", "season", "ep", "imdbId", "tvdbId", "tmdbId"])
+    );
     let one = app
         .get(
             &format!("/prowlarr/api/v1/indexer/{cardigann}"),
@@ -1084,4 +1096,595 @@ async fn unsupported_endpoints_and_methods_return_404() {
         .request(Method::GET, "/prowlarr/api/v1/nope", None, None)
         .await;
     assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn search_refunds_unavailable_modes_and_keeps_the_failure_count() {
+    let upstream = MockServer::start().await;
+    let download_url = format!("{}/dl/file.torrent", upstream.uri());
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    let feed = torrent_feed(&download_url, &magnet, "guid-1", "Release");
+    mount_caps(&upstream, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Release"))
+        .respond_with(xml(&feed))
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    for mode in ["music", "book"] {
+        Mock::given(method("GET"))
+            .and(query_param("t", mode))
+            .respond_with(xml(&feed))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+    }
+
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    app.patch_indexer(
+        indexer_id,
+        json!({ "queryLimit": 2, "queryLimitPeriod": "hour" }),
+    )
+    .await;
+    let key = app.create_key(&["search:run"]).await;
+
+    let first = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Release&type=search&indexerIds={indexer_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json().as_array().unwrap().len(), 1);
+
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: db::entities::indexers::ActiveModel = stored.model.into();
+    active.consecutive_failures = Set(3);
+    active.update(&app.state.db).await.unwrap();
+
+    let music = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Release&type=music&indexerIds={indexer_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(music.status, StatusCode::OK, "{}", music.text());
+    assert_eq!(music.json(), json!([]));
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.model.consecutive_failures, 3,
+        "an unavailable mode must not record a success"
+    );
+
+    let second = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Release&type=search&indexerIds={indexer_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(
+        second.json().as_array().unwrap().len(),
+        1,
+        "the unavailable mode must not consume a query"
+    );
+    upstream.verify().await;
+}
+
+#[tokio::test]
+async fn search_drops_releases_without_a_link_before_choosing_a_duplicate_guid() {
+    let blank = MockServer::start().await;
+    let blank_feed = torrent_feed("", "", "same-guid", "Blank Link");
+    mount_caps(&blank, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&blank_feed))
+        .mount(&blank)
+        .await;
+
+    let good = MockServer::start().await;
+    let download_url = format!("{}/dl/file.torrent", good.uri());
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    let good_feed = torrent_feed(&download_url, &magnet, "same-guid", "Good Link");
+    mount_caps(&good, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&good_feed))
+        .mount(&good)
+        .await;
+
+    let app = App::new().await;
+    let low_priority = app
+        .add_indexer("Blank", "torznab", &blank.uri(), json!([2000]))
+        .await;
+    let high_priority = app
+        .add_indexer("Good", "torznab", &good.uri(), json!([2000]))
+        .await;
+    app.patch_indexer(low_priority, json!({ "priority": 10 }))
+        .await;
+    app.patch_indexer(high_priority, json!({ "priority": 20 }))
+        .await;
+    let key = app.create_key(&["search:run", "release:grab"]).await;
+
+    let reply = app
+        .get(
+            &format!(
+                "/prowlarr/api/v1/search?query=Matrix&type=search&indexerIds={low_priority},{high_priority}"
+            ),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let releases = reply.json();
+    let releases = releases.as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    assert_eq!(releases[0]["indexerId"], json!(high_priority));
+    assert_eq!(releases[0]["title"], json!("Good Link"));
+}
+
+#[tokio::test]
+async fn search_handles_tv_music_and_book_modes() {
+    let torznab = MockServer::start().await;
+    let download_url = format!("{}/dl/file.torrent", torznab.uri());
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    let feed = torrent_feed(&download_url, &magnet, "guid-tv", "Show.S01E01");
+    mount_caps(&torznab, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("q", "Show"))
+        .respond_with(xml(&feed))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    for mode in ["music", "book", "audio"] {
+        Mock::given(method("GET"))
+            .and(query_param("t", mode))
+            .respond_with(xml(&feed))
+            .expect(0)
+            .mount(&torznab)
+            .await;
+    }
+
+    let newznab = MockServer::start().await;
+    let nzb_url = format!("{}/nzbs/file?apikey={UPSTREAM_KEY}", newznab.uri());
+    let nzb_feed = newznab_feed(&nzb_url, "Music Release");
+    mount_caps(&newznab, NZBGEEK_CAPS).await;
+    for query in ["Song", "Book"] {
+        Mock::given(method("GET"))
+            .and(query_param("apikey", UPSTREAM_KEY))
+            .and(query_param("t", "search"))
+            .and(query_param("q", query))
+            .respond_with(xml(&nzb_feed))
+            .expect(1)
+            .mount(&newznab)
+            .await;
+    }
+
+    let app = App::new().await;
+    let torrent_id = app
+        .add_indexer("Torrent", "torznab", &torznab.uri(), json!([5000]))
+        .await;
+    let usenet_id = app
+        .add_indexer("Usenet", "newznab", &newznab.uri(), json!([5000]))
+        .await;
+    let key = app.create_key(&["search:run", "release:grab"]).await;
+
+    let tv = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Show&type=tvsearch&indexerIds={torrent_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(tv.status, StatusCode::OK, "{}", tv.text());
+    assert_eq!(tv.json().as_array().unwrap().len(), 1);
+
+    for mode in ["music", "book"] {
+        let unavailable = app
+            .get(
+                &format!("/prowlarr/api/v1/search?query=Song&type={mode}&indexerIds={torrent_id}"),
+                Some(&key),
+                None,
+            )
+            .await;
+        assert_eq!(
+            unavailable.status,
+            StatusCode::OK,
+            "{}: {}",
+            mode,
+            unavailable.text()
+        );
+        assert_eq!(unavailable.json(), json!([]), "{mode}");
+    }
+
+    let music = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Song&type=music&indexerIds={usenet_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(music.status, StatusCode::OK, "{}", music.text());
+    assert_eq!(music.json().as_array().unwrap().len(), 1);
+
+    let book = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Book&type=book&indexerIds={usenet_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(book.status, StatusCode::OK, "{}", book.text());
+    assert_eq!(book.json().as_array().unwrap().len(), 1);
+    torznab.verify().await;
+    newznab.verify().await;
+}
+
+#[tokio::test]
+async fn a_search_download_link_needs_release_grab_and_indexer_routes_check_auth() {
+    let upstream = MockServer::start().await;
+    let download_url = format!("{}/dl/file.torrent", upstream.uri());
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    let feed = torrent_feed(&download_url, &magnet, "guid-1", "Release");
+    mount_caps(&upstream, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&feed))
+        .mount(&upstream)
+        .await;
+
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    let search_only = app.create_key(&["search:run"]).await;
+    let reader = app.create_key(&["indexers:read"]).await;
+
+    let reply = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Release&type=search&indexerIds={indexer_id}"),
+            Some(&search_only),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let download = reply.json()[0]["downloadUrl"]
+        .as_str()
+        .expect("downloadUrl")
+        .to_owned();
+    let fetched = app.get(&download, None, None).await;
+    assert_eq!(fetched.status, StatusCode::FORBIDDEN);
+
+    let no_key = app
+        .get(
+            &format!("/prowlarr/api/v1/indexer/{indexer_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(no_key.status, StatusCode::UNAUTHORIZED);
+    let forbidden = app
+        .get(
+            &format!("/prowlarr/api/v1/indexer/{indexer_id}"),
+            Some(&search_only),
+            None,
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let allowed = app
+        .get(
+            &format!("/prowlarr/api/v1/indexer/{indexer_id}"),
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK);
+    let status_no_key = app.get("/prowlarr/api/v1/indexerstatus", None, None).await;
+    assert_eq!(status_no_key.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn search_validates_parameters_and_accepts_repeated_values() {
+    let first = MockServer::start().await;
+    let first_url = format!("{}/dl/first.torrent", first.uri());
+    let first_feed = torrent_feed(
+        &first_url,
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-first",
+        "First",
+    );
+    mount_caps(&first, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Matrix"))
+        .and(query_param("cat", "2000,5000"))
+        .respond_with(xml(&first_feed))
+        .expect(1)
+        .mount(&first)
+        .await;
+
+    let second = MockServer::start().await;
+    let second_url = format!("{}/dl/second.torrent", second.uri());
+    let second_feed = torrent_feed(
+        &second_url,
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-second",
+        "Second",
+    );
+    mount_caps(&second, JACKETT_CAPS).await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Matrix"))
+        .and(query_param("cat", "2000,5000"))
+        .respond_with(xml(&second_feed))
+        .expect(1)
+        .mount(&second)
+        .await;
+
+    let app = App::new().await;
+    let first_id = app
+        .add_indexer("First", "torznab", &first.uri(), json!([2000, 5000]))
+        .await;
+    let second_id = app
+        .add_indexer("Second", "torznab", &second.uri(), json!([2000, 5000]))
+        .await;
+    let key = app.create_key(&["search:run"]).await;
+
+    let repeated = app
+        .get(
+            &format!(
+                "/prowlarr/api/v1/search?query=Matrix&type=search&categories=2000&categories=5000&indexerIds={first_id}&indexerIds={second_id}"
+            ),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(repeated.status, StatusCode::OK, "{}", repeated.text());
+    assert_eq!(repeated.json().as_array().unwrap().len(), 2);
+    first.verify().await;
+    second.verify().await;
+
+    for query in [
+        "categories=0",
+        "categories=not-a-number",
+        "offset=-1",
+        "offset=not-a-number",
+        "indexerIds=not-a-number",
+        "indexerIds=0",
+    ] {
+        let reply = app
+            .get(
+                &format!("/prowlarr/api/v1/search?query=Matrix&{query}"),
+                Some(&key),
+                None,
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            reply.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn indexer_capabilities_use_cached_caps_without_extra_requests() {
+    let upstream = MockServer::start().await;
+    let download_url = format!("{}/dl/file.torrent", upstream.uri());
+    let feed = torrent_feed(
+        &download_url,
+        &format!("magnet:?xt=urn:btih:{HASH}"),
+        "guid-1",
+        "Release",
+    );
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("apikey", UPSTREAM_KEY))
+        .and(query_param("t", "search"))
+        .respond_with(xml(&feed))
+        .mount(&upstream)
+        .await;
+
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000, 5000]))
+        .await;
+    let read = app.create_key(&["indexers:read"]).await;
+    let search = app.create_key(&["search:run"]).await;
+
+    let before = app
+        .get(
+            &format!("/prowlarr/api/v1/indexer/{indexer_id}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+    let capabilities = &before.json()["capabilities"];
+    assert_eq!(capabilities["supportsRawSearch"], json!(false));
+    assert_eq!(capabilities["searchParams"], json!([]));
+    assert_eq!(capabilities["tvSearchParams"], json!([]));
+    assert_eq!(capabilities["movieSearchParams"], json!([]));
+    assert_eq!(capabilities["musicSearchParams"], json!([]));
+    assert_eq!(capabilities["bookSearchParams"], json!([]));
+    assert_eq!(capabilities["limitsMax"], Value::Null);
+    assert_eq!(capabilities["limitsDefault"], Value::Null);
+
+    let searched = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Release&indexerIds={indexer_id}"),
+            Some(&search),
+            None,
+        )
+        .await;
+    assert_eq!(searched.status, StatusCode::OK, "{}", searched.text());
+
+    let after = app
+        .get(
+            &format!("/prowlarr/api/v1/indexer/{indexer_id}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text());
+    let body = after.json();
+    assert_schema("IndexerResource", &body);
+    let capabilities = &body["capabilities"];
+    assert_eq!(capabilities["supportsRawSearch"], json!(true));
+    assert_eq!(capabilities["searchParams"], json!(["q"]));
+    assert_eq!(
+        capabilities["tvSearchParams"],
+        json!(["q", "season", "ep", "imdbId", "tvdbId", "rId"])
+    );
+    assert_eq!(
+        capabilities["movieSearchParams"],
+        json!(["q", "imdbId", "tmdbId"])
+    );
+    assert_eq!(capabilities["musicSearchParams"], json!([]));
+    assert_eq!(capabilities["bookSearchParams"], json!([]));
+    upstream.verify().await;
+}
+
+#[tokio::test]
+async fn search_refunds_a_local_unsupported_error() {
+    const CAPS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <searching>
+    <search available="no" supportedParams="" />
+  </searching>
+  <categories>
+    <category id="2000" name="Movies" />
+  </categories>
+</caps>"#;
+    let upstream = MockServer::start().await;
+    mount_caps(&upstream, CAPS).await;
+    let app = App::new().await;
+    let indexer_id = app
+        .add_indexer("Tracker", "torznab", &upstream.uri(), json!([2000]))
+        .await;
+    app.patch_indexer(
+        indexer_id,
+        json!({ "queryLimit": 1, "queryLimitPeriod": "hour" }),
+    )
+    .await;
+    let key = app.create_key(&["search:run"]).await;
+
+    let reply = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Anything&type=search&indexerIds={indexer_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json(), json!([]));
+
+    let mut used = None;
+    for _ in 0..200 {
+        let rows = db::indexer_usage::list_all(&app.state.db).await.unwrap();
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.indexer_id == indexer_id && row.kind == "query")
+        {
+            used = Some(row.used);
+            if row.used == 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(used, Some(0), "a local failure must refund the query");
+}
+
+#[tokio::test]
+async fn definition_search_refunds_an_unavailable_mode_query() {
+    let tracker = MockServer::start().await;
+    crate::definition_support::mount_tracker(
+        &tracker,
+        crate::definition_support::html_feed(
+            "The.Matrix.1999.1080p",
+            "1",
+            "10 GB",
+            "50",
+            "2026-11-22T18:30:00Z",
+        ),
+    )
+    .await;
+    let app = App::new().await;
+    crate::definition_support::store_definition(
+        &app.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    let indexer_id = crate::definition_support::add_indexer(
+        &app.state,
+        "Definition Tracker",
+        "tracker",
+        &tracker,
+        json!([2000]),
+        json!([]),
+    )
+    .await;
+    let stored = db::indexers::find(&app.state.db, indexer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: db::entities::indexers::ActiveModel = stored.model.into();
+    active.query_limit = Set(1);
+    active.query_limit_period = Set("hour".to_owned());
+    active.update(&app.state.db).await.unwrap();
+    let key = app.create_key(&["search:run", "release:grab"]).await;
+
+    let music = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Song&type=music&indexerIds={indexer_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(music.status, StatusCode::OK, "{}", music.text());
+    assert_eq!(music.json(), json!([]));
+
+    let search = app
+        .get(
+            &format!("/prowlarr/api/v1/search?query=Matrix&type=search&indexerIds={indexer_id}"),
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(search.status, StatusCode::OK, "{}", search.text());
+    assert_eq!(
+        search.json().as_array().unwrap().len(),
+        1,
+        "the unavailable mode must not consume the definition indexer limit"
+    );
 }
