@@ -15,6 +15,7 @@ use db::indexers::Indexer as LocalIndexer;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::http::check_url_text;
+use unseenarr_core::indexer;
 use unseenarr_core::permission::Permission;
 use utoipa::ToSchema;
 
@@ -921,10 +922,10 @@ fn desired_feed<'a>(
 }
 
 fn implementation_for(local: &LocalIndexer) -> (&'static str, &'static str) {
-    if local.model.kind == "newznab" {
-        ("Newznab", "usenet")
-    } else {
-        ("Torznab", "torrent")
+    match local.model.kind.as_str() {
+        indexer::NEWZNAB => ("Newznab", "usenet"),
+        // Cardigann definitions are served through the same Torznab feed.
+        _ => ("Torznab", "torrent"),
     }
 }
 

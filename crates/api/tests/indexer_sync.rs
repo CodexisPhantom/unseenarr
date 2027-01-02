@@ -7,6 +7,8 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use db::entities::indexers;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -281,6 +283,7 @@ async fn mount_fake(server: &MockServer, fake: Arc<Mutex<FakeApp>>) {
 
 struct App {
     router: Router,
+    state: AppState,
     owner: String,
     _dir: TempDir,
 }
@@ -291,6 +294,7 @@ impl App {
         let state = AppState::new(db, "test secret", None).await.unwrap();
         let mut app = Self {
             router: router(state.clone()),
+            state,
             owner: String::new(),
             _dir: dir,
         };
@@ -312,6 +316,7 @@ impl App {
         );
         let mut app = Self {
             router: router(state.clone()),
+            state,
             owner: String::new(),
             _dir: dir,
         };
@@ -412,6 +417,47 @@ impl App {
     async fn add_indexer(&self, name: &str, kind: &str, url: &str, categories: Value) -> i32 {
         self.add_indexer_with(name, kind, url, categories, json!([]), json!([]))
             .await
+    }
+
+    async fn add_cardigann_indexer(&self, name: &str, url: &str, categories: Value) -> i32 {
+        let created = db::indexers::create(
+            &self.state.db,
+            db::indexers::Values {
+                name: name.to_owned(),
+                kind: "cardigann".to_owned(),
+                url: url.to_owned(),
+                api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("")),
+                categories,
+                tv_categories: json!([]),
+                priority: 25,
+                proxy_id: None,
+                enabled: true,
+                enable_rss: true,
+                enable_automatic_search: true,
+                enable_interactive_search: true,
+                enable_cross_seed: false,
+                minimum_delay_seconds: 0,
+                query_limit: 0,
+                query_limit_period: "day".to_owned(),
+                grab_limit: 0,
+                grab_limit_period: "day".to_owned(),
+                request_timeout_seconds: db::indexers::DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                minimum_seeders: None,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                season_pack_seed_time_minutes: None,
+                seed_rule: "both".into(),
+                prefer_magnet: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = created.model.id;
+        let mut active: indexers::ActiveModel = created.model.into();
+        active.definition_id = Set(Some("tracker".to_owned()));
+        active.update(&self.state.db).await.unwrap();
+        id
     }
 
     async fn add_indexer_with(
@@ -1310,6 +1356,52 @@ async fn newznab_indexer_becomes_a_newznab_feed_and_tags_filter_indexers() {
             .iter()
             .all(|field| field["name"] != json!("minimumSeeders"))
     );
+}
+
+#[tokio::test]
+async fn a_cardigann_indexer_becomes_a_torznab_feed() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let fake = FakeApp::new("radarr", vec![]);
+    mount_fake(&server, fake.clone()).await;
+    let local_id = app
+        .add_cardigann_indexer(
+            "Definition Tracker",
+            "http://tracker.example/",
+            json!([2000]),
+        )
+        .await;
+    let entry = app
+        .create_app(app_body("radarr", "Radarr", &server.uri(), "full"))
+        .await;
+    let app_id = entry["id"].as_i64().unwrap();
+    let (status, report) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/indexer-apps/{app_id}/sync"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["created"], 1, "{report}");
+    let body = fake.lock().unwrap().writes()[0].2.clone().unwrap();
+    assert_eq!(body["implementation"], "Torznab");
+    assert_eq!(body["implementationName"], "Torznab");
+    assert_eq!(body["configContract"], "TorznabSettings");
+    assert_eq!(body["protocol"], "torrent");
+    let fields = body["fields"].as_array().unwrap();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing field {name}: {fields:?}"))
+    };
+    assert_eq!(
+        field("baseUrl")["value"],
+        json!(format!("http://{HOST}/prowlarr/{local_id}/"))
+    );
+    assert_eq!(field("categories")["value"], json!([2000]));
+    assert_eq!(field("minimumSeeders")["value"], json!(0));
 }
 
 #[tokio::test]
