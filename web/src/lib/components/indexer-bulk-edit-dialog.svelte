@@ -33,6 +33,7 @@
 	let enableRss = $state('');
 	let enableAutomaticSearch = $state('');
 	let enableInteractiveSearch = $state('');
+	let enableCrossSeed = $state('');
 	let queryLimit = $state<number | null>(null);
 	let queryLimitPeriod = $state('');
 	let grabLimit = $state<number | null>(null);
@@ -61,6 +62,7 @@
 		enableRss = '';
 		enableAutomaticSearch = '';
 		enableInteractiveSearch = '';
+		enableCrossSeed = '';
 		queryLimit = null;
 		queryLimitPeriod = '';
 		grabLimit = null;
@@ -149,6 +151,7 @@
 		...(enableInteractiveSearch === ''
 			? {}
 			: { enableInteractiveSearch: enableInteractiveSearch === 'true' }),
+		...(enableCrossSeed === '' ? {} : { enableCrossSeed: enableCrossSeed === 'true' }),
 		...(queryLimit === null ? {} : { queryLimit }),
 		...(queryLimitPeriod === ''
 			? {}
@@ -205,6 +208,7 @@
 					'enableRss',
 					'enableAutomaticSearch',
 					'enableInteractiveSearch',
+					'enableCrossSeed',
 					'queryLimit',
 					'queryLimitPeriod',
 					'grabLimit',
@@ -384,6 +388,26 @@
 							</Select.Content>
 						</Select.Root>
 						<FieldError message={fieldErrors.enableInteractiveSearch} />
+					</Field.Field>
+					<Field.Field data-invalid={Boolean(fieldErrors.enableCrossSeed)}>
+						<Field.FieldLabel for="bulk-indexer-cross-seed">Cross-seed</Field.FieldLabel>
+						<Select.Root type="single" bind:value={enableCrossSeed}>
+							<Select.Trigger
+								id="bulk-indexer-cross-seed"
+								class="w-full"
+								aria-invalid={Boolean(fieldErrors.enableCrossSeed)}
+							>
+								{triLabel(enableCrossSeed, 'On', 'Off')}
+							</Select.Trigger>
+							<Select.Content>
+								<Select.Group>
+									<Select.Item value="" label="Leave unchanged" />
+									<Select.Item value="true" label="On" />
+									<Select.Item value="false" label="Off" />
+								</Select.Group>
+							</Select.Content>
+						</Select.Root>
+						<FieldError message={fieldErrors.enableCrossSeed} />
 					</Field.Field>
 				</Field.FieldSet>
 

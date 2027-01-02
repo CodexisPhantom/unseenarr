@@ -1650,6 +1650,7 @@ async fn mount_tv_indexer_and_client(
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )
@@ -2133,6 +2134,7 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )

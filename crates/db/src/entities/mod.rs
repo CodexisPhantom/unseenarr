@@ -13,6 +13,8 @@ pub mod blocklist;
 pub mod collections;
 pub mod compat_address_profiles;
 pub mod compat_addresses;
+pub mod cross_seed_sources;
+pub mod cross_seeds;
 pub mod custom_formats;
 pub mod definition_errors;
 pub mod definitions;

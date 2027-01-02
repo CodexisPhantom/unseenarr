@@ -268,6 +268,11 @@ Migration `m0075_seeding_alerts` (issue #739) adds `downloads.seeding_alert`,
 `downloads.seeding_seen` and `downloads.seeding_met`, the stored alert state
 used for the seeding page and its notifications.
 
+Migration `m0076_cross_seeding` (issue #746) adds `indexers.enable_cross_seed`
+(off by default), `indexers.cross_seed_enabled_at` (when the switch was last
+turned on, for completion searches) and the `cross_seeds` and
+`cross_seed_sources` tables. See "Cross-seed tables" below.
+
 Tag rule, as in Radarr: an indexer or download client without tags is used
 for every movie. With tags, it is used only for movies that share at least
 one tag.
@@ -415,6 +420,23 @@ latest attempt and `last_result_at` the latest attempt that returned a
 release. Deleting an indexer deletes its rows. Ranking reads this table
 instead of scanning `indexer_history`, so its size stays bounded by indexers,
 media kinds and qualities.
+
+## Cross-seed tables
+
+Created by migration `m0076_cross_seeding` (issue #746).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `cross_seed_sources` | `download_id` int PK FK `downloads` cascade, `searched_at` text null, `scanned_at` text null, `created_at` text | index(`scanned_at`) |
+| `cross_seeds` | `id` int PK, `download_client_id` int null FK `download_clients` set null, `source_download_id` int null FK `downloads` set null, `source_indexer_id` int null FK `indexers` set null, `target_indexer_id` int null FK `indexers` set null, `source_hash` text, `source_release_title` text, `target_indexer_name` text, `target_guid` text, `target_release_title` text, `target_info_hash` text null, `target_save_path` text null, `match_kind` text null (`exact`, `renamed`, `partial`, `no match`), `state` text (`adding`, `seeding`, `incomplete`, `rejected`, `failed`), `reason` text null, `seed_obligation` json null, `created_at`, `updated_at` | unique(`download_client_id`, `source_hash`, `target_indexer_id`, `target_guid`); index(`state`); index(`download_client_id`, `source_hash`) |
+
+`cross_seed_sources` records when a completed source download had its
+completion search and when the slow scheduled scan last visited it.
+`cross_seeds` holds one row per checked target release of a source. The row
+is written before the stopped add so a restart can settle the recheck, and
+its unique key makes a checked release one row that is never fetched again.
+`seed_obligation` stores the target tracker obligation as JSON with the same
+shape as `downloads.seed_obligation`.
 
 ## Subtitle tables (M10)
 

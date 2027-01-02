@@ -20,6 +20,7 @@ mod calendar;
 mod collections;
 pub mod compat;
 mod compat_addresses;
+pub mod cross_seed;
 mod custom_formats;
 mod dashboard;
 pub mod definitions;
@@ -210,6 +211,8 @@ pub struct AppState {
     pub(crate) ai_turns: ai_chat::TurnSet,
     /// In-process headroom reserved against the daily AI token caps.
     pub(crate) ai_budget: ai_settings::BudgetReservations,
+    /// Queued completion and RSS cross-seed jobs for the background worker.
+    pub(crate) cross_seed_trigger: crate::cross_seed::Trigger,
 }
 
 impl AppState {
@@ -503,6 +506,7 @@ impl AppState {
             ai_chat: ai_chat::ChatBus::new(),
             ai_turns: ai_chat::TurnSet::default(),
             ai_budget: ai_settings::BudgetReservations::default(),
+            cross_seed_trigger: crate::cross_seed::Trigger::default(),
         };
         db::proxies::apply_environment(&state.db, &state.secrets, &state.settings_overrides)
             .await

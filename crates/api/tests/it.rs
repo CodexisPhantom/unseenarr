@@ -19,6 +19,7 @@ mod calendar;
 mod collections;
 mod compat_addresses;
 mod compose_example;
+mod cross_seed;
 mod custom_formats;
 mod dashboard_compat;
 mod definition_support;

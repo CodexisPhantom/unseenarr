@@ -12,6 +12,7 @@ export interface IndexerBulkEdit {
 	enableRss?: boolean;
 	enableAutomaticSearch?: boolean;
 	enableInteractiveSearch?: boolean;
+	enableCrossSeed?: boolean;
 	queryLimit?: number;
 	queryLimitPeriod?: 'hour' | 'day';
 	grabLimit?: number;
@@ -34,6 +35,7 @@ export function indexerEditHasChanges(edit: IndexerBulkEdit): boolean {
 		edit.enableRss !== undefined ||
 		edit.enableAutomaticSearch !== undefined ||
 		edit.enableInteractiveSearch !== undefined ||
+		edit.enableCrossSeed !== undefined ||
 		edit.queryLimit !== undefined ||
 		edit.queryLimitPeriod !== undefined ||
 		edit.grabLimit !== undefined ||

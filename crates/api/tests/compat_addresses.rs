@@ -1247,6 +1247,7 @@ async fn add_movie_indexer(app: &App, server: &MockServer) {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
             tags: Vec::new(),
         },
     )

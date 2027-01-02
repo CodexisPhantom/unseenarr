@@ -286,6 +286,8 @@ mod tests {
             enable_rss: true,
             enable_automatic_search: true,
             enable_interactive_search: true,
+            enable_cross_seed: false,
+            cross_seed_enabled_at: None,
             created_at: String::new(),
             rss_last_seen_guid: None,
             rss_last_seen_at: None,

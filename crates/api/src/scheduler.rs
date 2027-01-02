@@ -493,6 +493,12 @@ impl Scheduler {
             })
         });
 
+        let cross_seed_state = state.clone();
+        let cross_seed: TaskHandler = Arc::new(move || {
+            let state = cross_seed_state.clone();
+            Box::pin(async move { crate::cross_seed::run(&state).await.map(|()| None) })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -583,6 +589,11 @@ impl Scheduler {
                     crate::indexer_sync::TASK_NAME,
                     Interval::Fixed(crate::indexer_sync::INTERVAL_SECONDS),
                     indexer_sync_task,
+                ),
+                Task::new(
+                    crate::cross_seed::TASK_NAME,
+                    Interval::Fixed(crate::cross_seed::SCAN_INTERVAL_SECONDS),
+                    cross_seed,
                 ),
                 Task::new(
                     crate::recycle_bin::CLEANUP_TASK,
@@ -708,6 +719,7 @@ impl Scheduler {
         for task in &self.tasks {
             handles.spawn(task_loop(self.clone(), task.clone()));
         }
+        handles.spawn(crate::cross_seed::worker(self.state.clone()));
     }
 
     /// The token whose cancellation begins shutdown for this scheduler.

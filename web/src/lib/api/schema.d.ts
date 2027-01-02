@@ -5202,6 +5202,8 @@ export interface components {
              *     add and failed-download retry (issue #722).
              */
             enableAutomaticSearch: boolean;
+            /** @description Use this indexer as a target for cross-seeding (issue #746). */
+            enableCrossSeed: boolean;
             /**
              * @description Use this indexer for interactive searches started by a user
              *     (issue #722).
@@ -5337,6 +5339,8 @@ export interface components {
             /** @description Tag ids added to every selected indexer. */
             addTags?: number[] | null;
             enableAutomaticSearch?: boolean | null;
+            /** @description Use this indexer as a target for cross-seeding (issue #746). */
+            enableCrossSeed?: boolean | null;
             enableInteractiveSearch?: boolean | null;
             enableRss?: boolean | null;
             enabled?: boolean | null;
@@ -5443,6 +5447,8 @@ export interface components {
             apiKey?: string | null;
             categories?: number[] | null;
             enableAutomaticSearch?: boolean | null;
+            /** @description Use this indexer as a target for cross-seeding (issue #746). */
+            enableCrossSeed?: boolean | null;
             enableInteractiveSearch?: boolean | null;
             enableRss?: boolean | null;
             enabled?: boolean | null;
@@ -6382,6 +6388,11 @@ export interface components {
             apiKey: string;
             categories?: number[];
             enableAutomaticSearch?: boolean;
+            /**
+             * @description Use this indexer as a target for cross-seeding (issue #746).
+             *     Defaults to false.
+             */
+            enableCrossSeed?: boolean;
             enableInteractiveSearch?: boolean;
             enableRss?: boolean;
             enabled?: boolean;

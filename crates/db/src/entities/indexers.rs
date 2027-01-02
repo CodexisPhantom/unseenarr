@@ -30,6 +30,12 @@ pub struct Model {
     /// Use this indexer for interactive searches: the release list a user
     /// opens by hand (issue #722).
     pub enable_interactive_search: bool,
+    /// Use this indexer as a target for cross-seeding (issue #746). Off by
+    /// default.
+    pub enable_cross_seed: bool,
+    /// UTC ISO 8601 when `enable_cross_seed` was last turned on. Completion
+    /// searches only cover downloads completed after this instant.
+    pub cross_seed_enabled_at: Option<String>,
     pub created_at: String,
     /// The newest item the RSS sync has seen (issue #68).
     pub rss_last_seen_guid: Option<String>,
@@ -96,6 +102,8 @@ impl fmt::Debug for Model {
             .field("enable_rss", &self.enable_rss)
             .field("enable_automatic_search", &self.enable_automatic_search)
             .field("enable_interactive_search", &self.enable_interactive_search)
+            .field("enable_cross_seed", &self.enable_cross_seed)
+            .field("cross_seed_enabled_at", &self.cross_seed_enabled_at)
             .field("created_at", &self.created_at)
             .field("rss_last_seen_guid", &self.rss_last_seen_guid)
             .field("rss_last_seen_at", &self.rss_last_seen_at)

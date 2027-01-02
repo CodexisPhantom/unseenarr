@@ -157,6 +157,12 @@ release lists. The overall `enabled` switch gates all three. A flow skips
 an indexer with its switch off without sending a request, and the skip is
 not an error or a back-off.
 
+The per-indexer `enable_cross_seed` switch (issue #746, off by default) makes
+the indexer a target for cross-seeding completed downloads. Cross-seed
+searches count as automatic queries, and fetching a target release file counts
+as a grab, so both stay inside the same query and grab limits and the manual
+reserve of automatic ranking. The source indexer is never a target.
+
 Request history (issue #723, docs/04-database.md, docs/05-api.md): every
 caps fetch, search request, RSS fetch, client add attempt and indexer test
 writes one row to `indexer_history` with the indexer, kind, source, result
@@ -692,6 +698,60 @@ Rules of the client in `core` (`qbittorrent.rs`):
   `mode=history&name=delete&value=&archive=0&del_files=` (`archive=0` fully
   removes the slot; the default archives). `del_files=1` when files go too.
 - A wrong key is HTTP 401.
+
+## Cross-seeding
+
+Completed torrents added by Unseenarr are matched on the other enabled
+indexers with `enable_cross_seed` on, using their search results when a
+download completes, RSS results for older downloads, and the slow scheduled
+scan `cross_seed.scan` (every six hours, up to five source torrents per run).
+The download poll and RSS sync only queue the work for one background worker
+and return at once. The worker stops with shutdown. The completion search
+covers only source downloads whose `completed_at` is at or after the target
+indexer's `cross_seed_enabled_at`, so turning the switch on does not search
+the whole history at once.
+
+The target release file is fetched through the target indexer's client, proxy,
+pacer and history, then compared with the source files by
+`core::torrent_match`. A torrent already present in any category of the client
+is rejected as already in the client. A release whose reported size is more
+than two percent from the source size is skipped before the fetch; rounding is
+tolerated because the file match and the recheck still decide.
+
+Only an `exact` or `renamed` match continues. The torrent is uploaded stopped
+with `add_existing_stopped` on top of the existing files with `contentLayout`
+`NoSubfolder` and the `cross-seed` tag. An `exact` match uses the source
+content folder (the parent folder for a single-file torrent); a `renamed`
+match is hardlinked into `.cross-seed/<info hash>` and that folder is the save
+path. For a folder source the link folder sits beside the source folder; for
+a single-file source it sits in the holder folder of the source file. Remote
+paths from the client keep the client's separator style through
+`import_sources::remote_parent` and `remote_join`.
+
+The client lock covers only the stopped upload and the listing. qBittorrent
+then rechecks the torrent without that lock, through `settle_existing`, and
+only a complete torrent in `pausedUP` or `stoppedUP` is started; a torrent
+under 100% stays stopped. When the client is already checking the files
+(`checkingUP` or `checkingDL`), that check is waited for without sending
+another recheck. A restart or temporary
+client failure between the stopped add and the recheck leaves the row `adding`
+and is settled by a later run; an unavailable client or recheck timeout keeps
+it `adding`, a missing torrent deletes the row so a later scan or RSS run can
+try again, and a final refusal marks it `failed`.
+
+The checked release is stored before the add in `cross_seeds` with the target
+indexer, GUID, match kind and seeding obligation. The obligation uses the same
+feed, definition and indexer rules as a normal grab, and the target indexer's
+share limits are sent with `torrents/setShareLimits`. A failed release fetch
+does not store the checked row, so a later run can retry; a fetched release
+that is rejected or added is never fetched again.
+
+Deleting torrents with their files goes through
+`QbClient::delete_keeping_shared_files`. It lists all torrents of the client,
+including other categories, and a torrent whose files overlap another torrent
+that stays in the client has only its entry deleted. A failed full listing
+deletes no files, and the delete calls still act only on torrents of
+Unseenarr's category.
 
 ## Subtitle providers
 

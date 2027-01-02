@@ -726,7 +726,7 @@ async fn remove_download(
             let ids = [existing.client_download_id.clone()];
             match connect(state, &model)? {
                 ConnectedClient::Qbittorrent(qb) => {
-                    qb.delete(&model.category, &ids, true, |_| true)
+                    qb.delete_keeping_shared_files(&model.category, &ids, |_| true)
                         .await
                         .map_err(qb_error)?;
                 }
@@ -1223,7 +1223,7 @@ mod tests {
         use db::movies::{Metadata, NewMovie};
         use sea_orm::{ActiveModelTrait, EntityTrait, Set};
         use serde_json::json;
-        use wiremock::matchers::{method, path, query_param};
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         const HASH: &str = "8c212779b4abde7c6bc608063a0d008b7e40ce32";
@@ -1286,7 +1286,6 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v2/torrents/info"))
-            .and(query_param("category", "radarr"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
                 "hash": HASH,
                 "name": "The.Matrix.1999.1080p.BluRay",

@@ -25,6 +25,7 @@ pub mod audit;
 pub mod backfill;
 pub mod collections;
 pub mod compat_addresses;
+pub mod cross_seeds;
 pub mod custom_formats;
 pub mod definitions;
 pub mod download_clients;
@@ -3769,8 +3770,15 @@ mod tests {
                 .await
                 .contains(&"seed_obligation".to_owned())
         );
-        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
-        assert_eq!(model.seed_rule, "both");
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT seed_rule FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>("", "seed_rule").unwrap(), "both");
         // Read the column directly: the current entity also has columns
         // from later migrations that this schema does not have yet.
         let existing = db
@@ -3868,5 +3876,71 @@ mod tests {
                 .iter()
                 .any(|name| name == "indexer_ranking")
         );
+    }
+
+    #[tokio::test]
+    async fn m0076_cross_seeding_adds_tables_and_switches_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0076_cross_seeding")
+            .expect("the cross-seeding migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        for sql in [
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES (1, 'Cross', 'torznab', 'http://cross.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"enable_cross_seed".to_owned()));
+        assert!(columns.contains(&"cross_seed_enabled_at".to_owned()));
+        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
+        assert!(!model.enable_cross_seed);
+        let names = tables(&db).await;
+        assert!(names.iter().any(|name| name == "cross_seeds"));
+        assert!(names.iter().any(|name| name == "cross_seed_sources"));
+        for column in [
+            "download_client_id",
+            "source_download_id",
+            "source_indexer_id",
+            "target_indexer_id",
+            "source_hash",
+            "source_release_title",
+            "target_indexer_name",
+            "target_guid",
+            "target_release_title",
+            "target_info_hash",
+            "target_save_path",
+            "match_kind",
+            "state",
+            "reason",
+            "seed_obligation",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(
+                table_columns(&db, "cross_seeds")
+                    .await
+                    .contains(&column.to_owned()),
+                "{column}"
+            );
+        }
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "indexers")
+                .await
+                .contains(&"enable_cross_seed".to_owned())
+        );
+        let names = tables(&db).await;
+        assert!(!names.iter().any(|name| name == "cross_seeds"));
+        assert!(!names.iter().any(|name| name == "cross_seed_sources"));
     }
 }

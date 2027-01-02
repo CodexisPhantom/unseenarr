@@ -303,6 +303,7 @@ impl App {
                 enable_rss: true,
                 enable_automatic_search,
                 enable_interactive_search: true,
+                enable_cross_seed: false,
                 tags: Vec::new(),
             },
         )
@@ -348,7 +349,6 @@ fn qb_torrent(progress: f64, state: &str) -> serde_json::Value {
 async fn mount_qb_torrents(server: &MockServer, body: serde_json::Value) {
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", CATEGORY))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(server)
         .await;
@@ -1297,7 +1297,6 @@ async fn remove_completed_keeps_a_torrent_when_a_second_row_imports_with_an_obli
     mount_qb_login(&server).await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", CATEGORY))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(completed_torrent("stoppedUP", 1.5, 1.0))
@@ -2105,7 +2104,6 @@ async fn remove_completed_skips_a_torrent_regrabbed_before_the_delete() {
     mount_qb_login(&server).await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(query_param("category", CATEGORY))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(completed_torrent("stoppedUP", 1.5, 1.0))

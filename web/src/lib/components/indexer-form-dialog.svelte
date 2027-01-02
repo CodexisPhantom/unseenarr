@@ -116,7 +116,8 @@
 					'preferMagnet',
 					'enableRss',
 					'enableAutomaticSearch',
-					'enableInteractiveSearch'
+					'enableInteractiveSearch',
+					'enableCrossSeed'
 				]
 			});
 			fieldErrors = applied.fields;
@@ -520,6 +521,20 @@
 					/>
 				</div>
 				<FieldError message={fieldErrors.enableInteractiveSearch} />
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-0.5">
+						<Label for="indexer-enable-cross-seed">Cross-seed</Label>
+						<p id="indexer-enable-cross-seed-description" class="text-xs text-muted-foreground">
+							Search this indexer for releases of completed downloads to seed there.
+						</p>
+					</div>
+					<Switch
+						id="indexer-enable-cross-seed"
+						aria-describedby="indexer-enable-cross-seed-description"
+						bind:checked={draft.enableCrossSeed}
+					/>
+				</div>
+				<FieldError message={fieldErrors.enableCrossSeed} />
 				<div class="flex items-center justify-between gap-4">
 					<div class="grid gap-0.5">
 						<Label for="indexer-prefer-magnet">Prefer magnet link</Label>
