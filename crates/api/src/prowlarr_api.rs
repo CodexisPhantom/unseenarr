@@ -322,60 +322,133 @@ fn indexer_field(
     }
 }
 
-fn indexer_fields(model: &db::entities::indexers::Model) -> Vec<Field> {
+fn indexer_fields(model: &db::entities::indexers::Model, cardigann: bool) -> Vec<Field> {
     let api_key = if model.api_key.is_empty() {
         String::new()
     } else {
         MASKED_VALUE.to_owned()
     };
-    vec![
-        indexer_field(
+    let mut fields = Vec::new();
+    let mut order = 0;
+    if cardigann {
+        let definition = model.definition_id.clone().unwrap_or_default();
+        fields.push(indexer_field(
             0,
-            "baseUrl",
-            "Base URL",
-            "textbox",
-            "normal",
-            json!(model.url),
-        ),
-        indexer_field(1, "apiKey", "API Key", "textbox", "apiKey", json!(api_key)),
-        indexer_field(
-            2,
-            "categories",
-            "Categories",
+            "definitionFile",
+            "Prowlarr indexer",
             "select",
             "normal",
-            json!(category_ids(model)),
-        ),
-    ]
+            json!(definition),
+        ));
+        order = 1;
+    }
+    fields.push(indexer_field(
+        order,
+        "baseUrl",
+        "Base URL",
+        "textbox",
+        "normal",
+        json!(model.url),
+    ));
+    fields.push(indexer_field(
+        order + 1,
+        "apiKey",
+        "API Key",
+        "textbox",
+        "apiKey",
+        json!(api_key),
+    ));
+    fields.push(indexer_field(
+        order + 2,
+        "categories",
+        "Categories",
+        "select",
+        "normal",
+        json!(category_ids(model)),
+    ));
+    if cardigann {
+        let mut field = indexer_field(
+            order + 3,
+            "minimumSeeders",
+            "Minimum Seeders",
+            "number",
+            "normal",
+            json!(model.minimum_seeders.unwrap_or(0)),
+        );
+        field.advanced = true;
+        fields.push(field);
+    }
+    fields
 }
 
-fn indexer_resource(stored: &db::indexers::Indexer) -> IndexerResource {
+fn definition_privacy(definition: &definitions::Definition) -> &'static str {
+    match definition.indexer_type {
+        definitions::IndexerType::Public => "public",
+        definitions::IndexerType::SemiPrivate => "semiPrivate",
+        definitions::IndexerType::Private => "private",
+    }
+}
+
+async fn indexer_resource(state: &AppState, stored: &db::indexers::Indexer) -> IndexerResource {
     let model = &stored.model;
     let usenet = model.kind == indexer::NEWZNAB;
+    let cardigann = model.kind == indexer::CARDIGANN;
+    let definition = if cardigann {
+        match model.definition_id.as_deref() {
+            Some(definition_id) => crate::indexer_factory::load_definition(state, definition_id)
+                .await
+                .ok(),
+            None => None,
+        }
+    } else {
+        None
+    };
     let (implementation_name, config_contract) = match model.kind.as_str() {
         indexer::TORZNAB => ("Torznab", "TorznabSettings"),
         indexer::NEWZNAB => ("Newznab", "NewznabSettings"),
+        indexer::CARDIGANN => ("Cardigann", "CardigannSettings"),
         _ => ("Indexer", "IndexerSettings"),
     };
-    let definition_name = model
-        .definition_id
-        .clone()
+    let definition_name = definition
+        .as_ref()
+        .map(|definition| definition.id.clone())
+        .or_else(|| model.definition_id.clone())
         .unwrap_or_else(|| model.kind.to_ascii_lowercase());
+    let privacy = definition
+        .as_ref()
+        .map_or("private", definition_privacy)
+        .to_owned();
+    let info_link = if cardigann {
+        "https://wiki.servarr.com/prowlarr/supported-indexers".to_owned()
+    } else {
+        format!(
+            "https://wiki.servarr.com/prowlarr/supported-indexers#{}",
+            implementation_name.to_ascii_lowercase()
+        )
+    };
     IndexerResource {
         id: model.id,
         name: model.name.clone(),
-        fields: indexer_fields(model),
+        fields: indexer_fields(model, cardigann),
         implementation: implementation_name.to_owned(),
         implementation_name: implementation_name.to_owned(),
         config_contract: config_contract.to_owned(),
-        info_link: format!(
-            "https://wiki.servarr.com/prowlarr/supported-indexers#{}",
-            implementation_name.to_ascii_lowercase()
-        ),
+        info_link,
         tags: stored.tags.clone(),
         indexer_urls: vec![model.url.clone()],
         definition_name,
-        language: "en-US".to_owned(),
+        description: definition
+            .as_ref()
+            .map(|definition| definition.description.clone())
+            .unwrap_or_default(),
+        language: definition
+            .as_ref()
+            .map(|definition| definition.language.as_str().to_owned())
+            .unwrap_or_else(|| "en-US".to_owned()),
+        encoding: definition
+            .as_ref()
+            .map(|definition| definition.encoding.clone())
+            .unwrap_or_else(|| "UTF-8".to_owned()),
         enable: model.enabled,
         redirect: usenet,
         supports_rss: true,
@@ -384,7 +457,7 @@ fn indexer_resource(stored: &db::indexers::Indexer) -> IndexerResource {
         supports_pagination: true,
         app_profile_id: 1,
         protocol: if usenet { "usenet" } else { "torrent" }.to_owned(),
-        privacy: "private".to_owned(),
+        privacy,
         capabilities: IndexerCapabilityResource {
             categories: category_tree(&category_ids(model)),
             ..IndexerCapabilityResource::default()
@@ -402,9 +475,11 @@ async fn list_indexers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<IndexerResource>>, ProwlarrError> {
     let indexers = db::indexers::list(&state.db).await.map_err(db_failed)?;
-    Ok(Json(
-        indexers.iter().map(indexer_resource).collect::<Vec<_>>(),
-    ))
+    let mut resources = Vec::with_capacity(indexers.len());
+    for indexer in &indexers {
+        resources.push(indexer_resource(&state, indexer).await);
+    }
+    Ok(Json(resources))
 }
 
 async fn get_indexer(
@@ -421,7 +496,7 @@ async fn get_indexer(
         .await
         .map_err(db_failed)?
         .ok_or_else(ProwlarrError::not_found)?;
-    Ok(Json(indexer_resource(&indexer)))
+    Ok(Json(indexer_resource(&state, &indexer).await))
 }
 
 async fn list_indexer_status(

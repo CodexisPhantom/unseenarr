@@ -55,7 +55,7 @@ pub(crate) fn request_timeout(model: &db::entities::indexers::Model) -> Duration
     Duration::from_secs(u64::try_from(seconds).unwrap_or(30))
 }
 
-async fn load_definition(
+pub(crate) async fn load_definition(
     state: &AppState,
     definition_id: &str,
 ) -> Result<definitions::Definition, String> {

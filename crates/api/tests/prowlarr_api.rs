@@ -566,6 +566,75 @@ async fn indexer_list_and_one_indexer_mask_secrets_and_match_the_schema() {
 }
 
 #[tokio::test]
+async fn cardigann_indexers_match_the_prowlarr_resource_shape() {
+    let upstream = MockServer::start().await;
+    let app = App::new().await;
+    crate::definition_support::store_definition(
+        &app.state,
+        "tracker",
+        crate::definition_support::DEFINITION,
+    )
+    .await;
+    let cardigann = crate::definition_support::add_indexer(
+        &app.state,
+        "Cardigann Tracker",
+        "tracker",
+        &upstream,
+        json!([2000]),
+        json!([]),
+    )
+    .await;
+    let read = app.create_key(&["indexers:read"]).await;
+
+    let list = app.get("/prowlarr/api/v1/indexer", Some(&read), None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    let body = list.json();
+    let items = body.as_array().expect("an array");
+    let item = items
+        .iter()
+        .find(|item| item["id"] == json!(cardigann))
+        .expect("the cardigann indexer");
+    assert_schema("IndexerResource", item);
+    assert_eq!(item["implementation"], json!("Cardigann"));
+    assert_eq!(item["implementationName"], json!("Cardigann"));
+    assert_eq!(item["configContract"], json!("CardigannSettings"));
+    assert_eq!(item["protocol"], json!("torrent"));
+    assert_eq!(item["definitionName"], json!("tracker"));
+    assert_eq!(item["privacy"], json!("public"));
+    assert_eq!(item["language"], json!("en-US"));
+    assert_eq!(item["encoding"], json!("UTF-8"));
+    assert_eq!(item["description"], json!("A public tracker"));
+    assert_eq!(
+        item["infoLink"],
+        json!("https://wiki.servarr.com/prowlarr/supported-indexers")
+    );
+    let fields = item["fields"].as_array().unwrap();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing field {name}: {fields:?}"))
+    };
+    assert_eq!(field("definitionFile")["value"], json!("tracker"));
+    assert_eq!(field("definitionFile")["type"], json!("select"));
+    assert_eq!(field("baseUrl")["value"], json!(upstream.uri()));
+    assert_eq!(field("categories")["value"], json!([2000]));
+    assert_eq!(field("minimumSeeders")["type"], json!("number"));
+    assert_eq!(field("minimumSeeders")["advanced"], json!(true));
+
+    let one = app
+        .get(
+            &format!("/prowlarr/api/v1/indexer/{cardigann}"),
+            Some(&read),
+            None,
+        )
+        .await;
+    assert_eq!(one.status, StatusCode::OK);
+    assert_schema("IndexerResource", &one.json());
+    assert_eq!(one.json()["implementation"], json!("Cardigann"));
+}
+
+#[tokio::test]
 async fn search_returns_prowlarr_releases_with_signed_proxy_links_and_no_tracker_secrets() {
     let upstream = MockServer::start().await;
     let download_url = format!("{}/dl/file.torrent?passkey={TRACKER_KEY}", upstream.uri());
