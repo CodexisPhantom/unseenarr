@@ -300,4 +300,129 @@ describe('IndexerSyncPage', () => {
 		expect(screen.queryByText('Indexer sync')).toBeNull();
 		expect(get).not.toHaveBeenCalled();
 	});
+
+	it('shows client errors in the add app dialog only after touch or submit', async () => {
+		mockGets();
+		render(IndexerSyncPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Radarr');
+		await fireEvent.click(screen.getByRole('button', { name: 'Add app' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(within(dialog).queryByText('Enter a name.')).toBeNull();
+		expect(within(dialog).queryByText('Enter the URL.')).toBeNull();
+		expect(within(dialog).queryByText('Enter the API key.')).toBeNull();
+		await fireEvent.input(within(dialog).getByLabelText('Name'), { target: { value: 'New' } });
+		expect(within(dialog).queryByText('Enter a name.')).toBeNull();
+		expect(within(dialog).queryByText('Enter the URL.')).toBeNull();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add app' }));
+		expect(await within(dialog).findByText('Enter the URL.')).toBeTruthy();
+		expect(within(dialog).getByText('Enter the API key.')).toBeTruthy();
+		expect(within(dialog).queryByText('Enter a name.')).toBeNull();
+	});
+
+	it('tracks syncing apps independently', async () => {
+		mockGets({
+			'/api/v1/indexer-apps': [app, { ...app, id: 2, name: 'Sonarr', kind: 'sonarr' }]
+		});
+		const resolvers: (() => void)[] = [];
+		post.mockImplementation(
+			(() =>
+				new Promise((resolve) => {
+					resolvers.push(() => resolve({ data: report, error: undefined }));
+				})) as never
+		);
+		render(IndexerSyncPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Radarr');
+		const syncButtons = screen.getAllByRole('button', { name: 'Sync' });
+		await fireEvent.click(syncButtons[0]);
+		await fireEvent.click(syncButtons[1]);
+		expect(await screen.findAllByRole('button', { name: 'Syncing…' })).toHaveLength(2);
+		for (const resolve of resolvers) resolve();
+		await waitFor(() => expect(screen.getAllByRole('button', { name: 'Sync' })).toHaveLength(2));
+	});
+
+	it('removing an app clears only its sync result', async () => {
+		mockGets({
+			'/api/v1/indexer-apps': [app, { ...app, id: 2, name: 'Sonarr', kind: 'sonarr' }]
+		});
+		const bulk: BulkSyncReport = {
+			apps: [
+				{ appId: 1, appName: 'Radarr', ok: true, error: null, report },
+				{
+					appId: 2,
+					appName: 'Sonarr',
+					ok: true,
+					error: null,
+					report: { ...report, appId: 2, appName: 'Sonarr', created: 2 }
+				}
+			]
+		};
+		post.mockResolvedValue({ data: bulk, error: undefined } as never);
+		del.mockResolvedValue({ data: undefined, error: undefined } as never);
+		render(IndexerSyncPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Radarr');
+		await fireEvent.click(screen.getByRole('button', { name: 'Sync all' }));
+		expect(await screen.findByText('1 added. Added Tracker.')).toBeTruthy();
+		expect(await screen.findByText('2 added. Added Tracker.')).toBeTruthy();
+		const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
+		await fireEvent.click(removeButtons[0]);
+		const alert = await screen.findByRole('alertdialog');
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Remove' }));
+		await waitFor(() =>
+			expect(del).toHaveBeenCalledWith('/api/v1/indexer-apps/{id}', {
+				params: { path: { id: 1 } }
+			})
+		);
+		expect(screen.queryByText('1 added. Added Tracker.')).toBeNull();
+		expect(screen.getByText('2 added. Added Tracker.')).toBeTruthy();
+	});
+
+	it('ignores a takeover preview answer for a closed dialog', async () => {
+		mockGets({
+			'/api/v1/indexer-apps': [app, { ...app, id: 2, name: 'Sonarr', kind: 'sonarr' }]
+		});
+		const resolvers: ((value: unknown) => void)[] = [];
+		get.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/indexer-apps') {
+				return {
+					data: [app, { ...app, id: 2, name: 'Sonarr', kind: 'sonarr' }],
+					error: undefined
+				};
+			}
+			if (path === '/api/v1/tags') return { data: [], error: undefined };
+			if (path === '/api/v1/settings/indexer-sync') return { data: settings, error: undefined };
+			if (path === '/api/v1/indexer-apps/{id}/takeover-preview') {
+				return new Promise((resolve) => {
+					resolvers.push(resolve);
+				});
+			}
+			throw new Error(`Unexpected GET ${path}`);
+		}) as never);
+		render(IndexerSyncPage, {}, { wrapper: QueryWrapper });
+		await screen.findAllByText('Radarr');
+		const takeoverButtons = screen.getAllByRole('button', { name: 'Take over' });
+		await fireEvent.click(takeoverButtons[0]);
+		let dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await fireEvent.click(takeoverButtons[1]);
+		dialog = await screen.findByRole('dialog');
+		const candidate = (id: number, name: string): TakeoverPreview => ({
+			candidates: [
+				{
+					appIndexerId: id,
+					name,
+					implementation: 'Torznab',
+					protocol: 'torrent',
+					baseUrl: 'http://prowlarr:9696/1/',
+					localIndexerId: 1,
+					localIndexerName: name,
+					canTakeOver: true
+				}
+			],
+			notes: []
+		});
+		resolvers[0]({ data: candidate(7, 'Stale'), error: undefined });
+		await waitFor(() => expect(within(dialog).queryByText('Stale')).toBeNull());
+		resolvers[1]({ data: candidate(8, 'Fresh'), error: undefined });
+		expect((await within(dialog).findAllByText('Fresh')).length).toBeGreaterThan(0);
+	});
 });
