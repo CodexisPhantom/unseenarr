@@ -11,6 +11,7 @@ use std::path::Path;
 use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
 
+use crate::FORBIDDEN_HEADERS;
 use crate::model::{
     Definition, Filter, FilterArg, FilterArgs, ResponseType, SelectorBlock, SelectorField,
 };
@@ -28,22 +29,7 @@ const FEATURE_CAPTCHA: &str = "captcha";
 const FEATURE_DOWNLOAD_RESOLUTION: &str = "download_resolution";
 const FEATURE_ROWS_REMOVE_JSON: &str = "rows_remove_json";
 const FEATURE_FORBIDDEN_HEADER: &str = "forbidden_header";
-
-const FORBIDDEN_HEADERS: &[&str] = &[
-    "host",
-    "cookie",
-    "authorization",
-    "proxy-authorization",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "upgrade",
-];
+const FEATURE_SEARCH_PATHS: &str = "search_paths";
 
 /// One feature a definition uses that the engine does not support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +382,21 @@ pub fn check_definition(definition: &Definition) -> Vec<UnsupportedFeature> {
     for (index, filter) in definition.search.preprocessing_filters.iter().enumerate() {
         checker.filter(&format!("search.preprocessingfilters[{index}]"), filter);
     }
+    if definition.search.paths.is_empty() {
+        checker.push(
+            FEATURE_SEARCH_PATHS,
+            "search.paths",
+            "the definition has no search paths",
+        );
+    }
+    let rows = &definition.search.rows;
+    if rows.selector.is_none() && !rows.optional {
+        checker.push(
+            FEATURE_SELECTOR,
+            "search.rows.selector",
+            "the rows selector is missing",
+        );
+    }
     for (path_index, search_path) in definition.search.paths.iter().enumerate() {
         let format = search_path
             .response
@@ -409,9 +410,17 @@ pub fn check_definition(definition: &Definition) -> Vec<UnsupportedFeature> {
         for (name, value) in &search_path.inputs {
             checker.template(&format!("{prefix}.inputs.{name}"), value);
         }
-        let rows = &definition.search.rows;
         if let Some(selector) = rows.selector.as_deref() {
-            checker.selector(&format!("{prefix}.rows.selector"), selector, format);
+            let selector_path = format!("{prefix}.rows.selector");
+            if selector.trim().is_empty() && !selector.contains("{{") {
+                checker.push(
+                    FEATURE_SELECTOR,
+                    selector_path,
+                    "the rows selector is empty",
+                );
+            } else {
+                checker.selector(&selector_path, selector, format);
+            }
         }
         if let Some(remove) = rows.remove.as_deref() {
             if matches!(format, Some(ResponseType::Json)) {
@@ -769,6 +778,64 @@ search:
         let baseline = SupportBaseline::from_report(&before, "commit", "sha256");
         let after = report_of(&[&yaml("private", "")]);
         assert!(baseline.regressions(&after).is_empty());
+    }
+
+    #[test]
+    fn report_marks_missing_search_paths_and_rows_selector_unsupported() {
+        let no_paths = yaml("nopaths", "").replace("  path: search\n", "  paths: []\n");
+        let report = report_of(&[&no_paths]);
+        let entry = report.get("nopaths").unwrap();
+        assert!(!entry.supported);
+        assert!(
+            entry
+                .unsupported
+                .iter()
+                .any(|feature| feature.code == FEATURE_SEARCH_PATHS),
+            "{:?}",
+            entry.unsupported
+        );
+
+        let missing_selector = yaml("norows", "").replace("    selector: \"table tr\"\n", "");
+        let report = report_of(&[&missing_selector]);
+        let entry = report.get("norows").unwrap();
+        assert!(!entry.supported);
+        assert!(
+            entry
+                .unsupported
+                .iter()
+                .any(|feature| feature.code == FEATURE_SELECTOR
+                    && feature.path == "search.rows.selector"),
+            "{:?}",
+            entry.unsupported
+        );
+
+        let optional_missing = yaml("optionalrows", "").replace(
+            "  rows:\n    selector: \"table tr\"\n",
+            "  rows:\n    optional: true\n",
+        );
+        let report = report_of(&[&optional_missing]);
+        let entry = report.get("optionalrows").unwrap();
+        assert!(entry.supported, "{:?}", entry.unsupported);
+    }
+
+    #[test]
+    fn report_marks_a_blank_json_rows_selector_unsupported() {
+        let json = yaml("blankjson", "").replace(
+            "  path: search\n  rows:\n    selector: \"table tr\"\n",
+            "  paths:\n    - path: search\n      response:\n        type: json\n  rows:\n    selector: \"   \"\n",
+        );
+        let report = report_of(&[&json]);
+        let entry = report.get("blankjson").unwrap();
+        assert!(!entry.supported);
+        assert!(
+            entry
+                .unsupported
+                .iter()
+                .any(|feature| feature.code == FEATURE_SELECTOR
+                    && feature.path == "search.paths[0].rows.selector"),
+            "{:?}",
+            entry.unsupported
+        );
     }
 
     #[test]
