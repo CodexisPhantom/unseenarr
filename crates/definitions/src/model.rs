@@ -932,6 +932,86 @@ pub struct SettingField {
     pub defaults: Vec<String>,
 }
 
+/// True when a setting name may carry a secret that error text must hide.
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "password", "passwd", "passkey", "apikey", "api_key", "api-key", "rsskey", "token",
+        "cookie", "secret", "auth", "session",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower == "key"
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+}
+
+impl SettingField {
+    /// True for a field the user fills in. Info fields are hints for the setup form.
+    #[must_use]
+    pub const fn is_input(&self) -> bool {
+        !matches!(
+            self.setting_type,
+            SettingType::Info
+                | SettingType::InfoCategory8000
+                | SettingType::InfoCookie
+                | SettingType::InfoFlareSolverr
+                | SettingType::InfoUserAgent
+        )
+    }
+
+    /// True when the value must be stored encrypted and never returned.
+    #[must_use]
+    pub fn is_secret(&self) -> bool {
+        self.is_input()
+            && (self.setting_type == SettingType::Password || is_secret_name(&self.name))
+    }
+
+    /// True when a missing value is refused. A field with a default is optional.
+    #[must_use]
+    pub fn is_required(&self) -> bool {
+        matches!(self.setting_type, SettingType::Text | SettingType::Password)
+            && self.default.is_none()
+    }
+
+    /// Checks a value for a select or checkbox field.
+    ///
+    /// # Errors
+    /// Returns the reason when the value is not accepted by the field.
+    pub fn validate_value(&self, value: &str) -> Result<(), String> {
+        match self.setting_type {
+            SettingType::Checkbox => {
+                let lower = value.trim().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
+                ) {
+                    Ok(())
+                } else {
+                    Err("must be true or false".to_owned())
+                }
+            }
+            SettingType::Select if !self.options.is_empty() => {
+                let trimmed = value.trim();
+                let accepted = self.options.contains_key(trimmed)
+                    || self.default.as_deref() == Some(trimmed)
+                    || self.defaults.iter().any(|default| default == trimmed);
+                if accepted {
+                    Ok(())
+                } else {
+                    Err("must be one of the options".to_owned())
+                }
+            }
+            SettingType::Text | SettingType::Password | SettingType::Select => Ok(()),
+            SettingType::Info
+            | SettingType::InfoCategory8000
+            | SettingType::InfoCookie
+            | SettingType::InfoFlareSolverr
+            | SettingType::InfoUserAgent => Err("is not a setting you can set".to_owned()),
+        }
+    }
+}
+
 /// One `caps.categorymappings` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

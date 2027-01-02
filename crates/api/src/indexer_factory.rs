@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use db::secret::{Secret, Unreadable};
 use unseenarr_core::http::OutboundClient;
 use unseenarr_core::indexer::{self, Indexer};
 
 use crate::AppState;
+use crate::definition_indexers::{decrypt_settings, parse_definition_row};
 use crate::error::Problem;
 use crate::indexer_backoff::pace;
 use crate::proxy::client_for;
@@ -67,23 +69,27 @@ pub(crate) async fn load_definition(
             return Err("the indexer definition could not be read".to_owned());
         }
     };
-    let schema = u32::try_from(row.schema_version)
-        .ok()
-        .and_then(|number| definitions::SchemaVersion::from_number(number).ok())
-        .ok_or_else(|| {
-            format!(
-                "the definition `{definition_id}` has unsupported schema version {}",
-                row.schema_version
-            )
-        })?;
-    definitions::parse_definition(&row.definition_id, schema, &row.content)
-        .map_err(|error| format!("the definition `{definition_id}` could not be parsed: {error}"))
+    parse_definition_row(&row)
+}
+
+/// The decrypted API key of an indexer. A definition indexer uses its
+/// settings instead of an API key, so its value is always empty.
+pub(crate) fn api_key(
+    state: &AppState,
+    model: &db::entities::indexers::Model,
+) -> Result<Secret, Unreadable> {
+    if model.kind == indexer::CARDIGANN {
+        Ok(Secret::new(""))
+    } else {
+        db::secret::decrypt(&state.secrets, &model.api_key)
+    }
 }
 
 /// The proxy clients shared by the indexers of one search or sync run.
 pub(crate) struct IndexerFactory {
     clients: HashMap<i32, Result<OutboundClient, Problem>>,
     definitions: HashMap<String, Result<definitions::Definition, String>>,
+    settings: HashMap<i32, Result<HashMap<String, String>, String>>,
 }
 
 impl IndexerFactory {
@@ -91,6 +97,7 @@ impl IndexerFactory {
     pub(crate) async fn new(state: &AppState, models: &[&db::entities::indexers::Model]) -> Self {
         let mut clients = HashMap::new();
         let mut definitions = HashMap::new();
+        let mut settings = HashMap::new();
         for &model in models {
             if let Some(proxy_id) = model.proxy_id
                 && !clients.contains_key(&proxy_id)
@@ -108,17 +115,31 @@ impl IndexerFactory {
                 };
                 clients.insert(proxy_id, client);
             }
-            if model.kind == indexer::CARDIGANN
-                && let Some(definition_id) = model.definition_id.as_deref()
-                && !definitions.contains_key(definition_id)
-            {
-                let loaded = load_definition(state, definition_id).await;
-                definitions.insert(definition_id.to_owned(), loaded);
+            if model.kind == indexer::CARDIGANN {
+                let loaded = match model.definition_id.as_deref() {
+                    Some(definition_id) => {
+                        if !definitions.contains_key(definition_id) {
+                            let definition = load_definition(state, definition_id).await;
+                            definitions.insert(definition_id.to_owned(), definition);
+                        }
+                        definitions
+                            .get(definition_id)
+                            .cloned()
+                            .unwrap_or_else(|| Err("the definition was not loaded".to_owned()))
+                    }
+                    None => Err(format!("the indexer `{}` has no definition", model.name)),
+                };
+                let decrypted = match &loaded {
+                    Ok(definition) => decrypt_settings(definition, &model.settings, &state.secrets),
+                    Err(message) => Err(message.clone()),
+                };
+                settings.insert(model.id, decrypted);
             }
         }
         Self {
             clients,
             definitions,
+            settings,
         }
     }
 
@@ -175,9 +196,18 @@ impl IndexerFactory {
                         )));
                     }
                 };
-                let settings = HashMap::new();
+                let settings = match self.settings.get(&model.id) {
+                    Some(Ok(settings)) => settings,
+                    Some(Err(message)) => return Err(BuildError::Unsupported(message.clone())),
+                    None => {
+                        return Err(BuildError::Unsupported(format!(
+                            "the settings of the indexer `{}` were not prepared for this run",
+                            model.name
+                        )));
+                    }
+                };
                 let client = definitions::DefinitionIndexer::new(
-                    definition, &model.url, &settings, http, min_delay, pacer,
+                    definition, &model.url, settings, http, min_delay, pacer,
                 )
                 .map_err(|error| BuildError::Unsupported(error.to_string()))?
                 .with_timeout(timeout)

@@ -19,7 +19,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use db::secret::decrypt;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -1172,7 +1171,7 @@ async fn search_inner(
             );
             continue;
         }
-        let api_key_secret = match decrypt(&state.secrets, &model.api_key) {
+        let api_key_secret = match crate::indexer_factory::api_key(state, &model) {
             Ok(secret) => secret,
             Err(_) => {
                 tracing::warn!(

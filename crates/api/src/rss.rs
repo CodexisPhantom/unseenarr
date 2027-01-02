@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use db::entities::movies;
-use db::secret::decrypt;
 use unseenarr_core::availability::is_available;
 use unseenarr_core::indexer::{IndexerRelease, latest_pages};
 use unseenarr_core::naming::normalize_title;
@@ -224,7 +223,7 @@ async fn fetch_feed(
     if let Err(error) = IndexerFactory::check_kind(&model.kind) {
         return Err(IndexerFailure::not_retryable(error.message()));
     }
-    let api_key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
+    let api_key = crate::indexer_factory::api_key(state, model).map_err(|_| {
         IndexerFailure::not_retryable("The stored API key cannot be read; enter it again")
     })?;
     let movie_categories: Vec<i32> = serde_json::from_value(model.categories.clone())

@@ -3902,8 +3902,15 @@ mod tests {
         let columns = table_columns(&db, "indexers").await;
         assert!(columns.contains(&"enable_cross_seed".to_owned()));
         assert!(columns.contains(&"cross_seed_enabled_at".to_owned()));
-        let model = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
-        assert!(!model.enable_cross_seed);
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT enable_cross_seed FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.try_get::<bool>("", "enable_cross_seed").unwrap());
         let names = tables(&db).await;
         assert!(names.iter().any(|name| name == "cross_seeds"));
         assert!(names.iter().any(|name| name == "cross_seed_sources"));
@@ -3942,5 +3949,75 @@ mod tests {
         let names = tables(&db).await;
         assert!(!names.iter().any(|name| name == "cross_seeds"));
         assert!(!names.iter().any(|name| name == "cross_seed_sources"));
+    }
+
+    #[tokio::test]
+    async fn m0077_indexer_settings_keeps_existing_torznab_and_newznab_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0077_indexer_settings")
+            .expect("the indexer settings migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        for sql in [
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, tv_categories, enabled, created_at) \
+             VALUES (1, 'Torznab', 'torznab', 'http://torznab.test/api', 'v1:a:b', '[2000]', '[5000]', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO indexers (id, name, kind, url, api_key, categories, tv_categories, enabled, created_at) \
+             VALUES (2, 'Newznab', 'newznab', 'https://newznab.test/api', 'v1:c:d', '[2000]', '[]', 0, '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(
+                db.get_database_backend(),
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap();
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "indexers")
+                .await
+                .contains(&"settings".to_owned())
+        );
+        let torznab = crate::indexers::find(&db, 1).await.unwrap().unwrap().model;
+        assert_eq!(torznab.name, "Torznab");
+        assert_eq!(torznab.kind, "torznab");
+        assert_eq!(torznab.url, "http://torznab.test/api");
+        assert_eq!(torznab.api_key, "v1:a:b");
+        assert_eq!(torznab.categories, serde_json::json!([2000]));
+        assert_eq!(torznab.tv_categories, serde_json::json!([5000]));
+        assert!(torznab.enabled);
+        assert_eq!(torznab.definition_id, None);
+        assert_eq!(torznab.settings, serde_json::json!({}));
+
+        let newznab = crate::indexers::find(&db, 2).await.unwrap().unwrap().model;
+        assert_eq!(newznab.name, "Newznab");
+        assert_eq!(newznab.kind, "newznab");
+        assert_eq!(newznab.url, "https://newznab.test/api");
+        assert_eq!(newznab.api_key, "v1:c:d");
+        assert!(!newznab.enabled);
+        assert_eq!(newznab.definition_id, None);
+        assert_eq!(newznab.settings, serde_json::json!({}));
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "indexers")
+                .await
+                .contains(&"settings".to_owned())
+        );
+        let row = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT url, api_key FROM indexers WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get::<String>("", "url").unwrap(),
+            "http://torznab.test/api"
+        );
+        assert_eq!(row.try_get::<String>("", "api_key").unwrap(), "v1:a:b");
     }
 }

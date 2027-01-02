@@ -295,6 +295,7 @@ mod tests {
             backoff_until: Some("2023-11-14T22:13:40.000Z".into()),
             minimum_delay_seconds: 0,
             definition_id: None,
+            settings: serde_json::json!({}),
             query_limit: 0,
             query_limit_period: "day".into(),
             grab_limit: 0,

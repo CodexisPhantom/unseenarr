@@ -226,6 +226,8 @@ impl Fixture {
                 season_pack_seed_time_minutes: None,
                 seed_rule: "both".into(),
                 prefer_magnet: true,
+                definition_id: None,
+                settings: serde_json::json!({}),
                 enabled: true,
                 enable_rss: true,
                 enable_automatic_search: true,
@@ -267,6 +269,8 @@ impl Fixture {
                 season_pack_seed_time_minutes: None,
                 seed_rule: "both".into(),
                 prefer_magnet: true,
+                definition_id: None,
+                settings: serde_json::json!({}),
                 enabled: true,
                 enable_rss: true,
                 enable_automatic_search: true,
@@ -937,6 +941,8 @@ async fn the_scan_stays_inside_the_query_limit() {
         season_pack_seed_time_minutes: None,
         seed_rule: "both".into(),
         prefer_magnet: true,
+        definition_id: None,
+        settings: serde_json::json!({}),
         tags: Vec::new(),
     };
     db::indexers::update(&fixture.state.db, indexer_id, values)
@@ -1030,6 +1036,8 @@ async fn the_scan_stays_inside_the_grab_limit() {
         season_pack_seed_time_minutes: None,
         seed_rule: "both".into(),
         prefer_magnet: true,
+        definition_id: None,
+        settings: serde_json::json!({}),
         tags: Vec::new(),
     };
     db::indexers::update(&fixture.state.db, model, values)
@@ -1120,6 +1128,8 @@ async fn seeding_obligations_and_share_limits_apply_to_the_cross_seed() {
         season_pack_seed_time_minutes: None,
         seed_rule: "either".into(),
         prefer_magnet: true,
+        definition_id: None,
+        settings: serde_json::json!({}),
         tags: Vec::new(),
     };
     db::indexers::update(&fixture.state.db, indexer_id, values)

@@ -515,6 +515,8 @@ async fn link_indexer(app: &App, name: &str, definition_id: &str) -> i64 {
             season_pack_seed_time_minutes: None,
             seed_rule: "both".into(),
             prefer_magnet: true,
+            definition_id: None,
+            settings: serde_json::json!({}),
             tags: Vec::new(),
         },
     )
@@ -983,4 +985,72 @@ async fn an_unreadable_custom_folder_fails_and_keeps_the_stored_definitions() {
     let errors = after["errors"].as_array().unwrap();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["source"], "custom");
+}
+
+#[tokio::test]
+async fn definition_list_includes_setting_fields() {
+    let server = MockServer::start().await;
+    let app = App::new(Some(source(&server))).await;
+    let folder = tempfile::tempdir().unwrap();
+    let text = yaml("tracker", "Tracker").replace(
+        "settings: []",
+        r#"settings:
+  - name: username
+    label: Username
+    type: text
+  - name: password
+    type: password
+  - name: sort
+    type: select
+    default: created
+    options:
+      created: Created
+      seeded: Seeders
+  - name: freeleech
+    type: checkbox
+    default: "false"
+  - name: hint
+    type: info_cookie"#,
+    );
+    std::fs::write(folder.path().join("tracker.yml"), text).unwrap();
+    set_settings(
+        &app,
+        json!({ "customFolder": folder.path().display().to_string() }),
+    )
+    .await;
+    let (status, result) = sync(&app).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let (status, list) = app.owner(Method::GET, DEFINITIONS, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let settings = definition(&list, "tracker")["settings"].as_array().unwrap();
+    assert_eq!(settings.len(), 5);
+    assert_eq!(settings[0]["name"], "username");
+    assert_eq!(settings[0]["label"], "Username");
+    assert_eq!(settings[0]["type"], "text");
+    assert_eq!(settings[0]["secret"], false);
+    assert_eq!(settings[0]["required"], true);
+    assert_eq!(settings[1]["name"], "password");
+    assert_eq!(settings[1]["type"], "password");
+    assert_eq!(settings[1]["secret"], true);
+    assert_eq!(settings[1]["required"], true);
+    assert_eq!(settings[2]["name"], "sort");
+    assert_eq!(settings[2]["type"], "select");
+    assert_eq!(settings[2]["default"], "created");
+    assert_eq!(settings[2]["required"], false);
+    assert_eq!(
+        settings[2]["options"],
+        json!([
+            { "value": "created", "label": "Created" },
+            { "value": "seeded", "label": "Seeders" }
+        ])
+    );
+    assert_eq!(settings[3]["name"], "freeleech");
+    assert_eq!(settings[3]["type"], "checkbox");
+    assert_eq!(settings[3]["required"], false);
+    assert_eq!(settings[4]["name"], "hint");
+    assert_eq!(settings[4]["type"], "info_cookie");
+    assert_eq!(settings[4]["secret"], false);
+    assert_eq!(settings[4]["required"], false);
+    assert!(!list.to_string().contains("s3cr3t"));
 }

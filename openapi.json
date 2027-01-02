@@ -18391,6 +18391,16 @@
             "description": "The schema version the stored file was parsed with (11 or 12).",
             "minimum": 0
           },
+          "settings": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/DefinitionSetting"
+            },
+            "description": "Setting fields in file order, or absent when the stored file cannot be parsed."
+          },
           "shadowsDownloaded": {
             "type": "boolean",
             "description": "True when a custom definition shadows a downloaded definition with the same id."
@@ -18440,6 +18450,77 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "DefinitionSetting": {
+        "type": "object",
+        "description": "One setting field of a stored definition.",
+        "required": [
+          "name",
+          "type",
+          "options",
+          "defaults",
+          "secret",
+          "required"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "defaults": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other accepted default values."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DefinitionSettingOption"
+            },
+            "description": "Select options in file order."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "True when a missing value fails validation."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "True when the value is stored encrypted and never returned."
+          },
+          "type": {
+            "type": "string",
+            "description": "The field type from the definition, for example `text`, `password`,\n`checkbox`, `select` or an `info_*` hint."
+          }
+        }
+      },
+      "DefinitionSettingOption": {
+        "type": "object",
+        "description": "One select option of a setting field.",
+        "required": [
+          "value",
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
           }
         }
       },
@@ -19832,6 +19913,13 @@
           "createdAt": {
             "type": "string"
           },
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stored definition a Cardigann indexer runs. Null for other kinds."
+          },
           "enableAutomaticSearch": {
             "type": "boolean",
             "description": "Use this indexer for automatic searches: missing search, search on\nadd and failed-download retry (issue #722)."
@@ -19870,7 +19958,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`torznab` or `newznab`."
+            "description": "`torznab`, `newznab` or `cardigann`."
           },
           "minimumDelaySeconds": {
             "type": "integer",
@@ -19946,6 +20034,19 @@
             ],
             "format": "int32",
             "description": "Seeding time goal in minutes sent to qBittorrent (issue #725). Null\nkeeps the client's global rule."
+          },
+          "settings": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The non-secret definition setting values. Null for other kinds; secret\nsettings are never returned.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "tags": {
             "type": "array",
@@ -20393,6 +20494,13 @@
               "format": "int32"
             }
           },
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent keeps the stored definition."
+          },
           "enableAutomaticSearch": {
             "type": [
               "boolean",
@@ -20526,6 +20634,19 @@
             ],
             "format": "int32",
             "description": "Absent keeps the stored seed time; `null` clears it."
+          },
+          "settings": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces the definition settings. An absent secret keeps the stored\none; an absent `settings` field keeps every stored setting.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "tags": {
             "type": [
@@ -22939,13 +23060,12 @@
         "type": "object",
         "required": [
           "name",
-          "url",
-          "apiKey"
+          "url"
         ],
         "properties": {
           "apiKey": {
             "type": "string",
-            "description": "Stored encrypted and never returned."
+            "description": "Stored encrypted and never returned. Not used by a `cardigann` indexer."
           },
           "categories": {
             "type": "array",
@@ -22953,6 +23073,13 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stored definition a `cardigann` indexer runs."
           },
           "enableAutomaticSearch": {
             "type": "boolean"
@@ -22981,7 +23108,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`torznab` or `newznab`. Defaults to `torznab`."
+            "description": "`torznab`, `newznab` or `cardigann`. Defaults to `torznab`."
           },
           "minimumDelaySeconds": {
             "type": "integer",
@@ -23056,6 +23183,19 @@
             ],
             "format": "int32",
             "description": "Seeding time goal in minutes sent to qBittorrent. Absent or null\nkeeps the client's global rule."
+          },
+          "settings": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Definition setting values by name. Secret values are write-only; an\nabsent secret on update keeps the stored one.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "tags": {
             "type": "array",

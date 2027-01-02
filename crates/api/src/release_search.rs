@@ -13,7 +13,6 @@ use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
 use chrono::Utc;
-use db::secret::decrypt;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -492,7 +491,7 @@ pub async fn search_releases(
             )));
             continue;
         }
-        let api_key = match decrypt(&state.secrets, &model.api_key) {
+        let api_key = match crate::indexer_factory::api_key(&state, &model) {
             Ok(key) => key,
             Err(_) => {
                 let _ = sender.send(StreamEvent::Indexer(initial_error(

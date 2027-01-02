@@ -457,6 +457,31 @@ request and answer URLs, and values of custom headers whose name is secret.
 Other custom header values are not scrubbed. A definition with a login block
 is refused until issue #716, and resolving download pages is issue #711.
 
+## Saved definition indexers (issue #713)
+
+A Cardigann indexer row carries a `definition_id`, a base URL and a JSON
+`settings` object. The setup routes validate the settings against the stored
+definition before saving or testing: every key must be an input field, text
+and password fields without a default are required, select values must be
+one of the definition's options and checkbox values are boolean. A missing
+required value answers 422 and names `settings.<name>`. The settings a user
+supplies are stored; defaults stay in the definition.
+
+Secret settings are password fields and names that look like secrets
+(`password`, `apikey`, `token`, `cookie`, `secret` and similar). Their values
+are encrypted at rest with the ADR 0011 key and never appear in a response,
+audit row, log line or `Debug` output. A response lists only non-secret
+settings. Omitting a secret on update keeps its stored ciphertext. The
+engine and the test route decrypt the stored settings before building the
+definition indexer.
+
+If a supplied or stored base URL matches one of the definition's
+`legacylinks`, creating or updating the indexer moves it to the current
+first link in `links`; the engine also resolves a legacy base URL when it
+builds the client. A backup is a copy of the database and holds the
+encrypted settings, so a restore with the same `UNSEENARR_SECRET` keeps
+definition indexers working.
+
 ## Prowlarr per-indexer feeds (issue #731)
 
 Each saved indexer is served at `/prowlarr/{id}/api` with caps, search,
